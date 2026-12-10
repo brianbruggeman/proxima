@@ -501,3 +501,232 @@ fn mixed_rank_inputs_refuse_naming_each_rank() {
         .to_string();
     assert!(message.contains("3,4,4"), "{message}");
 }
+
+fn run_node(
+    inputs: &[(&str, &Fixture)],
+    outputs: &[&str],
+    attribute: Vec<AttributeProto<'static>>,
+) -> Vec<(Vec<ConstantLiteral>, Vec<u64>)> {
+    let node = NodeProto {
+        input: inputs.iter().map(|(name, _)| *name).collect(),
+        output: outputs.to_vec(),
+        op_type: "Attention",
+        name: "attention",
+        attribute,
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: inputs
+            .iter()
+            .map(|(name, fixture)| float_tensor(name, &fixture.0, &fixture.1))
+            .collect(),
+        output: outputs
+            .iter()
+            .filter(|name| !name.is_empty())
+            .map(|name| ValueInfoProto {
+                name,
+                ..ValueInfoProto::default()
+            })
+            .collect(),
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph).expect("the node lowers");
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &ids)
+        .expect("the lowered program evaluates on the cpu backend");
+    ids.iter()
+        .zip(&lowered.graph_output_shapes)
+        .map(|(id, (_, shape))| {
+            let data = evaluated
+                .get(*id)
+                .expect("the output is present")
+                .0
+                .to_vec();
+            (data, shape.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn past_and_present_key_value_join_the_cache_and_attend_over_it() {
+    let (q, k, v, mask) = (
+        node_values!("test_attention_4d_with_past_and_present", "input_0"),
+        node_values!("test_attention_4d_with_past_and_present", "input_1"),
+        node_values!("test_attention_4d_with_past_and_present", "input_2"),
+        node_values!("test_attention_4d_with_past_and_present", "input_3"),
+    );
+    let past_key = node_values!("test_attention_4d_with_past_and_present", "input_4");
+    let past_value = node_values!("test_attention_4d_with_past_and_present", "input_5");
+    let expected = [0, 1, 2].map(|index| match index {
+        0 => node_values!("test_attention_4d_with_past_and_present", "output_0"),
+        1 => node_values!("test_attention_4d_with_past_and_present", "output_1"),
+        _ => node_values!("test_attention_4d_with_past_and_present", "output_2"),
+    });
+    let inputs = [
+        ("Q", &q),
+        ("K", &k),
+        ("V", &v),
+        ("attn_mask", &mask),
+        ("past_key", &past_key),
+        ("past_value", &past_value),
+    ];
+    let out = run_node(&inputs, &["Y", "present_key", "present_value"], Vec::new());
+    for (label, (got, want)) in ["Y", "present_key", "present_value"]
+        .iter()
+        .zip(out.into_iter().zip(expected))
+    {
+        assert_close!(*label, (got.0, got.1), want.1, node_dims(&want));
+    }
+}
+
+#[test]
+fn qk_output_mode_three_is_the_softmax_probabilities() {
+    let name = "test_attention_4d_with_qk_matmul_softmax";
+    let (q, k, v, mask) = (
+        node_values!("test_attention_4d_with_qk_matmul_softmax", "input_0"),
+        node_values!("test_attention_4d_with_qk_matmul_softmax", "input_1"),
+        node_values!("test_attention_4d_with_qk_matmul_softmax", "input_2"),
+        node_values!("test_attention_4d_with_qk_matmul_softmax", "input_3"),
+    );
+    let (y, qk) = (
+        node_values!("test_attention_4d_with_qk_matmul_softmax", "output_0"),
+        node_values!("test_attention_4d_with_qk_matmul_softmax", "output_1"),
+    );
+    let inputs = [("Q", &q), ("K", &k), ("V", &v), ("attn_mask", &mask)];
+    let attribute = vec![int_attribute("qk_matmul_output_mode", 3)];
+    let out = run_node(&inputs, &["Y", "", "", "qk_matmul_output"], attribute);
+    assert_eq!(out.len(), 2, "{name}: only the named outputs bind");
+    let mut out = out.into_iter();
+    assert_close!("Y", out.next().expect("Y"), y.1, node_dims(&y));
+    assert_close!("qk", out.next().expect("qk"), qk.1, node_dims(&qk));
+}
+
+#[test]
+fn causal_mask_with_a_past_offsets_by_the_past_length_and_qk_follows_the_bias() {
+    let case = "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal";
+    let (q, k, v, mask, past_key, past_value) = (
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "input_0"
+        ),
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "input_1"
+        ),
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "input_2"
+        ),
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "input_3"
+        ),
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "input_4"
+        ),
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "input_5"
+        ),
+    );
+    let (y, qk) = (
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "output_0"
+        ),
+        node_values!(
+            "test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+            "output_3"
+        ),
+    );
+    let inputs = [
+        ("Q", &q),
+        ("K", &k),
+        ("V", &v),
+        ("attn_mask", &mask),
+        ("past_key", &past_key),
+        ("past_value", &past_value),
+    ];
+    let attribute = vec![
+        int_attribute("is_causal", 1),
+        int_attribute("qk_matmul_output_mode", 2),
+    ];
+    let outputs = ["Y", "present_key", "present_value", "qk_matmul_output"];
+    let mut out = run_node(&inputs, &outputs, attribute).into_iter();
+    assert_close!(case, out.next().expect("Y"), y.1, node_dims(&y));
+    let qk_out = out.nth(2).expect("qk_matmul_output");
+    assert_close!("qk after bias", qk_out, qk.1, node_dims(&qk));
+}
+
+#[test]
+fn past_key_without_past_value_refuses_naming_the_missing_input() {
+    let node = NodeProto {
+        input: vec!["Q", "K", "V", "", "past_key"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name: "attention",
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: vec![
+            float_tensor("Q", &[1, 1, 2, 2], &Q_IDENTITY),
+            float_tensor("K", &[1, 1, 2, 2], &Q_IDENTITY),
+            float_tensor("V", &[1, 1, 2, 2], &V_RAMP),
+            float_tensor("past_key", &[1, 1, 1, 2], &[1.0, 0.0]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let message = lower_graph(&graph)
+        .expect_err("a lone past_key refuses")
+        .to_string();
+    assert!(
+        message.contains("past_key requires past_value"),
+        "{message}"
+    );
+}
+
+#[test]
+fn past_key_head_size_differing_from_key_refuses_naming_the_operand() {
+    let node = NodeProto {
+        input: vec!["Q", "K", "V", "", "past_key", "past_value"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name: "attention",
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: vec![
+            float_tensor("Q", &[1, 1, 2, 2], &Q_IDENTITY),
+            float_tensor("K", &[1, 1, 2, 2], &Q_IDENTITY),
+            float_tensor("V", &[1, 1, 2, 2], &V_RAMP),
+            float_tensor("past_key", &[1, 1, 1, 3], &[1.0, 0.0, 0.5]),
+            float_tensor("past_value", &[1, 1, 1, 2], &[1.0, 0.0]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let message = lower_graph(&graph)
+        .expect_err("a past_key head size that differs from K refuses")
+        .to_string();
+    assert!(message.contains("past_key shape [1, 1, 1, 3]"), "{message}");
+    assert!(!message.contains("past_value shape"), "{message}");
+}

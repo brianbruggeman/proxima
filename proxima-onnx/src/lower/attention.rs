@@ -21,10 +21,10 @@ use super::extra::{bind_value, reject};
 use super::movement::reshape_axis_runs;
 use super::{
     ContractGroups, FoldState, LowerError, Value, attr_float, attr_int, attribute_dtype,
-    broadcast_shapes, build_elementwise_dtype, build_reduce, contract_batches, contract_side,
-    dtype_or_error, identity_pattern, lookup_materialized, multiply_patterns, ones_of_shape,
-    operand_pattern, optional_input, plain_value, scalar_broadcast_pattern, single_term_axis,
-    sum_product,
+    bind_output, broadcast_shapes, build_elementwise_dtype, build_reduce, concat_pair,
+    contract_batches, contract_side, dtype_or_error, identity_pattern, lookup_materialized,
+    multiply_patterns, ones_of_shape, operand_pattern, optional_input, plain_value,
+    scalar_broadcast_pattern, single_term_axis, sum_product,
 };
 use crate::messages::NodeProto;
 
@@ -36,6 +36,7 @@ struct AttentionShape {
     kv_heads: u64,
     q_seq: u64,
     kv_seq: u64,
+    past: u64,
     head_size: u64,
     v_head_size: u64,
     group: u64,
@@ -48,34 +49,55 @@ pub(super) fn lower_attention(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    refuse_piece_two(node)?;
+    refuse_unlowered(node)?;
+    let qk_stage = qk_output_stage(node)?;
     let q = lookup_materialized(program, values, node, 0)?;
     let k = lookup_materialized(program, values, node, 1)?;
     let v = lookup_materialized(program, values, node, 2)?;
+    let past = lookup_past(program, values, node)?;
     let heads = head_counts(node, [&q, &k, &v])?;
-    let Some((q_heads, kv_heads)) = heads else {
-        let output = attend(program, values, fold, node, [q, k, v])?;
-        bind_value(values, node, output);
-        return Ok(());
+    let [q, k, v] = match heads {
+        Some((q_heads, kv_heads)) => [
+            split_heads(program, node, ("Q", &q), q_heads)?,
+            split_heads(program, node, ("K", &k), kv_heads)?,
+            split_heads(program, node, ("V", &v), kv_heads)?,
+        ],
+        None => [q, k, v],
     };
-    let q = split_heads(program, node, ("Q", &q), q_heads)?;
-    let k = split_heads(program, node, ("K", &k), kv_heads)?;
-    let v = split_heads(program, node, ("V", &v), kv_heads)?;
-    let output = attend(program, values, fold, node, [q, k, v])?;
-    let output = merge_heads(program, node, &output)?;
+    let ([k, v], past_len) = join_past(program, node, past, k, v)?;
+    bind_cache(values, node, [&k, &v]);
+    let attended = attend(program, values, fold, node, [q, k, v], past_len)?;
+    if let Some(stage) = qk_stage {
+        bind_optional(values, node, 3, &attended.stages[stage]);
+    }
+    let output = match heads {
+        Some(_) => merge_heads(program, node, &attended.output)?,
+        None => attended.output,
+    };
     bind_value(values, node, output);
     Ok(())
 }
 
-/// The rank-4 attention math over `[batch, heads, seq, head_size]` operands.
+/// What [`attend`] produced: the mixed output and the four score stages
+/// `qk_matmul_output_mode` 0..=3 names, in order: the raw scaled `Q K^T`,
+/// after softcap, after causal mask and bias, after softmax.
+struct Attended {
+    output: Value,
+    stages: [Value; 4],
+}
+
+/// The rank-4 attention math over `[batch, heads, seq, head_size]` operands;
+/// `k` and `v` already carry `past_len` cached positions ahead of the
+/// current ones.
 fn attend(
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
     fold: &FoldState,
     node: &NodeProto<'_>,
     [q, k, v]: [Value; 3],
-) -> Result<Value, LowerError> {
-    let shape = attention_shape(node, &q, &k, &v)?;
+    past_len: u64,
+) -> Result<Attended, LowerError> {
+    let shape = attention_shape(node, &q, &k, &v, past_len)?;
     let dtype = dtype_or_error(program, q.node, node)?;
     refuse_precision(node, dtype)?;
     let scores = score_contraction(program, node, dtype, &q, &k, &shape)?;
@@ -86,7 +108,122 @@ fn attend(
     let masked = apply_causal(program, node, dtype, &capped, &shape)?;
     let masked = apply_mask(program, node, values, fold, dtype, masked)?;
     let probabilities = softmax_last(program, dtype, &masked)?;
-    value_mix(program, node, dtype, &probabilities, &v, &shape)
+    let output = value_mix(program, node, dtype, &probabilities, &v, &shape)?;
+    let stages = [scaled, capped, masked, probabilities].map(|stage| score_output(&stage, &shape));
+    Ok(Attended { output, stages })
+}
+
+/// A score stage as the 4-D `[batch, q_heads, q_seq, total_seq]` tensor the
+/// operator names; a grouped stage is `[batch, kv_heads, group, ..]` in the
+/// same row-major order, so only the label changes.
+fn score_output(stage: &Value, shape: &AttentionShape) -> Value {
+    let dims = vec![shape.batch, shape.q_heads, shape.q_seq, shape.kv_seq];
+    plain_value(stage.node, dims)
+}
+
+/// `Some(stage index)` when the `qk_matmul_output` output is requested;
+/// an unknown mode refuses rather than guessing a stage.
+fn qk_output_stage(node: &NodeProto<'_>) -> Result<Option<usize>, LowerError> {
+    if node.output.get(3).is_none_or(|name| name.is_empty()) {
+        return Ok(None);
+    }
+    match attr_int(node, "qk_matmul_output_mode").unwrap_or(0) {
+        mode @ 0..=3 => Ok(Some(mode as usize)),
+        other => Err(reject(
+            node,
+            format!("Attention qk_matmul_output_mode {other} is not one of 0, 1, 2, 3"),
+        )),
+    }
+}
+
+/// `past_key` and `past_value` (inputs 4 and 5), which only make sense as a
+/// pair.
+fn lookup_past(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<Option<[Value; 2]>, LowerError> {
+    match (optional_input(node, 4), optional_input(node, 5)) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Ok(Some([
+            lookup_materialized(program, values, node, 4)?,
+            lookup_materialized(program, values, node, 5)?,
+        ])),
+        (Some(_), None) => Err(reject(
+            node,
+            "Attention past_key requires past_value".to_string(),
+        )),
+        (None, Some(_)) => Err(reject(
+            node,
+            "Attention past_value requires past_key".to_string(),
+        )),
+    }
+}
+
+/// `Concat(past, current)` along the sequence axis for K and V, through
+/// [`concat_pair`] (the `Concat` node's own join), with the past length.
+fn join_past(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    past: Option<[Value; 2]>,
+    k: Value,
+    v: Value,
+) -> Result<([Value; 2], u64), LowerError> {
+    let Some([past_k, past_v]) = past else {
+        return Ok(([k, v], 0));
+    };
+    check_past(node, "past_key", &past_k, &k)?;
+    check_past(node, "past_value", &past_v, &v)?;
+    if past_k.shape[2] != past_v.shape[2] {
+        return Err(reject(
+            node,
+            "Attention past_key and past_value disagree on the past length".to_string(),
+        ));
+    }
+    let joined_k = concat_pair(program, node, &past_k, &k, 2)?;
+    let joined_v = concat_pair(program, node, &past_v, &v, 2)?;
+    Ok(([joined_k, joined_v], past_k.shape[2]))
+}
+
+fn check_past(
+    node: &NodeProto<'_>,
+    name: &str,
+    past: &Value,
+    current: &Value,
+) -> Result<(), LowerError> {
+    let agrees = past.shape.len() == 4
+        && past.shape[0] == current.shape[0]
+        && past.shape[1] == current.shape[1]
+        && past.shape[3] == current.shape[3];
+    if agrees {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        format!(
+            "Attention {name} shape {:?} disagrees with the current {:?} in batch, heads or head size",
+            past.shape, current.shape
+        ),
+    ))
+}
+
+/// `present_key` and `present_value` (outputs 1 and 2): the joined tensors.
+fn bind_cache(values: &mut BTreeMap<String, Value>, node: &NodeProto<'_>, [k, v]: [&Value; 2]) {
+    bind_optional(values, node, 1, k);
+    bind_optional(values, node, 2, v);
+}
+
+/// Binds output `index` only when the node names it; an empty name binds
+/// nothing.
+fn bind_optional(
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    index: usize,
+    value: &Value,
+) {
+    if node.output.get(index).is_some_and(|name| !name.is_empty()) {
+        bind_output(values, node, index, value.node, value.shape.clone());
+    }
 }
 
 /// `Some((q_num_heads, kv_num_heads))` when Q, K and V are all rank 3, `None`
@@ -176,24 +313,11 @@ fn merge_heads(
     reshape_axis_runs(program, node, &moved, &merged)
 }
 
-fn refuse_piece_two(node: &NodeProto<'_>) -> Result<(), LowerError> {
-    if optional_input(node, 4).is_some() || optional_input(node, 5).is_some() {
-        return Err(reject(
-            node,
-            "Attention past_key/past_value inputs are PROXIMAONNX-30 piece 2".to_string(),
-        ));
-    }
+fn refuse_unlowered(node: &NodeProto<'_>) -> Result<(), LowerError> {
     if optional_input(node, 6).is_some() {
         return Err(reject(
             node,
             "Attention nonpad_kv_seqlen input is not lowered".to_string(),
-        ));
-    }
-    if node.output.iter().skip(1).any(|name| !name.is_empty()) {
-        return Err(reject(
-            node,
-            "Attention present_key/present_value/qk_matmul outputs are PROXIMAONNX-30 piece 2"
-                .to_string(),
         ));
     }
     Ok(())
@@ -222,6 +346,7 @@ fn attention_shape(
     q: &Value,
     k: &Value,
     v: &Value,
+    past: u64,
 ) -> Result<AttentionShape, LowerError> {
     if q.shape.len() != 4 || k.shape.len() != 4 || v.shape.len() != 4 {
         return Err(reject(
@@ -260,6 +385,7 @@ fn attention_shape(
         kv_heads,
         q_seq: q.shape[2],
         kv_seq: k.shape[2],
+        past,
         head_size: q.shape[3],
         v_head_size: v.shape[3],
         group: q_heads / kv_heads,
@@ -511,6 +637,7 @@ fn apply_causal(
             extent: Extent::Static(shape.q_seq as u32),
         },
     );
+    let query_index = offset_positions(program, dtype, query_index, shape.past);
     let key_index = append(
         program,
         Op::Iota {
@@ -544,6 +671,24 @@ fn apply_causal(
         ],
     );
     Ok(plain_value(id, scores.shape.clone()))
+}
+
+/// Query positions shifted by the cached length, so query `i` sees keys up
+/// to `past + i`.
+fn offset_positions(program: &mut Vec<Op>, dtype: DType, positions: NodeId, past: u64) -> NodeId {
+    if past == 0 {
+        return positions;
+    }
+    let offset = scalar_constant(program, dtype, past as ConstantLiteral);
+    build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Add,
+        vec![
+            (positions, IndexMap::Affine(identity_pattern(1))),
+            (offset, IndexMap::Affine(scalar_broadcast_pattern(1))),
+        ],
+    )
 }
 
 /// The additive or boolean attention mask, broadcast to the scores. A float

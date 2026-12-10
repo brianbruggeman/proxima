@@ -10,3 +10,8 @@ The `test_attention_3d`, `test_attention_3d_gqa` and
 `test_attention_3d_diff_heads_sizes` files (`input_0`, `input_1`, `input_2`,
 `output_0`) feed `../../onnx_lower_attention.rs`, which lowers rank-3 Q, K and V
 Attention and compares against `output_0`.
+
+The `test_attention_4d_with_past_and_present`, `test_attention_4d_with_qk_matmul_softmax`
+and `test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal` files
+(every `input_N` and `output_N`) feed the same test, which checks `Y`,
+`present_key`, `present_value` and `qk_matmul_output` against them.
