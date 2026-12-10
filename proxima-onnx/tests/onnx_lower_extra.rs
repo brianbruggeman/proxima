@@ -220,6 +220,208 @@ fn onnx_lower_extra_layer_normalization_without_bias_altered_expected_fails() {
     assert!(max_abs_difference(&actual, &altered(&LAYER_NORM_NO_BIAS_EXPECTED)) > TOLERANCE);
 }
 
+macro_rules! layer_normalization_with_stash {
+    ($stash:expr) => {{
+        let layer_norm = node(
+            "LayerNormalization",
+            &["x", "scale"],
+            "y",
+            vec![
+                float_attribute("epsilon", 0.0),
+                int_attribute("stash_type", $stash),
+            ],
+        );
+        run(
+            vec![layer_norm],
+            vec![
+                float_tensor("x", &[2, 4], &LAYER_NORM_INPUT),
+                float_tensor("scale", &[4], &LAYER_NORM_SCALE),
+            ],
+        )
+    }};
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_stash_equal_to_input_type_lowers() -> Result<(), LowerError>
+{
+    let (actual, shape) = layer_normalization_with_stash!(1)?;
+
+    assert_eq!(shape, vec![2, 4]);
+    assert!(max_abs_difference(&actual, &LAYER_NORM_NO_BIAS_EXPECTED) <= TOLERANCE);
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_stash_equal_to_input_type_altered_expected_fails()
+-> Result<(), LowerError> {
+    let (actual, _) = layer_normalization_with_stash!(1)?;
+
+    assert!(max_abs_difference(&actual, &altered(&LAYER_NORM_NO_BIAS_EXPECTED)) > TOLERANCE);
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_stash_differing_from_input_type_names_the_ticket() {
+    let message = layer_normalization_with_stash!(11)
+        .expect_err("a differing stash type refuses")
+        .to_string();
+
+    assert!(message.contains("PROXIMAONNX-98"), "{message}");
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_stash_unmapped_id_names_the_id() {
+    let message = layer_normalization_with_stash!(999)
+        .expect_err("an unmapped stash type refuses")
+        .to_string();
+
+    assert!(message.contains("999"), "{message}");
+}
+
+// the statistics values below are the node suite's own: input_0 and input_1 of
+// test_layer_normalization_2d_axis0, _2d_axis1 and _2d_axis_negative_1 (onnx/backend/test/data/node),
+// and their output_1 (Mean) and output_2 (InvStdDev)
+macro_rules! statistics_input {
+    () => {
+        [
+            1.764_052_4,
+            0.400_157_2,
+            0.978_738,
+            2.240_893_1,
+            1.867_558,
+            -0.977_277_9,
+            0.950_088_44,
+            -0.151_357_2,
+            -0.103_218_85,
+            0.410_598_52,
+            0.144_043_56,
+            1.454_273_5,
+        ]
+    };
+}
+
+macro_rules! axis_zero_scale {
+    () => {
+        [
+            0.761_037_7,
+            0.121_675_014,
+            0.443_863_24,
+            0.333_674_34,
+            1.494_079_1,
+            -0.205_158_26,
+            0.313_067_7,
+            -0.854_095_76,
+            -2.552_989_7,
+            0.653_618_6,
+            0.864_436_2,
+            -0.742_165,
+        ]
+    };
+}
+
+macro_rules! axis_one_scale {
+    () => {
+        [-0.672_460_44, -0.359_553_16, -0.813_146_3, -1.726_282_6]
+    };
+}
+
+macro_rules! axis_negative_one_scale {
+    () => {
+        [-0.907_298_4, 0.051_945_396, 0.729_090_6, 0.128_982_92]
+    };
+}
+
+macro_rules! row_mean {
+    () => {
+        [1.345_960_1, 0.422_252_83, 0.476_424_16]
+    };
+}
+
+macro_rules! row_inv_std_dev {
+    () => {
+        [1.412_399_3, 0.926_952_54, 1.686_083_4]
+    };
+}
+
+// Y is named apart and an Identity renames the wanted statistic to the graph output the harness reads
+macro_rules! layer_normalization_statistic {
+    ($axis:expr, $scale_dims:expr, $scale:expr, $output:expr) => {{
+        let layer_norm = NodeProto {
+            output: vec!["normalized", "mean", "inv_std_dev"],
+            ..node(
+                "LayerNormalization",
+                &["x", "scale"],
+                "normalized",
+                vec![int_attribute("axis", $axis)],
+            )
+        };
+        run(
+            vec![layer_norm, node("Identity", &[$output], "y", vec![])],
+            vec![
+                float_tensor("x", &[3, 4], &statistics_input!()),
+                float_tensor("scale", $scale_dims, &$scale),
+            ],
+        )?
+    }};
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_mean_axis_zero() -> Result<(), LowerError> {
+    let (actual, shape) = layer_normalization_statistic!(0, &[3, 4], axis_zero_scale!(), "mean");
+
+    assert_eq!(shape, vec![1, 1]);
+    assert_close!("mean axis 0", actual, [0.748_212_4]);
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_inv_std_dev_axis_zero() -> Result<(), LowerError> {
+    let (actual, shape) =
+        layer_normalization_statistic!(0, &[3, 4], axis_zero_scale!(), "inv_std_dev");
+
+    assert_eq!(shape, vec![1, 1]);
+    assert_close!("inv_std_dev axis 0", actual, [1.083_743_1]);
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_mean_axis_one() -> Result<(), LowerError> {
+    let (actual, shape) = layer_normalization_statistic!(1, &[4], axis_one_scale!(), "mean");
+
+    assert_eq!(shape, vec![3, 1]);
+    assert_close!("mean axis 1", actual, row_mean!());
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_inv_std_dev_axis_one() -> Result<(), LowerError> {
+    let (actual, shape) = layer_normalization_statistic!(1, &[4], axis_one_scale!(), "inv_std_dev");
+
+    assert_eq!(shape, vec![3, 1]);
+    assert_close!("inv_std_dev axis 1", actual, row_inv_std_dev!());
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_mean_axis_negative_one() -> Result<(), LowerError> {
+    let (actual, shape) =
+        layer_normalization_statistic!(-1, &[4], axis_negative_one_scale!(), "mean");
+
+    assert_eq!(shape, vec![3, 1]);
+    assert_close!("mean axis -1", actual, row_mean!());
+    Ok(())
+}
+
+#[test]
+fn onnx_lower_extra_layer_normalization_inv_std_dev_axis_negative_one() -> Result<(), LowerError> {
+    let (actual, shape) =
+        layer_normalization_statistic!(-1, &[4], axis_negative_one_scale!(), "inv_std_dev");
+
+    assert_eq!(shape, vec![3, 1]);
+    assert_close!("inv_std_dev axis -1", actual, row_inv_std_dev!());
+    Ok(())
+}
+
 const GELU_INPUT: [f32; 5] = [-1.0, 0.0, 0.5, 1.0, 2.0];
 
 // 0.5 * x * (1 + erf(x / sqrt(2))) = x * Phi(x), Phi from the standard

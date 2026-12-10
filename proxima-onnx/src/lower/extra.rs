@@ -35,10 +35,10 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_pointwise,
-    build_reduce, constant_scalar, identity_pattern, lookup, lookup_materialized, materialize_view,
-    onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis, physical_read, plain_value,
-    plan_pool, require_merged, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
-    window_axis, window_materialize,
+    build_reduce, constant_scalar, element_format, identity_pattern, lookup, lookup_materialized,
+    materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis,
+    physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
+    scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -176,20 +176,67 @@ fn read_with_statistic(
     build_elementwise(program, body, operands)
 }
 
+fn tail_variance(program: &mut Vec<Op>, centered: NodeId, shape: &[u64], axis: usize) -> NodeId {
+    let squared = pointwise_pair(program, ScalarOp::Multiply, centered, centered, shape.len());
+    mean_over_tail(program, squared, shape, axis)
+}
+
+struct Standardized {
+    normalized: NodeId,
+    mean: NodeId,
+    deviation: NodeId,
+}
+
 fn standardize(
     program: &mut Vec<Op>,
     source: NodeId,
     shape: &[u64],
     axis: usize,
     epsilon: f32,
-) -> NodeId {
+) -> Standardized {
     let mean = mean_over_tail(program, source, shape, axis);
     let centered = read_with_statistic(program, ScalarOp::Subtract, source, mean, shape, axis);
-    let squared = pointwise_pair(program, ScalarOp::Multiply, centered, centered, shape.len());
-    let variance = mean_over_tail(program, squared, shape, axis);
+    let variance = tail_variance(program, centered, shape, axis);
     let stabilized = pointwise_constant(program, ScalarOp::Add, variance, epsilon, axis);
     let deviation = pointwise(program, ScalarOp::SquareRoot, stabilized, axis);
-    read_with_statistic(program, ScalarOp::Divide, centered, deviation, shape, axis)
+    let normalized =
+        read_with_statistic(program, ScalarOp::Divide, centered, deviation, shape, axis);
+    Standardized {
+        normalized,
+        mean,
+        deviation,
+    }
+}
+
+fn bind_statistic(
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    index: usize,
+    statistic: NodeId,
+    shape: &[u64],
+    axis: usize,
+) {
+    let reduced: Vec<usize> = (axis..shape.len()).collect();
+    let value = keepdims_value(statistic, shape, &reduced);
+    values.insert(node.output[index].to_string(), value);
+}
+
+fn bind_statistics(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    standardized: &Standardized,
+    shape: &[u64],
+    axis: usize,
+) {
+    let declared = |index: usize| node.output.get(index).is_some_and(|name| !name.is_empty());
+    if declared(1) {
+        bind_statistic(values, node, 1, standardized.mean, shape, axis);
+    }
+    if declared(2) {
+        let inverse = pointwise(program, ScalarOp::Reciprocal, standardized.deviation, axis);
+        bind_statistic(values, node, 2, inverse, shape, axis);
+    }
 }
 
 fn apply_parameter(
@@ -217,42 +264,76 @@ fn apply_parameter(
 /// steps over bodies the algebra already has; the statistics are read back
 /// at full rank through [`kept_projection`], exactly how
 /// [`super::lower_softmax`] reads its row maximum. The optional `Mean` and
-/// `InvStdDev` outputs are a typed error rather than a silent drop.
+/// `InvStdDev` outputs bind to the mean and `1 / sqrt(variance + epsilon)`
+/// nodes `Y` already reads, as keepdims values (axes `[axis, rank)` of size 1,
+/// viewed onto the pruned node through [`keepdims_value`]). Statistics are
+/// computed in the input's own format. `stash_type` (default 1) is mapped
+/// through [`element_format`]: an id that names no element type refuses
+/// naming the id, a stash format that differs from the input's refuses
+/// naming PROXIMAONNX-98 (wider statistics are not lowered), and an equal
+/// one lowers.
 pub(super) fn lower_layer_normalization(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let scale = lookup(values, node, 1)?.clone();
-    if node.output.iter().skip(1).any(|name| !name.is_empty()) {
-        return Err(reject(
-            node,
-            "LayerNormalization lowering produces Y only, not Mean or InvStdDev".to_string(),
-        ));
-    }
     let input = super::materialize_view(program, node, &input)?;
-    let axis = normalized_axis(
-        node,
-        attr_int(node, "axis").unwrap_or(-1),
-        input.shape.len(),
-    )?;
+    require_stash_matches(program, node, input.node)?;
+    let requested = attr_int(node, "axis").unwrap_or(-1);
+    let axis = normalized_axis(node, requested, input.shape.len())?;
     let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
     let standardized = standardize(program, input.node, &input.shape, axis, epsilon);
-    let mut result = apply_parameter(
-        program,
-        node,
-        ScalarOp::Multiply,
-        standardized,
-        &scale,
-        &input.shape,
-    )?;
-    if optional_input(node, 2).is_some() {
-        let bias = lookup(values, node, 2)?.clone();
-        result = apply_parameter(program, node, ScalarOp::Add, result, &bias, &input.shape)?;
-    }
-    bind_output(values, node, 0, result, input.shape);
+    let result = scale_then_shift(program, values, node, standardized.normalized, &input.shape)?;
+    bind_output(values, node, 0, result, input.shape.clone());
+    bind_statistics(program, values, node, &standardized, &input.shape, axis);
     Ok(())
+}
+
+fn stash_dtype(node: &NodeProto<'_>, stash: i64) -> Result<DType, LowerError> {
+    let unmapped = || {
+        reject(
+            node,
+            alloc::format!("stash_type {stash} names no numeric element type"),
+        )
+    };
+    let data_type = i32::try_from(stash).map_err(|_| unmapped())?;
+    element_format(data_type)
+        .ok()
+        .and_then(|format| format.to_dtype())
+        .ok_or_else(unmapped)
+}
+
+fn require_stash_matches(
+    program: &[Op],
+    node: &NodeProto<'_>,
+    input: NodeId,
+) -> Result<(), LowerError> {
+    let stash = stash_dtype(node, attr_int(node, "stash_type").unwrap_or(1))?;
+    if stash == super::dtype_or_error(program, input, node)? {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        "stash_type differs from the input's element type; statistics in another format are PROXIMAONNX-98"
+            .to_string(),
+    ))
+}
+
+fn scale_then_shift(
+    program: &mut Vec<Op>,
+    values: &alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    normalized: NodeId,
+    shape: &[u64],
+) -> Result<NodeId, LowerError> {
+    let scale = lookup(values, node, 1)?.clone();
+    let scaled = apply_parameter(program, node, ScalarOp::Multiply, normalized, &scale, shape)?;
+    if optional_input(node, 2).is_none() {
+        return Ok(scaled);
+    }
+    let bias = lookup(values, node, 2)?.clone();
+    apply_parameter(program, node, ScalarOp::Add, scaled, &bias, shape)
 }
 
 fn erf_gate(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
@@ -1130,30 +1211,31 @@ fn bind_reduced(
         bind_output(values, node, 0, result, kept_shape);
         return;
     }
+    let value = keepdims_value(result, &plan.input.shape, &plan.axes);
+    bind_value(values, node, value);
+}
+
+/// The keepdims value of a reduce over `reduced`: size-1 reduced axes are
+/// `None` in the view onto the pruned `node`, kept ones are `Some(position)`.
+fn keepdims_value(node: NodeId, shape: &[u64], reduced: &[usize]) -> Value {
     let mut kept_index = 0u16;
-    let (shape, view): (Vec<u64>, Vec<Option<u16>>) = plan
-        .input
-        .shape
+    let (shape, view): (Vec<u64>, Vec<Option<u16>>) = shape
         .iter()
         .enumerate()
         .map(|(axis, &extent)| {
-            if plan.axes.contains(&axis) {
+            if reduced.contains(&axis) {
                 return (1, None);
             }
             kept_index += 1;
             (extent, Some(kept_index - 1))
         })
         .unzip();
-    bind_value(
-        values,
+    Value {
         node,
-        Value {
-            node: result,
-            shape,
-            view: Some(view),
-            flatten_source: None,
-        },
-    );
+        shape,
+        view: Some(view),
+        flatten_source: None,
+    }
 }
 
 /// A plain `Reduce` of the input under `body`, planned and bound by
@@ -2001,7 +2083,8 @@ pub(super) fn lower_instance_normalization(
     let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
     let standardized = standardize(program, input.node, &input.shape, 2, epsilon);
     let parameters = (&scale, &bias);
-    let result = scale_and_shift(program, node, standardized, parameters, &input.shape)?;
+    let normalized = standardized.normalized;
+    let result = scale_and_shift(program, node, normalized, parameters, &input.shape)?;
     bind_output(values, node, 0, result, input.shape);
     Ok(())
 }
