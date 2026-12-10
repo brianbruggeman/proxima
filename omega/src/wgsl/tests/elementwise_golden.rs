@@ -289,3 +289,14 @@ fn an_atan_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn a_sinh_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Sinh, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("sinh emits");
+    assert!(kernel.source.contains("sinh("), "the kernel names sinh");
+    assert!(
+        !kernel.source.contains("atan("),
+        "the control token must not appear"
+    );
+}

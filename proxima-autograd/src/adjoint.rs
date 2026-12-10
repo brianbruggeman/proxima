@@ -753,6 +753,49 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
+        ScalarOp::Sinh => {
+            let (operand, map_operand) = operands[0].clone();
+            let negated = expr::unary(
+                program,
+                dtype,
+                ScalarOp::Negate,
+                (operand, map_operand.clone()),
+            );
+            let rising = expr::unary(
+                program,
+                dtype,
+                ScalarOp::Exponential,
+                (operand, map_operand),
+            );
+            let falling = expr::unary(
+                program,
+                dtype,
+                ScalarOp::Exponential,
+                (negated, full.clone()),
+            );
+            let total = expr::binary(
+                program,
+                dtype,
+                ScalarOp::Add,
+                (rising, full.clone()),
+                (falling, full.clone()),
+            );
+            let half = expr::constant(program, dtype, 0.5);
+            let slope = expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (total, full.clone()),
+                (half, broadcast),
+            );
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (slope, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor

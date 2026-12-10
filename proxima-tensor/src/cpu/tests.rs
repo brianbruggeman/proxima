@@ -18483,3 +18483,46 @@ fn atan_inverts_tan_on_the_open_range_and_saturates_at_the_infinities() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn sinh_matches_the_node_example_keeps_small_inputs_exact_and_overflows_to_infinity() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [
+        -1.0,
+        0.0,
+        1.0,
+        1.0e-6,
+        -1.0e-6,
+        100.0,
+        -100.0,
+        infinity * 0.0,
+    ];
+    let found = evaluate_unary_body!(ScalarOp::Sinh, values);
+    let expected = [-1.175_201_2, 0.0, 1.175_201_2];
+    assert_eq!(found.len(), 8, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "sinh at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(
+        (found[3] - 1.0e-6).abs() <= 1.0e-6 * 1e-6,
+        "sinh near zero keeps its relative precision: {}",
+        found[3]
+    );
+    assert!(
+        (found[4] + 1.0e-6).abs() <= 1.0e-6 * 1e-6,
+        "sinh is odd near zero: {}",
+        found[4]
+    );
+    assert_eq!(found[5], infinity, "sinh overflows to positive infinity");
+    assert_eq!(found[6], -infinity, "sinh overflows to negative infinity");
+    assert!(found[7].is_nan(), "NaN passes through");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

@@ -115,6 +115,8 @@ pub enum ScalarOp {
     Acos,
     /// Arctangent of the operand in radians; a native scalar primitive every dialect spells directly.
     Atan,
+    /// Hyperbolic sine of the operand; a native scalar primitive every dialect spells directly.
+    Sinh,
     /// `lhs > rhs`, encoded as `1` where true and `0` where false in the
     /// output dtype, so a comparison is a number a body can multiply or select on.
     Greater,
@@ -149,7 +151,8 @@ impl ScalarOp {
             | Self::Tan
             | Self::Asin
             | Self::Acos
-            | Self::Atan => 1,
+            | Self::Atan
+            | Self::Sinh => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply
