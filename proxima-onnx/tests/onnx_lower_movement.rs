@@ -154,6 +154,26 @@ fn split_zero_extent_into_zero_sizes_gives_empty_outputs() {
 }
 
 #[test]
+fn split_into_a_full_part_and_a_zero_size_part_keeps_the_input_whole() {
+    let nodes = vec![
+        node("Split", &["x", "sizes"], &["a", "b"], Vec::new()),
+        node(
+            "Concat",
+            &["a", "b"],
+            &["joined"],
+            vec![int_attribute("axis", 0)],
+        ),
+    ];
+    let lanes: Vec<ConstantLiteral> = (1..=8).map(|lane| lane as ConstantLiteral).collect();
+    let x = float_tensor("x", &[8], &lanes);
+    let sizes = int_tensor("sizes", &[8, 0]);
+    let out = run(nodes, vec![x, sizes], &["a", "b", "joined"]);
+    assert_close!("a", out[0].clone(), lanes.clone(), vec![8]);
+    assert_close!("b", out[1].clone(), Vec::<ConstantLiteral>::new(), vec![0]);
+    assert_close!("joined", out[2].clone(), lanes, vec![8]);
+}
+
+#[test]
 fn split_2d_uneven_num_outputs_leaves_a_smaller_last_chunk() {
     let attribute = vec![int_attribute("axis", 1), int_attribute("num_outputs", 3)];
     let nodes = vec![node("Split", &["x"], &["a", "b", "c"], attribute)];

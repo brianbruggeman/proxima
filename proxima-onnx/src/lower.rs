@@ -6048,6 +6048,13 @@ fn concat_pair(
     let out_rank = rank as u16;
     let lhs_extent = lhs.shape[axis];
     let rhs_extent = rhs.shape[axis];
+    // an empty operand contributes no lanes, and its clamped gather index (-1) has nothing to read
+    if rhs_extent == 0 {
+        return Ok(lhs.clone());
+    }
+    if lhs_extent == 0 {
+        return Ok(rhs.clone());
+    }
     let out_extent = lhs_extent + rhs_extent;
     let mut out_shape = lhs.shape.clone();
     out_shape[axis] = out_extent;

@@ -61,8 +61,7 @@ fn even_sizes(node: &NodeProto<'_>, extent: u64) -> Result<Vec<u64>, LowerError>
 }
 
 fn partitions(node: &NodeProto<'_>, sizes: &[u64], extent: u64) -> Result<(), LowerError> {
-    let empty_part = extent > 0 && sizes.contains(&0);
-    let exact = sizes.iter().sum::<u64>() == extent && !empty_part;
+    let exact = sizes.iter().sum::<u64>() == extent;
     if exact && sizes.len() == node.output.len() {
         return Ok(());
     }
