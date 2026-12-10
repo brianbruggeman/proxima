@@ -122,6 +122,17 @@ fn hamming_window_matches_the_node_test_formula() -> Outcome {
     Ok(())
 }
 
+// node test test_blackmanwindow: size = 10, periodic = 1 -> 0.42 - 0.5 cos(2 pi n / 10) + 0.08 cos(4 pi n / 10)
+#[test]
+fn blackman_window_matches_the_node_test_formula() -> Outcome {
+    let actual = window_of("BlackmanWindow", None, 10.0)?;
+
+    assert_eq!(actual.len(), 10, "one sample per size point");
+    assert_close!("blackman", &actual[..3], [0.0, 0.040_212_9, 0.200_770_1]);
+    assert_close!("blackman midpoint", &actual[5..6], [1.0]);
+    Ok(())
+}
+
 // a non-float output_datatype waits for typed evaluation (PROXIMAONNX-98)
 #[test]
 fn window_output_datatype_other_than_float_names_proximaonnx_98() {
