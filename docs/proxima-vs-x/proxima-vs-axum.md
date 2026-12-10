@@ -192,7 +192,14 @@ async fn handle_list(
 
 Source: `handle_list` (`src/pipelines/http_routes.rs:141-151`). No example under `examples/` shows query reading on its own, so this is library code, compiled only with feature `tokio` (`src/lib.rs:264-265`). Its test sets a query with `query_param("q", "named")` (`query_param`, `src/pipelines/http_routes.rs:471-473`). Run: `cargo test -p proxima-lib --lib --features tokio resolve_by_name_returns_canonical_id`.
 
-Microbench: none in the tree yet. A bench must time one GET with a path parameter and a query string through proxima's route table (`RoutingPipe`) and through axum's `Router` with `Path` and `Query` extractors, same response on both sides.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `axum_jobs/params/in_process`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:507`) / `axum` (`:510`) | one `GET /items/7?name=widget` (`:85`) through proxima's route table into `read_params` (`:225`) and through axum's `Router` with `Path` and `Query` into `axum_params` (`:332`); no socket, request construction outside the timing (`:2-4`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `axum_jobs/params/loopback`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:528`) / `axum` (`:529`) | the same request as fixed bytes over one keep-alive 127.0.0.1 connection per server, written and read by one shared std `TcpStream` client (`:5-7`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench -p proxima-rekt --bench bench_axum_jobs --features tokio-compare -- axum_jobs/params`; the bench needs feature `tokio-compare` (`bench_axum_jobs`, `tools/rekt/Cargo.toml:84-86`). Before timing, each pair must return the same status and body bytes or the bench exits non-zero (`tools/rekt/benches/bench_axum_jobs.rs:11`), and both servers run on one worker thread (`:8-10`). Every cell reads `rerun pending` until the bench runs on the current commit; no number from an earlier run is carried here.
 
 ### 3. JSON in, JSON out
 
@@ -254,7 +261,14 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> Result<Response<Bytes>
 
 Source: `body_bytes` (`src/pipelines/http_routes.rs:123-307`); the last six lines are `json_response` (`src/pipelines/http_routes.rs:301-307`). Same status as above: library code behind feature `tokio`, no stand-alone example. The runnable shape with a real model behind it is `serde_json::from_slice(&body)` at `examples/openai_serve_gguf.rs:231-233` and `serde_json::to_vec(&body)` at `examples/openai_serve_gguf.rs:285-290`; it needs a GGUF checkpoint as argument (`argv[1]`, `examples/openai_serve_gguf.rs:298`).
 
-Microbench: none in the tree yet. A bench must time one POST with a JSON body decoded into a struct and a JSON response encoded, through proxima's `body_bytes` and `json_response` and through axum's `Json` extractor and responder.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `axum_jobs/json/in_process`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:507`) / `axum` (`:510`) | one `POST /users` with body `{"username":"ada"}` and `content-type: application/json` (`:88-93`), decoded and answered with JSON by `create_user` (`:251`) and by axum's `Json` extractor in `axum_create_user` (`:342`); no socket, request construction outside the timing (`:2-4`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `axum_jobs/json/loopback`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:528`) / `axum` (`:529`) | the same request as fixed bytes over one keep-alive 127.0.0.1 connection per server, written and read by one shared std `TcpStream` client (`:5-7`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench -p proxima-rekt --bench bench_axum_jobs --features tokio-compare -- axum_jobs/json`; the bench needs feature `tokio-compare` (`bench_axum_jobs`, `tools/rekt/Cargo.toml:84-86`). Before timing, each pair must return the same status and body bytes or the bench exits non-zero (`tools/rekt/benches/bench_axum_jobs.rs:11`), and both servers run on one worker thread (`:8-10`). Every cell reads `rerun pending` until the bench runs on the current commit; no number from an earlier run is carried here.
 
 ### 4. Shared state
 
@@ -324,7 +338,14 @@ impl SendPipe for CreateItem {
 
 Source: `Store` (`examples/crud/main.rs:35-89`); the handler that uses it is `CreateItem` (`examples/crud/main.rs:66-89`). Run: `cargo run --example crud`. The comment at `examples/crud/main.rs:32-34` gives the reason: the router clones a pipe once per mount, and `Arc` makes the clones share state.
 
-Microbench: none in the tree yet. A bench must time one request that reads and writes shared state (a map behind the handler) through proxima's `Store` handler and through axum's `State<S>` extractor, same state type.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `axum_jobs/state/in_process`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:507`) / `axum` (`:510`) | one `GET /items/1` (`:86`) that reads a seeded map through `ReadItem` (`:275`) and through axum's `State` extractor in `axum_read_item` (`:348`); a read only, no write is timed; no socket, request construction outside the timing (`:2-4`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `axum_jobs/state/loopback`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:528`) / `axum` (`:529`) | the same request as fixed bytes over one keep-alive 127.0.0.1 connection per server, written and read by one shared std `TcpStream` client (`:5-7`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench -p proxima-rekt --bench bench_axum_jobs --features tokio-compare -- axum_jobs/state`; the bench needs feature `tokio-compare` (`bench_axum_jobs`, `tools/rekt/Cargo.toml:84-86`). Before timing, each pair must return the same status and body bytes or the bench exits non-zero (`tools/rekt/benches/bench_axum_jobs.rs:11`), and both servers run on one worker thread (`:8-10`). Every cell reads `rerun pending` until the bench runs on the current commit; no number from an earlier run is carried here.
 
 ### 5. Middleware
 
