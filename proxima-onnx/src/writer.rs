@@ -197,14 +197,21 @@ fn write_type_proto_map(value: &TypeProtoMap<'_>) -> Vec<u8> {
     buf
 }
 
+/// Serialize the `Sequence`/`Optional` wrapper: the element `TypeProto` is its field 1.
+fn write_type_wrapper(element: &TypeProto<'_>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_len(1, &write_type_proto(element), &mut buf);
+    buf
+}
+
 /// Serialize a [`TypeProto`] (`onnx.proto3:838-923`).
 fn write_type_proto(value: &TypeProto<'_>) -> Vec<u8> {
     let mut buf = Vec::new();
     match &value.value {
         Some(TypeValue::Tensor(tensor)) => push_len(1, &write_type_proto_tensor(tensor), &mut buf),
-        Some(TypeValue::Sequence(inner)) => push_len(4, &write_type_proto(inner), &mut buf),
+        Some(TypeValue::Sequence(inner)) => push_len(4, &write_type_wrapper(inner), &mut buf),
         Some(TypeValue::Map(map)) => push_len(5, &write_type_proto_map(map), &mut buf),
-        Some(TypeValue::Optional(inner)) => push_len(9, &write_type_proto(inner), &mut buf),
+        Some(TypeValue::Optional(inner)) => push_len(9, &write_type_wrapper(inner), &mut buf),
         Some(TypeValue::SparseTensor(tensor)) => {
             push_len(8, &write_type_proto_tensor(tensor), &mut buf)
         }

@@ -290,6 +290,19 @@ fn decode_type_proto_map(buf: &[u8]) -> Result<TypeProtoMap<'_>, OnnxError> {
     Ok(out)
 }
 
+/// `TypeProto.Sequence` and `TypeProto.Optional` (`onnx.proto3:865-868`,
+/// `882-886`): a wrapper whose field 1 is the element `TypeProto`.
+fn decode_type_wrapper(buf: &[u8]) -> Result<TypeProto<'_>, OnnxError> {
+    let mut element = TypeProto::default();
+    each_field(buf, |field| {
+        if field.field_number() == 1 {
+            element = decode_type_proto(expect_bytes(field)?)?;
+        }
+        Ok(())
+    })?;
+    Ok(element)
+}
+
 fn decode_type_proto(buf: &[u8]) -> Result<TypeProto<'_>, OnnxError> {
     let mut out = TypeProto::default();
     each_field(buf, |field| {
@@ -300,13 +313,13 @@ fn decode_type_proto(buf: &[u8]) -> Result<TypeProto<'_>, OnnxError> {
                 )?)?))
             }
             4 => {
-                out.value = Some(TypeValue::Sequence(Box::new(decode_type_proto(
+                out.value = Some(TypeValue::Sequence(Box::new(decode_type_wrapper(
                     expect_bytes(field)?,
                 )?)))
             }
             5 => out.value = Some(TypeValue::Map(decode_type_proto_map(expect_bytes(field)?)?)),
             9 => {
-                out.value = Some(TypeValue::Optional(Box::new(decode_type_proto(
+                out.value = Some(TypeValue::Optional(Box::new(decode_type_wrapper(
                     expect_bytes(field)?,
                 )?)))
             }
@@ -491,4 +504,60 @@ pub fn decode_model_proto(buf: &[u8]) -> Result<ModelProto<'_>, OnnxError> {
         Ok(())
     })?;
     Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ELEMENT_TENSOR: [u8; 4] = [0x0a, 0x02, 0x08, 0x01];
+    const SEQUENCE_OF_TENSOR: [u8; 8] = [0x22, 0x06, 0x0a, 0x04, 0x0a, 0x02, 0x08, 0x01];
+    const OPTIONAL_OF_SEQUENCE: [u8; 12] = [
+        0x4a, 0x0a, 0x0a, 0x08, 0x22, 0x06, 0x0a, 0x04, 0x0a, 0x02, 0x08, 0x01,
+    ];
+    const NESTED_SEQUENCE: [u8; 12] = [
+        0x22, 0x0a, 0x0a, 0x08, 0x22, 0x06, 0x0a, 0x04, 0x0a, 0x02, 0x08, 0x01,
+    ];
+
+    fn tensor_type() -> TypeProto<'static> {
+        decode_type_proto(&ELEMENT_TENSOR).expect("tensor type decodes")
+    }
+
+    fn sequence_of(element: TypeProto<'static>) -> TypeProto<'static> {
+        TypeProto {
+            value: Some(TypeValue::Sequence(Box::new(element))),
+            denotation: "",
+        }
+    }
+
+    #[test]
+    fn sequence_of_tensor_decodes_to_its_element() {
+        let decoded = decode_type_proto(&SEQUENCE_OF_TENSOR).expect("sequence type decodes");
+        assert_eq!(decoded, sequence_of(tensor_type()));
+    }
+
+    #[test]
+    fn sequence_of_tensor_control_with_wrong_element_differs() {
+        let decoded = decode_type_proto(&SEQUENCE_OF_TENSOR).expect("sequence type decodes");
+        assert_ne!(decoded, sequence_of(TypeProto::default()));
+    }
+
+    #[test]
+    fn optional_of_sequence_decodes_to_nested_wrappers() {
+        let decoded = decode_type_proto(&OPTIONAL_OF_SEQUENCE).expect("optional type decodes");
+        let expected = TypeProto {
+            value: Some(TypeValue::Optional(Box::new(sequence_of(tensor_type())))),
+            denotation: "",
+        };
+        assert_eq!(decoded, expected);
+        assert_ne!(decoded, sequence_of(tensor_type()));
+    }
+
+    #[test]
+    fn nested_sequence_keeps_the_inner_sequence() {
+        let decoded = decode_type_proto(&NESTED_SEQUENCE).expect("nested sequence decodes");
+        let expected = sequence_of(sequence_of(tensor_type()));
+        assert_eq!(decoded, expected);
+        assert_ne!(decoded, sequence_of(tensor_type()));
+    }
 }
