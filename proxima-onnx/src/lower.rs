@@ -1309,10 +1309,22 @@ fn reads_as_tensor(
     match node.op_type {
         "Slice" | "Unsqueeze" | "If" | "Loop" => false,
         "Size" => !data_folded,
-        "Gather" => !data_folded && index <= 1,
+        "Gather" => index <= 1 && (!data_folded || gather_indices_live(values, fold, node)),
         "Concat" => !data_folded,
         _ => true,
     }
+}
+
+/// Indices are live when they are bound and no fold entry holds their
+/// values; folded indices keep the lower-time gather (see [`gather_folded`]).
+fn gather_indices_live(
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> bool {
+    node.input.get(1).is_some_and(|indices| {
+        values.contains_key(*indices) && folded_array(fold, indices).is_none()
+    })
 }
 
 /// One shared binding for a folded value: the named leaf plus initializer
