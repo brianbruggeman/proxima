@@ -642,9 +642,13 @@ const CAST_LIKE_DATA: [ConstantLiteral; 6] = [0.479, 0.480, 0.500, 0.819, 0.470,
 
 fn cast_like_graph(like_type: i32) -> (Vec<NodeProto<'static>>, Vec<TensorProto<'static>>) {
     let nodes = vec![node("CastLike", &["x", "like"], &["y"], Vec::new())];
-    let like = TensorProto {
-        data_type: like_type,
-        ..float_tensor("like", &[1], &[0.0])
+    let like = match like_type {
+        1 => float_tensor("like", &[1], &[0.0]),
+        _ => TensorProto {
+            data_type: like_type,
+            int32_data: vec![0],
+            ..float_tensor("like", &[1], &[])
+        },
     };
     (
         nodes,

@@ -45,7 +45,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, NumericFormat};
+use proxima_numeric::{DType, NumericFormat, decode_blocks};
 pub use proxima_tensor::Lowered;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
@@ -1253,10 +1253,11 @@ fn build_reduce(
     out_map: IndexPattern,
     name: Option<String>,
 ) -> NodeId {
+    let dtype = dtype_of(program, operand).unwrap_or(DType::FLOAT32);
     append(
         program,
         Op::Reduce(Reduce {
-            dtype: DType::FLOAT32,
+            dtype,
             body,
             init,
             operand,
@@ -8771,86 +8772,114 @@ fn tensor_shape(tensor: &TensorProto<'_>) -> Vec<u64> {
 /// This crate's `Op::Input::dtype` for a wire `TensorProto.DataType`/
 /// `TypeProto.Tensor.elem_type` value -- `Int32`/`Int64` become
 /// [`DType::INT32`] (the dtype [`crate::map::IndexMap::Computed`]'s own doc
-/// requires for a gather's `indices` operand), everything this pass
-/// understands numerically otherwise becomes [`DType::FLOAT32`]: every
-/// backend this crate's evaluator ships carries every buffer as f32
-/// regardless of logical dtype (see [`decode_numeric_tensor`]), so `dtype`
-/// here is purely the shape-inference-time integer/float distinction, never
-/// a storage format choice.
+/// requires for a gather's `indices` operand), every other id takes the dtype
+/// of the format [`element_format`] names for it. The evaluator carries every
+/// buffer as one float width regardless (see [`decode_numeric_tensor`]), so
+/// `dtype` here is a shape-inference-time tag, never a storage format choice;
+/// a graph input and a `Constant` node keep the float tag until the typed
+/// evaluation lands (they feed arithmetic the word pipeline refuses off it).
 fn onnx_dtype_to_op_dtype(data_type: i32) -> DType {
     match data_type {
         6 | 7 => DType::INT32,
-        _ => DType::FLOAT32,
+        _ => element_format(data_type)
+            .ok()
+            .and_then(|format| format.to_dtype())
+            .unwrap_or(DType::FLOAT32),
     }
 }
 
-/// Decode a [`TensorProto`]'s payload to `f32` -- `float_data`/`int64_data`/
-/// `int32_data` if present, otherwise little-endian `raw_data`
-/// reinterpreted per [`TensorProto::data_type`]. Integer payloads decode to
-/// their numeric `f32` value (`value as f32`), never a bit-pattern
-/// reinterpretation: every buffer this crate's evaluator carries is f32
-/// regardless of logical dtype (see [`onnx_dtype_to_op_dtype`]'s doc), so an
-/// integer initializer's *value* is what a gather's `indices` operand needs
-/// to read back, not its raw bit representation.
+/// Decode a [`TensorProto`]'s payload to its numeric values: `raw_data` or the
+/// typed field the tensor carries, read as elements of the format
+/// [`element_format`] names for [`TensorProto::data_type`]. Every element
+/// decodes to its numeric value, never a bit-pattern reinterpretation: the
+/// evaluator carries every buffer as one float width regardless of logical
+/// dtype (see [`onnx_dtype_to_op_dtype`]'s doc), so an integer initializer's
+/// *value* is what a gather's `indices` operand needs to read back.
 ///
 /// # Errors
 ///
-/// [`LowerError::UndecodableInitializer`] when no payload field this decoder
-/// understands is present.
+/// [`LowerError::UnknownElementType`] naming the id when no numeric format
+/// claims it; [`LowerError::UndecodableInitializer`] when the payload is
+/// absent, not whole elements, or shorter than the declared dims.
 pub fn decode_numeric_tensor(tensor: &TensorProto<'_>) -> Result<Vec<f32>, LowerError> {
-    if !tensor.float_data.is_empty() {
-        return Ok(tensor.float_data.clone());
-    }
-    if !tensor.int64_data.is_empty() {
-        return Ok(tensor
-            .int64_data
-            .iter()
-            .map(|&value| value as f32)
-            .collect());
-    }
-    if !tensor.int32_data.is_empty() {
-        return Ok(tensor
-            .int32_data
-            .iter()
-            .map(|&value| value as f32)
-            .collect());
-    }
-    if let Some(raw) = tensor.raw_data {
-        match tensor.data_type {
-            7 if raw.len() % 8 == 0 => {
-                return Ok(raw
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&chunk| i64::from_le_bytes(chunk) as f32)
-                    .collect());
-            }
-            6 if raw.len() % 4 == 0 => {
-                return Ok(raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&chunk| i32::from_le_bytes(chunk) as f32)
-                    .collect());
-            }
-            _ if raw.len() % 4 == 0 => {
-                return Ok(raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&chunk| f32::from_le_bytes(chunk))
-                    .collect());
-            }
-            _ => {}
-        }
-    }
-    if tensor.dims.iter().product::<i64>() == 0 {
+    let count = tensor.dims.iter().product::<i64>();
+    if count == 0 {
         return Ok(Vec::new());
     }
-    Err(LowerError::UndecodableInitializer {
-        name: tensor.name.to_string(),
-        data_type: tensor.data_type,
-    })
+    let format = element_format(tensor.data_type)?;
+    let wanted = usize::try_from(count).map_err(|_| undecodable(tensor))?;
+    let typed = typed_field_bytes(&format, tensor);
+    let bytes = tensor.raw_data.unwrap_or(&typed);
+    let mut decoded = decode_element_bytes(&format, bytes).ok_or_else(|| undecodable(tensor))?;
+    if decoded.len() < wanted {
+        return Err(undecodable(tensor));
+    }
+    decoded.truncate(wanted);
+    Ok(decoded)
+}
+
+/// `bytes` as little-endian elements of `format`: the numeric codec for every
+/// format it carries (up to 32 bits wide, four-bit packed included), a plain
+/// read by class for the 64-bit elements its scalar path does not. `None`
+/// when the byte count is not whole elements.
+fn decode_element_bytes(format: &NumericFormat, bytes: &[u8]) -> Option<Vec<f32>> {
+    if format.size_bytes() == 8 && format.packed_elements() == 1 {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        let read = |chunk: &[u8; 8]| match (format.is_float(), format.is_signed_integer()) {
+            (true, _) => f64::from_le_bytes(*chunk) as _,
+            (false, true) => i64::from_le_bytes(*chunk) as _,
+            (false, false) => u64::from_le_bytes(*chunk) as _,
+        };
+        return rest.is_empty().then(|| chunks.iter().map(read).collect());
+    }
+    let mut out = alloc::vec![Default::default(); format.element_count(bytes.len())?];
+    decode_blocks(format, bytes, &mut out).ok()?;
+    Some(out)
+}
+
+/// The typed repeated field a tensor carries instead of `raw_data`, laid out
+/// as the little-endian bytes of its elements so one codec path serves both
+/// forms: each `int32_data` entry holds one element (or one packed byte of a
+/// four-bit type) in its low bytes; `int64_data`, `double_data` and
+/// `uint64_data` hold 64-bit elements (`uint64_data` also the 32-bit
+/// unsigned); `float_data` holds binary32.
+fn typed_field_bytes(format: &NumericFormat, tensor: &TensorProto<'_>) -> Vec<u8> {
+    let width = usize::from(format.bytes_per_block());
+    let low = |bytes: &[u8]| bytes.get(..width).map(<[u8]>::to_vec).unwrap_or_default();
+    match (
+        width,
+        !tensor.float_data.is_empty() && format.is_float(),
+        !tensor.double_data.is_empty(),
+        !tensor.int64_data.is_empty(),
+        !tensor.uint64_data.is_empty(),
+    ) {
+        (4, true, ..) => tensor
+            .float_data
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+        (8, _, true, ..) => tensor
+            .double_data
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+        (8, _, _, true, _) => tensor
+            .int64_data
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+        (4 | 8, _, _, _, true) => tensor
+            .uint64_data
+            .iter()
+            .flat_map(|value| low(&value.to_le_bytes()))
+            .collect(),
+        (1..=4, ..) => tensor
+            .int32_data
+            .iter()
+            .flat_map(|value| low(&value.to_le_bytes()))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The numeric format an ONNX `TensorProto.data_type` id denotes: the id is
