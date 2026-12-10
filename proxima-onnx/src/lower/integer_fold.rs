@@ -23,23 +23,20 @@ type Elements = Vec<ConstantLiteral>;
 // None is a division by zero, which has no integer result
 type Combine = fn(i64, i64) -> Option<i64>;
 
-fn combine_for(node: &NodeProto<'_>) -> Option<Combine> {
-    match node.op_type {
+fn combine_for(op_type: &str) -> Option<Combine> {
+    match op_type {
         "Add" => Some(|lhs, rhs| Some(lhs.wrapping_add(rhs))),
         "Sub" => Some(|lhs, rhs| Some(lhs.wrapping_sub(rhs))),
         "Div" => Some(i64::checked_div),
         "Max" => Some(|lhs, rhs| Some(lhs.max(rhs))),
-        "Mod" => Some(match attr_int(node, "fmod") {
-            Some(1) => i64::checked_rem,
-            _ => remainder_of_divisor_sign,
-        }),
+        "Mod" => Some(remainder_of_divisor_sign),
         _ => None,
     }
 }
 
 /// Whether [`fold_integer_elementwise`] has a fold for `op_type`.
 pub(super) fn folds(op_type: &str) -> bool {
-    matches!(op_type, "Add" | "Sub" | "Div" | "Max" | "Mod")
+    combine_for(op_type).is_some()
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -61,8 +58,13 @@ pub(super) fn fold_integer_elementwise(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<bool, LowerError> {
-    let Some(combine) = combine_for(node) else {
+    let Some(combine) = combine_for(node.op_type) else {
         return Ok(false);
+    };
+    // fmod=1 keeps the dividend's sign, the default carries the divisor's
+    let combine = match (node.op_type, attr_int(node, "fmod")) {
+        ("Mod", Some(1)) => i64::checked_rem,
+        _ => combine,
     };
     let Some((dtype, arrays)) = integer_operands(fold, node) else {
         return Ok(false);
