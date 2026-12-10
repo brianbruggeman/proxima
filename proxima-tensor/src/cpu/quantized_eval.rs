@@ -620,10 +620,10 @@ pub struct StepOptions {
 
 /// The per-call half of an evaluation: this call's input buffers and its packed weights.
 pub(super) struct StepInputs<'call> {
-    buffers: Vec<Option<Cow<'call, [f32]>>>,
+    pub(super) buffers: Vec<Option<Cow<'call, [f32]>>>,
     /// The exact sibling of `buffers`, indexed by node: a node held here is in
     /// no word slot.
-    exact: Vec<Option<TypedBuffer>>,
+    pub(super) exact: Vec<Option<TypedBuffer>>,
     quantized_weights: BTreeMap<NodeId, QuantizedBlock<'call>>,
 }
 
@@ -823,6 +823,7 @@ pub(super) fn bind_step_blocks<'call>(
     }
     let mut quantized_weights: BTreeMap<NodeId, QuantizedBlock> = BTreeMap::new();
     let mut buffers: Vec<Option<Cow<[f32]>>> = vec![None; program.len()];
+    let mut exact: Vec<Option<TypedBuffer>> = vec![None; program.len()];
     for (node, block) in block_nodes.iter().zip(blocks.iter().copied()) {
         match block {
             QuantizedBlock::Float32(data) => {
@@ -845,8 +846,7 @@ pub(super) fn bind_step_blocks<'call>(
                         found: data.len(),
                     });
                 }
-                buffers[node.0 as usize] =
-                    Some(Cow::Owned(data.iter().map(|&value| value as f32).collect()));
+                exact[node.0 as usize] = Some(TypedBuffer::Int32(data.to_vec()));
             }
             QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. } => {
                 quantized_weights.insert(*node, block);
@@ -855,7 +855,7 @@ pub(super) fn bind_step_blocks<'call>(
     }
     Ok(StepInputs {
         buffers,
-        exact: vec![None; program.len()],
+        exact,
         quantized_weights,
     })
 }

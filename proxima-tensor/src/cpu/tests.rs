@@ -7058,6 +7058,115 @@ fn scatter_add_matches_the_hand_worked_example() {
 
 const ROUNDED_AWAY_ROW: usize = 16_777_217;
 
+const SCATTER_IDS: [i32; 4] = [ROUNDED_AWAY_ROW as i32, 0, ROUNDED_AWAY_ROW as i32, 1];
+
+/// `scatter_add_program(3)` bound, its destination widened to `ROUNDED_AWAY_ROW + 1` cells (one
+/// column, 67 MB) after the bind. `shape::infer` refuses a wider destination at
+/// `GATHER_EXTENT_EXACT_FLOAT_LIMIT`, so the smallest destination a lowered program admits is
+/// 16_777_216 cells, which has no row 16_777_217; the reader tests above widen the bound op the
+/// same way. The producer under test is `bind_step_blocks`, which fills the tables.
+fn widened_scatter() -> (Vec<Op>, shape::Shapes, BoundOp) {
+    let (program, _source, _ids, scattered) = scatter_add_program(3);
+    let shapes = shape::infer(&program, &[]).expect("the scatter graph has concrete shapes");
+    let resolved = bind::bind(&program, &shapes, &[scattered], NumericPolicy::bit_exact())
+        .expect("the scatter binds");
+    let mut op = resolved
+        .iter()
+        .find(|bound| bound.node == scattered)
+        .expect("the scatter is its own operation")
+        .clone();
+    let BoundOpKind::Reduce {
+        out_scatter: Some(target),
+        ..
+    } = &mut op.kind
+    else {
+        panic!("the scatter binds as a reduce with a scatter target");
+    };
+    target.extent = ROUNDED_AWAY_ROW as u64 + 1;
+    (program, shapes, op)
+}
+
+/// A lowered INT32 index block holding 16_777_217 is stored `Int32` in the exact table, its word slot
+/// empty, and the scatter folds `10` then `30` into cell 16_777_217.
+#[test]
+fn a_lowered_int32_index_block_above_the_word_mantissa_scatters_to_its_exact_row() {
+    let (program, shapes, op) = widened_scatter();
+    let source = [10.0, 20.0, 30.0, 40.0];
+    let blocks = [
+        QuantizedBlock::from(&source[..]),
+        QuantizedBlock::Int32(&SCATTER_IDS),
+    ];
+    let inputs = bind_step_blocks(&program, &shapes, &blocks).expect("the blocks bind");
+    let ids_slot = NodeId(1).0 as usize;
+    assert!(
+        matches!(&inputs.exact[ids_slot], Some(TypedBuffer::Int32(held)) if held == &SCATTER_IDS),
+        "the INT32 block is held as an exact Int32 buffer"
+    );
+    assert!(
+        inputs.buffers[ids_slot].is_none(),
+        "its word slot stays empty"
+    );
+
+    let mut output = vec![Default::default(); ROUNDED_AWAY_ROW + 1];
+    run_node_into_with_round_sink(
+        &op,
+        &inputs.buffers,
+        &inputs.exact,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+        None,
+        None,
+        None,
+        UNPLANNED_KERNEL_POLICY,
+    )
+    .expect("the scatter over an exact index runs");
+
+    assert_eq!(
+        (
+            output[ROUNDED_AWAY_ROW - 1],
+            output[ROUNDED_AWAY_ROW],
+            output[0],
+            output[1]
+        ),
+        (0.0, 40.0, 20.0, 40.0)
+    );
+}
+
+/// Control: the same ids as words, the storage at f2b9ff738 (`value as` a word), fold into cell
+/// 16_777_216 instead.
+#[test]
+fn a_word_index_above_the_word_mantissa_scatters_to_the_rounded_row() {
+    let (program, _shapes, op) = widened_scatter();
+    let mut words = vec![None; program.len()];
+    words[0] = Some(vec![10.0, 20.0, 30.0, 40.0]);
+    words[1] = Some(SCATTER_IDS.iter().map(|&value| value as _).collect());
+    let exact = vec![None; program.len()];
+    let mut output = vec![Default::default(); ROUNDED_AWAY_ROW + 1];
+    run_node_into_with_round_sink(
+        &op,
+        &words,
+        &exact,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+        None,
+        None,
+        None,
+        UNPLANNED_KERNEL_POLICY,
+    )
+    .expect("the word-index scatter runs");
+
+    assert_eq!(
+        (output[ROUNDED_AWAY_ROW - 1], output[ROUNDED_AWAY_ROW]),
+        (40.0, 0.0)
+    );
+}
+
 /// `src=[10,20,30,40]`, `idx=[ROUNDED_AWAY_ROW,0,ROUNDED_AWAY_ROW,1]`, destination extent
 /// `ROUNDED_AWAY_ROW + 1`: an exact Int32 `target.indices` entry folds `10` then `30` into cell
 /// 16_777_217 (`40`), while the same index through the word table rounds to 16_777_216 and leaves
