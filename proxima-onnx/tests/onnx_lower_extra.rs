@@ -2867,3 +2867,14 @@ reduce_spec!(
     [3.0, 8.0, 35.0, 48.0, 99.0, 120.0],
     [479_001_600.0]
 );
+
+// node tests test_reduce_mean_*: same data as the max node tests, axes = [1] gives the per-slice means, every axis 18.25
+reduce_spec!(
+    reduce_mean,
+    "ReduceMean",
+    &[
+        5.0, 1.0, 20.0, 2.0, 30.0, 1.0, 40.0, 2.0, 55.0, 1.0, 60.0, 2.0
+    ],
+    [12.5, 1.5, 35.0, 1.5, 57.5, 1.5],
+    [18.25]
+);

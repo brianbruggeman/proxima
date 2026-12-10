@@ -814,7 +814,7 @@ fn lower_node(
         "ReduceMax" => extra::lower_reduce_max(program, values, fold, node),
         "ReduceMin" => extra::lower_reduce_min(program, values, fold, node),
         "ReduceProd" => extra::lower_reduce_prod(program, values, fold, node),
-        "ReduceMean" => lower_reduce_mean(program, values, fold, node),
+        "ReduceMean" => extra::lower_reduce_mean(program, values, fold, node),
         "Reshape" => lower_reshape(program, values, fold, node),
         "Flatten" => lower_flatten(program, values, node),
         "Concat" => lower_concat(program, values, fold, node),
@@ -4220,92 +4220,6 @@ fn lower_loop(
             index,
             state_value.node,
             state_value.shape.clone(),
-        );
-    }
-    Ok(())
-}
-
-/// `ReduceMean(axes, keepdims)`: `Reduce(+)` (the same `build_reduce`
-/// [`lower_reduce`] composes) times a rank-0 `1/N` [`Op::Constant`] -- no
-/// division `ScalarOp` is needed since `N` (the product of the reduced
-/// axes' extents) is always a lower-time-known integer once every operand
-/// shape is [`Extent::Static`] (this module's own doc on [`Value`]).
-/// Distinct from [`lower_reduce`] in supporting `keepdims=1` (ONNX's own
-/// default for `ReduceMean`, and the form a BERT-style `LayerNorm` export
-/// needs so the mean/variance broadcast back against the un-reduced input):
-/// when set, the reduced axes are reinserted as *virtual* size-1 axes via
-/// [`Value::view`], exactly [`lower_unsqueeze`]'s own aliasing trick (see
-/// that function's doc) -- the physical [`Op::Reduce`] still drops them
-/// (`Keep::Reduce` always does, `proxima-tensor/src/shape.rs:205`), only the
-/// logical [`Value`] presented to consumers regains them.
-fn lower_reduce_mean(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    fold: &FoldState,
-    node: &NodeProto<'_>,
-) -> Result<(), LowerError> {
-    let input = lookup_materialized(program, values, node, 0)?;
-    let rank = input.shape.len();
-    let keepdims = attr_int(node, "keepdims").unwrap_or(1);
-    let mut axes: Vec<usize> = extra::reduce_axes(node, fold)?.iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
-    if axes.is_empty() {
-        axes = (0..rank).collect();
-    }
-    let kept: Vec<u16> = (0..rank as u16)
-        .filter(|axis| !axes.contains(&(*axis as usize)))
-        .collect();
-    let count: u64 = axes.iter().map(|&axis| input.shape[axis]).product();
-    let sum_shape: Vec<u64> = kept
-        .iter()
-        .map(|&axis| input.shape[axis as usize])
-        .collect();
-    let sum_id = build_reduce(
-        program,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        input.node,
-        identity_pattern(rank),
-        projection(rank as u16, &kept),
-        None,
-    );
-    let reciprocal_count = constant_scalar(program, 1.0 / count as f32);
-    let mean_id = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (sum_id, IndexMap::Affine(identity_pattern(kept.len()))),
-            (
-                reciprocal_count,
-                IndexMap::Affine(scalar_broadcast_pattern(kept.len()))
-            ),
-        ],
-    );
-    if keepdims == 0 {
-        bind_output(values, node, 0, mean_id, sum_shape);
-        return Ok(());
-    }
-    let mut out_shape = Vec::with_capacity(rank);
-    let mut view: Vec<Option<u16>> = Vec::with_capacity(rank);
-    let mut kept_index = 0u16;
-    for (axis, extent) in input.shape.iter().enumerate().take(rank) {
-        if axes.contains(&axis) {
-            out_shape.push(1u64);
-            view.push(None);
-        } else {
-            out_shape.push(*extent);
-            view.push(Some(kept_index));
-            kept_index += 1;
-        }
-    }
-    if let Some(output_name) = node.output.first() {
-        values.insert(
-            (*output_name).to_string(),
-            Value {
-                node: mean_id,
-                shape: out_shape,
-                view: Some(view),
-                flatten_source: None,
-            },
         );
     }
     Ok(())

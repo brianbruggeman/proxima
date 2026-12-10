@@ -1223,6 +1223,22 @@ pub(super) fn lower_reduce_prod(
     )
 }
 
+/// `ReduceMean(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// [`mean_of`] over a [`ReducePlan`], the `Reduce(+)` divided by the
+/// element count of the reduced axes. An empty axes set with
+/// `noop_with_empty_axes` is the identity (a divide by one).
+pub(super) fn lower_reduce_mean(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = reduce_plan(program, values, fold, node)?;
+    let mean = mean_of(program, &plan, plan.input.node);
+    bind_reduced(values, node, &plan, mean);
+    Ok(())
+}
+
 /// `ReduceL1(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
 /// `ReduceSum(abs(x))`, `abs` being [`lower_abs`]'s `max(x, -x)` at the
 /// input's rank and the sum the same `Reduce(+)` [`super::lower_reduce`]
