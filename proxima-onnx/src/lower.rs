@@ -65,6 +65,7 @@ mod generate;
 mod integer_fold;
 mod loss;
 mod movement;
+mod optimizer;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -934,6 +935,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "OneHot",
     "NegativeLogLikelihoodLoss",
     "SoftmaxCrossEntropyLoss",
+    "Adagrad",
     "CumProd",
 ];
 
@@ -1086,6 +1088,7 @@ fn lower_node(
         "OneHot" => generate::lower_one_hot(program, values, fold, node),
         "NegativeLogLikelihoodLoss" => loss::lower_nllloss(program, values, node),
         "SoftmaxCrossEntropyLoss" => loss::lower_sce(program, values, node),
+        "Adagrad" => optimizer::lower_adagrad(program, values, node),
         "CumProd" => generate::lower_cumulative(
             program,
             values,
