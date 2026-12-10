@@ -1,5 +1,5 @@
 use super::compute_element::ComputeElement;
-use super::typed_eval::ELEMENT_ROWS;
+use super::typed_eval::{ELEMENT_ROWS, layout_row_check, store_layout_words};
 use super::*;
 use crate::op::ConstantLiteral;
 
@@ -14,24 +14,35 @@ pub(super) fn step(
     words: &mut [ConstantLiteral],
     exact: &mut [Option<TypedBuffer>],
 ) -> Result<(), TensorError> {
-    let ComputeElement::Exact(row) = element else {
-        return Ok(());
-    };
-    if element.is_wide() {
+    if element == ComputeElement::Word || element.is_wide() {
         return Ok(());
     }
-    let row = &ELEMENT_ROWS[usize::from(row)];
     let node = computed.node;
     let slot = exact
         .get_mut(node.0 as usize)
         .ok_or(TensorError::SlotMissing { node })?;
-    (row.store)(node, words, slot)
+    match element {
+        ComputeElement::Exact(row) => (ELEMENT_ROWS[usize::from(row)].store)(node, words, slot),
+        ComputeElement::Layout(dtype) => store_layout_words(node, dtype, words, slot),
+        ComputeElement::Word => Ok(()),
+    }
 }
 
 /// Whether `dtype` is a node the store runs: the shape `reject_non_float32` admits.
 pub(super) fn admits(dtype: DType) -> bool {
     let element = ComputeElement::of(dtype);
-    matches!(element, ComputeElement::Exact(_)) && !element.is_wide()
+    element != ComputeElement::Word && !element.is_wide()
+}
+
+/// The refusal for a node whose dtype no row holds and the codec cannot narrow to, naming the
+/// node and dtype with proxima-numeric's own error; `None` when the store admits the dtype.
+pub(super) fn refusal(node: NodeId, dtype: DType) -> Option<TensorError> {
+    if ComputeElement::of(dtype) != ComputeElement::Word {
+        return None;
+    }
+    layout_row_check(dtype)
+        .err()
+        .map(|cause| TensorError::LayoutRefused { node, dtype, cause })
 }
 
 /// Whether `expr` is a node the store runs: an elementwise, reduce (scan, scatter, contraction),
@@ -53,7 +64,9 @@ mod tests {
     use crate::spec::{elementwise, input_leaf, reduce, scalar_constant};
     use crate::{Extent, Op};
     use proxima_numeric::DType::*;
-    use proxima_numeric::{Overflow, Rounding, narrow_to_format};
+    use proxima_numeric::{
+        FloatLayout, NumericError, NumericFormat, Overflow, Rounding, narrow_to_format,
+    };
 
     const WORD: DType = <ConstantLiteral as Element>::DTYPE;
 
@@ -385,5 +398,123 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0);
+    }
+
+    fn named_dtype(name: &str) -> DType {
+        NumericFormat::from_name(name)
+            .and_then(|format| format.to_dtype())
+            .expect("the config spelling names a dtype")
+    }
+
+    fn layout_of(dtype: DType) -> FloatLayout {
+        let NumericFormat::Scalar(layout) = dtype.numeric_format() else {
+            panic!("{dtype:?} is not a scalar layout");
+        };
+        layout
+    }
+
+    fn layout_words_stored(dtype: DType, feed: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+        let (program, node) = layout_program(dtype, feed.len());
+        let named: [(&str, &[ConstantLiteral]); 1] = [("x", feed)];
+        let evaluated =
+            evaluate_named(&program, &[], &named, &[node]).expect("the layout row stores");
+        let (stored, _) = evaluated.get_typed(node).expect("the output is held");
+        assert_eq!(stored.dtype(), dtype);
+        stored.to_words().expect("the layout row reads as words")
+    }
+
+    fn layout_program(dtype: DType, count: usize) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let extent = vec![Extent::Static(count as u32)];
+        let source = input_leaf(&mut program, WORD, extent, "x");
+        let node = elementwise(&mut program, dtype, ScalarOp::Identity, &[(source, "s->s")])
+            .expect("retag builds");
+        (program, node)
+    }
+
+    #[test]
+    fn every_float8_and_float4_layout_stores_its_max_normal_and_rounds_a_tie_to_even() {
+        let names = [
+            "float8_e4m3fn",
+            "float8_e4m3fnuz",
+            "float8_e5m2",
+            "float8_e5m2fnuz",
+            "e2m1",
+        ];
+        let half: ConstantLiteral = 0.5;
+        for name in names {
+            let dtype = named_dtype(name);
+            let layout = layout_of(dtype);
+            let max_normal = layout.max_normal();
+            let step = half.powi(i32::from(layout.mantissa_bits));
+
+            let max_stored = layout_words_stored(dtype, &[max_normal]);
+            let ties = layout_words_stored(dtype, &[1.0 + step / 2.0, 1.0 + step * 1.5]);
+
+            assert_eq!(max_stored, [max_normal], "{name}");
+            assert_ne!(max_stored, [max_normal / 2.0], "{name}");
+            assert_eq!(ties, [1.0, 1.0 + step * 2.0], "{name}");
+            assert_ne!(ties, [1.0 + step, 1.0 + step], "{name}");
+        }
+    }
+
+    #[test]
+    fn an_int4_value_is_stored_at_both_ends_of_its_range() {
+        for (name, low, high) in [("int4", -8.0, 7.0), ("uint4", 0.0, 15.0)] {
+            let stored = layout_words_stored(named_dtype(name), &[low, high]);
+
+            assert_eq!(stored, [low, high], "{name}");
+            assert_ne!(stored, [low + 1.0, high], "{name}");
+        }
+    }
+
+    #[test]
+    fn an_int4_value_past_its_range_is_refused_naming_the_node() {
+        for (name, past) in [
+            ("int4", 8.0),
+            ("int4", -9.0),
+            ("uint4", 16.0),
+            ("uint4", -1.0),
+        ] {
+            let dtype = named_dtype(name);
+            let (program, node) = layout_program(dtype, 1);
+            let named: [(&str, &[ConstantLiteral]); 1] = [("x", &[past])];
+
+            let refused = evaluate_named(&program, &[], &named, &[node]);
+
+            assert!(
+                matches!(refused, Err(TensorError::NotRepresentable { node: named, .. }) if named == node),
+                "{past} stored to {name} must be refused naming the node: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layout_the_codec_cannot_narrow_to_is_refused_naming_the_dtype_and_the_codec_error() {
+        let supported = named_dtype("float8_e4m3fn");
+        let wide = DType::Layout(FloatLayout {
+            mantissa_bits: 40,
+            ..layout_of(supported)
+        });
+        let (program, node) = layout_program(wide, 1);
+        let named: [(&str, &[ConstantLiteral]); 1] = [("x", &[1.0])];
+
+        let refused = evaluate_named(&program, &[], &named, &[node]);
+
+        let Err(TensorError::LayoutRefused {
+            node: refused_node,
+            dtype,
+            cause,
+        }) = refused
+        else {
+            panic!("a 44-bit layout must be refused by name: {refused:?}");
+        };
+        assert_eq!((refused_node, dtype), (node, wide));
+        assert!(
+            matches!(cause, NumericError::WidthUnsupported { .. }),
+            "{cause:?}"
+        );
+        assert!(!admits(wide));
+        assert!(admits(supported), "control: a supported layout is admitted");
     }
 }

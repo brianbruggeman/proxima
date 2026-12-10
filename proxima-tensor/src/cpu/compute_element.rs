@@ -1,4 +1,4 @@
-use super::typed_eval::{ELEMENT_ROWS, Element};
+use super::typed_eval::{ELEMENT_ROWS, Element, layout_row_check};
 use crate::BoundOp;
 use crate::op::ConstantLiteral;
 use proxima_numeric::DType;
@@ -13,12 +13,16 @@ use proxima_numeric::DType;
 /// refusing a word an integer or Bool row cannot hold) and rewrites the word slot
 /// with the row's own values.
 ///
-/// A dtype with no row takes `Word`: this keeps the prior f32-word behaviour
-/// for layouts without an element row.
+/// `Layout` is the one row of every scalar layout with no `ELEMENT_ROWS` entry of its own,
+/// read at run time from the dtype it holds; it stores through
+/// [`super::typed_eval::store_layout_words`] the way `Exact` stores through its row.
+///
+/// A dtype with neither takes `Word`: a layout the codec cannot narrow to stays refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComputeElement {
     Word,
     Exact(u8),
+    Layout(DType),
 }
 
 const WORD: DType = <ConstantLiteral as Element>::DTYPE;
@@ -56,6 +60,7 @@ impl ComputeElement {
         }
         match ELEMENT_ROWS.iter().position(|row| row.dtype == dtype) {
             Some(row) => Self::Exact(row as u8),
+            None if layout_row_check(dtype).is_ok() => Self::Layout(dtype),
             None => Self::Word,
         }
     }

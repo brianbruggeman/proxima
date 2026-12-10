@@ -1,7 +1,8 @@
 use super::*;
 use crate::op::ConstantLiteral;
 use crate::{BFloat8, ConstantValue};
-use proxima_numeric::{NumericFormat, Overflow, Rounding, narrow_to_format};
+use proxima_numeric::float_layout_codec::layout_supported;
+use proxima_numeric::{NumericError, NumericFormat, Overflow, Rounding, narrow_to_format};
 
 // ---------------------------------------------------------------------
 // Typed elementwise evaluator: every dtype `reject_non_float32` used to
@@ -633,6 +634,13 @@ pub enum TypedBuffer {
     Float32(Vec<f32>),
     Float64(Vec<f64>),
     Bool(Vec<bool>),
+    /// The one row of every scalar layout with no row of its own: each word is exactly a value
+    /// of `dtype`'s layout, rounded through [`narrow_to_format`] on store. The layout is read
+    /// at run time from `dtype`, so a new layout is data, never a new variant.
+    Layout {
+        dtype: DType,
+        words: Vec<ConstantLiteral>,
+    },
 }
 
 impl Element for bool {
@@ -713,6 +721,7 @@ impl TypedBuffer {
             Self::Float32(data) => dtype_of(data),
             Self::Float64(data) => dtype_of(data),
             Self::Bool(data) => dtype_of(data),
+            Self::Layout { dtype, .. } => *dtype,
         }
     }
 
@@ -735,6 +744,7 @@ impl TypedBuffer {
             Self::Float32(data) => data.len(),
             Self::Float64(data) => data.len(),
             Self::Bool(data) => data.len(),
+            Self::Layout { words, .. } => words.len(),
         }
     }
 
@@ -747,6 +757,9 @@ impl TypedBuffer {
     /// dtype (`Element::to_word`); `None` when no row backs the dtype.
     #[must_use]
     pub fn to_words(&self) -> Option<Vec<ConstantLiteral>> {
+        if let Self::Layout { words, .. } = self {
+            return Some(words.clone());
+        }
         let dtype = self.dtype();
         ELEMENT_ROWS
             .iter()
@@ -957,16 +970,65 @@ fn rounded_word<T: Element>(
     if !T::DTYPE.is_float() {
         return exact_integer_word::<T>(node, word);
     }
-    narrow_to_format(
-        word,
-        &T::DTYPE.numeric_format(),
-        Rounding::NearestTiesEven,
-        Overflow::Format,
-    )
-    .map_err(|_| TensorError::NotRepresentable {
+    narrow_word(T::DTYPE, word).map_err(|_| TensorError::NotRepresentable {
         node,
         dtype: T::DTYPE,
     })
+}
+
+fn narrow_word(dtype: DType, word: ConstantLiteral) -> Result<ConstantLiteral, NumericError> {
+    narrow_to_format(
+        word,
+        &dtype.numeric_format(),
+        Rounding::NearestTiesEven,
+        Overflow::Format,
+    )
+}
+
+/// A word as the layout row holds it: a float layout rounds, an integer layout takes only a
+/// word it holds exactly (the codec clamps and rounds, so a changed word is a refused one).
+fn layout_word(
+    node: NodeId,
+    dtype: DType,
+    word: ConstantLiteral,
+) -> Result<ConstantLiteral, TensorError> {
+    let narrowed = narrow_word(dtype, word).map_err(TensorError::Numeric)?;
+    (dtype.is_float() || narrowed == word)
+        .then_some(narrowed)
+        .ok_or(TensorError::NotRepresentable { node, dtype })
+}
+
+/// [`store_words`] for the layout row: `words` become `dtype`'s own values in `slot`, reusing
+/// the slot's vector when it already holds this layout.
+pub(super) fn store_layout_words(
+    node: NodeId,
+    dtype: DType,
+    words: &mut [ConstantLiteral],
+    slot: &mut Option<TypedBuffer>,
+) -> Result<(), TensorError> {
+    let mut data = match slot.take() {
+        Some(TypedBuffer::Layout { dtype: held, words }) if held == dtype => words,
+        _ => Vec::new(),
+    };
+    data.clear();
+    data.reserve(words.len());
+    for word in words.iter_mut() {
+        *word = layout_word(node, dtype, *word)?;
+        data.push(*word);
+    }
+    *slot = Some(TypedBuffer::Layout { dtype, words: data });
+    Ok(())
+}
+
+/// Whether `dtype`, which has no row of its own, is a scalar layout the codec narrows to: the
+/// lookup that picks the layout row, with the codec's own refusal when it is not.
+pub(super) fn layout_row_check(dtype: DType) -> Result<(), NumericError> {
+    match dtype.numeric_format() {
+        NumericFormat::Scalar(layout) => layout_supported(&layout),
+        other => Err(NumericError::NoDecoder {
+            format: other.name().unwrap_or("unnamed"),
+        }),
+    }
 }
 
 /// Converts `words` into `slot` as this row's elements, then rewrites each word as the row's
@@ -1147,7 +1209,8 @@ pub(super) fn typed_buffer_to_index(
         | TypedBuffer::BFloat8(_)
         | TypedBuffer::Float32(_)
         | TypedBuffer::Float64(_)
-        | TypedBuffer::Bool(_) => Err(TensorError::NotLowerable {
+        | TypedBuffer::Bool(_)
+        | TypedBuffer::Layout { .. } => Err(TensorError::NotLowerable {
             node,
             reason: "a gather index buffer must carry an integer dtype",
         }),

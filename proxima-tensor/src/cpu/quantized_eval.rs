@@ -3105,11 +3105,13 @@ pub(super) fn reject_non_float32(
             && !is_wide_island_node
             && !is_exact_store_node
         {
-            return Err(TensorError::NotLowerable {
-                node,
-                reason: "this pipeline's buffers and SIMD kernels are f32-only; route a \
-                         non-float32 elementwise program through evaluate_typed instead",
-            });
+            return Err(exact_store::refusal(node, expr.dtype()).unwrap_or(
+                TensorError::NotLowerable {
+                    node,
+                    reason: "this pipeline's buffers and SIMD kernels are f32-only; route a \
+                             non-float32 elementwise program through evaluate_typed instead",
+                },
+            ));
         }
     }
     Ok(())

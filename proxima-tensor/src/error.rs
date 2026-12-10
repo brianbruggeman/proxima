@@ -104,6 +104,13 @@ pub enum TensorError {
     #[error("node {node} cannot store a value that {dtype:?} does not represent")]
     NotRepresentable { node: NodeId, dtype: DType },
 
+    #[error("node {node} is {dtype:?}, a layout the scalar codec cannot narrow to: {cause}")]
+    LayoutRefused {
+        node: NodeId,
+        dtype: DType,
+        cause: NumericError,
+    },
+
     #[error("expected {expected} input operands but got {found}")]
     InputCountMismatch { expected: usize, found: usize },
 

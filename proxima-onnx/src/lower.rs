@@ -14537,26 +14537,11 @@ mod tests {
             .iter()
             .map(|(name, data)| (name.as_str(), data.as_slice()))
             .collect();
-        let (program, output) = value_before_retag(&lowered.program, lowered.graph_outputs[0].1);
-        let evaluated = evaluate_named(program, &[], &named, &[output]).expect("evaluate node");
-        evaluated.get(output).expect("y present").0.to_vec()
-    }
-
-    // a float8 element has no cpu row on this base, so a Cast is read at the
-    // value feeding its retag: the f32 the saturating clip produced
-    fn value_before_retag(program: &[Op], output: NodeId) -> (&[Op], NodeId) {
-        match &program[output.0 as usize] {
-            Op::Elementwise {
-                dtype,
-                body: ScalarOp::Identity,
-                operands,
-                ..
-            } if dtype.size_bytes() == 1 => {
-                let source = operands[0].0;
-                (&program[..=source.0 as usize], source)
-            }
-            _ => (program, output),
-        }
+        let output = lowered.graph_outputs[0].1;
+        let evaluated =
+            evaluate_named(&lowered.program, &[], &named, &[output]).expect("evaluate node");
+        let (stored, _) = evaluated.get_typed(output).expect("y present");
+        stored.to_words().expect("y reads as words")
     }
 
     fn nan_pattern(values: &[ConstantLiteral]) -> Vec<bool> {
@@ -14673,17 +14658,26 @@ mod tests {
     fn cast_to_float8_e5m2_saturates_to_its_own_max_normal() {
         let out = cast_to_float8(19, None);
         let bound = ConstantLiteral::from(57344u16);
-        assert_eq!(out[0], 1000.0);
+        assert_eq!(out[0], 1024.0);
         assert_eq!(out[1], -bound);
         assert!(out[2].is_nan());
+        assert_ne!(
+            out[0], 1000.0,
+            "control: the store rounds 1000 to the layout's neighbour"
+        );
         assert_ne!(out[1], bound, "control");
     }
 
     #[test]
     fn cast_to_float8_without_saturation_leaves_overflow_to_the_store() {
         let out = cast_to_float8(17, Some(0));
-        assert_eq!(out[0], 1000.0);
-        assert_eq!(out[1], -ConstantLiteral::INFINITY);
-        assert_ne!(out[0], ConstantLiteral::from(448u16), "control");
+        let bound = ConstantLiteral::from(448u16);
+        assert_eq!(out[0], bound);
+        assert_eq!(out[1], -bound);
+        assert_eq!(out[3], 1.5);
+        assert_ne!(
+            out[0], 1000.0,
+            "control: the store, not the input, produced the bound"
+        );
     }
 }
