@@ -213,3 +213,47 @@ fn tile_1d_repeats_three_times() {
     let expected = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0];
     assert_close!("tile", out[0].clone(), expected, vec![9]);
 }
+
+fn int_matrix<'a>(name: &'a str, dims: &[i64], data: &[i64]) -> TensorProto<'a> {
+    TensorProto {
+        dims: dims.to_vec(),
+        ..int_tensor(name, data)
+    }
+}
+
+#[test]
+fn gather_elements_axis_1_reads_each_row_at_its_indices() {
+    let attribute = vec![int_attribute("axis", 1)];
+    let nodes = vec![node("GatherElements", &["x", "idx"], &["y"], attribute)];
+    let x = float_tensor("x", &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+    let idx = int_matrix("idx", &[2, 2], &[0, 0, 1, 0]);
+    let out = run(nodes, vec![x, idx], &["y"]);
+    assert_close!(
+        "gather_elements",
+        out[0].clone(),
+        [1.0, 1.0, 4.0, 3.0],
+        vec![2, 2]
+    );
+}
+
+#[test]
+fn gather_elements_axis_0_reads_each_column_at_its_indices() {
+    let attribute = vec![int_attribute("axis", 0)];
+    let nodes = vec![node("GatherElements", &["x", "idx"], &["y"], attribute)];
+    let data: Vec<ConstantLiteral> = (1..=9).map(|lane| lane as ConstantLiteral).collect();
+    let idx = int_matrix("idx", &[2, 3], &[1, 2, 0, 2, 0, 0]);
+    let out = run(nodes, vec![float_tensor("x", &[3, 3], &data), idx], &["y"]);
+    let expected = [4.0, 8.0, 3.0, 7.0, 2.0, 3.0];
+    assert_close!("gather_elements", out[0].clone(), expected, vec![2, 3]);
+}
+
+#[test]
+fn gather_elements_negative_indices_count_from_the_end() {
+    let attribute = vec![int_attribute("axis", 0)];
+    let nodes = vec![node("GatherElements", &["x", "idx"], &["y"], attribute)];
+    let data: Vec<ConstantLiteral> = (1..=9).map(|lane| lane as ConstantLiteral).collect();
+    let idx = int_matrix("idx", &[2, 3], &[-1, -2, 0, -2, 0, 0]);
+    let out = run(nodes, vec![float_tensor("x", &[3, 3], &data), idx], &["y"]);
+    let expected = [7.0, 5.0, 3.0, 4.0, 2.0, 3.0];
+    assert_close!("gather_elements", out[0].clone(), expected, vec![2, 3]);
+}

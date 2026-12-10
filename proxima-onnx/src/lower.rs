@@ -787,6 +787,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Sign",
     "Split",
     "Tile",
+    "GatherElements",
 ];
 
 fn lower_node(
@@ -901,6 +902,7 @@ fn lower_node(
         "Sign" => extra::lower_sign(program, values, node),
         "Split" => movement::lower_split(program, values, fold, node),
         "Tile" => movement::lower_tile(program, values, fold, node),
+        "GatherElements" => movement::lower_gather_elements(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

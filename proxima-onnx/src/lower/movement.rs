@@ -11,8 +11,9 @@ use alloc::vec::Vec;
 
 use super::extra::{normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, as_index, attr_int, bind_output, dtype_or_error, gather_along,
-    lookup, optional_input, resolve_constant_array, slice_axis_range,
+    FoldState, LowerError, Value, as_index, attr_int, bind_output, computed_read, dtype_or_error,
+    gather_along, gather_index_operand, lookup, lookup_materialized, optional_input,
+    resolve_constant_array, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
@@ -191,5 +192,38 @@ pub(super) fn lower_tile(
         tiled = tile_axis(program, fold, node, (&tiled, axis), count as u32)?;
     }
     bind_output(values, node, 0, tiled.node, tiled.shape);
+    Ok(())
+}
+
+fn same_rank(node: &NodeProto<'_>, data: &Value, indices: &Value) -> Result<(), LowerError> {
+    if data.shape.len() == indices.shape.len() {
+        return Ok(());
+    }
+    let (found, wanted) = (indices.shape.len(), data.shape.len());
+    let reason = format!("GatherElements indices rank {found} differs from data rank {wanted}");
+    Err(reject(node, reason))
+}
+
+/// `GatherElements(data, indices; axis = 0)`: `out[..j..] = data[..indices[..j..]..]`
+/// along `axis`, one full-rank [`computed_read`] whose index map is the
+/// identity over `indices`' own shape (the data-dependent sibling of
+/// [`gather_along`]). Negative indices wrap by the axis extent through the
+/// same [`gather_index_operand`] `Gather` uses.
+pub(super) fn lower_gather_elements(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let data = lookup_materialized(program, values, node, 0)?;
+    let indices = lookup_materialized(program, values, node, 1)?;
+    same_rank(node, &data, &indices)?;
+    let rank = data.shape.len();
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(0), rank)?;
+    let dtype = dtype_or_error(program, indices.node, node)?;
+    let wrapped = gather_index_operand(program, indices.node, dtype, (rank, data.shape[axis]));
+    let index = as_index(program, wrapped, rank);
+    let every_axis: Vec<u16> = (0..rank as u16).collect();
+    let read = computed_read(program, data.node, (rank, axis), index, (&every_axis, 1));
+    bind_output(values, node, 0, read, indices.shape);
     Ok(())
 }
