@@ -3026,3 +3026,27 @@ fn onnx_lower_extra_asin_node_example_inverts_sin() {
         );
     }
 }
+
+// node test test_acos_example: x = [-0.5, 0, 0.5]; checked through cos(acos(x)) = x and the principal range
+#[test]
+fn onnx_lower_extra_acos_node_example_inverts_cos() {
+    let input = [-0.5, 0.0, 0.5];
+    let (actual, _) = run(
+        vec![node("Acos", &["x"], "y", Vec::new())],
+        vec![float_tensor("x", &[input.len() as i64], &input)],
+    )
+    .expect("lower Acos");
+
+    assert_eq!(actual.len(), input.len(), "one result per input");
+    for (found, wanted) in actual.iter().zip(input) {
+        assert!((found.cos() - wanted).abs() < 1e-6, "cos(acos({wanted}))");
+        assert!(
+            found.sin() >= 0.0,
+            "acos({wanted}) is in the principal range"
+        );
+        assert!(
+            (found.cos() - (wanted + 0.1)).abs() > 1e-3,
+            "altered control"
+        );
+    }
+}

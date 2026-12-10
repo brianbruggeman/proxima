@@ -2741,6 +2741,15 @@ pub(super) fn lower_asin(
     lower_unary_primitive(program, values, node, ScalarOp::Asin)
 }
 
+/// `Acos(x)`: one [`ScalarOp::Acos`] through [`pointwise`].
+pub(super) fn lower_acos(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_unary_primitive(program, values, node, ScalarOp::Acos)
+}
+
 fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {
     let integer = !program[lhs.node.0 as usize].dtype().is_float();
     match (integer, attr_int(node, "fmod").unwrap_or(0)) {
