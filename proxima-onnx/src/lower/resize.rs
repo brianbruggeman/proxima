@@ -4,11 +4,13 @@
 //! source positions are folded at lower time the way the ONNX reference
 //! computes them. Linear, with or without antialias, is the same gather with
 //! an `[out, taps]` index leaf, times an `[out, taps]` weight leaf, reduced by
-//! `Add` over the tap axis: nearest is its one-tap case. `roi`, `scales` and
-//! `sizes` are lower-time constants (the `CONSTANT_SLOTS` rows for Resize and
-//! Upsample); an axis the resize leaves unchanged is not gathered. Mode cubic
-//! and the tf_crop_and_resize coordinate mode are refused by name until their
-//! commit lands.
+//! `Add` over the tap axis: nearest is its one-tap case, and cubic is the same
+//! with four taps (or the antialiased footprint) from the reference's own
+//! coefficient functions, `exclude_outside` zeroing and renormalising the taps
+//! that fall off the input. `roi`, `scales` and `sizes` are lower-time
+//! constants (the `CONSTANT_SLOTS` rows for Resize and Upsample); an axis the
+//! resize leaves unchanged is not gathered. The tf_crop_and_resize coordinate
+//! mode is refused by name until its commit lands.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -20,7 +22,7 @@ use proxima_numeric::DType;
 use super::extra::{normalized_axis, reject};
 use super::movement::{gather_positions, index_leaf, leaf_name};
 use super::{
-    FoldState, LowerError, Value, attr_int, attr_ints, attr_str, bind_output,
+    FoldState, LowerError, Value, attr_float, attr_int, attr_ints, attr_str, bind_output,
     build_elementwise_dtype, build_reduce, computed_read, dtype_or_error, exact_integer_limit,
     identity_pattern, lookup_materialized, optional_input, resolve_constant_array,
 };
@@ -48,7 +50,15 @@ enum Rounding {
 #[derive(Clone, Copy)]
 enum Kernel {
     Nearest(Rounding),
-    TwoTap { antialias: bool },
+    TwoTap {
+        antialias: bool,
+        exclude_outside: bool,
+    },
+    FourTap {
+        antialias: bool,
+        exclude_outside: bool,
+        coefficient: ConstantLiteral,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -310,34 +320,110 @@ struct Taps {
     weights: Vec<ConstantLiteral>,
 }
 
-fn widened_weights(ratio: ConstantLiteral, scale: ConstantLiteral) -> Vec<ConstantLiteral> {
-    let start = floor_of(-1.0 / scale) + 1;
-    let hat = |at: i64| (1.0 - ((at as ConstantLiteral - ratio) * scale).abs()).clamp(0.0, 1.0);
-    let raw: Vec<ConstantLiteral> = (start..start + 2 - 2 * start).map(hat).collect();
+fn hat(distance: ConstantLiteral) -> ConstantLiteral {
+    (1.0 - distance.abs()).clamp(0.0, 1.0)
+}
+
+fn cubic_kernel(coefficient: ConstantLiteral) -> impl Fn(ConstantLiteral) -> ConstantLiteral {
+    move |signed| {
+        let distance = signed.abs();
+        let (square, cube) = (distance * distance, distance * distance * distance);
+        match distance {
+            near if near <= 1.0 => (coefficient + 2.0) * cube - (coefficient + 3.0) * square + 1.0,
+            far if far < 2.0 => {
+                coefficient * cube - 5.0 * coefficient * square + 8.0 * coefficient * distance
+                    - 4.0 * coefficient
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+fn cubic_weights(ratio: ConstantLiteral, coefficient: ConstantLiteral) -> Vec<ConstantLiteral> {
+    let outer = |at: ConstantLiteral| {
+        ((coefficient * at - 5.0 * coefficient) * at + 8.0 * coefficient) * at - 4.0 * coefficient
+    };
+    let inner =
+        |at: ConstantLiteral| ((coefficient + 2.0) * at - (coefficient + 3.0)) * at * at + 1.0;
+    let mirror = 1.0 - ratio;
+    alloc::vec![
+        outer(ratio + 1.0),
+        inner(ratio),
+        inner(mirror),
+        outer(mirror + 1.0)
+    ]
+}
+
+fn widened_weights(
+    (ratio, scale): (ConstantLiteral, ConstantLiteral),
+    (reach, kernel): (i64, impl Fn(ConstantLiteral) -> ConstantLiteral),
+) -> Vec<ConstantLiteral> {
+    let scale = scale.min(1.0);
+    let start = floor_of(-(reach as ConstantLiteral) / scale) + 1;
+    let raw: Vec<ConstantLiteral> = (start..2 - start)
+        .map(|tap| kernel(scale * (tap as ConstantLiteral - ratio)))
+        .collect();
     let total: ConstantLiteral = raw.iter().sum();
     raw.iter().map(|weight| weight / total).collect()
 }
 
 fn tap_weights(
+    kernel: Kernel,
     ratio: ConstantLiteral,
     scale: ConstantLiteral,
-    widen: bool,
 ) -> Vec<ConstantLiteral> {
-    match widen {
-        true => widened_weights(ratio, scale.min(1.0)),
-        false => alloc::vec![1.0 - ratio, ratio],
+    match kernel {
+        Kernel::Nearest(_) => alloc::vec![1.0],
+        Kernel::TwoTap {
+            antialias: true, ..
+        } => widened_weights((ratio, scale), (1, hat)),
+        Kernel::TwoTap { .. } => alloc::vec![1.0 - ratio, ratio],
+        Kernel::FourTap {
+            antialias: true,
+            coefficient,
+            ..
+        } => widened_weights((ratio, scale), (2, cubic_kernel(coefficient))),
+        Kernel::FourTap { coefficient, .. } => cubic_weights(ratio, coefficient),
     }
 }
 
-fn tap_window(coordinate: ConstantLiteral, count: usize, input: u64) -> Vec<u32> {
+fn tap_window(coordinate: ConstantLiteral, count: usize) -> Vec<i64> {
     let (half, pad) = (count as i64 / 2, count.div_ceil(2) as i64);
     let padded = coordinate + pad as ConstantLiteral;
     let floor = floor_of(padded);
     let integral = padded - floor as ConstantLiteral == 0.0;
     let offset = if integral { -half } else { 1 - half };
     (0..count as i64)
-        .map(|tap| (floor + offset + tap - pad).clamp(0, input as i64 - 1) as u32)
+        .map(|tap| floor + offset + tap - pad)
         .collect()
+}
+
+fn excludes_outside(kernel: Kernel) -> bool {
+    matches!(
+        kernel,
+        Kernel::TwoTap {
+            exclude_outside: true,
+            ..
+        } | Kernel::FourTap {
+            exclude_outside: true,
+            ..
+        }
+    )
+}
+
+fn exclude_outside(row: &mut [ConstantLiteral], window: &[i64], input: u64) {
+    let inside = 0..input as i64;
+    for (weight, position) in row.iter_mut().zip(window) {
+        if !inside.contains(position) {
+            *weight = 0.0;
+        }
+    }
+    let total: ConstantLiteral = row.iter().sum();
+    let divisor = match total {
+        0.0 => 1.0,
+        other => other,
+    };
+    row.iter_mut().for_each(|weight| *weight /= divisor);
 }
 
 fn tap_ratio(coordinate: ConstantLiteral) -> ConstantLiteral {
@@ -365,13 +451,18 @@ fn tap_table(
     node: &NodeProto<'_>,
     plan: &AxisPlan,
     input: u64,
-    (coordinates, widen): (Coordinates, bool),
+    (coordinates, kernel): (Coordinates, Kernel),
 ) -> Result<Taps, LowerError> {
     let (mut positions, mut weights) = (Vec::new(), Vec::new());
+    let last = input as i64 - 1;
     for at in 0..plan.output {
         let coordinate = source_coordinate(coordinates, (at, plan.scale), (input, plan.output));
-        let row = tap_weights(tap_ratio(coordinate), plan.scale, widen);
-        positions.extend(tap_window(coordinate, row.len(), input));
+        let mut row = tap_weights(kernel, tap_ratio(coordinate), plan.scale);
+        let window = tap_window(coordinate, row.len());
+        if excludes_outside(kernel) {
+            exclude_outside(&mut row, &window, input);
+        }
+        positions.extend(window.iter().map(|&tap| tap.clamp(0, last) as u32));
         weights.extend(row);
     }
     refuse_unfinite_weight(node, &weights)?;
@@ -463,8 +554,8 @@ fn resize_axis(
             let named = (value, plan.axis, "resize");
             gather_positions(program, fold, node, named, &positions)
         }
-        Kernel::TwoTap { antialias } => {
-            let taps = tap_table(node, plan, extent, (coordinates, antialias))?;
+        Kernel::TwoTap { .. } | Kernel::FourTap { .. } => {
+            let taps = tap_table(node, plan, extent, (coordinates, kernel))?;
             read_taps(program, fold, node, (value, plan.axis), &taps)
         }
     }
@@ -495,6 +586,25 @@ enum Mode {
     FourTap,
 }
 
+fn four_tap(
+    node: &NodeProto<'_>,
+    antialias: bool,
+    exclude_outside: bool,
+) -> Result<Kernel, LowerError> {
+    let coefficient = attr_float(node, "cubic_coeff_a").map_or(-0.75, ConstantLiteral::from);
+    match coefficient.is_finite() {
+        true => Ok(Kernel::FourTap {
+            antialias,
+            exclude_outside,
+            coefficient,
+        }),
+        false => Err(reject(
+            node,
+            format!("Resize cubic_coeff_a {coefficient} is not finite"),
+        )),
+    }
+}
+
 fn kernel_of(node: &NodeProto<'_>, rounding: Rounding) -> Result<Kernel, LowerError> {
     let modes = [
         ("nearest", Mode::Nearest),
@@ -507,17 +617,22 @@ fn kernel_of(node: &NodeProto<'_>, rounding: Rounding) -> Result<Kernel, LowerEr
         .find(|&(name, _)| name.as_bytes() == spelled.unwrap_or(b"nearest"))
         .map(|(_, mode)| mode);
     let antialias = attr_int(node, "antialias").unwrap_or(0) != 0;
+    let exclude_outside = attr_int(node, "exclude_outside").unwrap_or(0) != 0;
     match (mode, antialias) {
-        (Some(Mode::FourTap), _) => Err(reject(
-            node,
-            "Resize mode cubic lands in PROXIMAONNX-32 commit 4".into(),
-        )),
+        (Some(Mode::FourTap), _) => four_tap(node, antialias, exclude_outside),
         (Some(Mode::Nearest), true) => Err(reject(
             node,
             "Resize antialias is not defined for mode nearest".into(),
         )),
+        (Some(Mode::Nearest), false) if exclude_outside => Err(reject(
+            node,
+            "Resize exclude_outside is not defined for mode nearest".into(),
+        )),
         (Some(Mode::Nearest), false) => Ok(Kernel::Nearest(rounding)),
-        (Some(Mode::TwoTap), _) => Ok(Kernel::TwoTap { antialias }),
+        (Some(Mode::TwoTap), _) => Ok(Kernel::TwoTap {
+            antialias,
+            exclude_outside,
+        }),
         (None, _) => Err(reject(
             node,
             format!(
@@ -620,8 +735,8 @@ pub(super) fn lower_upsample(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let kernel = kernel_of(node, Rounding::Floor)?;
-    if matches!(kernel, Kernel::TwoTap { .. }) {
-        return Err(reject(node, "Upsample mode linear is not lowered".into()));
+    if matches!(kernel, Kernel::FourTap { .. }) {
+        return Err(reject(node, "Upsample mode cubic is not defined".into()));
     }
     let setup = (Coordinates::Asymmetric, kernel);
     finish(

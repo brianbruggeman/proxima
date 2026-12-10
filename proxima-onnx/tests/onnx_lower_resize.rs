@@ -53,6 +53,14 @@ fn number(name: &str, value: i64) -> AttributeProto<'_> {
     }
 }
 
+fn real(name: &str, value: ConstantLiteral) -> AttributeProto<'_> {
+    AttributeProto {
+        name,
+        f: value,
+        ..AttributeProto::default()
+    }
+}
+
 fn numbers<'a>(name: &'a str, values: &[i64]) -> AttributeProto<'a> {
     AttributeProto {
         name,
@@ -454,19 +462,94 @@ fn refuses_scales_that_are_not_lower_time_constants() {
     assert!(error.to_string().contains("lower-time constant"), "{error}");
 }
 
-#[test]
-fn refuses_the_four_tap_mode_until_its_commit() {
-    let message = scaled(vec![text("mode", "cubic")], &UNIT);
-    assert!(message.contains("Resize mode cubic lands in PROXIMAONNX-32 commit 4"));
+fn four_tap_by_scales(
+    attributes: Vec<AttributeProto<'static>>,
+    scales: &[ConstantLiteral],
+) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    evaluate(&two_tap_resize(
+        attributes,
+        (&[1, 1, 4, 4], ramp(16)),
+        scales,
+    ))
 }
 
 #[test]
-fn refuses_upsample_in_the_two_tap_mode_naming_it() {
+fn four_tap_half_pixel_upsample_reproduces_the_reference_weights() {
+    let numerators: [ConstantLiteral; 64] = [
+        242., 394., 638., 960., 1168., 1490., 1734., 1886., 850., 1002., 1246., 1568., 1776.,
+        2098., 2342., 2494., 1826., 1978., 2222., 2544., 2752., 3074., 3318., 3470., 3114., 3266.,
+        3510., 3832., 4040., 4362., 4606., 4758., 3946., 4098., 4342., 4664., 4872., 5194., 5438.,
+        5590., 5234., 5386., 5630., 5952., 6160., 6482., 6726., 6878., 6210., 6362., 6606., 6928.,
+        7136., 7458., 7702., 7854., 6818., 6970., 7214., 7536., 7744., 8066., 8310., 8462.,
+    ];
+    let want = numerators.map(|numerator| numerator / 512.0);
+    let out = four_tap_by_scales(vec![text("mode", "cubic")], &[1.0, 1.0, 2.0, 2.0]);
+    assert_close!("upsample_scales_cubic", out, want, vec![1, 1, 8, 8]);
+}
+
+#[test]
+fn four_tap_exclude_outside_renormalises_the_taps_inside_the_input() {
+    let attributes = vec![
+        real("cubic_coeff_a", -0.5),
+        number("exclude_outside", 1),
+        text("mode", "cubic"),
+    ];
+    let out = four_tap_by_scales(attributes, &[1.0, 1.0, 0.8, 0.8]);
+    let bits = [
+        0x3faf_1ec7_u32,
+        0x402a_d91c,
+        0x4080_6d41,
+        0x40d2_5b23,
+        0x40fc_0000,
+        0x4113_8059,
+        0x413f_2ef7,
+        0x4154_0166,
+        0x4169_81bf,
+    ];
+    let want = bits.map(ConstantLiteral::from_bits);
+    assert_close!(
+        "downsample_cubic_exclude_outside",
+        out,
+        want,
+        vec![1, 1, 3, 3]
+    );
+}
+
+#[test]
+fn upsample_two_tap_blends_neighbours_with_asymmetric_coordinates() {
     let x = float_tensor("x", &[1, 1, 2, 2], &ramp(4));
     let scales = float_tensor("scales", &[4], &UNIT);
     let node = op("Upsample", &["x", "scales"], vec![text("mode", "linear")]);
+    let out = run(node, vec![x, scales]);
+    let want = [
+        1.0, 1.5, 2.0, 2.0, 2.0, 2.5, 3.0, 3.0, 3.0, 3.5, 4.0, 4.0, 3.0, 3.5, 4.0, 4.0,
+    ];
+    assert_close!("upsample_two_tap", out, want, vec![1, 1, 4, 4]);
+}
+
+#[test]
+fn refuses_a_non_finite_cubic_coefficient_naming_it() {
+    let attributes = vec![
+        real("cubic_coeff_a", ConstantLiteral::NAN),
+        text("mode", "cubic"),
+    ];
+    let message = scaled(attributes, &UNIT);
+    assert!(message.contains("cubic_coeff_a NaN"), "{message}");
+}
+
+#[test]
+fn refuses_exclude_outside_with_nearest() {
+    let attributes = vec![number("exclude_outside", 1), text("mode", "nearest")];
+    assert!(scaled(attributes, &UNIT).contains("exclude_outside"));
+}
+
+#[test]
+fn refuses_upsample_in_the_four_tap_mode_naming_it() {
+    let x = float_tensor("x", &[1, 1, 2, 2], &ramp(4));
+    let scales = float_tensor("scales", &[4], &UNIT);
+    let node = op("Upsample", &["x", "scales"], vec![text("mode", "cubic")]);
     let message = refusal(node, vec![x, scales]);
-    assert!(message.contains("Upsample mode linear"), "{message}");
+    assert!(message.contains("Upsample mode cubic"), "{message}");
 }
 
 #[test]
