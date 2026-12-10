@@ -349,7 +349,7 @@ pub(super) fn run_elementwise_range<'a, B: Deref<Target = [f32]>>(
     let diag_setup_started = instrument::read_ticks();
     let (outer_extents, inner_len) = split_innermost(&resolved.extents);
     let innermost_dim = outer_extents.len() as u16;
-    let raw = operand_buffers(resolved, buffers)?;
+    let raw = operand_buffers(resolved, buffers, exact)?;
     let body = resolved.element_body();
     let shape = body_shape(body);
     let mut operand_values = vec![0.0f32; raw.len()];
@@ -1789,7 +1789,7 @@ pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
 
     output.fill(initial_value(*init).unwrap_or(0.0));
 
-    let raw = operand_buffers(resolved, buffers)?;
+    let raw = operand_buffers(resolved, buffers, exact)?;
     let body = resolved.element_body();
     let shape = body_shape(body);
     let mut operand_values = vec![0.0f32; raw.len()];

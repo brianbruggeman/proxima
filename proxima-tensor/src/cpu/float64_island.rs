@@ -38,10 +38,14 @@ impl IslandStep {
 /// f32-only program never allocates it; a FLOAT64 node's buffer comes from
 /// `wide_pool`, where [`retire`] returns it, so a steady-state call that keeps
 /// its pools allocates nothing here.
+/// `clippy::too_many_arguments`: `exact` is the word table's sibling, threaded beside `buffers`
+/// so a widened fold's epilogue read refuses an exact node by its format.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn step<B: Deref<Target = [f32]>>(
     computed: &BoundOp,
     element: ComputeElement,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     wide: &mut Vec<Option<Cow<'static, [f64]>>>,
     wide_pool: &mut Vec<Vec<f64>>,
     narrow_pool: &mut Vec<Vec<f32>>,
@@ -53,7 +57,7 @@ pub(super) fn step<B: Deref<Target = [f32]>>(
         }
         let mut output = take_or_allocate(wide_pool, computed.output_len());
         output.fill(0.0);
-        run_wide(computed, buffers, wide, &mut output)?;
+        run_wide(computed, buffers, exact, wide, &mut output)?;
         // an f64 constant's literal is an f32, so its f32 copy is exact: a
         // fused f32 kernel reading the count a norm divides by gets it there
         let constant_copy = matches!(computed.kind, BoundOpKind::Constant { .. }).then(|| {
@@ -98,6 +102,7 @@ fn single_wide_operand<'wide>(
 fn run_wide<B: Deref<Target = [f32]>>(
     computed: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     wide: &[Option<Cow<'static, [f64]>>],
     output: &mut [f64],
 ) -> Result<(), TensorError> {
@@ -150,7 +155,7 @@ fn run_wide<B: Deref<Target = [f32]>>(
         BoundOpKind::Reduce {
             accumulator: DType::FLOAT64,
             ..
-        } => run_widened_fold(computed, buffers, |target, widened, _| {
+        } => run_widened_fold(computed, buffers, exact, |target, widened, _| {
             output[target] = widened;
         }),
         _ => Err(not_lowerable(
@@ -358,9 +363,10 @@ const ROW_LANES: usize = 8;
 pub(super) fn run_widened_fold_into<B: Deref<Target = [f32]>>(
     computed: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
-    run_widened_fold(computed, buffers, |target, _, narrowed| {
+    run_widened_fold(computed, buffers, exact, |target, _, narrowed| {
         output[target] = narrowed;
     })
 }
@@ -373,6 +379,7 @@ pub(super) fn run_widened_fold_into<B: Deref<Target = [f32]>>(
 fn run_widened_fold<B: Deref<Target = [f32]>>(
     computed: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     store: impl FnMut(usize, f64, f32),
 ) -> Result<(), TensorError> {
     let not_lowerable = |reason| TensorError::NotLowerable {
@@ -411,7 +418,7 @@ fn run_widened_fold<B: Deref<Target = [f32]>>(
                     "reduce epilogue does not support a gathered operand",
                 ));
             }
-            buffer_of(buffers, *node)
+            slot_words(buffers, exact, *node)
         })
         .collect::<Result<_, _>>()?;
     let narrow = epilogue_body.steps.iter().position(|step| {

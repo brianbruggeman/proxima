@@ -2806,7 +2806,7 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
     );
     let mut output = vec![0.0f32; 4];
     let mut extra_sink = Vec::new();
-    run_cached_softmax_weights(&resolved, &buffers, &mut output, Some(&mut extra_sink))
+    run_cached_softmax_weights(&resolved, &buffers, &[], &mut output, Some(&mut extra_sink))
         .expect("cached softmax weights bound step runs");
 
     let group_max = [2.0f32, 4.0];
@@ -2917,7 +2917,7 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
         },
     );
     let mut output = vec![0.0f32; 1];
-    run_cached_softmax_weights(&resolved, &buffers, &mut output, None)
+    run_cached_softmax_weights(&resolved, &buffers, &[], &mut output, None)
         .expect("cached softmax weights bound step runs");
     // group_max == 9.509211 (new_scores, since it exceeds the cached-only
     // max) -> node[0] = exp(9.406132 - 9.509211) = 0.902056
@@ -7289,6 +7289,83 @@ fn quantized_embedding_gather_reads_an_exact_int32_index_above_the_word_mantissa
 
     assert_eq!(exact_run, packed_gather_hand_values()[..32]);
     assert_eq!(word_run, [0.0; 32]);
+}
+
+/// An elementwise `Add` reading an INT32 block as a value operand: `bind_step_blocks` holds the
+/// block as an exact `Int32` with its word slot empty, and the word reader refuses with
+/// `FormatMismatch` naming the held dtype -- never the false `NotLowerable` "operand buffer
+/// missing" (`buffer_of`'s old report) and never `SlotMissing` (the node is present, just exact).
+#[test]
+fn an_elementwise_add_over_an_exact_int32_block_refuses_by_format() {
+    let (mut program, source, index, _scattered) = scatter_add_program(3);
+    let float_dtype = program[source.0 as usize].dtype();
+    let add = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: float_dtype,
+            body: ScalarOp::Add,
+            operands: vec![
+                (index, IndexMap::Affine(map::projection(1, &[0]))),
+                (index, IndexMap::Affine(map::projection(1, &[0]))),
+            ],
+            name: None,
+        },
+    );
+    let shapes = shape::infer(&program, &[]).expect("the add graph has concrete shapes");
+    let resolved =
+        bind::bind(&program, &shapes, &[add], NumericPolicy::bit_exact()).expect("the add binds");
+    let op = resolved
+        .iter()
+        .find(|bound| bound.node == add)
+        .expect("the add is its own operation")
+        .clone();
+
+    let source_values = [10.0, 20.0, 30.0, 40.0];
+    let data = [1, 2, 3, 4];
+    let blocks = [
+        QuantizedBlock::from(&source_values[..]),
+        QuantizedBlock::Int32(&data),
+    ];
+    let inputs = bind_step_blocks(&program, &shapes, &blocks).expect("the blocks bind");
+    let slot = index.0 as usize;
+    let held = inputs.exact[slot]
+        .as_ref()
+        .expect("the index is held exact");
+    assert!(
+        matches!(held, TypedBuffer::Int32(_)),
+        "the INT32 block is held as an exact Int32 buffer"
+    );
+    assert!(inputs.buffers[slot].is_none(), "its word slot stays empty");
+
+    let mut output = vec![Default::default(); op.output_len()];
+    let error = run_node_into_with_round_sink(
+        &op,
+        &inputs.buffers,
+        &inputs.exact,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+        None,
+        None,
+        None,
+        UNPLANNED_KERNEL_POLICY,
+    )
+    .expect_err("the word reader refuses the exact Int32 node");
+
+    assert!(
+        matches!(&error, TensorError::FormatMismatch { found, .. } if *found == held.dtype()),
+        "an exact Int32 operand is a format mismatch naming its held dtype, got {error:?}"
+    );
+    assert!(
+        !matches!(error, TensorError::NotLowerable { .. }),
+        "the refusal must not claim the buffer is missing"
+    );
+    assert!(
+        !matches!(error, TensorError::SlotMissing { .. }),
+        "the refusal must not claim the node has no slot"
+    );
 }
 
 /// A destination wider than the source with no two source elements ever
@@ -13424,9 +13501,8 @@ fn evaluate_quantized_two_layers_does_not_underflow_live_now() {
 /// ONLY through a [`BoundOpKind::Reduce`]'s own `epilogue_operands` (the
 /// exact shape `reduce-epilogue-fusion` gives an RMSNorm gamma multiply,
 /// per `apply_reduce_epilogue`'s own doc) was never dequantized into
-/// `buffers`, and `apply_reduce_epilogue`'s `buffer_of` call raised the
-/// same `NotLowerable { reason: "operand buffer missing at evaluation
-/// time" }` node `6540` hit on the real qwen35moe checkpoint
+/// `buffers`, and `apply_reduce_epilogue`'s `slot_words` read reported the
+/// same empty slot node `6540` hit on the real qwen35moe checkpoint
 /// (`docs/discipline.md`). This hand-builds ONE `Reduce` `BoundOp` with a
 /// quantized `epilogue_operands` entry directly (bypassing `bind::bind`,
 /// which only produces this shape when the `Form::ReduceEpilogue` grant
@@ -13531,10 +13607,7 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
     );
     assert_eq!(
         pre_fix_error,
-        TensorError::NotLowerable {
-            node: gate_node,
-            reason: "operand buffer missing at evaluation time",
-        },
+        TensorError::SlotMissing { node: gate_node },
         "the pre-fix failure must name the epilogue's own quantized operand, not the fold"
     );
 

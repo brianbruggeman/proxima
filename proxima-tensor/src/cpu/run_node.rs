@@ -178,13 +178,13 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
     } = &resolved.kind
         && resolved.dtype == DType::FLOAT32
     {
-        return super::float64_island::run_widened_fold_into(resolved, buffers, output);
+        return super::float64_island::run_widened_fold_into(resolved, buffers, exact, output);
     }
     let result = match &resolved.kind {
         BoundOpKind::CachedAttention { .. } => {
             #[cfg(feature = "instrument")]
             instrument::record_op_kind(instrument::OpKind::CachedAttention);
-            run_cached_attention(resolved, buffers, output)
+            run_cached_attention(resolved, buffers, exact, output)
         }
         BoundOpKind::CachedSoftmaxWeights { .. } => {
             // Reuses the SAME `moe_topk_extra_sink` slot every call site
@@ -194,13 +194,17 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
             // sharing the one sink parameter is sound rather than adding a
             // fourth seam next to `gdn_state_sink`/`moe_topk_extra_sink`/
             // `round_sink`.
-            run_cached_softmax_weights(resolved, buffers, output, moe_topk_extra_sink)
+            run_cached_softmax_weights(resolved, buffers, exact, output, moe_topk_extra_sink)
         }
         BoundOpKind::GatedDeltaNet { .. } => {
-            run_gated_delta_net(resolved, buffers, output, gdn_state_sink)
+            run_gated_delta_net(resolved, buffers, exact, output, gdn_state_sink)
         }
-        BoundOpKind::MoeTopK { .. } => run_moe_topk(resolved, buffers, output, moe_topk_extra_sink),
-        BoundOpKind::TopFractionSelect { .. } => run_top_fraction_select(resolved, buffers, output),
+        BoundOpKind::MoeTopK { .. } => {
+            run_moe_topk(resolved, buffers, exact, output, moe_topk_extra_sink)
+        }
+        BoundOpKind::TopFractionSelect { .. } => {
+            run_top_fraction_select(resolved, buffers, exact, output)
+        }
         BoundOpKind::ElementwiseTwin { .. } => Err(TensorError::NotLowerable {
             node: resolved.node,
             reason: "elementwise twin binding has no CPU interpreter; BoundOp::twin_halves runs it as two plain ops",
@@ -272,7 +276,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
             run_scan(resolved, buffers, exact, output)
         }
         BoundOpKind::BlockQuantize { .. } => {
-            super::run_block_quantize::run_block_quantize(resolved, buffers, output)
+            super::run_block_quantize::run_block_quantize(resolved, buffers, exact, output)
         }
         BoundOpKind::Iota => run_iota(output),
         BoundOpKind::Constant { value } => run_constant(*value, output),
@@ -290,7 +294,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
         ),
     };
     result?;
-    apply_reduce_epilogue(resolved, buffers, output, numeric_policy)
+    apply_reduce_epilogue(resolved, buffers, exact, output, numeric_policy)
 }
 
 /// [`BoundOpKind::RoundBatchedReduce`]'s CPU interpreter: for each round `z`
@@ -438,6 +442,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
 pub(super) fn apply_reduce_epilogue<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     numeric_policy: NumericPolicy,
 ) -> Result<(), TensorError> {
@@ -464,7 +469,7 @@ pub(super) fn apply_reduce_epilogue<B: Deref<Target = [f32]>>(
                     reason: "reduce epilogue does not support a gathered operand",
                 });
             }
-            buffer_of(buffers, *node)
+            slot_words(buffers, exact, *node)
         })
         .collect::<Result<_, _>>()?;
 
@@ -741,6 +746,7 @@ pub(super) fn reduce_epilogue_is_identity(
 pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     let BoundOpKind::CachedAttention {
@@ -789,9 +795,9 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
                 "whole attention needs eight zero-based operands, no cached range, no sink, full width and the online arithmetic",
             ));
         }
-        let query = buffer_of(buffers, operands[0].0)?;
-        let key = buffer_of(buffers, operands[2].0)?;
-        let value = buffer_of(buffers, operands[6].0)?;
+        let query = slot_words(buffers, exact, operands[0].0)?;
+        let key = slot_words(buffers, exact, operands[2].0)?;
+        let value = slot_words(buffers, exact, operands[6].0)?;
         let band = crate::physical::CausalBand {
             lower_inclusive: *cached_lower_inclusive,
             upper_inclusive: *new_upper_inclusive,
@@ -873,7 +879,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
                     reason: "cached attention's cached_len operand must be a bare scalar",
                 });
             }
-            let cached_len_buffer = buffer_of(buffers, *node)?;
+            let cached_len_buffer = slot_words(buffers, exact, *node)?;
             let cached_len_value = *cached_len_buffer.first().ok_or(TensorError::NotLowerable {
                 node: resolved.node,
                 reason: "cached attention's cached_len operand is empty",
@@ -926,7 +932,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
                     reason: "cached attention requires zero-based contiguous source tails",
                 });
             }
-            buffer_of(buffers, *node)
+            slot_words(buffers, exact, *node)
         });
     let query_even = sources.next().ok_or(TensorError::NotLowerable {
         node: resolved.node,
@@ -1043,7 +1049,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
                         reason: "cached attention requires zero-based contiguous source tails",
                     });
                 }
-                buffer_of(buffers, *node)
+                slot_words(buffers, exact, *node)
             },
         );
         let pass_query = pass_sources.next().ok_or(TensorError::NotLowerable {
@@ -1106,7 +1112,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
                     reason: "cached attention's sink operand must be a contiguous per-head vector",
                 });
             }
-            Some(buffer_of(buffers, *node)?)
+            Some(slot_words(buffers, exact, *node)?)
         }
         None => None,
     };
@@ -1245,6 +1251,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
 pub(super) fn run_cached_softmax_weights<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     extra_sink: Option<&mut Vec<f32>>,
 ) -> Result<(), TensorError> {
@@ -1304,9 +1311,9 @@ pub(super) fn run_cached_softmax_weights<B: Deref<Target = [f32]> + Sync>(
     let new_keys = *new_key_rows as usize;
     let cached_key_rows = *cached_key_rows as usize;
     let head_dim = *head_dim as usize;
-    let cached_scores = buffer_of(buffers, *cached_scores_node)?;
-    let new_scores = buffer_of(buffers, *new_scores_node)?;
-    let new_value = buffer_of(buffers, *new_value_node)?;
+    let cached_scores = slot_words(buffers, exact, *cached_scores_node)?;
+    let new_scores = slot_words(buffers, exact, *new_scores_node)?;
+    let new_value = slot_words(buffers, exact, *new_value_node)?;
     if output.len() != attention_rows * cached_key_rows {
         return Err(TensorError::NotLowerable {
             node: resolved.node,
@@ -1442,6 +1449,7 @@ pub(super) fn run_cached_softmax_weights<B: Deref<Target = [f32]> + Sync>(
 pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     state_sink: Option<&mut Vec<f32>>,
 ) -> Result<(), TensorError> {
@@ -1490,16 +1498,16 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
         heads: *num_v_heads as usize,
         kv_heads: *kv_heads as usize,
     };
-    let mut state = buffer_of(buffers, state_in.0)?.to_vec();
+    let mut state = slot_words(buffers, exact, state_in.0)?.to_vec();
     run_gdn_prefill_scan(GdnPrefillScan {
         shape,
-        query: buffer_of(buffers, query.0)?,
-        key: buffer_of(buffers, key.0)?,
+        query: slot_words(buffers, exact, query.0)?,
+        key: slot_words(buffers, exact, key.0)?,
         query_key_head_stride: *query_key_head_stride as usize,
         query_key_dim_stride: *query_key_dim_stride as usize,
-        value: buffer_of(buffers, value.0)?,
-        gate: buffer_of(buffers, gate.0)?,
-        beta: buffer_of(buffers, beta.0)?,
+        value: slot_words(buffers, exact, value.0)?,
+        gate: slot_words(buffers, exact, gate.0)?,
+        beta: slot_words(buffers, exact, beta.0)?,
         inv_sqrt_key_dim: *inv_sqrt_key_dim,
         state: &mut state,
         output,
@@ -1616,6 +1624,7 @@ pub(super) fn cached_softmax_weights_extras<'sink>(
 pub(super) fn run_moe_topk<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     extra_sink: Option<&mut Vec<f32>>,
 ) -> Result<(), TensorError> {
@@ -1645,9 +1654,9 @@ pub(super) fn run_moe_topk<B: Deref<Target = [f32]> + Sync>(
             });
         }
     };
-    let scores = buffer_of(buffers, scores_node)?;
+    let scores = slot_words(buffers, exact, scores_node)?;
     let weight_scores = weight_scores_node
-        .map(|node| buffer_of(buffers, node))
+        .map(|node| slot_words(buffers, exact, node))
         .transpose()?;
     let expert_count = *expert_count as usize;
     let top_k = *top_k as usize;
@@ -1908,6 +1917,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             resolved,
             super::compute_element::ComputeElement::of(resolved.dtype),
             &buffers,
+            &[],
             &mut self.wide.borrow_mut(),
             &mut Vec::new(),
             &mut Vec::new(),
@@ -2023,11 +2033,12 @@ pub(super) fn record_bound_op_operand_access<B: Deref<Target = [f32]>>(
 pub(super) fn operand_buffers<'a, B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &'a [Option<B>],
+    exact: &'a [Option<TypedBuffer>],
 ) -> Result<Vec<&'a [f32]>, TensorError> {
     resolved
         .operands()
         .iter()
-        .map(|(source, _, _, _)| buffer_of(buffers, *source))
+        .map(|(source, _, _, _)| slot_words(buffers, exact, *source))
         .collect()
 }
 
@@ -2834,6 +2845,7 @@ pub(super) fn dequantize_weight_into(
 pub(super) fn run_top_fraction_select<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     let BoundOpKind::TopFractionSelect {
@@ -2849,7 +2861,7 @@ pub(super) fn run_top_fraction_select<B: Deref<Target = [f32]> + Sync>(
     };
     let mut sources = operands
         .iter()
-        .map(|(node, _, _, _)| buffer_of(buffers, *node));
+        .map(|(node, _, _, _)| slot_words(buffers, exact, *node));
     let scores = sources.next().ok_or(TensorError::Empty)??;
     let keep_count = sources.next().ok_or(TensorError::Empty)??;
     let keep_rows = if *has_keep_rows {

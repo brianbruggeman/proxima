@@ -13,7 +13,7 @@ Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a8
 | ops supported | the count is line 5 of `proxima-onnx/docs/op_coverage.md:5` and grows as ops land, so this page does not copy it; that list is generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | not checked here |
 | `no_std` | parser core is `no_std + alloc` and never performs IO, `proxima-onnx/src/lib.rs:12-17`; whether `lower` is `no_std` is not checked | not checked here |
 | new op policy | an op that cannot be composed is a recorded gap, never a new `Op` form, `proxima-onnx/src/lib.rs:8-11` | execution providers per backend; upstream docs, not verified here |
-| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2936-2937`), switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2946`) | MLAS; upstream docs, not verified here |
+| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2937-2938`), switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2947`) | MLAS; upstream docs, not verified here |
 | who is faster | Measured | Measured |
 
 ## Use it

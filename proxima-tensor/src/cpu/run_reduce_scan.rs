@@ -1563,7 +1563,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
     // recurses into this function on the simpler op (`reduce_scale_split`).
     #[cfg(target_arch = "aarch64")]
     if let Some((peeled, scalar)) = peel_scalar_factor(resolved)
-        && let Ok(scalars) = operand_buffers(resolved, buffers)
+        && let Ok(scalars) = operand_buffers(resolved, buffers, exact)
         && let Ok(base) = usize::try_from(resolved.operands()[scalar as usize].1.base)
         && let Some(&scale) = scalars[scalar as usize].get(base)
     {
@@ -1602,7 +1602,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
     else {
         unreachable!("run_reduce is only called for a Keep::Reduce fold")
     };
-    let raw = operand_buffers(resolved, buffers)?;
+    let raw = operand_buffers(resolved, buffers, exact)?;
     let body = resolved.element_body();
     let shape = body_shape(body);
     let mut operand_values = vec![0.0f32; raw.len()];
@@ -2875,7 +2875,7 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
     else {
         unreachable!("run_scan is only called for a Keep::Scan fold")
     };
-    let raw = operand_buffers(resolved, buffers)?;
+    let raw = operand_buffers(resolved, buffers, exact)?;
     let (outer_extents, inner_len) = split_innermost(&resolved.extents);
     let innermost_dim = outer_extents.len() as u16;
     let body = resolved.element_body();

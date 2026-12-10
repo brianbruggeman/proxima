@@ -367,9 +367,13 @@ fn packed_row_bytes(layout: &BlockLayout, depth: usize) -> usize {
 /// weight that is not dense packed bytes, any other axis order or stride, a scatter, a composed
 /// body); the caller then runs [`refuse_quantized_activation_reader`], so a declined quantized
 /// activation never reaches an interpreter that would read its bytes as f32.
+/// `clippy::too_many_arguments`: `exact` is the word table's sibling, threaded beside `buffers`
+/// to every word reader that reaches a quantized step.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_if_int8_activation<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     activation_layouts: &BTreeMap<NodeId, BlockLayout>,
@@ -397,7 +401,7 @@ pub(super) fn run_if_int8_activation<B: Deref<Target = [f32]>>(
     let Some(shape) = dense_product_shape(resolved, weight_node, activation_node) else {
         return Ok(false);
     };
-    let packed: Vec<u8> = buffer_of(buffers, activation_node)?
+    let packed: Vec<u8> = slot_words(buffers, exact, activation_node)?
         .iter()
         .map(|slot| *slot as u8)
         .collect();
@@ -418,7 +422,7 @@ pub(super) fn run_if_int8_activation<B: Deref<Target = [f32]>>(
         shape.depth,
         output,
     )?;
-    apply_reduce_epilogue(resolved, buffers, output, numeric_policy)?;
+    apply_reduce_epilogue(resolved, buffers, exact, output, numeric_policy)?;
     Ok(true)
 }
 
@@ -801,6 +805,7 @@ mod tests {
         let handled = run_if_int8_activation(
             &resolved,
             &buffers,
+            &[],
             &weights,
             None,
             &layouts,

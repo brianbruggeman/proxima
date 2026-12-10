@@ -5,6 +5,7 @@ use super::*;
 pub(super) fn run_block_quantize<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     let BoundOpKind::BlockQuantize {
@@ -19,7 +20,7 @@ pub(super) fn run_block_quantize<B: Deref<Target = [f32]> + Sync>(
         });
     };
     let (source_node, _, _, _) = operands.first().ok_or(TensorError::Empty)?;
-    let source = buffer_of(buffers, *source_node)?;
+    let source = slot_words(buffers, exact, *source_node)?;
     let mut packed = vec![0u8; output.len()];
     block_layout_encode::quantize_by_rule(
         layout,
@@ -104,7 +105,7 @@ mod tests {
         let op = bound(*layout, (values.len() / ROWS as usize) as u32, arithmetic);
         let mut output = vec![0.0; op.extents.iter().product::<u64>() as usize];
         let buffers = [Some(values), None];
-        run_block_quantize(&op, &buffers, &mut output)?;
+        run_block_quantize(&op, &buffers, &[], &mut output)?;
         Ok(output.iter().map(|slot| *slot as u8).collect())
     }
 

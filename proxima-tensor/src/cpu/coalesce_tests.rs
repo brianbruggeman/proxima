@@ -773,7 +773,7 @@ fn run_fold_with_epilogue(op: &BoundOp, buffers: &BufferTable, output_len: usize
     let mut output: Column = vec![Default::default(); output_len];
     run_reduce_planned(op, buffers, &[], &mut output, None, UNPLANNED_KERNEL_POLICY)
         .expect("fold runs");
-    apply_reduce_epilogue(op, buffers, &mut output, UNPLANNED_KERNEL_POLICY)
+    apply_reduce_epilogue(op, buffers, &[], &mut output, UNPLANNED_KERNEL_POLICY)
         .expect("epilogue runs");
     output
 }
