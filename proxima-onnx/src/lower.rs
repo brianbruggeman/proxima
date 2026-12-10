@@ -813,14 +813,7 @@ fn lower_node(
         "ReduceSum" => extra::lower_reduce_sum(program, values, fold, node),
         "ReduceMax" => extra::lower_reduce_max(program, values, fold, node),
         "ReduceMin" => extra::lower_reduce_min(program, values, fold, node),
-        "ReduceProd" => lower_reduce(
-            program,
-            values,
-            fold,
-            node,
-            ScalarOp::Multiply,
-            ReduceInit::One,
-        ),
+        "ReduceProd" => extra::lower_reduce_prod(program, values, fold, node),
         "ReduceMean" => lower_reduce_mean(program, values, fold, node),
         "Reshape" => lower_reshape(program, values, fold, node),
         "Flatten" => lower_flatten(program, values, node),
@@ -4229,50 +4222,6 @@ fn lower_loop(
             state_value.shape.clone(),
         );
     }
-    Ok(())
-}
-
-/// `ReduceSum`/`ReduceMax`/`ReduceMin`/`ReduceProd` with an `axes` attribute
-/// (opset<13 attribute form, matching [`crate::lift::lift_graph`]'s own
-/// emission) and `keepdims == 0` -- the only form [`Op::Reduce`] can
-/// express, since it drops the reduced axes rather than keeping a size-1
-/// placeholder.
-fn lower_reduce(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    fold: &FoldState,
-    node: &NodeProto<'_>,
-    body: ScalarOp,
-    init: ReduceInit,
-) -> Result<(), LowerError> {
-    let input = lookup_materialized(program, values, node, 0)?;
-    let rank = input.shape.len();
-    let keepdims = attr_int(node, "keepdims").unwrap_or(0);
-    if keepdims != 0 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "reduce lowering supports keepdims=0 only".to_string(),
-        });
-    }
-    let axes: Vec<usize> = extra::reduce_axes(node, fold)?.iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
-    let kept: Vec<u16> = (0..rank as u16)
-        .filter(|axis| !axes.contains(&(*axis as usize)))
-        .collect();
-    let out_shape: Vec<u64> = kept
-        .iter()
-        .map(|&axis| input.shape[axis as usize])
-        .collect();
-    let id = build_reduce(
-        program,
-        body,
-        init,
-        input.node,
-        identity_pattern(rank),
-        projection(rank as u16, &kept),
-        None,
-    );
-    bind_output(values, node, 0, id, out_shape);
     Ok(())
 }
 
@@ -12242,7 +12191,7 @@ mod tests {
     }
 
     /// `ReduceMean(axes=[-1], keepdims=0)`: the plain (non-keepdims) shape
-    /// [`lower_reduce`] already covers for `Sum`/`Max`/`Min`/`Prod` --
+    /// `ReduceSum` and the other plain reductions cover --
     /// `[[1, 2, 3], [4, 5, 6]]` reduces to `[2, 5]`.
     #[test]
     fn reduce_mean_without_keepdims_drops_the_reduced_axis() {

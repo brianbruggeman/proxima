@@ -2858,3 +2858,12 @@ reduce_spec!(
     [5.0, 1.0, 30.0, 1.0, 55.0, 1.0],
     [1.0]
 );
+
+// node tests test_reduce_prod_*: data 1..=12, axes = [1] gives [3, 8, 35, 48, 99, 120], every axis 12!
+reduce_spec!(
+    reduce_prod,
+    "ReduceProd",
+    &REDUCE_DATA,
+    [3.0, 8.0, 35.0, 48.0, 99.0, 120.0],
+    [479_001_600.0]
+);
