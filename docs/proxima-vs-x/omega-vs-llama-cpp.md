@@ -172,7 +172,7 @@ let response = client.call("GET", "/").send().await?;
 
 Source: `Client::builder` (`examples/sugar_composition.rs:75-79`). Run: `cargo run -p proxima-lib --example sugar_composition --features http1-native,tls,http3,kafka-listener,dns-listener` (`./Cargo.toml:1948`).
 
-The handler in `any_listener` is `ConstantOk`, a `SendPipe` that returns a fixed `200` (`examples/any_listener.rs:43-58`); `ChatCompletions` in `openai_serve_gguf` is the same shape with a model behind it. No example in this tree calls the model server with `Client`.
+The handler in `any_listener` is `ConstantOk`, a `SendPipe` that returns a fixed `200` (`examples/any_listener.rs:43-58`); `ChatCompletions` in `openai_serve_gguf` is the same shape with a model behind it. The timing client for this job calls the model server with that same `Client` front (`examples/http_timing_client.rs:89`).
 
 What proxima adds or lacks for this job:
 
@@ -182,7 +182,15 @@ What proxima adds or lacks for this job:
 - Lacks: model switching. One model is loaded at startup and held for the process lifetime (`examples/openai_serve_gguf.rs:30-38`, `:352-357`).
 - Not shown here: the incumbent's behaviour on any of these three points; this page has no `llama-server` source to cite for them (upstream docs, not verified here).
 
-Microbench: none in the tree yet. A bench must time one completion request, from request sent to last token, through proxima's `serve_http` running `ChatCompletions` and through `llama-server`, same GGUF, same prompt token ids, same token budget. The `llama-server` side is already timed over HTTP by `run_llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2300`); the proxima side is not, because `kv_scoreboard` runs proxima as a child that calls `generate_streaming` with no HTTP server in the loop.
+Microbench: one completion request per run, from request sent to the fully collected response body, through `openai_serve_gguf` and through `llama-server`, same GGUF, same rendered prompt string, same token budget, all layers offloaded (`scripts/bench-serve-vs-llama.sh:1-7`). One client times both servers: proxima's `Client` in `examples/http_timing_client.rs`, one warm-up request, then the timed runs (`examples/http_timing_client.rs:8-10`, timer `:49-58`).
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| parity: `completion_tokens` per run (`examples/http_timing_client.rs:94`); proxima reads the OpenAI `usage` object, llama-server reads `tokens_predicted` (`:11-13`) | tokens generated per request on each side, which must match the budget before a timing row counts | rerun pending | rerun pending | equal required | rerun pending | rerun pending | rerun pending | rerun pending |
+| `summary` mean (`examples/http_timing_client.rs:99`): proxima `POST /v1/chat/completions` / llama-server `POST /completion` | ms per request, mean over the timed runs | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `summary` p50 (`examples/http_timing_client.rs:99`): proxima / llama-server | ms per request, median over the timed runs | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `scripts/bench-serve-vs-llama.sh <model.gguf> <llama-server> 64 10` (usage `scripts/bench-serve-vs-llama.sh:10`). It builds both examples first (`:100-102`), then starts each server and the client under `scripts/guard-run.sh` (`scripts/bench-serve-vs-llama.sh:75`), and prints the model's sha256, the token budget and the `llama-server` version in its header (`:77-79`). The proxima server renders messages without a chat template, so `llama-server` gets the same rendered string on its raw `/completion` route rather than a templated chat request (`:4-7`). Every cell reads `rerun pending` until the script runs on the current commit.
 
 ### Choose GPU layers
 
