@@ -790,6 +790,23 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
+        ScalarOp::Acosh => {
+            let slope = reciprocal_root_of_square_with_one(
+                program,
+                dtype,
+                operands[0].clone(),
+                &full,
+                broadcast,
+                ScalarOp::Subtract,
+            );
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (slope, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor

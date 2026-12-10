@@ -18607,3 +18607,34 @@ fn asinh_matches_the_node_example_keeps_precision_for_negatives_and_near_zero() 
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn acosh_matches_the_node_example_is_zero_at_one_and_nan_below_the_domain() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [10.0, 2.5, 1.0, 1.0e6, 0.5, -1.0, infinity, infinity * 0.0];
+    let found = evaluate_unary_body!(ScalarOp::Acosh, values);
+    let expected = [2.993_223, 1.566_799, 0.0];
+    assert_eq!(found.len(), 8, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "acosh at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert_eq!(found[2], 0.0, "acosh of one is exactly zero");
+    assert!(
+        (found[3] - 14.508_658).abs() < 1e-4,
+        "acosh of a large input: {}",
+        found[3]
+    );
+    assert!(found[4].is_nan(), "below one is NaN");
+    assert!(found[5].is_nan(), "negative input is NaN");
+    assert_eq!(found[6], infinity, "acosh of positive infinity");
+    assert!(found[7].is_nan(), "NaN passes through");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

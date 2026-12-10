@@ -563,6 +563,10 @@ const D_ASINH: UnaryDerivative = |x| {
     let step = 1e-2;
     ((x + step).asinh() - (x - step).asinh()) / (2.0 * step)
 };
+const D_ACOSH: UnaryDerivative = |x| {
+    let step = 1e-2;
+    ((x + step).acosh() - (x - step).acosh()) / (2.0 * step)
+};
 
 /// Wraps `body(x)` as `loss = sum(body(x) * weight)`, differentiates once,
 /// and recovers `body'(x)` by dividing the system's own `grad_x` by the
@@ -587,6 +591,7 @@ const D_ASINH: UnaryDerivative = |x| {
 #[case::sinh(ScalarOp::Sinh, &[0.6, -1.4, 2.1, 0.3], D_SINH)]
 #[case::cosh(ScalarOp::Cosh, &[0.6, -1.4, 2.1, 0.3], D_COSH)]
 #[case::asinh(ScalarOp::Asinh, &[0.6, -1.4, 2.1, 0.3], D_ASINH)]
+#[case::acosh(ScalarOp::Acosh, &[1.6, 2.4, 3.1, 1.3], D_ACOSH)]
 async fn unary_scalar_op_local_derivative_matches_the_closed_form(
     #[case] body: ScalarOp,
     #[case] x_values: &[f32],

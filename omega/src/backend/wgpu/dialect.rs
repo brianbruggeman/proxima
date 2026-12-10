@@ -46,6 +46,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Sinh => format!("sinh({})", args[0]),
         ScalarOp::Cosh => format!("cosh({})", args[0]),
         ScalarOp::Asinh => format!("asinh({})", args[0]),
+        ScalarOp::Acosh => format!("acosh({})", args[0]),
         ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
         ScalarOp::Equal => format!("select(0.0, 1.0, {} == {})", args[0], args[1]),
         ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
@@ -83,6 +84,7 @@ fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Sinh
         | ScalarOp::Cosh
         | ScalarOp::Asinh
+        | ScalarOp::Acosh
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

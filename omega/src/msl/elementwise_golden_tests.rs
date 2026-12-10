@@ -402,3 +402,15 @@ fn metal_elementwise_kernel_text_spells_asinh_through_the_dialect() {
         "the control token must not appear: {rendered}"
     );
 }
+
+#[test]
+fn metal_elementwise_kernel_text_spells_acosh_through_the_dialect() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[4], dtype, ScalarOp::Acosh, &[vec![0]]);
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(rendered.contains("acosh("), "the kernel names acosh");
+    assert!(
+        !rendered.contains("asinh("),
+        "the control token must not appear: {rendered}"
+    );
+}

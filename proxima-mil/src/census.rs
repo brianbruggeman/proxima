@@ -2,7 +2,7 @@
 //! exactly once as mapped to MIL operators or refused with a typed reason.
 //!
 //! The tables here are the ones in `proxima-tensor/specs/coreml-ane-lane/SPEC.md`
-//! ("MIL mapping"): [`scalar_form`] for the 30 [`ScalarOp`]s, [`reduce_operator`]
+//! ("MIL mapping"): [`scalar_form`] for the 31 [`ScalarOp`]s, [`reduce_operator`]
 //! and [`scan_operator`] for [`Reduce`] bodies, and the private `view` module for the operand
 //! `proxima_tensor::IndexMap` forms. They read only the algebra (`proxima-tensor`), never a
 //! model format, so the census serves every door. Teaching pointer: the census
@@ -41,7 +41,7 @@ impl MilForm {
 }
 
 /// Every [`ScalarOp`], in declaration order; [`scalar_form`] is exhaustive over them.
-pub const SCALAR_OPS: [ScalarOp; 30] = [
+pub const SCALAR_OPS: [ScalarOp; 31] = [
     ScalarOp::Identity,
     ScalarOp::Add,
     ScalarOp::Subtract,
@@ -69,6 +69,7 @@ pub const SCALAR_OPS: [ScalarOp; 30] = [
     ScalarOp::Sinh,
     ScalarOp::Cosh,
     ScalarOp::Asinh,
+    ScalarOp::Acosh,
     ScalarOp::Greater,
     ScalarOp::Equal,
     ScalarOp::Select,
@@ -109,6 +110,7 @@ pub const fn scalar_form(body: ScalarOp) -> MilForm {
         ScalarOp::Sinh => MilForm::Operator("sinh"),
         ScalarOp::Cosh => MilForm::Operator("cosh"),
         ScalarOp::Asinh => MilForm::Operator("asinh"),
+        ScalarOp::Acosh => MilForm::Operator("acosh"),
         ScalarOp::Greater => MilForm::Operator("greater"),
         ScalarOp::Equal => MilForm::Operator("equal"),
         ScalarOp::Select => MilForm::Operator("select"),
