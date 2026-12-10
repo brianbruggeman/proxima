@@ -106,6 +106,7 @@ fn attend(
     let capped = apply_softcap(program, dtype, &scaled, softcap)?;
     let nonpad = lookup_nonpad(program, values, node, (dtype, &shape))?;
     let masked = apply_causal(program, node, dtype, &capped, (&shape, nonpad))?;
+    let masked = apply_window(program, node, dtype, &masked, (&shape, nonpad))?;
     let masked = apply_padding(program, dtype, &masked, (&shape, nonpad));
     let masked = apply_mask(program, node, values, fold, dtype, masked, &shape)?;
     let probabilities = softmax_last(program, dtype, &masked)?;
@@ -634,12 +635,24 @@ fn future_keys(
     rank: u16,
     (shape, nonpad): (&AttentionShape, Option<NodeId>),
 ) -> (NodeId, IndexPattern) {
-    let query_index = key_iota(program, dtype, shape.q_seq);
+    let positions = query_positions(program, dtype, (shape, nonpad));
     let key_index = key_iota(program, dtype, shape.kv_seq);
+    beyond_positions(program, (dtype, rank), positions, (key_index, 0.0, true))
+}
+
+/// Each query's absolute position, `i + offset`: the cached length, or
+/// `nonpad[b] - q_seq` per batch (then `true`, with a `[batch, q_seq]` node).
+fn query_positions(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    (shape, nonpad): (&AttentionShape, Option<NodeId>),
+) -> (NodeId, bool) {
+    let query_index = key_iota(program, dtype, shape.q_seq);
     let Some(lengths) = nonpad else {
-        let query_index = offset_positions(program, dtype, query_index, shape.past);
-        let node = compare_greater(program, dtype, (key_index, &[1]), (query_index, &[0]));
-        return (node, projection(rank, &[rank - 2, rank - 1]));
+        return (
+            offset_positions(program, dtype, query_index, shape.past),
+            false,
+        );
     };
     let q_seq = scalar_constant(program, dtype, shape.q_seq as ConstantLiteral);
     let offsets = build_elementwise_dtype(
@@ -660,16 +673,90 @@ fn future_keys(
             (offsets, IndexMap::Affine(projection(2, &[0]))),
         ],
     );
-    let node = build_elementwise_dtype(
-        program,
-        dtype,
-        ScalarOp::Greater,
-        vec![
-            (key_index, IndexMap::Affine(projection(3, &[2]))),
-            (positions, IndexMap::Affine(projection(3, &[0, 1]))),
-        ],
-    );
-    (node, projection(rank, &[0, rank - 2, rank - 1]))
+    (positions, true)
+}
+
+/// `key > position + shift` when `key_greater`, else `position + shift > key`,
+/// with its read from the scores' rank: the one compare causal, padding and
+/// both window sides share.
+fn beyond_positions(
+    program: &mut Vec<Op>,
+    (dtype, rank): (DType, u16),
+    (positions, per_batch): (NodeId, bool),
+    (key_index, shift, key_greater): (NodeId, ConstantLiteral, bool),
+) -> (NodeId, IndexPattern) {
+    let pos_rank = if per_batch { 2 } else { 1 };
+    let positions = if shift == 0.0 {
+        positions
+    } else {
+        let amount = scalar_constant(program, dtype, shift);
+        build_elementwise_dtype(
+            program,
+            dtype,
+            ScalarOp::Add,
+            vec![
+                (positions, IndexMap::Affine(identity_pattern(pos_rank))),
+                (amount, IndexMap::Affine(scalar_broadcast_pattern(pos_rank))),
+            ],
+        )
+    };
+    let (iter_rank, key_axes, pos_axes, read): (u16, &[u16], &[u16], _) = if per_batch {
+        (3, &[2], &[0, 1], projection(rank, &[0, rank - 2, rank - 1]))
+    } else {
+        (2, &[1], &[0], projection(rank, &[rank - 2, rank - 1]))
+    };
+    let key = (key_index, IndexMap::Affine(projection(iter_rank, key_axes)));
+    let pos = (positions, IndexMap::Affine(projection(iter_rank, pos_axes)));
+    let operands = if key_greater {
+        vec![key, pos]
+    } else {
+        vec![pos, key]
+    };
+    let node = build_elementwise_dtype(program, dtype, ScalarOp::Greater, operands);
+    (node, read)
+}
+
+/// `left_window_size` and `right_window_size` bound each query to keys in
+/// `[position - left, position + right]`; `-1` leaves a side unbounded, and
+/// the positions offset by the cache exactly as the causal mask's do.
+fn apply_window(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    dtype: DType,
+    scores: &Value,
+    (shape, nonpad): (&AttentionShape, Option<NodeId>),
+) -> Result<Value, LowerError> {
+    let left = window_bound(node, "left_window_size")?;
+    let right = window_bound(node, "right_window_size")?;
+    if left < 0 && right < 0 {
+        return Ok(scores.clone());
+    }
+    let rank = scores.shape.len() as u16;
+    let positions = query_positions(program, dtype, (shape, nonpad));
+    let key_index = key_iota(program, dtype, shape.kv_seq);
+    let mut windowed = scores.clone();
+    if right >= 0 {
+        let shift = right as ConstantLiteral;
+        let blocked = beyond_positions(program, (dtype, rank), positions, (key_index, shift, true));
+        windowed = block_keys(program, dtype, &windowed, blocked);
+    }
+    if left >= 0 {
+        let shift = -(left as ConstantLiteral);
+        let blocked =
+            beyond_positions(program, (dtype, rank), positions, (key_index, shift, false));
+        windowed = block_keys(program, dtype, &windowed, blocked);
+    }
+    Ok(windowed)
+}
+
+fn window_bound(node: &NodeProto<'_>, name: &str) -> Result<i64, LowerError> {
+    match attr_int(node, name).unwrap_or(-1) {
+        bound if bound >= -1 => Ok(bound),
+        bound => Err(reject(
+            node,
+            format!("Attention {name} {bound} is not -1 or nonnegative"),
+        )),
+    }
 }
 
 fn key_iota(program: &mut Vec<Op>, dtype: DType, extent: u64) -> NodeId {

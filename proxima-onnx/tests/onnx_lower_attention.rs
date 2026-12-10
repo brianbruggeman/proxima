@@ -881,3 +881,35 @@ fn nonpad_kv_seqlen_with_the_wrong_length_count_refuses_naming_both_shapes() {
         "{message}"
     );
 }
+
+// hand-derived: Q = [1, 1, 1], K = [0, 1, 2], V = [10, 20, 30], head size 1 so scale 1, so every
+// query's scores are the key values. causal with left_window_size 1 leaves keys {0}, {0, 1}, {1, 2}:
+// row 0 mixes to 10, row 1 to 10 + 10 * e / (1 + e) = 17.310586, row 2 to 20 + 10 * e / (1 + e) = 27.310586.
+#[test]
+fn causal_with_a_left_window_attends_only_the_window_behind_each_query() {
+    let q: Fixture = (vec![1, 1, 3, 1], vec![1.0, 1.0, 1.0]);
+    let k: Fixture = (vec![1, 1, 3, 1], vec![0.0, 1.0, 2.0]);
+    let v: Fixture = (vec![1, 1, 3, 1], vec![10.0, 20.0, 30.0]);
+    let attribute = vec![
+        int_attribute("is_causal", 1),
+        int_attribute("left_window_size", 1),
+    ];
+    let out = run_node(&[("Q", &q), ("K", &k), ("V", &v)], &["Y"], attribute);
+    let expected = [10.0, 17.310_586, 27.310_586];
+    assert_close!(
+        "left window Y",
+        out.into_iter().next().expect("Y"),
+        expected,
+        vec![1, 1, 3, 1]
+    );
+}
+
+#[test]
+fn a_window_size_below_negative_one_refuses_naming_the_value() {
+    let message = refusal_with(vec![
+        int_attribute("q_num_heads", 1),
+        int_attribute("kv_num_heads", 1),
+        int_attribute("right_window_size", -2),
+    ]);
+    assert!(message.contains("right_window_size -2"), "{message}");
+}
