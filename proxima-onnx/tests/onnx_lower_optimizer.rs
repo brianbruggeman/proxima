@@ -343,3 +343,141 @@ fn momentum_applies_beta_only_after_the_first_step() {
         vec![2]
     );
 }
+
+#[test]
+fn adam_matches_the_node_test_single_group() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 0.0),
+        group("X", &[1.2, 2.8]),
+        group("G", &[-0.94, -2.5]),
+        group("V", &[1.7, 3.6]),
+        group("H", &[0.1, 0.1]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.001),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 0.1),
+        float_attribute("epsilon", 1e-7),
+    ];
+    let mut outputs = run(
+        "Adam",
+        &["R", "T", "X", "G", "V", "H"],
+        &["X_new", "V_new", "H_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 3);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X_new");
+    assert_close!("adam X_new", (data, shape), [1.025_036, 2.661_033], vec![2]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V_new");
+    assert_close!("adam V_new", (data, shape), [1.568_06, 3.295_14], vec![2]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "H_new");
+    assert_close!("adam H_new", (data, shape), [0.803_211, 5.622_407], vec![2]);
+}
+
+#[test]
+fn adam_matches_the_node_test_multiple_groups() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 0.0),
+        group("X1", &[1.0]),
+        group("X2", &[1.0, 2.0]),
+        group("G1", &[-1.0]),
+        group("G2", &[-1.0, -3.0]),
+        group("V1", &[2.0]),
+        group("V2", &[4.0, 1.0]),
+        group("H1", &[0.5]),
+        group("H2", &[1.0, 10.0]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.001),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 0.85),
+        float_attribute("epsilon", 1e-2),
+    ];
+    let mut outputs = run(
+        "Adam",
+        &["R", "T", "X1", "X2", "G1", "G2", "V1", "V2", "H1", "H2"],
+        &["X1_new", "X2_new", "V1_new", "V2_new", "H1_new", "H2_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 6);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X1_new");
+    assert_close!("adam X1_new", (data, shape), [0.759_136], vec![1]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X2_new");
+    assert_close!(
+        "adam X2_new",
+        (data, shape),
+        [0.628_653, 1.974_585],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V1_new");
+    assert_close!("adam V1_new", (data, shape), [1.850_05], vec![1]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V2_new");
+    assert_close!("adam V2_new", (data, shape), [3.750_05, 0.800_1], vec![2]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "H1_new");
+    assert_close!("adam H1_new", (data, shape), [0.574_7], vec![1]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "H2_new");
+    assert_close!("adam H2_new", (data, shape), [0.999_7, 9.848_201], vec![2]);
+}
+
+#[test]
+fn adam_applies_bias_correction_after_the_first_step() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 1.0),
+        group("X", &[1.2, 2.8]),
+        group("G", &[-0.94, -2.5]),
+        group("V", &[1.7, 3.6]),
+        group("H", &[0.1, 0.1]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.001),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 0.1),
+        float_attribute("epsilon", 1e-7),
+    ];
+    let mut outputs = run(
+        "Adam",
+        &["R", "T", "X", "G", "V", "H"],
+        &["X_new", "V_new", "H_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 3);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X_new");
+    assert_close!(
+        "adam t1 X_new",
+        (data, shape),
+        [-2.119_702, 0.163_28],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V_new");
+    assert_close!(
+        "adam t1 V_new",
+        (data, shape),
+        [1.568_06, 3.295_14],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "H_new");
+    assert_close!(
+        "adam t1 H_new",
+        (data, shape),
+        [0.803_211, 5.622_407],
+        vec![2]
+    );
+}

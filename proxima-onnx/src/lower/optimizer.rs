@@ -226,3 +226,118 @@ fn momentum_group(
     };
     (x_new, v_new)
 }
+
+/// `Adam(R, T, X.., G.., V.., H..; alpha = 0.9, beta = 0.999, epsilon = 0,
+/// norm_coefficient = 0, norm_coefficient_post = 0)`: `G_reg = norm_coefficient * X + G`,
+/// `V_new = alpha * V + (1 - alpha) * G_reg`, `H_new = beta * H + (1 - beta) * G_reg^2`,
+/// `R_adjusted = R * sqrt(1 - beta^T) / (1 - alpha^T)` when `T > 0` else `R`, with
+/// `alpha^T = exp(T * ln(alpha))` and `ln(alpha)` folded at lower time,
+/// `X_new = X - R_adjusted * V_new / (sqrt(H_new) + epsilon)`,
+/// `X_final = (1 - norm_coefficient_post) * X_new`.
+pub(super) fn lower_adam(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let learning_rate = lookup_materialized(program, values, node, 0)?;
+    let step = lookup_materialized(program, values, node, 1)?;
+    let coefficient = constant_attribute(node, "norm_coefficient", 0.0);
+    let post = constant_attribute(node, "norm_coefficient_post", 0.0);
+    let alpha = constant_attribute(node, "alpha", 0.9);
+    let beta = constant_attribute(node, "beta", 0.999);
+    let epsilon = constant_attribute(node, "epsilon", 0.0);
+
+    let rate = adam_rate(program, learning_rate.node, step.node, alpha, beta);
+    let config = AdamConfig {
+        rate,
+        coefficient,
+        alpha,
+        beta,
+        epsilon,
+        post,
+    };
+
+    let groups = group_count(node, 4)?;
+    for index in 0..groups {
+        let x = lookup_materialized(program, values, node, 2 + index)?;
+        let g = lookup_materialized(program, values, node, 2 + groups + index)?;
+        let v = lookup_materialized(program, values, node, 2 + 2 * groups + index)?;
+        let h = lookup_materialized(program, values, node, 2 + 3 * groups + index)?;
+        let (x_new, v_new, h_new) = adam_group(program, &x, &g, &v, &h, config);
+        bind_output(values, node, index, x_new, x.shape);
+        bind_output(values, node, groups + index, v_new, v.shape);
+        bind_output(values, node, 2 * groups + index, h_new, h.shape);
+    }
+    Ok(())
+}
+
+fn adam_rate(
+    program: &mut Vec<Op>,
+    learning_rate: NodeId,
+    step: NodeId,
+    alpha: ConstantLiteral,
+    beta: ConstantLiteral,
+) -> NodeId {
+    let ln_alpha = constant_scalar(program, alpha.ln());
+    let ln_beta = constant_scalar(program, beta.ln());
+    let t_ln_alpha = pointwise_pair(program, ScalarOp::Multiply, step, ln_alpha, 0);
+    let t_ln_beta = pointwise_pair(program, ScalarOp::Multiply, step, ln_beta, 0);
+    let alpha_pow = pointwise(program, ScalarOp::Exponential, t_ln_alpha, 0);
+    let beta_pow = pointwise(program, ScalarOp::Exponential, t_ln_beta, 0);
+    let one = constant_scalar(program, 1.0);
+    let one_minus_alpha = pointwise_pair(program, ScalarOp::Subtract, one, alpha_pow, 0);
+    let one_minus_beta = pointwise_pair(program, ScalarOp::Subtract, one, beta_pow, 0);
+    let root = pointwise(program, ScalarOp::SquareRoot, one_minus_beta, 0);
+    let numerator = pointwise_pair(program, ScalarOp::Multiply, learning_rate, root, 0);
+    let corrected = pointwise_pair(program, ScalarOp::Divide, numerator, one_minus_alpha, 0);
+    let condition = beyond_first(program, step);
+    scalar_select(program, condition, corrected, learning_rate)
+}
+
+#[derive(Clone, Copy)]
+struct AdamConfig {
+    rate: NodeId,
+    coefficient: ConstantLiteral,
+    alpha: ConstantLiteral,
+    beta: ConstantLiteral,
+    epsilon: ConstantLiteral,
+    post: ConstantLiteral,
+}
+
+fn adam_group(
+    program: &mut Vec<Op>,
+    x: &Value,
+    g: &Value,
+    v: &Value,
+    h: &Value,
+    config: AdamConfig,
+) -> (NodeId, NodeId, NodeId) {
+    let rank = x.shape.len();
+    let regularized = regularized_gradient(program, x.node, g.node, config.coefficient, rank);
+    let alpha_v = pointwise_constant(program, ScalarOp::Multiply, v.node, config.alpha, rank);
+    let alpha_g = pointwise_constant(
+        program,
+        ScalarOp::Multiply,
+        regularized,
+        1.0 - config.alpha,
+        rank,
+    );
+    let v_new = pointwise_pair(program, ScalarOp::Add, alpha_v, alpha_g, rank);
+    let beta_h = pointwise_constant(program, ScalarOp::Multiply, h.node, config.beta, rank);
+    let squared = pointwise_pair(program, ScalarOp::Multiply, regularized, regularized, rank);
+    let beta_g2 = pointwise_constant(
+        program,
+        ScalarOp::Multiply,
+        squared,
+        1.0 - config.beta,
+        rank,
+    );
+    let h_new = pointwise_pair(program, ScalarOp::Add, beta_h, beta_g2, rank);
+    let root = pointwise(program, ScalarOp::SquareRoot, h_new, rank);
+    let stabilized = pointwise_constant(program, ScalarOp::Add, root, config.epsilon, rank);
+    let direction = pointwise_pair(program, ScalarOp::Divide, v_new, stabilized, rank);
+    let scaled = scalar_multiply(program, config.rate, direction, rank);
+    let x_new = pointwise_pair(program, ScalarOp::Subtract, x.node, scaled, rank);
+    let x_final = pointwise_constant(program, ScalarOp::Multiply, x_new, 1.0 - config.post, rank);
+    (x_final, v_new, h_new)
+}
