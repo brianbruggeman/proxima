@@ -5,7 +5,7 @@
 //! axes (a diagonal); `...` expands to right-aligned broadcast labels. A
 //! label a final transpose still has to reorder is read back through one
 //! identity [`Op::Elementwise`]. No new `Op` and no new [`ScalarOp`]; the
-//! contraction builder is the one `MatMul` uses (see `lower_matmul`).
+//! sum goes through `build_reduce`, the reduce builder `lower_matmul` uses.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -13,14 +13,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{
-    IndexMap, IndexPattern, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection,
-};
+use proxima_tensor::{IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, projection};
 
 use super::extra::{bind_value, reject};
 use super::{
-    LowerError, Value, build_elementwise_dtype, dtype_or_error, find_attr, identity_pattern,
-    lookup_materialized, plain_value,
+    LowerError, Value, build_elementwise_dtype, build_reduce, dtype_or_error, find_attr,
+    identity_pattern, lookup_materialized, plain_value,
 };
 use crate::messages::NodeProto;
 
@@ -260,21 +258,17 @@ fn multiply_next(
     }
 }
 
-fn sum_to(program: &mut Vec<Op>, dtype: DType, source: &Tensor, kept: Vec<u32>) -> Tensor {
-    let reduce = Reduce {
-        dtype,
-        body: ScalarOp::Add,
-        init: ReduceInit::Zero,
-        operand: source.node,
-        in_map: IndexMap::Affine(identity_pattern(source.labels.len())),
-        out_map: IndexMap::Affine(pattern_of(&source.labels, &kept)),
-        keep: Keep::Reduce,
-        name: Some("einsum".to_string()),
-    };
-    Tensor {
-        node: append(program, Op::Reduce(reduce)),
-        labels: kept,
-    }
+fn sum_to(program: &mut Vec<Op>, source: &Tensor, kept: Vec<u32>) -> Tensor {
+    let node = build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        source.node,
+        identity_pattern(source.labels.len()),
+        pattern_of(&source.labels, &kept),
+        Some("einsum".to_string()),
+    );
+    Tensor { node, labels: kept }
 }
 
 fn finish(program: &mut Vec<Op>, dtype: DType, product: Tensor, output: &[u32]) -> NodeId {
@@ -285,7 +279,7 @@ fn finish(program: &mut Vec<Op>, dtype: DType, product: Tensor, output: &[u32]) 
         .filter(|label| output.contains(label))
         .collect();
     let summed = if kept.len() < product.labels.len() {
-        sum_to(program, dtype, &product, kept)
+        sum_to(program, &product, kept)
     } else {
         product
     };
