@@ -14,6 +14,7 @@ use proxima_onnx::messages::{
     Dimension, DimensionValue, GraphProto, NodeProto, TensorProto, TensorShapeProto, TypeProto,
     TypeProtoTensor, TypeValue, ValueInfoProto,
 };
+use proxima_tensor::op::ConstantLiteral;
 
 const ELEMENT_ID: i32 = 1;
 const INDEX_ID: i32 = 7;
@@ -152,6 +153,64 @@ fn sequence_construct_without_inputs_is_refused_by_name() {
         refusal.to_string().contains("SequenceConstruct"),
         "{refusal}"
     );
+}
+
+const BOOL_ID: i32 = 9;
+
+fn optional_info(name: &'static str) -> ValueInfoProto<'static> {
+    ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Optional(Box::new(tensor_type(&[2])))),
+            denotation: "",
+        }),
+        ..ValueInfoProto::default()
+    }
+}
+
+fn bool_scalar_info(name: &'static str) -> ValueInfoProto<'static> {
+    let mut info = tensor_info(name, &[]);
+    if let Some(TypeValue::Tensor(tensor)) = info.r#type.as_mut().and_then(|t| t.value.as_mut()) {
+        tensor.elem_type = BOOL_ID;
+    }
+    info
+}
+
+fn has_element(input: &'static str, structure: InputStructure) -> Option<ConstantLiteral> {
+    let model = graph(
+        node("OptionalHasElement", &[input], "h"),
+        vec![optional_info("o")],
+        bool_scalar_info("h"),
+    );
+    let mut structures = NamedStructures::new();
+    structures.insert("o".to_string(), structure);
+    let lowered = lower(&model, &structures).ok()?;
+    let (_, data) = lowered.initializers.iter().find(|(name, _)| name == "h")?;
+    data.first().copied()
+}
+
+#[test]
+fn optional_has_element_is_false_for_an_absent_optional() {
+    let absent = has_element("o", InputStructure::Optional(None));
+
+    assert_eq!(absent, Some(0.0));
+}
+
+#[test]
+fn optional_has_element_is_true_for_a_present_optional() {
+    let payload = InputStructure::Tensor(vec![2]);
+    let present = has_element("o", InputStructure::Optional(Some(Box::new(payload))));
+
+    assert_eq!(present, Some(1.0));
+    assert_ne!(present, has_element("o", InputStructure::Optional(None)));
+}
+
+#[test]
+fn optional_has_element_is_false_for_an_omitted_input() {
+    let payload = InputStructure::Tensor(vec![2]);
+    let present = InputStructure::Optional(Some(Box::new(payload)));
+
+    assert_eq!(has_element("", present), Some(0.0));
 }
 
 fn inserted_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {

@@ -11,8 +11,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::extra::reject;
-use super::{FoldState, LowerError, Value, folded_array, lookup, optional_input};
+use proxima_tensor::op::ConstantLiteral;
+
+use super::{
+    FoldState, LowerError, Value, folded_array, lookup, onnx_dtype_to_op_dtype, optional_input,
+};
 use crate::messages::NodeProto;
+use crate::types::DataType;
 
 fn sequence_input(
     fold: &FoldState,
@@ -63,6 +68,59 @@ fn position_input(
                 format!("position {given} is out of range for a sequence of {length} elements"),
             )
         })
+}
+
+/// Records a rank-0 lower-time constant `name` of element type `kind`, the
+/// way `Size` records its count.
+fn fold_scalar(fold: &mut FoldState, name: &str, count: u64, kind: DataType) {
+    fold.constant_arrays
+        .insert(name.to_string(), alloc::vec![count as ConstantLiteral]);
+    fold.constant_dtypes
+        .insert(name.to_string(), onnx_dtype_to_op_dtype(kind as i32));
+    fold.constant_tensor_shapes
+        .insert(name.to_string(), Vec::new());
+}
+
+/// Whether the optional named `name` holds a value: bound as a tensor, a
+/// sequence or folded data. An unbound name is an error, not "absent".
+fn holds_value(
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    name: &str,
+) -> Result<bool, LowerError> {
+    if fold.absent.contains(name) {
+        return Ok(false);
+    }
+    let bound = values.contains_key(name)
+        || fold.sequences.contains_key(name)
+        || folded_array(fold, name).is_some();
+    if bound {
+        return Ok(true);
+    }
+    Err(reject(
+        node,
+        format!("input {name:?} is neither a value nor a known-absent optional"),
+    ))
+}
+
+/// `OptionalHasElement`: a rank-0 bool, true when the input is present. An
+/// omitted input (the empty name) is absent.
+pub(super) fn lower_has_element(
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let present = match optional_input(node, 0) {
+        Some(name) => holds_value(values, fold, node, name)?,
+        None => false,
+    };
+    let output = node
+        .output
+        .first()
+        .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
+    fold_scalar(fold, output, u64::from(present), DataType::Bool);
+    Ok(())
 }
 
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
