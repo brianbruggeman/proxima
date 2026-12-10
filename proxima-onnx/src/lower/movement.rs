@@ -746,7 +746,7 @@ pub(super) fn lower_reversesequence(
 }
 
 // indices[..., position] as its own tensor over the leading index axes: a fixed offset on the last axis
-fn index_component(
+pub(super) fn index_component(
     program: &mut Vec<Op>,
     indices: &Value,
     dtype: DType,

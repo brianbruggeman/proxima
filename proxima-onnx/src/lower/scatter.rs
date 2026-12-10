@@ -16,12 +16,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{AxisIndex, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
+use proxima_tensor::{
+    AxisIndex, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection,
+};
 
 use super::extra::{normalized_axis, reject};
+use super::movement::{index_component, reshape_axis_runs};
 use super::{
     LowerError, Value, as_index, attr_int, attr_str, bind_output, build_elementwise_dtype,
-    dtype_or_error, gather_index_operand, identity_pattern, lookup_materialized, single_term_axis,
+    constant_scalar, dtype_or_error, exact_integer_limit, gather_index_operand, identity_pattern,
+    lookup_materialized, scalar_broadcast_pattern, single_term_axis, wrap_negative_indices,
 };
 use crate::messages::NodeProto;
 
@@ -232,6 +236,144 @@ pub(super) fn lower_scatter_elements(
     let (mask, scattered) = scatter_pair(program, &site, reduction);
     let triple = (data.node, scattered, mask);
     let joined = join(program, (dtype, rank), reduction, triple);
+    bind_output(values, node, 0, joined, data.shape);
+    Ok(())
+}
+
+// the tuple width: the last indices axis, between one and data's rank, with updates shaped
+// indices.shape[..-1] ++ data.shape[width..]
+fn nd_width(
+    node: &NodeProto<'_>,
+    (data, indices, updates): (&Value, &Value, &Value),
+) -> Result<usize, LowerError> {
+    let width = indices.shape.last().map_or(0, |&last| last as usize);
+    let lead = indices.shape.len().saturating_sub(1);
+    let fits = (1..=data.shape.len()).contains(&width);
+    let mut expected = indices.shape.get(..lead).unwrap_or_default().to_vec();
+    expected.extend_from_slice(data.shape.get(width..).unwrap_or_default());
+    if fits && expected == updates.shape {
+        return Ok(width);
+    }
+    let reason = format!(
+        "ScatterND data {:?}, indices {:?} and updates {:?} disagree: updates must be indices[..-1] followed by data[width..] with 1 <= width <= data rank",
+        data.shape, indices.shape, updates.shape
+    );
+    Err(reject(node, reason))
+}
+
+// a flat position is a float sum: past the element type's exact integers it rounds
+fn require_exact_flat(node: &NodeProto<'_>, dtype: DType, extent: u64) -> Result<(), LowerError> {
+    match exact_integer_limit(dtype) {
+        Some(limit) if extent <= limit => Ok(()),
+        Some(limit) => Err(reject(
+            node,
+            format!(
+                "ScatterND flat extent {extent} is above the {limit} its index element type holds exactly"
+            ),
+        )),
+        None => Err(reject(
+            node,
+            format!("ScatterND index element type {dtype:?} has no exact-integer range"),
+        )),
+    }
+}
+
+// indices[..., position], negatives wrapped, times the row-major stride of that data axis
+fn position_term(
+    program: &mut Vec<Op>,
+    (data, indices): (&Value, &Value),
+    dtype: DType,
+    (position, width): (usize, usize),
+) -> NodeId {
+    let lead = indices.shape.len() - 1;
+    let component = index_component(program, indices, dtype, position);
+    let wrapped = wrap_negative_indices(program, component, dtype, lead, data.shape[position]);
+    let stride: u64 = data.shape[position + 1..width].iter().product();
+    let factor = constant_scalar(program, stride as _);
+    let operands = alloc::vec![
+        (wrapped, IndexMap::Affine(identity_pattern(lead))),
+        (factor, IndexMap::Affine(scalar_broadcast_pattern(lead))),
+    ];
+    build_elementwise_dtype(program, dtype, ScalarOp::Multiply, operands)
+}
+
+// sum idx[..., i] * stride_i over the indexed leading axes, as an index operand
+fn flat_position(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (data, indices): (&Value, &Value),
+    width: usize,
+) -> Result<NodeId, LowerError> {
+    let dtype = dtype_or_error(program, data.node, node)?;
+    let extent: u64 = data.shape[..width].iter().product();
+    require_exact_flat(node, dtype, extent)?;
+    let lead = indices.shape.len() - 1;
+    let terms: Vec<NodeId> = (0..width)
+        .map(|position| position_term(program, (data, indices), dtype, (position, width)))
+        .collect();
+    let total = terms[1..].iter().fold(terms[0], |sum, &next| {
+        combine(program, (dtype, lead), ScalarOp::Add, (sum, next))
+    });
+    Ok(as_index(program, total, lead))
+}
+
+// one scatter onto the merged indexed axes: output axis 0, then the trailing slice axes in place
+fn nd_out_map(flat: NodeId, (lead, rank): (usize, usize), extent: u64) -> IndexMap {
+    let over: Vec<u16> = (0..lead as u16).collect();
+    let kept: Vec<(u16, AxisIndex)> = (lead..rank)
+        .map(|iteration| {
+            let output_axis = (iteration - lead + 1) as u16;
+            (output_axis, single_term_axis(iteration as u16))
+        })
+        .collect();
+    let index_map = projection(rank as u16, &over);
+    IndexMap::scatter(flat, index_map, rank as u16, &kept, 0, extent as u32)
+}
+
+// the flat axis read back as data's own indexed axes
+fn split_flat(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (source, flat_shape): (NodeId, &[u64]),
+    data_shape: &[u64],
+) -> Result<NodeId, LowerError> {
+    let flat = Value::leaf(source, flat_shape.to_vec());
+    Ok(reshape_axis_runs(program, node, &flat, data_shape)?.node)
+}
+
+/// `ScatterND(data, indices, updates; reduction)`: `indices[..., :]` names a slice of
+/// `data` over its leading axes; `updates` folds into that slice. The tuple becomes
+/// one flat position (`sum idx[..., i] * stride_i`), one scatter writes the merged
+/// axis, and [`reshape_axis_runs`] reads it back as `data`'s own axes before the join.
+pub(super) fn lower_scatter_nd(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let data = lookup_materialized(program, values, node, 0)?;
+    let indices = lookup_materialized(program, values, node, 1)?;
+    let updates = lookup_materialized(program, values, node, 2)?;
+    let reduction = Reduction::parse(node)?;
+    let width = nd_width(node, (&data, &indices, &updates))?;
+    let flat = flat_position(program, node, (&data, &indices), width)?;
+    let extent: u64 = data.shape[..width].iter().product();
+    let dtype = dtype_or_error(program, updates.node, node)?;
+    let lead = indices.shape.len() - 1;
+    let rank = updates.shape.len();
+    let out_map = nd_out_map(flat, (lead, rank), extent);
+    let site = ScatterSite {
+        dtype,
+        rank,
+        updates: updates.node,
+        out_map,
+    };
+    let (mask, scattered) = scatter_pair(program, &site, reduction);
+    let mut flat_shape = alloc::vec![extent];
+    flat_shape.extend_from_slice(&data.shape[width..]);
+    let mask = split_flat(program, node, (mask, &flat_shape), &data.shape)?;
+    let scattered = split_flat(program, node, (scattered, &flat_shape), &data.shape)?;
+    let triple = (data.node, scattered, mask);
+    let joined = join(program, (dtype, data.shape.len()), reduction, triple);
     bind_output(values, node, 0, joined, data.shape);
     Ok(())
 }

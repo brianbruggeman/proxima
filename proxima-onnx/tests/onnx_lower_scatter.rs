@@ -194,3 +194,46 @@ fn scatter_elements_updates_shape_disagreeing_with_indices_is_refused() {
 
     assert!(error.to_string().contains("[3, 1]"), "{error}");
 }
+
+fn nd_case(reduction: &'static str) -> Case {
+    Case {
+        op_type: "ScatterND",
+        attribute: attributes(None, reduction),
+        data: (vec![4, 3], counting(12)),
+        indices: (vec![2, 1], vec![1.0, 3.0]),
+        updates: (vec![2, 3], vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0]),
+    }
+}
+
+// rows 1 and 3 of [4, 3] are replaced whole
+#[test]
+fn scatter_nd_writes_two_rows_of_a_matrix() {
+    let (values, shape) = run(&nd_case("none"));
+
+    assert_eq!(shape, vec![4, 3]);
+    assert_close!(
+        "rows",
+        values,
+        [
+            1.0, 2.0, 3.0, 100.0, 200.0, 300.0, 7.0, 8.0, 9.0, 400.0, 500.0, 600.0
+        ]
+    );
+}
+
+// test_scatternd_multiply
+#[test]
+fn scatter_nd_multiply_reduction_matches_the_node_test() {
+    let case = Case {
+        op_type: "ScatterND",
+        attribute: attributes(None, "mul"),
+        data: node_values!("test_scatternd_multiply", "input_0"),
+        indices: node_values!("test_scatternd_multiply", "input_1"),
+        updates: node_values!("test_scatternd_multiply", "input_2"),
+    };
+    let expected = node_values!("test_scatternd_multiply", "output_0");
+    let (values, shape) = run(&case);
+
+    let expected_shape: Vec<u64> = expected.0.iter().map(|&dim| dim as u64).collect();
+    assert_eq!(shape, expected_shape);
+    assert_close!("multiply", values, expected.1);
+}
