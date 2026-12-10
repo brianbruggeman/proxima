@@ -63,6 +63,7 @@ pub(super) trait Element: Copy + Default + 'static {
     const DTYPE: DType;
 
     fn unwrap_block(buffer: &TypedBuffer) -> Option<&[Self]>;
+    fn wrap(data: Vec<Self>) -> TypedBuffer;
     fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError>;
 
     /// The reduce seed for `init`, in this element's own type — the typed
@@ -100,6 +101,10 @@ macro_rules! impl_element_signed_integer {
                     TypedBuffer::$variant(data) => Some(data.as_slice()),
                     _ => None,
                 }
+            }
+
+            fn wrap(data: Vec<Self>) -> TypedBuffer {
+                TypedBuffer::$variant(data)
             }
 
             fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
@@ -177,6 +182,10 @@ macro_rules! impl_element_unsigned_integer {
                 }
             }
 
+            fn wrap(data: Vec<Self>) -> TypedBuffer {
+                TypedBuffer::$variant(data)
+            }
+
             fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
                 Ok(match op {
                     ScalarOp::Identity => args[0],
@@ -251,15 +260,25 @@ impl_element_unsigned_integer!(u32, DType::UINT32, UInt32);
 impl_element_unsigned_integer!(u64, DType::UINT64, UInt64);
 impl_element_unsigned_integer!(u128, DType::UINT128, UInt128);
 
+macro_rules! impl_buffer_access {
+    ($variant:ident) => {
+        fn unwrap_block(buffer: &TypedBuffer) -> Option<&[Self]> {
+            match buffer {
+                TypedBuffer::$variant(data) => Some(data.as_slice()),
+                _ => None,
+            }
+        }
+
+        fn wrap(data: Vec<Self>) -> TypedBuffer {
+            TypedBuffer::$variant(data)
+        }
+    };
+}
+
 impl Element for f32 {
     const DTYPE: DType = DType::FLOAT32;
 
-    fn unwrap_block(buffer: &TypedBuffer) -> Option<&[Self]> {
-        match buffer {
-            TypedBuffer::Float32(data) => Some(data.as_slice()),
-            _ => None,
-        }
-    }
+    impl_buffer_access!(Float32);
 
     fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
         Ok(apply_scalar_op(op, args))
@@ -309,12 +328,7 @@ impl Element for f32 {
 impl Element for f64 {
     const DTYPE: DType = DType::FLOAT64;
 
-    fn unwrap_block(buffer: &TypedBuffer) -> Option<&[Self]> {
-        match buffer {
-            TypedBuffer::Float64(data) => Some(data.as_slice()),
-            _ => None,
-        }
-    }
+    impl_buffer_access!(Float64);
 
     fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
         Ok(match op {
@@ -381,6 +395,10 @@ macro_rules! impl_element_narrow_float {
                     TypedBuffer::$variant(data) => Some(data.as_slice()),
                     _ => None,
                 }
+            }
+
+            fn wrap(data: Vec<Self>) -> TypedBuffer {
+                TypedBuffer::$variant(data)
             }
 
             fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
@@ -646,8 +664,56 @@ pub fn evaluate_typed(
     }
 }
 
+type ProgramRunner =
+    fn(&[Op], &[u64], &[TypedBuffer], &[NodeId]) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError>;
+
+/// One typed element's entry in [`ELEMENT_ROWS`]: its `DType` read from
+/// [`Element::DTYPE`] and its whole-program runner.
+pub(super) struct ElementRow {
+    dtype: DType,
+    program: ProgramRunner,
+}
+
+const fn row<T: Element>() -> ElementRow {
+    ElementRow {
+        dtype: T::DTYPE,
+        program: run_wrapped_program::<T>,
+    }
+}
+
+const ELEMENT_ROWS: [ElementRow; 15] = [
+    row::<f16>(),
+    row::<bf16>(),
+    row::<f32>(),
+    row::<BFloat8>(),
+    row::<i8>(),
+    row::<u8>(),
+    row::<i16>(),
+    row::<u16>(),
+    row::<i32>(),
+    row::<u32>(),
+    row::<i64>(),
+    row::<u64>(),
+    row::<i128>(),
+    row::<u128>(),
+    row::<f64>(),
+];
+
+fn run_wrapped_program<T: Element>(
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[TypedBuffer],
+    outputs: &[NodeId],
+) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError> {
+    let rows = run_typed_program::<T>(program, symbols, blocks, outputs)?;
+    Ok(rows
+        .into_iter()
+        .map(|(node, shape, data)| (node, shape, T::wrap(data)))
+        .collect())
+}
+
 /// [`evaluate_typed`]'s [`TypedPlan::Uniform`] arm: the whole-program,
-/// single-dtype dispatch this evaluator always had, unmodified.
+/// single-dtype lookup through [`ELEMENT_ROWS`].
 pub(super) fn evaluate_uniform_typed(
     dtype: DType,
     program: &[Op],
@@ -655,49 +721,17 @@ pub(super) fn evaluate_uniform_typed(
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
 ) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError> {
-    macro_rules! dispatch {
-        ($ty:ty, $variant:ident) => {{
-            run_typed_program::<$ty>(program, symbols, blocks, outputs)?
-                .into_iter()
-                .map(|(node, shape, data)| (node, shape, TypedBuffer::$variant(data)))
-                .collect()
-        }};
-    }
-    if dtype == DType::FLOAT16 {
-        return Ok(dispatch!(f16, Float16));
-    }
-    if dtype == DType::BFLOAT16 {
-        return Ok(dispatch!(bf16, BFloat16));
-    }
-    if dtype == DType::FLOAT32 {
-        return Ok(dispatch!(f32, Float32));
-    }
-    if dtype == DType::BFLOAT8 {
-        return Ok(dispatch!(BFloat8, BFloat8));
-    }
-    Ok(match dtype {
-        DType::INT8 => dispatch!(i8, Int8),
-        DType::UINT8 => dispatch!(u8, UInt8),
-        DType::INT16 => dispatch!(i16, Int16),
-        DType::UINT16 => dispatch!(u16, UInt16),
-        DType::INT32 => dispatch!(i32, Int32),
-        DType::UINT32 => dispatch!(u32, UInt32),
-        DType::INT64 => dispatch!(i64, Int64),
-        DType::UINT64 => dispatch!(u64, UInt64),
-        DType::INT128 => dispatch!(i128, Int128),
-        DType::UINT128 => dispatch!(u128, UInt128),
-        DType::FLOAT64 => dispatch!(f64, Float64),
-        _ => {
-            let position = program
-                .iter()
-                .position(|expr| expr.dtype() == dtype)
-                .unwrap_or_default();
-            return Err(TensorError::NotLowerable {
-                node: NodeId(position as u32),
-                reason: "this dtype has no typed scalar element",
-            });
-        }
-    })
+    let Some(element) = ELEMENT_ROWS.iter().find(|element| element.dtype == dtype) else {
+        let position = program
+            .iter()
+            .position(|expr| expr.dtype() == dtype)
+            .unwrap_or_default();
+        return Err(TensorError::NotLowerable {
+            node: NodeId(position as u32),
+            reason: "this dtype has no typed scalar element",
+        });
+    };
+    (element.program)(program, symbols, blocks, outputs)
 }
 
 /// [`evaluate_typed`]'s [`TypedPlan::Widened`] arm — the `(operand,
