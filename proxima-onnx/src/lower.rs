@@ -1398,6 +1398,17 @@ fn scalar_broadcast_pattern(out_rank: usize) -> IndexPattern {
     projection(out_rank as u16, &[])
 }
 
+fn constant_scalar_of(program: &mut Vec<Op>, dtype: DType, value: ConstantLiteral) -> NodeId {
+    append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: Vec::new(),
+            value,
+        },
+    )
+}
+
 fn constant_scalar(program: &mut Vec<Op>, value: f32) -> NodeId {
     append(
         program,
@@ -8859,6 +8870,9 @@ struct PoolPlan {
     /// padded with `0.0` the same way the data was) reproduces the exact
     /// same padding without re-deriving `auto_pad`/`ceil_mode` itself.
     pads: (u64, u64, u64, u64),
+    /// The `(bottom, right)` padding `ceil_mode` added past the declared
+    /// pads: counted by no average divisor, unlike a declared pad.
+    overhang: (u64, u64),
 }
 
 fn plan_pool(
@@ -8940,6 +8954,7 @@ fn plan_pool(
     };
 
     let ceil_mode = attr_int(node, "ceil_mode").unwrap_or(0) != 0;
+    let declared_end = (pad_bottom as u64, pad_right as u64);
     let (pad_bottom, pad_right, out_h, out_w) = if ceil_mode {
         let (out_h, pad_bottom) = conv_output_extent_ceil(
             image.shape[2],
@@ -9016,6 +9031,7 @@ fn plan_pool(
         dilation_w,
         out_shape,
         pads: (pad_top as u64, pad_left as u64, pad_bottom, pad_right),
+        overhang: (pad_bottom - declared_end.0, pad_right - declared_end.1),
     })
 }
 
@@ -9342,6 +9358,7 @@ fn lower_maxpool(
 /// `ScalarOp`/`IndexMap`.
 fn valid_window_count(
     program: &mut Vec<Op>,
+    dtype: DType,
     image_shape: &[u64],
     pads: (u64, u64, u64, u64),
     spec: WindowSpec,
@@ -9350,7 +9367,7 @@ fn valid_window_count(
     let ones = append(
         program,
         Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype,
             shape: image_shape
                 .iter()
                 .map(|&extent| Extent::Static(extent as u32))
@@ -9376,6 +9393,24 @@ fn valid_window_count(
         projection(6, &[0, 1, 2, 3]),
         Some("averagepool2d_count".to_string()),
     )
+}
+
+/// The tensor and padding [`valid_window_count`] counts taps over: with
+/// `include_pad` the declared pads are counted and only the `ceil_mode`
+/// overhang is not; without it only the input itself is counted.
+fn counted_extent(
+    plan: &PoolPlan,
+    image_shape: &[u64],
+    include_pad: bool,
+) -> (Vec<u64>, (u64, u64, u64, u64)) {
+    if !include_pad {
+        return (image_shape.to_vec(), plan.pads);
+    }
+    let (over_h, over_w) = plan.overhang;
+    let mut shape = plan.padded.shape.clone();
+    shape[2] -= over_h;
+    shape[3] -= over_w;
+    (shape, (0, 0, over_h, over_w))
 }
 
 /// `AveragePool`: [`window_materialize`] (zero-padded), `Reduce(Add)` over
@@ -9417,10 +9452,10 @@ fn lower_averagepool(
         projection(6, &[0, 1, 2, 3]),
         Some("averagepool2d".to_string()),
     );
-    let (pad_top, pad_left, pad_bottom, pad_right) = plan.pads;
-    let has_padding = pad_top != 0 || pad_left != 0 || pad_bottom != 0 || pad_right != 0;
-    let result = if count_include_pad == 0 && has_padding {
-        let count = valid_window_count(program, &image.shape, plan.pads, spec);
+    let dtype = dtype_or_error(program, summed, node)?;
+    let (counted_shape, counted_pads) = counted_extent(&plan, &image.shape, count_include_pad != 0);
+    let result = if counted_pads != (0, 0, 0, 0) {
+        let count = valid_window_count(program, dtype, &counted_shape, counted_pads, spec);
         build_elementwise(
             program,
             ScalarOp::Divide,
@@ -9430,8 +9465,8 @@ fn lower_averagepool(
             ],
         )
     } else {
-        let window_size = (plan.kernel_h * plan.kernel_w) as f32;
-        let inverse = constant_scalar(program, 1.0 / window_size);
+        let window_size = (plan.kernel_h * plan.kernel_w) as ConstantLiteral;
+        let inverse = constant_scalar_of(program, dtype, 1.0 / window_size);
         build_elementwise(
             program,
             ScalarOp::Multiply,
@@ -9444,6 +9479,8 @@ fn lower_averagepool(
     bind_output(values, node, 0, result, plan.out_shape);
     Ok(())
 }
+
+type PoolPads3d = (u64, u64, u64, u64, u64, u64);
 
 /// [`PoolPlan`]'s rank-5 mirror -- three spatial axes instead of two.
 struct PoolPlan3d {
@@ -9460,7 +9497,10 @@ struct PoolPlan3d {
     out_shape: Vec<u64>,
     /// The actual `(d0, h0, w0, d1, h1, w1)` padding applied -- see
     /// [`PoolPlan::pads`]'s own doc for why a caller needs this.
-    pads: (u64, u64, u64, u64, u64, u64),
+    pads: PoolPads3d,
+    /// The `(d, h, w)` trailing padding `ceil_mode` added past the declared
+    /// pads, as [`PoolPlan::overhang`].
+    overhang: (u64, u64, u64),
 }
 
 /// [`plan_pool`]'s rank-5 mirror: same `kernel_shape`/`strides`/
@@ -9623,6 +9663,11 @@ fn plan_pool3d(
             pad_h1,
             pad_w1,
         ),
+        overhang: (
+            pad_d1 - attrs.pad_d1 as u64,
+            pad_h1 - attrs.pad_h1 as u64,
+            pad_w1 - attrs.pad_w1 as u64,
+        ),
     })
 }
 
@@ -9670,6 +9715,7 @@ fn lower_maxpool3d(
 #[allow(clippy::too_many_arguments)]
 fn valid_window_count3d(
     program: &mut Vec<Op>,
+    dtype: DType,
     image_shape: &[u64],
     pads: (u64, u64, u64, u64, u64, u64),
     out_d: u64,
@@ -9689,7 +9735,7 @@ fn valid_window_count3d(
     let ones = append(
         program,
         Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype,
             shape: image_shape
                 .iter()
                 .map(|&extent| Extent::Static(extent as u32))
@@ -9719,6 +9765,23 @@ fn valid_window_count3d(
         projection(8, &[0, 1, 2, 3, 4]),
         Some("averagepool3d_count".to_string()),
     )
+}
+
+/// [`counted_extent`]'s rank-5 mirror.
+fn counted_extent3d(
+    plan: &PoolPlan3d,
+    image_shape: &[u64],
+    include_pad: bool,
+) -> (Vec<u64>, PoolPads3d) {
+    if !include_pad {
+        return (image_shape.to_vec(), plan.pads);
+    }
+    let (over_d, over_h, over_w) = plan.overhang;
+    let mut shape = plan.padded.shape.clone();
+    shape[2] -= over_d;
+    shape[3] -= over_h;
+    shape[4] -= over_w;
+    (shape, (0, 0, 0, over_d, over_h, over_w))
 }
 
 /// `AveragePool`, rank-5 (3D): [`lower_averagepool`]'s rank-5 mirror, called
@@ -9757,14 +9820,15 @@ fn lower_averagepool3d(
         projection(8, &[0, 1, 2, 3, 4]),
         Some("averagepool3d".to_string()),
     );
-    let (pad_d0, pad_h0, pad_w0, pad_d1, pad_h1, pad_w1) = plan.pads;
-    let has_padding =
-        pad_d0 != 0 || pad_h0 != 0 || pad_w0 != 0 || pad_d1 != 0 || pad_h1 != 0 || pad_w1 != 0;
-    let result = if count_include_pad == 0 && has_padding {
+    let dtype = dtype_or_error(program, summed, node)?;
+    let (counted_shape, counted_pads) =
+        counted_extent3d(&plan, &image.shape, count_include_pad != 0);
+    let result = if counted_pads != (0, 0, 0, 0, 0, 0) {
         let count = valid_window_count3d(
             program,
-            &image.shape,
-            plan.pads,
+            dtype,
+            &counted_shape,
+            counted_pads,
             plan.out_shape[2],
             plan.out_shape[3],
             plan.out_shape[4],
@@ -9787,8 +9851,8 @@ fn lower_averagepool3d(
             ],
         )
     } else {
-        let window_size = (plan.kernel_d * plan.kernel_h * plan.kernel_w) as f32;
-        let inverse = constant_scalar(program, 1.0 / window_size);
+        let window_size = (plan.kernel_d * plan.kernel_h * plan.kernel_w) as ConstantLiteral;
+        let inverse = constant_scalar_of(program, dtype, 1.0 / window_size);
         build_elementwise(
             program,
             ScalarOp::Multiply,

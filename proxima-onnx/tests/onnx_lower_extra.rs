@@ -1957,6 +1957,62 @@ fn onnx_lower_extra_lp_pool_rejects_rank_three() {
     assert_rejected(&outcome, "LpPool", "rank-4 NCHW");
 }
 
+fn average_pool_attributes(count_include_pad: i64, ceil_mode: i64) -> Vec<AttributeProto<'static>> {
+    vec![
+        int_attribute("ceil_mode", ceil_mode),
+        int_attribute("count_include_pad", count_include_pad),
+        ints_attribute("pads", &[0, 1, 0, 1]),
+        ints_attribute("strides", &[1, 2]),
+    ]
+}
+
+// width 6, kernel 3, stride 2, pads 1/1, ceil_mode: the last window reads
+// pad(7) and one overhang cell; the declared pad counts, the overhang does not
+#[test]
+fn onnx_lower_extra_average_pool_counts_declared_pads_but_not_the_ceil_overhang() {
+    let mut attribute = average_pool_attributes(1, 1);
+    attribute.push(ints_attribute("kernel_shape", &[1, 3]));
+    let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let (actual, shape) =
+        single_input!("AveragePool", attribute, &[1, 1, 1, 6], &input).expect("lower AveragePool");
+
+    assert_close!("AveragePool", actual, [1.0, 3.0, 5.0, 3.0]);
+    assert_eq!(shape, vec![1, 1, 1, 4]);
+}
+
+// same window with count_include_pad = 0: only real input cells divide
+#[test]
+fn onnx_lower_extra_average_pool_without_count_include_pad_divides_by_input_cells() {
+    let mut attribute = average_pool_attributes(0, 1);
+    attribute.push(ints_attribute("kernel_shape", &[1, 3]));
+    let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let (actual, _) =
+        single_input!("AveragePool", attribute, &[1, 1, 1, 6], &input).expect("lower AveragePool");
+
+    assert_close!("AveragePool", actual, [1.5, 3.0, 5.0, 6.0]);
+}
+
+// the rank-5 shape of node test
+// test_averagepool_3d_dilations_large_count_include_pad_is_1_ceil_mode_is_True:
+// the last w window (taps 4, 6, 8 over 8 cells) overhangs by one tap, so it
+// averages 5 and 7 over 2 counted taps, not the 3-tap kernel
+#[test]
+fn onnx_lower_extra_average_pool_3d_ceil_overhang_is_not_counted() {
+    let attribute = vec![
+        int_attribute("ceil_mode", 1),
+        int_attribute("count_include_pad", 1),
+        ints_attribute("dilations", &[2, 2, 2]),
+        ints_attribute("kernel_shape", &[1, 1, 3]),
+        ints_attribute("strides", &[1, 1, 2]),
+    ];
+    let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let (actual, shape) = single_input!("AveragePool", attribute, &[1, 1, 1, 1, 8], &input)
+        .expect("lower AveragePool");
+
+    assert_close!("AveragePool", actual, [3.0, 5.0, 6.0]);
+    assert_eq!(shape, vec![1, 1, 1, 1, 3]);
+}
+
 macro_rules! lrn_input {
     () => {
         [1.0, -2.0, 3.0, 0.5, -1.0, 2.0, 4.0, -3.0]
