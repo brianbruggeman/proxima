@@ -924,6 +924,56 @@ fn a_constant_of_shape_filling_integers_folds_so_arithmetic_on_it_folds() -> Tes
     Ok(())
 }
 
+fn reshaped_by_range(start: i64, limit: i64, delta: i64) -> Result<Vec<u64>, Box<dyn Error>> {
+    let six_elements = TensorProto {
+        dims: vec![6],
+        data_type: 1,
+        float_data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            constant_node("start", &[start]),
+            constant_node("limit", &[limit]),
+            constant_node("delta", &[delta]),
+            chain_node("Range", &["start", "limit", "delta"], "dims", vec![]),
+            chain_node("Reshape", &["x", "dims"], "y", vec![]),
+        ],
+        name: "range_reshape",
+        initializer: vec![six_elements],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+    let (_, shape) = evaluated
+        .get(output)
+        .ok_or("the reshaped output is absent")?;
+    Ok(shape.to_vec())
+}
+
+#[test]
+fn a_range_over_integer_bounds_supplies_the_target_shape_of_a_reshape() -> TestResult {
+    let ascending = reshaped_by_range(2, 4, 1)?;
+    let descending = reshaped_by_range(3, 1, -1)?;
+
+    assert_eq!(ascending, [2, 3]);
+    assert_eq!(descending, [3, 2]);
+    assert_ne!(ascending, [3, 2], "control: the sequence order is kept");
+    assert_eq!(reshaped_by_range(6, 7, 1)?, [6]);
+    Ok(())
+}
+
 fn filled_shape_of_extent(
     count: TensorProto<'static>,
 ) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {

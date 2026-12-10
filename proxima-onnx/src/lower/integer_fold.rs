@@ -134,6 +134,57 @@ pub(super) fn fold_integer_elementwise(
     Ok(false)
 }
 
+/// Folds a `Range` over folded integer bounds into the fold state, for a
+/// caller that knows the output is read only as a lower-time constant (a
+/// reduction's axes), so no live typed node is needed. The length is the whole
+/// steps from start to limit, rounded up as the spec's ceil does; a zero delta
+/// or a bound the literal cannot hold exactly is left to the live lowering.
+/// Returns whether it folded.
+pub(super) fn fold_range(fold: &mut FoldState, node: &NodeProto<'_>) -> bool {
+    let Some((dtype, arrays)) = integer_operands(fold, node) else {
+        return false;
+    };
+    let Some(output) = node.output.first() else {
+        return false;
+    };
+    let [Some(start), Some(limit), Some(delta)] = [0, 1, 2].map(|at| single_integer(&arrays, at))
+    else {
+        return false;
+    };
+    let Some(sequence) = integer_sequence(start, limit, delta) else {
+        return false;
+    };
+    let length = sequence.len() as u64;
+    fold.constant_arrays.insert(output.to_string(), sequence);
+    fold.constant_dtypes.insert(output.to_string(), dtype);
+    fold.constant_tensor_shapes
+        .insert(output.to_string(), alloc::vec![length]);
+    true
+}
+
+fn single_integer(arrays: &[Elements], at: usize) -> Option<i64> {
+    match arrays.get(at)?.as_slice() {
+        &[only] => exact_integer(only).ok(),
+        _ => None,
+    }
+}
+
+fn integer_sequence(start: i64, limit: i64, delta: i64) -> Option<Elements> {
+    let span = i128::from(limit) - i128::from(start);
+    let step = i128::from(delta);
+    if step == 0 {
+        return None;
+    }
+    let count = if (span > 0) == (step > 0) && span != 0 {
+        (span.abs() + step.abs() - 1) / step.abs()
+    } else {
+        0
+    };
+    (0..count)
+        .map(|index| literal_of(i64::try_from(i128::from(start) + index * step).ok()?).ok())
+        .collect()
+}
+
 // an integer fill over a folded shape is itself a folded array; a float fill
 // stays the live constant the generator lowers
 fn fold_constant_of_shape(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {

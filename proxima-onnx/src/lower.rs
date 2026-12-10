@@ -498,7 +498,16 @@ fn lower_nodes(
     fold: &mut FoldState,
 ) -> Result<Vec<(NodeId, String)>, LowerError> {
     let mut matmul_names = Vec::new();
+    let slot_only = slot_only_names(graph);
     for node in &graph.node {
+        let read_only_as_constant = node
+            .output
+            .first()
+            .is_some_and(|name| slot_only.contains(name));
+        if node.op_type == "Range" && read_only_as_constant && integer_fold::fold_range(fold, node)
+        {
+            continue;
+        }
         lower_node(program, values, fold, node)?;
         if node.op_type == "MatMul"
             && let Some(output_name) = node.output.first()
