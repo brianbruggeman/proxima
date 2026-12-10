@@ -677,23 +677,68 @@ fn slot_reads<'graph, 'proto>(
 
 /// Names read in a constant slot and nowhere else (not as data by any node,
 /// not a graph output): their live `Op::Input` leaf would sit dead in the
-/// program.
+/// program. A read through a node that folds at lower time
+/// ([`folds_constants`]) counts as a constant read when every output of that
+/// node is itself slot-only: the `Sub`/`Div`/`Concat` chain a function body
+/// computes `Pad`'s pads with.
 fn slot_only_names<'proto>(
     graph: &GraphProto<'proto>,
 ) -> alloc::collections::BTreeSet<&'proto str> {
-    let read_as_data = |name: &str| {
-        graph.node.iter().any(|node| {
-            node.input
-                .iter()
-                .enumerate()
-                .any(|(index, &input)| input == name && !takes_constant_operand(node, index))
-        })
+    let folding = || {
+        graph
+            .node
+            .iter()
+            .filter(|node| folds_constants(node.op_type))
     };
-    let is_graph_output = |name: &str| graph.output.iter().any(|output| output.name == name);
-    slot_reads(graph)
-        .map(|(name, _, _)| name)
-        .filter(|&name| !read_as_data(name) && !is_graph_output(name))
-        .collect()
+    let chain = folding().flat_map(|node| node.input.iter().chain(&node.output));
+    let direct = slot_reads(graph).map(|(name, _, _)| name);
+    let mut names: alloc::collections::BTreeSet<&'proto str> =
+        direct.chain(chain.copied()).collect();
+    names.remove("");
+    loop {
+        let before = names.len();
+        let escapes = |name: &str| escapes_constant_reads(graph, &names, name);
+        let kept: alloc::collections::BTreeSet<&'proto str> = names
+            .iter()
+            .copied()
+            .filter(|&name| !escapes(name))
+            .collect();
+        names = kept;
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
+/// Whether `name` is a graph output or is read as live data: by a node that is
+/// neither a constant slot read of it nor a folding node whose outputs are all
+/// in `names`.
+fn escapes_constant_reads(
+    graph: &GraphProto<'_>,
+    names: &alloc::collections::BTreeSet<&str>,
+    name: &str,
+) -> bool {
+    let folded_through = |node: &NodeProto<'_>| {
+        folds_constants(node.op_type) && node.output.iter().all(|output| names.contains(output))
+    };
+    let reads_live = graph.node.iter().any(|node| {
+        let reads = node
+            .input
+            .iter()
+            .enumerate()
+            .filter(|&(_, &input)| input == name);
+        let live = reads
+            .clone()
+            .any(|(index, _)| !takes_constant_operand(node, index));
+        live && !folded_through(node)
+    });
+    reads_live || graph.output.iter().any(|output| output.name == name)
+}
+
+/// Ops whose lowering folds at lower time when every operand is a lower-time
+/// constant: [`integer_fold`]'s elementwise ops and `Concat`.
+fn folds_constants(op_type: &str) -> bool {
+    op_type == "Concat" || integer_fold::folds(op_type)
 }
 
 /// Graph inputs the lowering consumes only through constant slots
@@ -714,6 +759,24 @@ pub fn lower_time_inputs<'proto>(
         .collect()
 }
 
+// names the first node that reads the lower-time input `name` and the slot it reads it in
+fn unpinned_input(graph: &GraphProto<'_>, name: &str) -> LowerError {
+    let read = graph.node.iter().find_map(|node| {
+        let index = node.input.iter().position(|&input| input == name)?;
+        Some((node, index))
+    });
+    let (node_name, op_type, index) = read.map_or(("", "", 0), |(node, index)| {
+        (node.name, node.op_type, index)
+    });
+    LowerError::UnsupportedShape {
+        name: node_name.to_string(),
+        op_type: op_type.to_string(),
+        reason: format!(
+            "graph input {name:?} feeds lower-time slot {index} of {op_type}; its value must be pinned (lower_graph_pinned_with_values)"
+        ),
+    }
+}
+
 /// Records the supplied value of every [`lower_time_inputs`] name as fold
 /// data, exactly where a real initializer's decoded data goes. A name with no
 /// supplied value is an error naming the input and the slot that reads it.
@@ -723,15 +786,10 @@ fn bind_pinned_inputs<'proto>(
     fold: &mut FoldState,
 ) -> Result<alloc::collections::BTreeSet<&'proto str>, LowerError> {
     let pinned = lower_time_inputs(graph);
-    for (name, node, index) in slot_reads(graph).filter(|(name, _, _)| pinned.contains(name)) {
-        let data = supplied.get(name).ok_or_else(|| LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!(
-                "graph input {name:?} feeds lower-time slot {index} of {}; its value must be pinned (lower_graph_pinned_with_values)",
-                node.op_type
-            ),
-        })?;
+    for name in pinned.iter().copied() {
+        let data = supplied
+            .get(name)
+            .ok_or_else(|| unpinned_input(graph, name))?;
         fold.initializer_data.insert(name.to_string(), data.clone());
         if let Some(input) = graph.input.iter().find(|input| input.name == name) {
             fold.constant_dtypes

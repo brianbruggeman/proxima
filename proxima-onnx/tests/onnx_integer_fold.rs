@@ -3,10 +3,17 @@
 //! pads and crop bounds with. Values are int64, the type those graphs use;
 //! each case has a control that alters the expected value and must differ.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 
-use proxima_onnx::lower::lower_graph;
-use proxima_onnx::messages::{GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::lower::{
+    NamedTensors, lower_graph, lower_graph_pinned_with_values, lower_time_inputs,
+};
+use proxima_onnx::messages::{
+    AttributeProto, GraphProto, NodeProto, TensorProto, TypeProto, TypeProtoTensor, TypeValue,
+    ValueInfoProto,
+};
+use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -155,6 +162,102 @@ fn add_folds_across_a_negative_operand() -> TestResult {
         folded,
         [-4.0, 5.0],
         "control: the single element broadcasts with its sign"
+    );
+    Ok(())
+}
+
+fn chain_node(
+    op_type: &'static str,
+    input: &[&'static str],
+    output: &'static str,
+    attribute: Vec<AttributeProto<'static>>,
+) -> NodeProto<'static> {
+    NodeProto {
+        input: input.to_vec(),
+        output: vec![output],
+        op_type,
+        name: op_type,
+        attribute,
+        ..NodeProto::default()
+    }
+}
+
+fn image() -> TensorProto<'static> {
+    TensorProto {
+        dims: vec![3],
+        data_type: 1,
+        float_data: vec![1.0, 2.0, 3.0],
+        name: "x",
+        ..TensorProto::default()
+    }
+}
+
+// the pads chain a CenterCropPad function body computes: pad = max(target, shape(x)) - shape(x), split in two
+fn centre_pad_graph() -> GraphProto<'static> {
+    let axis = AttributeProto {
+        name: "axis",
+        i: 0,
+        ..AttributeProto::default()
+    };
+    let value_info = |name| ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Tensor(TypeProtoTensor {
+                elem_type: 7,
+                shape: None,
+            })),
+            ..TypeProto::default()
+        }),
+        ..ValueInfoProto::default()
+    };
+    GraphProto {
+        node: vec![
+            chain_node("Shape", &["x"], "x_shape", vec![]),
+            chain_node("Max", &["target", "x_shape"], "padded", vec![]),
+            chain_node("Sub", &["padded", "x_shape"], "amount", vec![]),
+            chain_node("Div", &["amount", "two"], "head", vec![]),
+            chain_node("Sub", &["amount", "head"], "tail", vec![]),
+            chain_node("Concat", &["head", "tail"], "pads", vec![axis]),
+            chain_node("Pad", &["x", "pads"], "y", vec![]),
+        ],
+        name: "centre_pad",
+        initializer: vec![int64_tensor("two", &[2]), image()],
+        input: vec![value_info("target")],
+        output: vec![value_info("y")],
+        ..GraphProto::default()
+    }
+}
+
+#[test]
+fn a_graph_input_feeding_only_a_fold_chain_into_pads_is_pinned_by_value() -> TestResult {
+    let graph = centre_pad_graph();
+
+    let pinned = lower_time_inputs(&graph);
+
+    assert_eq!(pinned.into_iter().collect::<Vec<_>>(), ["target"]);
+    Ok(())
+}
+
+#[test]
+fn pad_amounts_computed_from_shape_arithmetic_pad_the_input_evenly() -> TestResult {
+    let graph = centre_pad_graph();
+    let pinned = NamedTensors::from([("target".to_string(), vec![6.0])]);
+
+    let lowered = lower_graph_pinned_with_values(&graph, &BTreeMap::new(), &pinned)?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+
+    let (data, _shape) = evaluated.get(output).ok_or("the padded output is absent")?;
+    assert_eq!(data, [0.0, 1.0, 2.0, 3.0, 0.0, 0.0]);
+    assert_ne!(
+        data,
+        [0.0, 0.0, 1.0, 2.0, 3.0, 0.0],
+        "control: the odd element goes to the tail"
     );
     Ok(())
 }

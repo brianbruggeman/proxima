@@ -32,6 +32,12 @@ fn combine_for(op_type: &str) -> Option<Combine> {
         _ => None,
     }
 }
+
+/// Whether [`fold_integer_elementwise`] has a fold for `op_type`.
+pub(super) fn folds(op_type: &str) -> bool {
+    combine_for(op_type).is_some()
+}
+
 /// Folds `node` when its op has an integer fold and every operand is a
 /// lower-time constant of one integer element type. Returns whether it
 /// folded; a node that does not fold is left for the live lowering.
