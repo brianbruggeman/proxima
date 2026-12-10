@@ -856,3 +856,34 @@ fn a_size_keeps_its_integer_type_so_arithmetic_on_it_folds() -> TestResult {
     assert_eq!(size_of_shape_less_one(&[5, 6, 7, 8])?, [3.0]);
     Ok(())
 }
+
+fn identity_then_sub(axis: i64) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let graph = GraphProto {
+        node: vec![
+            constant_node("axis", &[axis]),
+            constant_node("rank", &[4]),
+            chain_node("Identity", &["axis"], "pos_axis", vec![]),
+            chain_node("Sub", &["rank", "pos_axis"], "y", vec![]),
+        ],
+        name: "identity_then_sub",
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) = found.ok_or("Sub over the identity did not fold")?;
+    Ok(data.clone())
+}
+
+#[test]
+fn an_identity_over_a_folded_constant_keeps_its_integer_type_so_arithmetic_folds() -> TestResult {
+    let folded = identity_then_sub(1)?;
+
+    assert_eq!(folded, [3.0]);
+    assert_ne!(folded, [5.0], "control: the subtraction is applied");
+    assert_eq!(identity_then_sub(3)?, [1.0]);
+    Ok(())
+}

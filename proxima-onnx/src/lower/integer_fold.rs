@@ -65,6 +65,7 @@ pub(super) fn folds(op_type: &str) -> bool {
         || logic_for(op_type).is_some()
         || op_type == "Where"
         || op_type == "Cast"
+        || op_type == "Identity"
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -124,7 +125,35 @@ pub(super) fn fold_integer_elementwise(
     if node.op_type == "Cast" {
         return fold_cast(fold, node);
     }
+    if node.op_type == "Identity" {
+        return Ok(fold_identity(fold, node));
+    }
     Ok(false)
+}
+
+// an identity hands its folded operand on unchanged: values, dtype and declared dims
+fn fold_identity(fold: &mut FoldState, node: &NodeProto<'_>) -> bool {
+    let (Some(input), Some(output)) = (node.input.first(), node.output.first()) else {
+        return false;
+    };
+    // an initializer stays a live tensor: a branch output must remain bound
+    if fold.initializer_data.contains_key(*input) {
+        return false;
+    }
+    let Some(array) = folded_array(fold, input) else {
+        return false;
+    };
+    let dtype = fold.constant_dtypes.get(*input).copied();
+    let shape = fold.constant_tensor_shapes.get(*input).cloned();
+    fold.constant_arrays.insert(output.to_string(), array);
+    if let Some(dtype) = dtype {
+        fold.constant_dtypes.insert(output.to_string(), dtype);
+    }
+    if let Some(shape) = shape {
+        fold.constant_tensor_shapes
+            .insert(output.to_string(), shape);
+    }
+    true
 }
 
 // write a folded output back to the fold state under its element dtype
