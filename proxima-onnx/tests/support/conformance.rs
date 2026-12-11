@@ -28,9 +28,11 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
+use proxima_numeric::DType;
 use proxima_onnx::lower::{
-    InputStructure, NamedStrings, NamedStructures, NamedTensors, StringTensor, decode_initializers,
-    decode_string_tensor, element_format, lower_graph_with_strings, lower_time_inputs,
+    InputStructure, NamedStrings, NamedStructures, NamedTensors, StringTensor,
+    decode_element_payload, decode_initializers, decode_string_tensor, element_format,
+    lower_graph_with_strings, lower_time_inputs,
 };
 use proxima_onnx::messages::DimensionValue;
 use proxima_onnx::{
@@ -38,7 +40,8 @@ use proxima_onnx::{
     ValueInfoProto, decode_numeric_tensor, decode_optional, decode_sequence, decode_tensor,
     parse_complete,
 };
-use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named};
+use proxima_tensor::Op;
+use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named_exact};
 use proxima_tensor::op::ConstantLiteral;
 
 const FLOAT_DATA_TYPE: i32 = 1;
@@ -445,6 +448,26 @@ struct SplitInputs {
     structures: NamedStructures,
     extents: BTreeMap<String, u64>,
     live: Vec<Vec<ConstantLiteral>>,
+    payloads: Vec<Option<Payload>>,
+}
+
+/// An element dtype and the little-endian bytes of a tensor's declared elements, kept beside the
+/// word decode so an integer input can be fed at its own width.
+type Payload = (DType, Vec<u8>);
+
+/// The words and payloads of the live inputs, index for index.
+#[derive(Clone, Copy)]
+struct LiveFeeds<'a> {
+    words: &'a [Vec<ConstantLiteral>],
+    payloads: &'a [Option<Payload>],
+}
+
+fn payloads_of(group: &Option<Vec<TensorProto<'_>>>) -> Vec<Option<Payload>> {
+    group
+        .iter()
+        .flatten()
+        .map(|tensor| decode_element_payload(tensor).ok())
+        .collect()
 }
 
 fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs, Outcome> {
@@ -458,6 +481,7 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
         structures: NamedStructures::new(),
         extents: BTreeMap::new(),
         live: Vec::new(),
+        payloads: Vec::new(),
     };
     for (info, group) in declared.iter().zip(&groups) {
         if let Some(tensor) = group.iter().flatten().next() {
@@ -486,6 +510,7 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
                     .structures
                     .insert(info.name.to_string(), structure_of(value, group));
                 split.live.extend(words);
+                split.payloads.extend(payloads_of(group));
             }
             _ if lower_time.contains(info.name) => {
                 split.pinned.insert(
@@ -493,7 +518,10 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
                     words.into_iter().next().unwrap_or_default(),
                 );
             }
-            _ => split.live.extend(words),
+            _ => {
+                split.live.extend(words);
+                split.payloads.extend(payloads_of(group));
+            }
         }
     }
     Ok(split)
@@ -519,7 +547,10 @@ fn run_lowered(
     split: &SplitInputs,
     wants: &[TensorProto<'_>],
 ) -> Outcome {
-    let live = split.live.as_slice();
+    let live = LiveFeeds {
+        words: split.live.as_slice(),
+        payloads: split.payloads.as_slice(),
+    };
     match fixed {
         Some(lowered) => compare_all(graph, lowered, live, wants),
         None => match lower_with(graph, (&split.pinned, &split.structures), &split.extents) {
@@ -537,7 +568,7 @@ fn is_string_want(want: &TensorProto<'_>) -> bool {
 fn compare_all(
     graph: &GraphProto<'_>,
     (lowered, strings): &LoweredStrings,
-    live: &[Vec<ConstantLiteral>],
+    live: LiveFeeds<'_>,
     wants: &[TensorProto<'_>],
 ) -> Outcome {
     if wants.is_empty() {
@@ -610,17 +641,18 @@ fn compare_string_output(
 
 fn evaluate_and_compare(
     lowered: &Lowered,
-    live: &[Vec<ConstantLiteral>],
+    live: LiveFeeds<'_>,
     wants: &[TensorProto<'_>],
 ) -> Outcome {
     if wants.is_empty() && lowered.graph_outputs.is_empty() {
         return Outcome::Pass;
     }
     // a graph with no numeric output reaches here only after its string outputs compared
-    if live.len() != lowered.graph_inputs.len() || wants.len() != lowered.graph_outputs.len() {
+    let live_count = live.words.len();
+    if live_count != lowered.graph_inputs.len() || wants.len() != lowered.graph_outputs.len() {
         return error(
             Stage::Decode,
-            count_mismatch(lowered, live.len(), wants.len()),
+            count_mismatch(lowered, live_count, wants.len()),
         );
     }
     match evaluate_lowered(lowered, live) {
@@ -637,11 +669,17 @@ fn count_mismatch(lowered: &Lowered, live: usize, wants: usize) -> String {
     )
 }
 
+// the word feeds: every initializer and every live input that is not fed exactly
 fn named_feeds<'a>(
     lowered: &'a Lowered,
-    live: &'a [Vec<ConstantLiteral>],
+    live: LiveFeeds<'a>,
+    exact: &[(&str, TypedBuffer)],
 ) -> Vec<(&'a str, &'a [ConstantLiteral])> {
-    let fed = lowered.graph_inputs.iter().zip(live);
+    let fed = lowered
+        .graph_inputs
+        .iter()
+        .zip(live.words)
+        .filter(|(name, _)| exact.iter().all(|(held, _)| *held != name.as_str()));
     lowered
         .initializers
         .iter()
@@ -650,17 +688,51 @@ fn named_feeds<'a>(
         .collect()
 }
 
-fn evaluate_lowered(
-    lowered: &Lowered,
-    live: &[Vec<ConstantLiteral>],
-) -> Result<Evaluated, Outcome> {
-    let named = named_feeds(lowered, live);
+fn leaf_dtype(lowered: &Lowered, name: &str) -> Option<DType> {
+    lowered
+        .program
+        .iter()
+        .find(|node| matches!(node, Op::Input { .. }) && node.name() == Some(name))
+        .map(Op::dtype)
+}
+
+// a live input whose lowered leaf is an integer of the dtype it was declared at is fed at that
+// width through its element row; no row that holds its bytes is a refusal naming the input
+fn exact_feeds<'a>(
+    lowered: &'a Lowered,
+    live: LiveFeeds<'_>,
+) -> Result<Vec<(&'a str, TypedBuffer)>, Outcome> {
+    let mut exact = Vec::new();
+    for (name, payload) in lowered.graph_inputs.iter().zip(live.payloads) {
+        let Some((dtype, bytes)) = payload else {
+            continue;
+        };
+        if leaf_dtype(lowered, name) != Some(*dtype) || !dtype.is_integer() {
+            continue;
+        }
+        let buffer = TypedBuffer::from_le_bytes(*dtype, bytes).ok_or_else(|| {
+            let reason = format!("input {name} of {dtype:?} has no element row that holds it");
+            error(Stage::Decode, reason)
+        })?;
+        exact.push((name.as_str(), buffer));
+    }
+    Ok(exact)
+}
+
+fn evaluate_lowered(lowered: &Lowered, live: LiveFeeds<'_>) -> Result<Evaluated, Outcome> {
+    let exact = exact_feeds(lowered, live)?;
+    let named = named_feeds(lowered, live, &exact);
+    let exact_refs = exact
+        .iter()
+        .map(|(name, buffer)| (*name, buffer))
+        .collect::<Vec<_>>();
     let nodes = lowered
         .graph_outputs
         .iter()
         .map(|(_, node)| *node)
         .collect::<Vec<_>>();
-    match guarded(|| evaluate_named(&lowered.program, &[], &named, &nodes)) {
+    let fed = (exact_refs.as_slice(), nodes.as_slice());
+    match guarded(|| evaluate_named_exact(&lowered.program, &[], &named, fed)) {
         Ok(Ok(evaluated)) => Ok(evaluated),
         Ok(Err(source)) => Err(error(Stage::Evaluate, source)),
         Err(message) => Err(panicked(Stage::Evaluate, message)),
@@ -759,6 +831,17 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
                 ),
             );
         }
+        if let Some(wanted) = exact_want(typed, want_tensor) {
+            if let Some((index, held, expected)) = typed.first_difference(&wanted) {
+                return Outcome::Fail {
+                    output,
+                    index,
+                    got: held.bits().to_string(),
+                    want: expected.bits().to_string(),
+                };
+            }
+            continue;
+        }
         // onnx backend-test tolerance: |got - want| <= atol + rtol * |want|; equal values and NaN pairs are close, as numpy assert_allclose does
         let mismatch = got.iter().zip(&want).position(|(&got_value, &want_value)| {
             let close = got_value == want_value
@@ -777,6 +860,19 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
         }
     }
     Outcome::Pass
+}
+
+// an integer output compares at its own width: the expected tensor read through the element row of
+// the output's dtype, never narrowed to a word; None where no row holds the dtype
+fn exact_want(typed: &TypedBuffer, want: &TensorProto<'_>) -> Option<TypedBuffer> {
+    let dtype = typed.dtype();
+    if !dtype.is_integer() {
+        return None;
+    }
+    let (declared, bytes) = decode_element_payload(want).ok()?;
+    (declared == dtype)
+        .then(|| TypedBuffer::from_le_bytes(dtype, &bytes))
+        .flatten()
 }
 
 // the words an output compares as: each element of the typed buffer through its own row's exact value
@@ -809,6 +905,7 @@ mod tests {
         Dimension, DimensionValue, GraphProto, ModelProto, NodeProto, OperatorSetIdProto,
         TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto, write_model_proto,
     };
+    use proxima_tensor::cpu::evaluate_named;
     use proxima_tensor::op::ConstantLiteral;
 
     const SHAPE: [i64; 2] = [2, 3];

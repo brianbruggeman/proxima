@@ -580,7 +580,7 @@ fn bind_graph_inputs(
         }
         if is_structured_type(input) {
             let structure = pinned_structure(input, structures)?;
-            let dtype = live_leaf_dtype(graph, input, structured_leaf_dtype(input)?);
+            let dtype = live_leaf_dtype(graph, input, structured_leaf_dtype(input)?)?;
             let leaves = bind_structured_input(input, structure, dtype, program, values, fold);
             graph_inputs.extend(leaves);
             continue;
@@ -722,7 +722,7 @@ fn bind_live_input(
     values: &mut BTreeMap<String, Value>,
 ) -> Result<(), LowerError> {
     let shape = value_info_shape(input, pins)?;
-    let dtype = live_leaf_dtype(graph, input, value_info_dtype(input));
+    let dtype = live_leaf_dtype(graph, input, value_info_dtype(input))?;
     bind_input_leaf(program, values, input.name, dtype, shape);
     Ok(())
 }
@@ -731,12 +731,28 @@ fn bind_live_input(
 /// when the input feeds `Gather` indices, else the pipeline width, with the
 /// graph output retagging to the declared type. One rule for tensor inputs
 /// and for the elements of a sequence input.
-fn live_leaf_dtype(graph: &GraphProto<'_>, input: &ValueInfoProto<'_>, declared: DType) -> DType {
+fn live_leaf_dtype(
+    graph: &GraphProto<'_>,
+    input: &ValueInfoProto<'_>,
+    declared: DType,
+) -> Result<DType, LowerError> {
     if graph_input_feeds_gather_indices(graph, input.name) {
-        declared
-    } else {
-        DType::FLOAT32
+        return Ok(declared);
     }
+    if graph_input_feeds_bitwise(graph, input.name) {
+        return Ok(declared_output_dtype(input)?.unwrap_or(declared));
+    }
+    Ok(DType::FLOAT32)
+}
+
+/// Whether `name` is an operand of a bitwise node: its leaf is bound at the declared integer
+/// element, so the evaluator is fed the exact integers and the bitwise [`ScalarOp`]s compute in
+/// that element's own row ([`bitwise`]).
+fn graph_input_feeds_bitwise(graph: &GraphProto<'_>, name: &str) -> bool {
+    graph
+        .node
+        .iter()
+        .any(|node| bitwise::is_bitwise(node.op_type) && node.input.contains(&name))
 }
 
 /// Lowers every node in order; returns the `MatMul` outputs by node id.
@@ -10549,6 +10565,19 @@ pub fn decode_numeric_tensor(tensor: &TensorProto<'_>) -> Result<Vec<f32>, Lower
     }
     decoded.truncate(wanted);
     Ok(decoded)
+}
+
+/// A tensor's declared element dtype and the little-endian bytes of exactly its declared
+/// elements, undecoded: the form an exact feed reads through the element row of the dtype, where
+/// [`decode_numeric_tensor`] narrows every element to a word.
+///
+/// # Errors
+/// [`LowerError::UnknownElementType`] naming the id when no numeric format claims it;
+/// [`LowerError::UndecodableInitializer`] when the format has no dtype.
+pub fn decode_element_payload(tensor: &TensorProto<'_>) -> Result<(DType, Vec<u8>), LowerError> {
+    let format = element_format(tensor.data_type)?;
+    let dtype = format.to_dtype().ok_or_else(|| undecodable(tensor))?;
+    Ok((dtype, initializer_payload(tensor, &format)))
 }
 
 /// A tensor's payload as little-endian element bytes: `raw_data`, else its

@@ -5,14 +5,15 @@
 // the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
 #![allow(clippy::expect_used)]
 
-use proxima_onnx::lower::{LowerError, lower_graph};
+use proxima_numeric::DType;
+use proxima_onnx::lower::{LowerError, decode_element_payload, lower_graph};
 use proxima_onnx::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorShapeProto, TypeProto,
     TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::TensorError;
-use proxima_tensor::cpu::{Evaluated, evaluate_named};
+use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named, evaluate_named_exact};
 use proxima_tensor::op::{ConstantLiteral, NodeId};
 
 #[macro_use]
@@ -23,6 +24,7 @@ struct Fixture {
     element_type: i32,
     dims: Vec<i64>,
     values: Vec<ConstantLiteral>,
+    payload: (DType, Vec<u8>),
 }
 
 macro_rules! node_values {
@@ -34,6 +36,7 @@ macro_rules! node_values {
             element_type: tensor.data_type,
             dims: tensor.dims.clone(),
             values: decode_numeric_tensor(&tensor).expect("fixture decodes"),
+            payload: decode_element_payload(&tensor).expect("fixture has element bytes"),
         }
     }};
 }
@@ -233,10 +236,7 @@ fn xor_of_int16_matches_the_node_suite_output() {
     );
 }
 
-fn evaluate_declared(
-    op_type: &'static str,
-    operands: &[&Fixture],
-) -> (Result<Evaluated, TensorError>, NodeId) {
+fn declared_graph(op_type: &'static str, operands: &[&Fixture]) -> GraphProto<'static> {
     let names = ["x", "y"];
     let node = NodeProto {
         input: names[..operands.len()].to_vec(),
@@ -245,7 +245,7 @@ fn evaluate_declared(
         name: "bit_node",
         ..NodeProto::default()
     };
-    let graph = GraphProto {
+    GraphProto {
         node: vec![node],
         name: "bit_graph",
         input: operands
@@ -255,7 +255,51 @@ fn evaluate_declared(
             .collect(),
         output: vec![live_input("z", operands[0])],
         ..GraphProto::default()
-    };
+    }
+}
+
+// every operand fed at its own width through its element row, never narrowed to a word
+fn evaluate_exact(op_type: &'static str, operands: &[&Fixture]) -> TypedBuffer {
+    let graph = declared_graph(op_type, operands);
+    let lowered = lower_graph(&graph).expect("the bitwise op lowers");
+    let buffers: Vec<TypedBuffer> = operands
+        .iter()
+        .map(|fixture| {
+            let (dtype, bytes) = &fixture.payload;
+            TypedBuffer::from_le_bytes(*dtype, bytes)
+                .expect("an integer operand has an element row")
+        })
+        .collect();
+    let names = ["x", "y"];
+    let fed: Vec<(&str, &TypedBuffer)> = names.into_iter().zip(&buffers).collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named_exact(&lowered.program, &[], &[], (&fed, &[output]))
+        .expect("the exact feed evaluates");
+    let (typed, _) = evaluated
+        .get_typed(output)
+        .expect("the graph output is held in its own row");
+    typed.clone()
+}
+
+fn assert_exact(op_type: &'static str, operands: &[&Fixture], expected: &Fixture) {
+    let (dtype, bytes) = &expected.payload;
+    let want = TypedBuffer::from_le_bytes(*dtype, bytes).expect("the output has an element row");
+
+    let got = evaluate_exact(op_type, operands);
+
+    assert_eq!(got, want);
+    let mut altered = bytes.clone();
+    altered[0] ^= 1;
+    let altered = TypedBuffer::from_le_bytes(*dtype, &altered).expect("altered bytes read");
+    assert_ne!(got, altered, "an altered expectation must not match");
+}
+
+fn evaluate_declared(
+    op_type: &'static str,
+    operands: &[&Fixture],
+) -> (Result<Evaluated, TensorError>, NodeId) {
+    let names = ["x", "y"];
+    let graph = declared_graph(op_type, operands);
     let lowered = lower_graph(&graph).expect("the bitwise op lowers");
     let named: Vec<(&str, &[ConstantLiteral])> = operands
         .iter()
@@ -290,6 +334,33 @@ fn not_of_full_range_int32_is_stored_in_its_own_row_and_matches_the_node_suite_o
     let mut altered = expected.values.clone();
     altered[0] += 65_536.0;
     assert_ne!(stored, altered, "an altered expectation must not match");
+}
+
+#[test]
+fn and_of_full_range_int32_is_exact_through_a_typed_feed() {
+    let lhs = node_values!("test_bitwise_and_i32_2d", "input_0");
+    let rhs = node_values!("test_bitwise_and_i32_2d", "input_1");
+    let expected = node_values!("test_bitwise_and_i32_2d", "output_0");
+
+    assert_exact("BitwiseAnd", &[&lhs, &rhs], &expected);
+}
+
+#[test]
+fn or_of_full_range_int32_is_exact_through_a_typed_feed() {
+    let lhs = node_values!("test_bitwise_or_i32_2d", "input_0");
+    let rhs = node_values!("test_bitwise_or_i32_2d", "input_1");
+    let expected = node_values!("test_bitwise_or_i32_2d", "output_0");
+
+    assert_exact("BitwiseOr", &[&lhs, &rhs], &expected);
+}
+
+#[test]
+fn and_of_broadcast_uint64_past_two_to_the_53_is_exact_through_a_typed_feed() {
+    let lhs = node_values!("test_bitwise_and_ui64_bcast_3v1d", "input_0");
+    let rhs = node_values!("test_bitwise_and_ui64_bcast_3v1d", "input_1");
+    let expected = node_values!("test_bitwise_and_ui64_bcast_3v1d", "output_0");
+
+    assert_exact("BitwiseAnd", &[&lhs, &rhs], &expected);
 }
 
 #[test]

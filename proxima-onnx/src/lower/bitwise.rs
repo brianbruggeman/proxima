@@ -19,6 +19,14 @@ use super::{
 };
 use crate::messages::NodeProto;
 
+/// Whether `op_type` is one of the ONNX bitwise ops this module lowers.
+pub(super) fn is_bitwise(op_type: &str) -> bool {
+    matches!(
+        op_type,
+        "BitShift" | "BitwiseNot" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor"
+    )
+}
+
 struct BitFrame {
     dtype: DType,
     shape: Vec<u64>,

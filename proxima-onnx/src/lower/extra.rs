@@ -3449,6 +3449,9 @@ pub(super) fn require_exact_integer_operands(
             ),
         )
     })?;
+    // an initializer is decoded into words, so no initializer holds an integer past the word's
+    // significand whatever element it declares
+    let limit = limit.min(1_u64 << ConstantLiteral::MANTISSA_DIGITS);
     for name in &node.input {
         let past = fold.initializer_data.get(*name).is_some_and(|data| {
             data.iter()
