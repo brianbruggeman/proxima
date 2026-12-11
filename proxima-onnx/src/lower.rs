@@ -479,6 +479,9 @@ fn bind_initializer(
     fold.initializer_data.insert(name.clone(), data.clone());
     let dtype = onnx_dtype_to_op_dtype(tensor.data_type);
     fold.constant_dtypes.insert(name.clone(), dtype);
+    if tensor.dims.is_empty() {
+        fold.constant_tensor_shapes.insert(name.clone(), Vec::new());
+    }
     if live {
         bind_input_leaf(program, values, tensor.name, dtype, tensor_shape(tensor));
         let format = element_format(tensor.data_type)?;
@@ -1168,6 +1171,10 @@ fn bind_pinned_inputs<'proto>(
         if let Some(input) = graph.input.iter().find(|input| input.name == name) {
             fold.constant_dtypes
                 .insert(name.to_string(), value_info_dtype(input));
+            if declares_scalar(input) {
+                fold.constant_tensor_shapes
+                    .insert(name.to_string(), Vec::new());
+            }
         }
     }
     Ok(pinned)
@@ -10210,6 +10217,22 @@ fn value_info_dtype(value_info: &ValueInfoProto<'_>) -> DType {
         return DType::FLOAT32;
     };
     onnx_dtype_to_op_dtype(tensor_type.elem_type)
+}
+
+/// Whether `value_info` declares a rank-0 tensor, which a flat array cannot
+/// tell from a one-element vector.
+fn declares_scalar(value_info: &ValueInfoProto<'_>) -> bool {
+    let tensor =
+        value_info
+            .r#type
+            .as_ref()
+            .and_then(|type_proto| match type_proto.value.as_ref() {
+                Some(TypeValue::Tensor(tensor_type)) => Some(tensor_type),
+                _ => None,
+            });
+    tensor
+        .and_then(|tensor_type| tensor_type.shape.as_ref())
+        .is_some_and(|shape| shape.dim.is_empty())
 }
 
 /// Whether `name` is ever read as a `Gather` node's `indices` operand

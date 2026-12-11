@@ -243,3 +243,39 @@ fn onnx_output_shapes_a_plain_add_output_adds_no_node() {
     assert_ne!(outcome.program_len, 4);
     assert_close!("Add", outcome.data, [11.0, 22.0]);
 }
+
+fn int64_tensor(name: &'static str, dims: &[i64], data: &[i64]) -> TensorProto<'static> {
+    TensorProto {
+        dims: dims.to_vec(),
+        data_type: 7,
+        int64_data: data.to_vec(),
+        name,
+        ..TensorProto::default()
+    }
+}
+
+// a rank-0 initializer records an empty shape, so an integer fold over two of them is a scalar
+#[test]
+fn onnx_output_shapes_a_folded_sum_of_rank_zero_initializers_is_a_scalar() {
+    let outcome = run(
+        vec![node("Add", &["a", "b"], Vec::new())],
+        vec![int64_tensor("a", &[], &[3]), int64_tensor("b", &[], &[4])],
+    );
+
+    assert_eq!(outcome.logical, Vec::<u64>::new());
+    assert_ne!(outcome.logical, vec![1]);
+    assert_close!("Add", outcome.data, [7.0]);
+}
+
+// the control: one-element vector initializers keep their [1] shape
+#[test]
+fn onnx_output_shapes_a_folded_sum_of_one_element_vectors_stays_a_vector() {
+    let outcome = run(
+        vec![node("Add", &["a", "b"], Vec::new())],
+        vec![int64_tensor("a", &[1], &[3]), int64_tensor("b", &[1], &[4])],
+    );
+
+    assert_eq!(outcome.logical, vec![1]);
+    assert_ne!(outcome.logical, Vec::<u64>::new());
+    assert_close!("Add", outcome.data, [7.0]);
+}
