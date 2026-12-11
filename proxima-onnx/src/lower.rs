@@ -1287,6 +1287,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "RotaryEmbedding",
     "CausalConvWithState",
     "RNN",
+    "GRU",
     "FlexAttention",
     "TopK",
     "GridSample",
@@ -1504,6 +1505,7 @@ fn lower_node(
             causal_conv::lower_causal_conv_with_state(program, values, fold, node)
         }
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
+        "GRU" => recurrence::lower_gru(program, values, fold, node),
         "FlexAttention" => flex_attention::lower_flex_attention(program, values, fold, node),
         "TopK" => topk::lower_topk(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),

@@ -422,3 +422,341 @@ fn bias_steps(node: &NodeProto<'_>, scope: &Scope) -> Result<Vec<BodyStep>, Lowe
     ));
     Ok(steps)
 }
+
+/// `GRU(X, W, R, B?, sequence_lens?, initial_h?)` into `(Y?, Y_h?)`.
+pub(super) fn lower_gru(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_recurrence(program, values, fold, node, gru_cell)
+}
+
+/// Slices the transposed `W_T` and `R_T` (and the squeezed `B`, when given)
+/// into `gates` equal parts: `WG<k>`, `RG<k>`, `Wb<k>` and `Rb<k>`. The gate
+/// order is the op's own (GRU z, r, h), so LSTM's four gates reuse it.
+fn gate_steps(
+    node: &NodeProto<'_>,
+    scope: &Scope,
+    gates: usize,
+) -> Result<Vec<BodyStep>, LowerError> {
+    let hidden = hidden_size(node)?;
+    let (axis_zero, axis_one) = (scope.name("Axis0"), scope.name("Axis1"));
+    let mut steps = alloc::vec![BodyStep::ints_constant(&axis_one, &[1])];
+    for gate in 0..gates {
+        let (start, end) = (
+            scope.name(&format!("GStart{gate}")),
+            scope.name(&format!("GEnd{gate}")),
+        );
+        steps.push(BodyStep::ints_constant(&start, &[gate as i64 * hidden]));
+        steps.push(BodyStep::ints_constant(&end, &[(gate as i64 + 1) * hidden]));
+        for role in ["W", "R"] {
+            steps.push(BodyStep::new(
+                "Slice",
+                &[&scope.name(&format!("{role}_T")), &start, &end, &axis_one],
+                &[&scope.name(&format!("{role}G{gate}"))],
+            ));
+        }
+        if scope.has_bias {
+            let (second_start, second_end) = (
+                scope.name(&format!("GRStart{gate}")),
+                scope.name(&format!("GREnd{gate}")),
+            );
+            steps.push(BodyStep::ints_constant(
+                &second_start,
+                &[(gates + gate) as i64 * hidden],
+            ));
+            steps.push(BodyStep::ints_constant(
+                &second_end,
+                &[(gates + gate + 1) as i64 * hidden],
+            ));
+            for (role, from, to) in [("Wb", &start, &end), ("Rb", &second_start, &second_end)] {
+                steps.push(BodyStep::new(
+                    "Slice",
+                    &[&scope.name("B"), from, to, &axis_zero],
+                    &[&scope.name(&format!("{role}{gate}"))],
+                ));
+            }
+        }
+    }
+    Ok(steps)
+}
+
+fn require_gru_activations(node: &NodeProto<'_>) -> Result<(), LowerError> {
+    if find_attr(node, "activation_alpha").is_some() || find_attr(node, "activation_beta").is_some()
+    {
+        return Err(reject(
+            node,
+            "GRU activation_alpha and activation_beta are not lowered".to_string(),
+        ));
+    }
+    let named =
+        find_attr(node, "activations").map_or(&[][..], |attribute| attribute.strings.as_slice());
+    match named {
+        [] => Ok(()),
+        [gate, candidate]
+            if gate.eq_ignore_ascii_case(b"Sigmoid") && candidate.eq_ignore_ascii_case(b"Tanh") =>
+        {
+            Ok(())
+        }
+        _ => Err(reject(
+            node,
+            "GRU activations must be Sigmoid then Tanh".to_string(),
+        )),
+    }
+}
+
+fn gru_setup(
+    node: &NodeProto<'_>,
+    scope: &Scope,
+    reset_after: bool,
+) -> Result<Vec<BodyStep>, LowerError> {
+    require_gru_activations(node)?;
+    let mut steps = gate_steps(node, scope, 3)?;
+    if scope.has_bias {
+        let summed = if reset_after { 2 } else { 3 };
+        for gate in 0..summed {
+            steps.push(BodyStep::new(
+                "Add",
+                &[
+                    &scope.name(&format!("Wb{gate}")),
+                    &scope.name(&format!("Rb{gate}")),
+                ],
+                &[&scope.name(&format!("Bg{gate}"))],
+            ));
+        }
+    }
+    if let Some(bound) = find_attr(node, "clip") {
+        let (low, high) = (scope.name("ClipLow"), scope.name("ClipHigh"));
+        steps.push(BodyStep::float_constant_from(&high, bound));
+        steps.push(BodyStep::new("Neg", &[&high], &[&low]));
+    }
+    Ok(steps)
+}
+
+fn project(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    label: &str,
+    left: &str,
+    weight: &str,
+) -> String {
+    let product = scope.name(label);
+    steps.push(BodyStep::new(
+        "MatMul",
+        &[left, &scope.name(weight)],
+        &[&product],
+    ));
+    product
+}
+
+fn combine(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    label: &str,
+    op_type: &'static str,
+    left: &str,
+    right: &str,
+) -> String {
+    let combined = scope.name(label);
+    steps.push(BodyStep::new(op_type, &[left, right], &[&combined]));
+    combined
+}
+
+fn clipped(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    node: &NodeProto<'_>,
+    label: &str,
+    source: String,
+) -> String {
+    if find_attr(node, "clip").is_none() {
+        return source;
+    }
+    let bounded = scope.name(label);
+    let (low, high) = (scope.name("ClipLow"), scope.name("ClipHigh"));
+    steps.push(BodyStep::new("Clip", &[&source, &low, &high], &[&bounded]));
+    bounded
+}
+
+/// `act(X_t . WG<gate> + H_(t-1) . RG<gate> + Bg<gate>)`; with no previous
+/// state the recurrent term is the same sum with `H = 0`.
+fn gate_activation(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    node: &NodeProto<'_>,
+    step: usize,
+    gate: usize,
+) -> String {
+    let weight = format!("WG{gate}");
+    let mut sum = project(
+        steps,
+        scope,
+        &format!("XG{gate}_{step}"),
+        &scope.input_at(step),
+        &weight,
+    );
+    if let Some(previous) = scope.previous_state(step) {
+        let recurrent = project(
+            steps,
+            scope,
+            &format!("HG{gate}_{step}"),
+            &previous,
+            &format!("RG{gate}"),
+        );
+        sum = combine(
+            steps,
+            scope,
+            &format!("SumG{gate}_{step}"),
+            "Add",
+            &sum,
+            &recurrent,
+        );
+    }
+    if scope.has_bias {
+        sum = combine(
+            steps,
+            scope,
+            &format!("BiasedG{gate}_{step}"),
+            "Add",
+            &sum,
+            &scope.name(&format!("Bg{gate}")),
+        );
+    }
+    let bounded = clipped(steps, scope, node, &format!("ClippedG{gate}_{step}"), sum);
+    let output = scope.name(&format!("Gate{gate}_{step}"));
+    steps.push(BodyStep::new("Sigmoid", &[&bounded], &[&output]));
+    output
+}
+
+/// The candidate `h`: `linear_before_reset = 0` multiplies `r` into `H` before
+/// the recurrent weights, otherwise after them.
+fn candidate_activation(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    node: &NodeProto<'_>,
+    step: usize,
+    reset: &str,
+) -> String {
+    let reset_after = attr_int(node, "linear_before_reset").unwrap_or(0) != 0;
+    let mut sum = project(
+        steps,
+        scope,
+        &format!("XG2_{step}"),
+        &scope.input_at(step),
+        "WG2",
+    );
+    let previous = scope.previous_state(step);
+    let recurrent = match (&previous, reset_after) {
+        (Some(state), true) => {
+            let raw = project(steps, scope, &format!("HG2_{step}"), state, "RG2");
+            let shifted = if scope.has_bias {
+                combine(
+                    steps,
+                    scope,
+                    &format!("HRb2_{step}"),
+                    "Add",
+                    &raw,
+                    &scope.name("Rb2"),
+                )
+            } else {
+                raw
+            };
+            Some(combine(
+                steps,
+                scope,
+                &format!("ResetH2_{step}"),
+                "Mul",
+                reset,
+                &shifted,
+            ))
+        }
+        (Some(state), false) => {
+            let gated = combine(
+                steps,
+                scope,
+                &format!("ResetH2_{step}"),
+                "Mul",
+                reset,
+                state,
+            );
+            Some(project(steps, scope, &format!("HG2_{step}"), &gated, "RG2"))
+        }
+        (None, true) if scope.has_bias => Some(combine(
+            steps,
+            scope,
+            &format!("ResetH2_{step}"),
+            "Mul",
+            reset,
+            &scope.name("Rb2"),
+        )),
+        (None, _) => None,
+    };
+    if let Some(term) = recurrent {
+        sum = combine(steps, scope, &format!("SumG2_{step}"), "Add", &sum, &term);
+    }
+    if scope.has_bias {
+        let bias = if reset_after { "Wb2" } else { "Bg2" };
+        sum = combine(
+            steps,
+            scope,
+            &format!("BiasedG2_{step}"),
+            "Add",
+            &sum,
+            &scope.name(bias),
+        );
+    }
+    let bounded = clipped(steps, scope, node, &format!("ClippedG2_{step}"), sum);
+    let output = scope.name(&format!("Gate2_{step}"));
+    steps.push(BodyStep::new("Tanh", &[&bounded], &[&output]));
+    output
+}
+
+/// `H_t = (1 - z) * h + z * H_(t-1)`, written as `h - z*h + z*H_(t-1)` so the
+/// body needs no constant one; with no previous state the last term is zero.
+fn blend_state(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    step: usize,
+    update: &str,
+    candidate: &str,
+) {
+    let kept = combine(steps, scope, &format!("ZH{step}"), "Mul", update, candidate);
+    let Some(previous) = scope.previous_state(step) else {
+        steps.push(BodyStep::new(
+            "Sub",
+            &[candidate, &kept],
+            &[&scope.state(step)],
+        ));
+        return;
+    };
+    let carried = combine(steps, scope, &format!("ZP{step}"), "Mul", update, &previous);
+    let fresh = combine(
+        steps,
+        scope,
+        &format!("Fresh{step}"),
+        "Sub",
+        candidate,
+        &kept,
+    );
+    steps.push(BodyStep::new(
+        "Add",
+        &[&fresh, &carried],
+        &[&scope.state(step)],
+    ));
+}
+
+fn gru_cell(scope: &Scope, node: &NodeProto<'_>, step: usize) -> Result<Vec<BodyStep>, LowerError> {
+    let reset_after = attr_int(node, "linear_before_reset").unwrap_or(0) != 0;
+    let mut steps = if step == 0 {
+        gru_setup(node, scope, reset_after)?
+    } else {
+        Vec::new()
+    };
+    let update = gate_activation(&mut steps, scope, node, step, 0);
+    let reset = gate_activation(&mut steps, scope, node, step, 1);
+    let candidate = candidate_activation(&mut steps, scope, node, step, &reset);
+    blend_state(&mut steps, scope, step, &update, &candidate);
+    Ok(steps)
+}
