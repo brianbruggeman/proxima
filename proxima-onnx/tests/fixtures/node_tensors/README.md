@@ -71,3 +71,7 @@ and BitwiseXor and compares against `output_0`.
 The `test_dft_opset19`, `test_dft_axis_opset19`, `test_dft_rfft_opset19`, `test_dft_inverse_opset19` and
 `test_dft_irfft_opset19` files (`input_0`, `output_0`) feed `../../onnx_lower_dft.rs`, which lowers DFT
 through its twiddle-table body and compares against `output_0`.
+
+The `test_stft` files (`input_0` signal, `input_1` frame_step, `input_2` frame_length, `output_0`) and the
+`test_stft_with_window` files (`input_0` signal, `input_1` frame_step, `input_2` window, `output_0`) feed
+`../../onnx_lower_stft.rs`, which lowers STFT through its framing and DFT body and compares against `output_0`.

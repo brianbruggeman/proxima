@@ -3,6 +3,7 @@
 //! are `cos` and `sin` of `n k` scaled by `2 pi / length`, built from `Range`,
 //! `Unsqueeze`, `Mul`, `Atan`, `Cos` and `Sin`; the transformed axis is moved
 //! last with `Transpose`, multiplied against both tables, and moved back.
+//! [`super::stft`] reuses [`dft_steps`] over framed windows.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -63,7 +64,7 @@ pub(super) fn lower_dft(
     lower_body(program, values, fold, &body)
 }
 
-fn constant_scalar(
+pub(super) fn constant_scalar(
     node: &NodeProto<'_>,
     fold: &FoldState,
     index: usize,

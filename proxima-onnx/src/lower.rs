@@ -85,6 +85,7 @@ mod resize;
 mod rotary;
 mod scatter;
 mod sequence;
+mod stft;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -916,6 +917,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("BlackmanWindow", &[0]),
     ("AffineGrid", &[1]),
     ("DFT", &[1, 2]),
+    ("STFT", &[1, 3]),
 ];
 
 const FOLDED_SLOTS: &[(&str, &[usize])] = &[("Pow", &[1])];
@@ -1359,6 +1361,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "SequenceEmpty",
     "SplitToSequence",
     "DFT",
+    "STFT",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1587,6 +1590,7 @@ fn lower_node(
         "SequenceEmpty" => sequence::lower_empty(fold, node),
         "SplitToSequence" => sequence::lower_split_to_sequence(program, values, fold, node),
         "DFT" => dft::lower_dft(program, values, fold, node),
+        "STFT" => stft::lower_stft(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
