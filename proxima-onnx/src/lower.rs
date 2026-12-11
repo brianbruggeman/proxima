@@ -1472,6 +1472,9 @@ fn lower_node(
     if integer_fold::fold_integer_elementwise(fold, node)? {
         return Ok(());
     }
+    if fold_castlike(program, values, fold, node)? {
+        return Ok(());
+    }
     if fold_over_folded_input(values, fold, node)? {
         return Ok(());
     }
@@ -6274,6 +6277,26 @@ fn declared_dtype(
         let reason = format!("{} cannot read the element type of {name:?}: it is neither declared, lowered nor a folded constant", node.op_type);
         extra::reject(node, reason)
     })
+}
+
+/// `CastLike` of a lower-time constant: the fold [`integer_fold::fold_cast_to`]
+/// does for `Cast`, toward the element `like` declares. A `Pad`'s
+/// `constant_value` (`-inf` cast like the mask) is read from the fold state.
+fn fold_castlike(
+    program: &[Op],
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<bool, LowerError> {
+    let folded_source = node
+        .input
+        .first()
+        .is_some_and(|source| fold.constant_dtypes.contains_key(*source));
+    if node.op_type != "CastLike" || !folded_source {
+        return Ok(false);
+    }
+    let dtype = like_dtype(program, values, fold, node)?;
+    integer_fold::fold_cast_to(fold, node, dtype)
 }
 
 /// `CastLike(input, like)`: [`lower_cast`]'s retag with the target read from

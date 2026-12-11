@@ -9,8 +9,13 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use proxima_onnx::lower::{NamedTensors, lower_graph_pinned_with_values, lower_time_inputs};
-use proxima_onnx::{decode_model_proto, decode_numeric_tensor, decode_tensor};
+use proxima_onnx::lower::{
+    NamedTensors, lower_graph, lower_graph_pinned_with_values, lower_time_inputs,
+};
+use proxima_onnx::{
+    AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto, decode_model_proto,
+    decode_numeric_tensor, decode_tensor,
+};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -113,5 +118,92 @@ fn an_integer_range_with_a_negative_delta_folds_its_trip_count() -> TestResult {
 
     assert_eq!(range, expected);
     assert_ne!(range, nudged(&expected), "control: the values differ");
+    Ok(())
+}
+
+fn node(
+    op_type: &'static str,
+    input: &[&'static str],
+    output: &'static str,
+    attribute: Vec<AttributeProto<'static>>,
+) -> NodeProto<'static> {
+    NodeProto {
+        input: input.to_vec(),
+        output: vec![output],
+        op_type,
+        name: output,
+        attribute,
+        ..NodeProto::default()
+    }
+}
+
+fn float_tensor(
+    name: &'static str,
+    dims: &[i64],
+    data: &[ConstantLiteral],
+) -> TensorProto<'static> {
+    TensorProto {
+        dims: dims.to_vec(),
+        data_type: 1,
+        float_data: data.to_vec(),
+        name,
+        ..TensorProto::default()
+    }
+}
+
+// the attention `_expanded` body pads its mask with `-inf` cast like the mask
+fn padded_with_cast_like_graph() -> GraphProto<'static> {
+    let negative_infinity = AttributeProto {
+        name: "value",
+        t: Some(float_tensor("", &[], &[ConstantLiteral::NEG_INFINITY])),
+        ..AttributeProto::default()
+    };
+    let pads = TensorProto {
+        dims: vec![2],
+        data_type: 7,
+        int64_data: vec![0, 2],
+        name: "pads",
+        ..TensorProto::default()
+    };
+    GraphProto {
+        node: vec![
+            node(
+                "Constant",
+                &[],
+                "negative_infinity",
+                vec![negative_infinity],
+            ),
+            node("CastLike", &["negative_infinity", "mask"], "fill", vec![]),
+            node("Pad", &["mask", "pads", "fill"], "padded", vec![]),
+        ],
+        name: "padded_mask",
+        initializer: vec![float_tensor("mask", &[3], &[1.0, 2.0, 3.0]), pads],
+        output: vec![ValueInfoProto {
+            name: "padded",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    }
+}
+
+#[test]
+fn a_pad_fill_cast_like_the_mask_folds_to_a_lower_time_constant() -> TestResult {
+    let lowered = lower_graph(&padded_with_cast_like_graph())?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+
+    let (data, _shape) = evaluated.get(output).ok_or("the padded output is absent")?;
+    let infinity = ConstantLiteral::NEG_INFINITY;
+    assert_eq!(data, [1.0, 2.0, 3.0, infinity, infinity]);
+    assert_ne!(
+        data,
+        [1.0, 2.0, 3.0, 0.0, 0.0],
+        "control: the fill is not zero"
+    );
     Ok(())
 }
