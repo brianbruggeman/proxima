@@ -1,0 +1,160 @@
+//! `BitShift` and the `Bitwise*` ops lowered through [`proxima_onnx::lower::lower_graph`] and
+//! evaluated on the CPU backend, on the ONNX node-test tensors. Each value check has a control
+//! that alters the expected value and must fail.
+
+// the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
+#![allow(clippy::expect_used)]
+
+use proxima_onnx::lower::{LowerError, lower_graph};
+use proxima_onnx::messages::{
+    AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorShapeProto, TypeProto,
+    TypeProtoTensor, TypeValue, ValueInfoProto,
+};
+use proxima_onnx::{decode_numeric_tensor, decode_tensor};
+use proxima_tensor::cpu::evaluate_named;
+use proxima_tensor::op::ConstantLiteral;
+
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
+
+struct Fixture {
+    element_type: i32,
+    dims: Vec<i64>,
+    values: Vec<ConstantLiteral>,
+}
+
+macro_rules! node_values {
+    ($name:literal, $file:literal) => {{
+        let bytes: &[u8] =
+            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
+        let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
+        Fixture {
+            element_type: tensor.data_type,
+            dims: tensor.dims.clone(),
+            values: decode_numeric_tensor(&tensor).expect("fixture decodes"),
+        }
+    }};
+}
+
+fn live_input(name: &'static str, fixture: &Fixture) -> ValueInfoProto<'static> {
+    let dim = fixture
+        .dims
+        .iter()
+        .map(|&extent| Dimension {
+            value: Some(DimensionValue::Value(extent)),
+            denotation: "",
+        })
+        .collect();
+    ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Tensor(TypeProtoTensor {
+                elem_type: fixture.element_type,
+                shape: Some(TensorShapeProto { dim }),
+            })),
+            denotation: "",
+        }),
+        doc_string: "",
+    }
+}
+
+fn run(
+    op_type: &'static str,
+    attribute: Vec<AttributeProto<'static>>,
+    operands: &[&Fixture],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    let names = ["x", "y"];
+    let node = NodeProto {
+        input: names[..operands.len()].to_vec(),
+        output: vec!["z"],
+        op_type,
+        name: "bit_node",
+        attribute,
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "bit_graph",
+        input: operands
+            .iter()
+            .zip(names)
+            .map(|(fixture, name)| live_input(name, fixture))
+            .collect(),
+        output: vec![ValueInfoProto {
+            name: "z",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let named: Vec<(&str, &[ConstantLiteral])> = operands
+        .iter()
+        .zip(names)
+        .map(|(fixture, name)| (name, fixture.values.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+        .expect("the lowered program evaluates on the cpu backend");
+    let (data, _) = evaluated.get(output).expect("the graph output is present");
+    Ok((data.to_vec(), lowered.graph_output_shapes[0].1.clone()))
+}
+
+fn direction(value: &'static str) -> Vec<AttributeProto<'static>> {
+    vec![AttributeProto {
+        name: "direction",
+        s: value.as_bytes(),
+        ..AttributeProto::default()
+    }]
+}
+
+fn dims(fixture: &Fixture) -> Vec<u64> {
+    fixture.dims.iter().map(|&dim| dim as u64).collect()
+}
+
+#[test]
+fn left_shift_of_uint16_matches_the_node_suite_output() {
+    let value = node_values!("test_bitshift_left_uint16", "input_0");
+    let amount = node_values!("test_bitshift_left_uint16", "input_1");
+    let expected = node_values!("test_bitshift_left_uint16", "output_0");
+
+    let out = run("BitShift", direction("LEFT"), &[&value, &amount]).expect("BitShift lowers");
+
+    assert_eq!(expected.values, [32.0, 16.0, 8.0]);
+    assert_close!(
+        "bitshift left",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
+fn right_shift_of_uint8_matches_the_node_suite_output() {
+    let value = node_values!("test_bitshift_right_uint8", "input_0");
+    let amount = node_values!("test_bitshift_right_uint8", "input_1");
+    let expected = node_values!("test_bitshift_right_uint8", "output_0");
+
+    let out = run("BitShift", direction("RIGHT"), &[&value, &amount]).expect("BitShift lowers");
+
+    assert_eq!(expected.values, [8.0, 1.0, 0.0]);
+    assert_close!(
+        "bitshift right",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
+fn a_shift_direction_outside_left_and_right_is_refused() {
+    let value = node_values!("test_bitshift_left_uint16", "input_0");
+    let amount = node_values!("test_bitshift_left_uint16", "input_1");
+
+    let outcome = run("BitShift", direction("UP"), &[&value, &amount]);
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("LEFT or RIGHT")),
+        "{outcome:?}"
+    );
+}

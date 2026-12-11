@@ -65,6 +65,7 @@ use crate::types::DataType;
 
 mod affine_grid;
 mod attention;
+mod bitwise;
 mod causal_conv;
 mod det;
 mod einsum;
@@ -1257,6 +1258,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Softplus",
     "Softsign",
     "Mod",
+    "BitShift",
     "Round",
     "Ceil",
     "Floor",
@@ -1457,6 +1459,7 @@ fn lower_node(
         "Softplus" => extra::lower_softplus(program, values, node),
         "Softsign" => extra::lower_softsign(program, values, node),
         "Mod" => extra::lower_mod(program, values, fold, node),
+        "BitShift" => bitwise::lower_bitshift(program, values, fold, node),
         "Round" => extra::lower_round(program, values, node),
         "Ceil" => extra::lower_ceil(program, values, node),
         "Floor" => extra::lower_floor(program, values, node),
