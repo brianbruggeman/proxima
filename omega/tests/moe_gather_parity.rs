@@ -19,12 +19,15 @@
 #![cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use proxima_numeric::DType;
 use proxima_numeric::codec::Codec;
 use proxima_tensor::instrument::path_totals;
 use proxima_tensor::map::{self, AxisIndex, AxisTerm};
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, bind, infer};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, bind,
+    infer,
+};
 
 use proxima_numeric::NumericPolicy;
 
@@ -240,6 +243,12 @@ fn moe_gather_parity_f32_bit_exact_on_metal() {
 /// at the measured value plus headroom rather than the tighter target so
 /// this stays a real regression gate; tightening it back to `1e-5` is
 /// follow-up work, not asserted here.
+///
+/// The CPU reference is the exact evaluator, `evaluate_quantized_exact`'s named sibling: the
+/// default evaluator's activation-quantized fast path sits ~2.4e-3 relative off the f64 dequant
+/// oracle (index 0: default cpu 1718.42, exact 1714.22, metal 1714.22), which is the evaluator's own
+/// quantization error, not a Metal difference. Against the exact evaluator the worst index differs
+/// from Metal by about `2.4e-4`, and both sit within `1.4e-4` of the oracle.
 #[test]
 fn moe_gather_parity_q8_0_within_measured_tolerance_on_metal() {
     use proxima_gguf::quant::q8_0::{BLOCK_BYTES, quantize};
@@ -285,7 +294,7 @@ fn moe_gather_parity_q8_0_within_measured_tolerance_on_metal() {
 
     let mut free_buffers = proxima_tensor::cpu::BufferPools::default();
     let mut validated = None;
-    let cpu = proxima_tensor::cpu::evaluate_quantized_named_with_scratch(
+    let cpu = proxima_tensor::cpu::evaluate_quantized_named_exact_with_scratch(
         &program,
         &symbols,
         &named,
