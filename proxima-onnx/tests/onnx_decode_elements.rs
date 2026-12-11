@@ -336,7 +336,7 @@ fn float_data_decodes_for_id_1() {
 
 #[test]
 fn an_element_type_with_no_format_is_an_error_naming_the_id() {
-    for data_type in [0, 8, 14, 15, 24] {
+    for data_type in [0, 8, 14, 15, 27] {
         let tensor = TensorProto {
             float_data: vec![1.0],
             ..typed(data_type, &[1])

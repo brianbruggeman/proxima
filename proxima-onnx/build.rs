@@ -10,7 +10,6 @@ use std::path::Path;
 use proxima_build::sizing::SizingSource;
 
 const FIRST_ID: i32 = 1;
-const LAST_ID: i32 = 23;
 
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo");
@@ -20,9 +19,15 @@ fn main() {
         .root()
         .get("element")
         .and_then(|value| value.as_table());
+    let last_id = table
+        .into_iter()
+        .flat_map(|entries| entries.keys())
+        .filter_map(|key| key.parse::<i32>().ok())
+        .max()
+        .unwrap_or(FIRST_ID - 1);
     let mut rows = String::new();
     let mut count = 0usize;
-    for id in FIRST_ID..=LAST_ID {
+    for id in FIRST_ID..=last_id {
         let env_name = format!("PROXIMA_ONNX_ELEMENT_{id}");
         println!("cargo:rerun-if-env-changed={env_name}");
         let name = env::var(&env_name).ok().or_else(|| {

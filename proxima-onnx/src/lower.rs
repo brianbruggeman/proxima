@@ -10467,7 +10467,7 @@ fn typed_field_bytes(format: &NumericFormat, tensor: &TensorProto<'_>) -> Vec<u8
 /// # Errors
 ///
 /// [`LowerError::UnknownElementType`] when the id is absent from the map
-/// (string, complex, or outside 1-23) or its name no format claims.
+/// (string, complex, or outside 1-26) or its name no format claims.
 pub fn element_format(data_type: i32) -> Result<NumericFormat, LowerError> {
     ONNX_ELEMENT_NAMES
         .iter()
@@ -10555,10 +10555,10 @@ mod tests {
     use crate::messages::{Dimension, TensorShapeProto, TypeProto, TypeProtoTensor};
 
     #[test]
-    fn element_format_maps_or_names_the_id_for_all_23_ids() {
+    fn element_format_maps_or_names_the_id_for_all_26_ids() {
         let mut mapped = 0usize;
         let mut refused = 0usize;
-        for data_type in 1..=23 {
+        for data_type in 1..=26 {
             match element_format(data_type) {
                 Ok(_) => mapped += 1,
                 Err(LowerError::UnknownElementType { data_type: named }) => {
@@ -10568,16 +10568,16 @@ mod tests {
                 Err(other) => panic!("id {data_type}: unexpected {other}"),
             }
         }
-        assert_eq!(mapped + refused, 23);
+        assert_eq!(mapped + refused, 26);
         assert_eq!(refused, 3, "string (8), complex64 (14), complex128 (15)");
-        for data_type in [8, 14, 15, 0, 24] {
+        for data_type in [8, 14, 15, 0, 27] {
             assert!(element_format(data_type).is_err(), "id {data_type}");
         }
     }
 
     #[test]
     fn every_emitted_element_name_resolves_through_from_name() {
-        assert_eq!(ONNX_ELEMENT_NAMES.len(), 20);
+        assert_eq!(ONNX_ELEMENT_NAMES.len(), 23);
         for (id, name) in ONNX_ELEMENT_NAMES {
             let resolved = NumericFormat::from_name(name).expect("emitted name must resolve");
             assert_eq!(element_format(id).ok(), Some(resolved), "id {id}: {name}");
