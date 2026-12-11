@@ -217,3 +217,9 @@ The `test_image_decoder_decode_pnm_rgb` files (`input_0` is the uint8 encoded P6
 `maxval` 255 PNM; `output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder.rs`,
 which folds `ImageDecoder` over the constant bytes and checks the output's element type and values
 against them.
+
+The `test_image_decoder_decode_jpeg2k_rgb` files (`input_0` is the uint8 encoded image, a 1901-byte
+JP2 file holding a 32x32 Pillow-saved checkerboard: one tile, one layer, LRCP, 5 decomposition
+levels, reversible 5/3, no quantization, no component transform, 64x64 code-blocks; `output_0` the
+uint8 `[32, 32, 3]` RGB image, which that lossless stream reproduces exactly) feed the same test
+file, which folds `ImageDecoder` over the constant bytes.

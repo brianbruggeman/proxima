@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 pub mod bmp;
 pub mod jpeg;
+pub mod jpeg2000;
 pub mod png;
 pub mod pnm;
 pub mod tiff;
@@ -27,7 +28,7 @@ pub enum PixelFormat {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImageError {
     #[error(
-        "the encoded bytes start with no container this decoder implements (BMP, JPEG, PNG, PNM, TIFF)"
+        "the encoded bytes start with no container this decoder implements (BMP, PNG, TIFF, JPEG, JPEG 2000, PNM)"
     )]
     UnknownContainer,
     #[error("{container} {field} {value} is not implemented")]
@@ -122,6 +123,7 @@ pub fn decode(encoded: &[u8]) -> Result<Raster, ImageError> {
         [0x89, b'P', b'N', b'G', ..] => png::decode(encoded),
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff::decode(encoded),
         [0xff, 0xd8, 0xff, ..] => jpeg::decode(encoded),
+        [0x00, 0x00, 0x00, 0x0c, b'j', b'P', b' ', b' ', ..] => jpeg2000::decode(encoded),
         [b'P', ..] => pnm::decode(encoded),
         _ => Err(ImageError::UnknownContainer),
     }
