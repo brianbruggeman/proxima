@@ -154,3 +154,8 @@ The `test_convinteger_with_padding` files (`input_0` x, `input_1` w, `input_2` x
 (`input_0` x, `input_1` w, `input_2` x_zero_point and `output_0` y) feed
 `../../onnx_lower_conv_integer.rs`, which lowers ConvInteger as a zero-point-shifted `Conv` and
 compares the int32 `y` against `output_0`.
+
+The `test_basic_deform_conv_with_padding`, `test_deform_conv_with_multiple_offset_groups` and
+`test_deform_conv_with_mask_bias` files (`input_0` X, `input_1` W, `input_2` offset, with
+`input_3` B and `input_4` mask for the last, and `output_0`) feed `../../onnx_lower_deform_conv.rs`,
+which lowers DeformConv through GridSample and compares against `output_0`.

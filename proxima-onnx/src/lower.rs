@@ -71,6 +71,7 @@ mod causal_conv;
 mod col2im;
 mod compress;
 mod conv_integer;
+mod deform_conv;
 mod det;
 mod dft;
 mod einsum;
@@ -1310,6 +1311,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "TfIdfVectorizer",
     "TensorScatter",
     "GridSample",
+    "DeformConv",
     "ThresholdedRelu",
     "Shrink",
     "PRelu",
@@ -1536,6 +1538,7 @@ fn lower_node(
         "TfIdfVectorizer" => tfidf::lower_tfidf(program, values, fold, node),
         "TensorScatter" => tensor_scatter::lower_tensor_scatter(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
+        "DeformConv" => deform_conv::lower_deform_conv(program, values, fold, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),
@@ -10658,7 +10661,7 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "DeformConv",
+            op_type: "ImageDecoder",
             name: "deform",
             ..NodeProto::default()
         };
@@ -10673,7 +10676,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("DeformConv has no lowering");
+        let error = lower_graph(&graph).expect_err("ImageDecoder has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"
