@@ -134,3 +134,8 @@ Compress to a Gather of the condition's true positions and compares against `out
 The `test_col2im`, `test_col2im_5d`, `test_col2im_dilations`, `test_col2im_pads` and `test_col2im_strides` files
 (`input_0` columns, `input_1` image_shape, `input_2` block_shape, `output_0`) feed `../../onnx_lower_col2im.rs`,
 which lowers Col2Im as a constant scatter and compares against `output_0`.
+
+The `test_batchnorm_example_training_mode` files (`input_0` x, `input_1` scale, `input_2` bias,
+`input_3` input_mean, `input_4` input_var, and `output_0` y, `output_1` output_mean, `output_2`
+output_var) feed `../../onnx_lower_batch_norm.rs`, which lowers `BatchNormalization` with
+`training_mode=1` from batch reductions and compares all three outputs.

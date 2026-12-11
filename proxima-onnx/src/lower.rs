@@ -65,6 +65,7 @@ use crate::types::DataType;
 
 mod affine_grid;
 mod attention;
+mod batch_norm;
 mod bitwise;
 mod causal_conv;
 mod col2im;
@@ -1463,7 +1464,7 @@ fn lower_node(
         "MaxPool" => lower_maxpool(program, values, node),
         "MaxUnpool" => unpool::lower_max_unpool(program, values, fold, node),
         "AveragePool" => lower_averagepool(program, values, node),
-        "BatchNormalization" => lower_batchnorm(program, values, node),
+        "BatchNormalization" => lower_batchnorm(program, values, fold, node),
         "Cast" => lower_cast(program, values, node),
         "CastLike" => lower_castlike(program, values, fold, node),
         "DequantizeLinear" => quantize::lower_dequantize(program, values, fold, node),
@@ -2676,8 +2677,8 @@ fn lower_relu(
     lower_pointwise(program, values, node, ScalarOp::Maximum, &[&input, &zero])
 }
 
-/// `BatchNormalization` (inference mode, `training_mode=0` -- the only mode
-/// ONNX gives a single `Y` output for): `(x - mean) / sqrt(var + epsilon) *
+/// `BatchNormalization` (inference mode, `training_mode=0`; training mode is
+/// [`batch_norm::lower_batch_norm_training`]): `(x - mean) / sqrt(var + epsilon) *
 /// scale + bias`, six [`ScalarOp`]s the existing vocabulary already has
 /// (`Subtract`/`Add`/`SquareRoot`/`Divide`/`Multiply`), never a dedicated
 /// normalization primitive -- the same "composite ops desugar" convention
@@ -2690,18 +2691,14 @@ fn lower_relu(
 fn lower_batchnorm(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
+    if attr_int(node, "training_mode").unwrap_or(0) != 0 {
+        return batch_norm::lower_batch_norm_training(program, values, fold, node);
+    }
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
-    if attr_int(node, "training_mode").unwrap_or(0) != 0 {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "BatchNormalization lowering supports training_mode=0 (inference) only"
-                .to_string(),
-        });
-    }
     let input = lookup_materialized(program, values, node, 0)?;
     let scale = lookup_materialized(program, values, node, 1)?;
     let bias = lookup_materialized(program, values, node, 2)?;
