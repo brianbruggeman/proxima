@@ -97,8 +97,11 @@ fn run(
     let output = lowered.graph_outputs[0].1;
     let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
         .expect("the lowered program evaluates on the cpu backend");
-    let (data, _) = evaluated.get(output).expect("the graph output is present");
-    Ok((data.to_vec(), lowered.graph_output_shapes[0].1.clone()))
+    let (typed, _) = evaluated
+        .get_typed(output)
+        .expect("the graph output is held in its own row");
+    let data = typed.to_words().expect("an integer output has a word view");
+    Ok((data, lowered.graph_output_shapes[0].1.clone()))
 }
 
 fn direction(value: &'static str) -> Vec<AttributeProto<'static>> {
@@ -266,14 +269,6 @@ fn evaluate_declared(
     )
 }
 
-fn evaluate_refusal(op_type: &'static str, operands: &[&Fixture]) -> String {
-    let (outcome, _) = evaluate_declared(op_type, operands);
-    outcome
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default()
-}
-
 fn evaluate_stored(op_type: &'static str, operands: &[&Fixture]) -> Vec<ConstantLiteral> {
     let (outcome, output) = evaluate_declared(op_type, operands);
     let evaluated = outcome.expect("the declared integer output is stored in its own row");
@@ -295,27 +290,6 @@ fn not_of_full_range_int32_is_stored_in_its_own_row_and_matches_the_node_suite_o
     let mut altered = expected.values.clone();
     altered[0] += 65_536.0;
     assert_ne!(stored, altered, "an altered expectation must not match");
-}
-
-#[test]
-fn and_of_full_range_int32_is_refused_with_the_exact_limit() {
-    let lhs = node_values!("test_bitwise_and_i32_2d", "input_0");
-    let rhs = node_values!("test_bitwise_and_i32_2d", "input_1");
-
-    let message = evaluate_refusal("BitwiseAnd", &[&lhs, &rhs]);
-
-    assert!(message.contains("past 16777216 in Int32"), "{message}");
-    assert!(message.contains("below 16777216"), "{message}");
-}
-
-#[test]
-fn the_exact_limit_of_a_full_range_int32_refusal_is_not_another_power() {
-    let lhs = node_values!("test_bitwise_and_i32_2d", "input_0");
-    let rhs = node_values!("test_bitwise_and_i32_2d", "input_1");
-
-    let message = evaluate_refusal("BitwiseAnd", &[&lhs, &rhs]);
-
-    assert!(!message.contains("past 33554432"), "{message}");
 }
 
 #[test]
