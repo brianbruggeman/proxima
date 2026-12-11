@@ -68,6 +68,7 @@ mod attention;
 mod bitwise;
 mod causal_conv;
 mod det;
+mod dft;
 mod einsum;
 mod extra;
 mod flex_attention;
@@ -914,6 +915,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("HammingWindow", &[0]),
     ("BlackmanWindow", &[0]),
     ("AffineGrid", &[1]),
+    ("DFT", &[1, 2]),
 ];
 
 const FOLDED_SLOTS: &[(&str, &[usize])] = &[("Pow", &[1])];
@@ -1356,6 +1358,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Optional",
     "SequenceEmpty",
     "SplitToSequence",
+    "DFT",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1583,6 +1586,7 @@ fn lower_node(
         "Optional" => sequence::lower_optional(values, fold, node),
         "SequenceEmpty" => sequence::lower_empty(fold, node),
         "SplitToSequence" => sequence::lower_split_to_sequence(program, values, fold, node),
+        "DFT" => dft::lower_dft(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

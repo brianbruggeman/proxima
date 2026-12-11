@@ -67,3 +67,7 @@ BitwiseNot and compares against `output_0`.
 The `test_bitwise_and_ui8_bcast_4v3d`, `test_bitwise_or_i16_4d` and `test_bitwise_xor_i16_3d`
 files (`input_0`, `input_1`, `output_0`) feed the same test, which lowers BitwiseAnd, BitwiseOr
 and BitwiseXor and compares against `output_0`.
+
+The `test_dft_opset19`, `test_dft_axis_opset19`, `test_dft_rfft_opset19`, `test_dft_inverse_opset19` and
+`test_dft_irfft_opset19` files (`input_0`, `output_0`) feed `../../onnx_lower_dft.rs`, which lowers DFT
+through its twiddle-table body and compares against `output_0`.

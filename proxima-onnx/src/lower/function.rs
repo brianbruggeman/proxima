@@ -9,6 +9,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use proxima_tensor::Op;
+use proxima_tensor::op::ConstantLiteral;
 
 use super::{FoldState, LowerError, Value, lower_node};
 use crate::messages::{AttributeProto, NodeProto};
@@ -57,6 +58,17 @@ impl BodyStep {
             ..AttributeProto::default()
         });
         self
+    }
+
+    /// A scalar float `Constant` holding a value computed at lower time.
+    pub(super) fn float_constant(output: &str, value: ConstantLiteral) -> Self {
+        let mut step = Self::new("Constant", &[], &[output]);
+        step.attributes.push(AttributeProto {
+            name: "value_float",
+            f: value,
+            ..AttributeProto::default()
+        });
+        step
     }
 
     /// A scalar float `Constant` that copies the value of a node attribute,
