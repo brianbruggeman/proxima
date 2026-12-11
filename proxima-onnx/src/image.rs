@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 pub mod bmp;
 pub mod png;
 pub mod pnm;
+pub mod tiff;
 
 /// The node's `pixel_format` attribute: `RGB` (the default), `BGR` or `Grayscale`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +25,9 @@ pub enum PixelFormat {
 /// Why encoded bytes did not become a raster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImageError {
-    #[error("the encoded bytes start with no container this decoder implements (BMP, PNG, PNM)")]
+    #[error(
+        "the encoded bytes start with no container this decoder implements (BMP, PNG, PNM, TIFF)"
+    )]
     UnknownContainer,
     #[error("{container} {field} {value} is not implemented")]
     Unsupported {
@@ -116,6 +119,7 @@ pub fn decode(encoded: &[u8]) -> Result<Raster, ImageError> {
     match encoded {
         [b'B', b'M', ..] => bmp::decode(encoded),
         [0x89, b'P', b'N', b'G', ..] => png::decode(encoded),
+        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff::decode(encoded),
         [b'P', ..] => pnm::decode(encoded),
         _ => Err(ImageError::UnknownContainer),
     }
