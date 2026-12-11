@@ -6,7 +6,7 @@
 #![allow(clippy::expect_used)]
 
 use proxima_onnx::lower::{element_format, lower_graph};
-use proxima_onnx::messages::{GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
 use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
@@ -31,11 +31,21 @@ fn run_output(
     inputs: &[(&'static str, &TensorProto<'_>)],
     outputs: &[&'static str],
 ) -> Vec<(proxima_tensor::cpu::TypedBuffer, Vec<ConstantLiteral>)> {
+    run_output_with(op_type, Vec::new(), inputs, outputs)
+}
+
+fn run_output_with(
+    op_type: &'static str,
+    attribute: Vec<AttributeProto<'static>>,
+    inputs: &[(&'static str, &TensorProto<'_>)],
+    outputs: &[&'static str],
+) -> Vec<(proxima_tensor::cpu::TypedBuffer, Vec<ConstantLiteral>)> {
     let node = NodeProto {
         input: inputs.iter().map(|(name, _)| *name).collect(),
         output: outputs.to_vec(),
         op_type,
         name: "node",
+        attribute,
         ..NodeProto::default()
     };
     let graph = GraphProto {
@@ -120,6 +130,20 @@ fn eyelike_without_dtype_takes_the_input_element_type() {
     let data = node_tensor!("test_eyelike_without_dtype", "input_0");
     let want = node_tensor!("test_eyelike_without_dtype", "output_0");
     let outputs = run_output("EyeLike", &[("x", &data)], &["y"]);
+    assert_declared_type(&want, &outputs[0].0);
+    assert_values_and_control(&want, &outputs[0].1);
+}
+
+#[test]
+fn eyelike_with_dtype_evaluates_in_the_declared_wide_element_type() {
+    let data = node_tensor!("test_eyelike_with_dtype", "input_0");
+    let want = node_tensor!("test_eyelike_with_dtype", "output_0");
+    let dtype = AttributeProto {
+        name: "dtype",
+        i: i64::from(want.data_type),
+        ..AttributeProto::default()
+    };
+    let outputs = run_output_with("EyeLike", vec![dtype], &[("x", &data)], &["y"]);
     assert_declared_type(&want, &outputs[0].0);
     assert_values_and_control(&want, &outputs[0].1);
 }

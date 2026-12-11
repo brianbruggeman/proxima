@@ -54,13 +54,13 @@ pub(super) fn admits_node(expr: &Op) -> bool {
     ) && admits(expr.dtype())
 }
 
-/// Whether `expr` is a node [`float64_island::step`] runs in the wide row: an elementwise, reduce
-/// or constant whose element is the widest float. Both rejection passes call this, so an island
-/// node is one rule for inputs and for requested outputs.
+/// Whether `expr` is a node [`float64_island::step`] runs in the wide row: an elementwise, reduce,
+/// constant or iota whose element is the widest float. Both rejection passes call this, so an
+/// island node is one rule for inputs and for requested outputs.
 pub(super) fn is_wide_island_node(expr: &Op) -> bool {
     matches!(
         expr,
-        Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. }
+        Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. } | Op::Iota { .. }
     ) && ComputeElement::of(expr.dtype()).is_wide()
 }
 

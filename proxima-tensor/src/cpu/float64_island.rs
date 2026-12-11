@@ -211,6 +211,10 @@ fn run_wide<B: Deref<Target = [f32]>>(
             output.fill(f64::from(*value));
             Ok(())
         }
+        BoundOpKind::Iota => {
+            run_iota_typed(output);
+            Ok(())
+        }
         BoundOpKind::Elementwise { operands, .. } => match operands.as_slice() {
             [(source, layout, None, _)]
                 if wide.get(source.0 as usize).is_some_and(Option::is_none) =>
@@ -269,7 +273,7 @@ fn run_wide<B: Deref<Target = [f32]>>(
             output[target] = widened;
         }),
         _ => Err(not_lowerable(
-            "only elementwise, reduce and constant ops run in f64",
+            "only elementwise, reduce, constant and iota ops run in f64",
         )),
     }
 }
