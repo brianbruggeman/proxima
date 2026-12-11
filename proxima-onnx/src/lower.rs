@@ -1836,15 +1836,31 @@ fn build_elementwise(
     body: ScalarOp,
     operands: Vec<(NodeId, IndexMap)>,
 ) -> NodeId {
+    let word = DType::FLOAT32;
+    let dtype = wider_operand_dtype(program, &operands, word).unwrap_or(word);
     append(
         program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype,
             body,
             operands,
             name: None,
         },
     )
+}
+
+/// The first operand float wider than `word`, so an elementwise reading a
+/// wide node runs wide as [`build_reduce`] already does. A word-typed op
+/// reading a wide node would be narrowed as a plain convert and lose its body.
+fn wider_operand_dtype(
+    program: &[Op],
+    operands: &[(NodeId, IndexMap)],
+    word: DType,
+) -> Option<DType> {
+    operands
+        .iter()
+        .filter_map(|(node, _)| dtype_of(program, *node))
+        .find(|dtype| dtype.is_float() && dtype.bits() > word.bits())
 }
 
 fn build_reduce(
@@ -14752,5 +14768,77 @@ mod tests {
         assert_eq!(out[0], 1024.0);
         assert_eq!(out[1], -ConstantLiteral::INFINITY);
         assert_ne!(out[1], -ConstantLiteral::from(57344u16), "control");
+    }
+
+    fn exp_in_double(values: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+        let data = TensorProto {
+            dims: alloc::vec![3],
+            data_type: 1,
+            float_data: values.to_vec(),
+            name: "x",
+            ..TensorProto::default()
+        };
+        let step = |op_type: &'static str, input: &'static str, output: &'static str| NodeProto {
+            input: alloc::vec![input],
+            output: alloc::vec![output],
+            op_type,
+            name: output,
+            ..NodeProto::default()
+        };
+        let cast = |input: &'static str, output: &'static str, to: i64| NodeProto {
+            attribute: alloc::vec![int_attribute("to", to)],
+            ..step("Cast", input, output)
+        };
+        let graph = GraphProto {
+            node: alloc::vec![
+                cast("x", "wide", 11),
+                step("Exp", "wide", "grown"),
+                cast("grown", "y", 1)
+            ],
+            name: "exp_in_double_graph",
+            initializer: alloc::vec![data],
+            output: alloc::vec![ValueInfoProto {
+                name: "y",
+                ..ValueInfoProto::default()
+            }],
+            ..GraphProto::default()
+        };
+        let lowered = lower_graph(&graph).expect("lower Cast, Exp, Cast");
+        let named: Vec<(&str, &[_])> = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let output = lowered.graph_outputs[0].1;
+        let evaluated =
+            evaluate_named(&lowered.program, &[], &named, &[output]).expect("evaluate Exp");
+        let (data, _) = evaluated.get(output).expect("y present");
+        data.to_vec()
+    }
+
+    #[test]
+    fn exp_of_a_double_operand_applies_its_body_not_a_convert() {
+        let input = [1.0, 2.0, 5.0];
+        let out = exp_in_double(&input);
+        for (got, source) in out.iter().zip(input) {
+            let expected = source.exp();
+            assert!(
+                (got - expected).abs() <= expected * 1e-6,
+                "{got} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "vs")]
+    fn exp_of_a_double_operand_control_rejects_the_input_as_the_answer() {
+        let input = [1.0, 2.0, 5.0];
+        let out = exp_in_double(&input);
+        for (got, expected) in out.iter().zip(input) {
+            assert!(
+                (got - expected).abs() <= expected * 1e-6,
+                "{got} vs {expected}"
+            );
+        }
     }
 }
