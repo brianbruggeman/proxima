@@ -126,6 +126,42 @@ fn binarizer_marks_every_element_above_the_threshold_of_one() {
 }
 
 #[test]
+fn feature_extractor_picks_columns_zero_and_one_of_a_three_by_four_matrix() {
+    let data = node_tensor!("test_ai_onnx_ml_array_feature_extractor", "input_0");
+    let picks = node_tensor!("test_ai_onnx_ml_array_feature_extractor", "input_1");
+    let want = node_tensor!("test_ai_onnx_ml_array_feature_extractor", "output_0");
+    let got = run_ml(
+        "ArrayFeatureExtractor",
+        Vec::new(),
+        &[("x", &data), ("y", &picks)],
+        &want,
+    );
+    assert_output(&want, &got);
+}
+
+#[test]
+fn feature_extractor_over_other_columns_differs_from_the_node_test_output() {
+    let data = node_tensor!("test_ai_onnx_ml_array_feature_extractor", "input_0");
+    let want = node_tensor!("test_ai_onnx_ml_array_feature_extractor", "output_0");
+    let picks = node_tensor!("test_ai_onnx_ml_array_feature_extractor", "input_1");
+    let shifted = TensorProto {
+        raw_data: Some(&[1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]),
+        ..picks
+    };
+    let got = run_ml(
+        "ArrayFeatureExtractor",
+        Vec::new(),
+        &[("x", &data), ("y", &shifted)],
+        &want,
+    );
+    let expected = decode_numeric_tensor(&want).expect("fixture decodes");
+    assert_ne!(
+        got.1, expected,
+        "columns one and three are not zero and one"
+    );
+}
+
+#[test]
 fn binarizer_with_the_default_threshold_of_zero_differs_from_one() {
     let x = node_tensor!("test_ai_onnx_ml_binarizer", "input_0");
     let want = node_tensor!("test_ai_onnx_ml_binarizer", "output_0");

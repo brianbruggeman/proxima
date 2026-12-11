@@ -173,3 +173,7 @@ inputs and checks the int64 output's element type and values against them.
 The `test_ai_onnx_ml_binarizer` files (`input_0` is `X`, a 3x4x5 float tensor; `output_0` is `Y`)
 feed `../../onnx_lower_ml.rs`, which lowers `Binarizer` with `threshold = 1.0` and checks the
 output's element type and values against them.
+
+The `test_ai_onnx_ml_array_feature_extractor` files (`input_0` is the 3x4 float `x`, `input_1` the
+int64 `y` holding columns 0 and 1; `output_0` is the 3x2 `z`) feed the same test file, which
+lowers `ArrayFeatureExtractor` as a last-axis gather and checks the output against them.

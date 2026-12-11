@@ -1371,6 +1371,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Unique",
     "NonMaxSuppression",
     "Binarizer",
+    "ArrayFeatureExtractor",
     "Trilu",
     "EyeLike",
     "Size",
@@ -1611,6 +1612,7 @@ fn lower_node(
             non_max_suppression::lower_non_max_suppression(program, values, fold, node)
         }
         "Binarizer" => ml::lower_binarizer(program, values, fold, node),
+        "ArrayFeatureExtractor" => ml::lower_feature_extractor(program, values, fold, node),
         "Trilu" => generate::lower_trilu(program, values, fold, node),
         "EyeLike" => generate::lower_eye_like(program, values, fold, node),
         "Size" => generate::lower_size(values, fold, node),
