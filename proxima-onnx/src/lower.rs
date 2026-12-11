@@ -5595,7 +5595,7 @@ fn lower_pow(
 ) -> Result<(), LowerError> {
     let base = lookup(values, node, 0)?.clone();
     let Some(exponent) = pow_exponent(fold, node)? else {
-        return pow::lower_runtime_exponent(program, values, node);
+        return pow::lower_runtime_exponent(program, values, fold, node);
     };
     let read = physical_read(node, &[&base])?;
     let id = pow_node(program, node, &read, base.node, exponent)?;

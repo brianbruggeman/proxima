@@ -6,6 +6,7 @@
 //! pattern; no new `Op` and no new [`ScalarOp`].
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -14,8 +15,8 @@ use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{Extent, IndexMap, NodeId, Op, ScalarOp, append};
 
 use super::{
-    LowerError, PhysicalRead, Value, build_elementwise_dtype, dtype_or_error, extra,
-    identity_pattern, lookup, physical_read,
+    FoldState, LowerError, PhysicalRead, Value, build_elementwise_dtype, declared_dtype,
+    dtype_or_error, exact_integer_limit, extra, identity_pattern, lookup, physical_read,
 };
 use crate::messages::NodeProto;
 
@@ -24,14 +25,26 @@ struct PowFrame {
     shape: Vec<u64>,
 }
 
+/// Lowers `Pow` with a runtime exponent. A float base takes [`PowFrame::power`]. A base whose
+/// declared type (`declared_dtype`, never the compute dtype) is an integer takes
+/// [`PowFrame::integer_power`]: an exact square-and-multiply chain, because the reference is
+/// `np.power(a, b).astype(a.dtype)` and an f32 `exp`/`ln` result such as 31.999998 cannot be
+/// stored as an integer. A non-integral exponent on an integer base is refused (NaN, which the
+/// integer store rejects), and so is a result at or past the compute dtype's exact-integer
+/// limit (the limit itself included, since a true result past it can round onto it).
 pub(super) fn lower_runtime_exponent(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let base = lookup(values, node, 0)?.clone();
     let exponent = lookup(values, node, 1)?.clone();
     let dtype = shared_dtype(program, node, &base, &exponent)?;
+    let integer_base = match node.input.first() {
+        Some(name) => !declared_dtype(program, values, fold, (node, name))?.is_float(),
+        None => false,
+    };
     let read = physical_read(node, &[&base, &exponent])?;
     let frame = PowFrame {
         dtype,
@@ -39,7 +52,11 @@ pub(super) fn lower_runtime_exponent(
     };
     let base_node = frame.read(program, &read, 0, &base);
     let exponent_node = frame.read(program, &read, 1, &exponent);
-    let id = frame.power(program, base_node, exponent_node);
+    let id = if integer_base {
+        frame.integer_power(program, node, base_node, exponent_node)?
+    } else {
+        frame.power(program, base_node, exponent_node)
+    };
     extra::bind_value(values, node, read.output(id));
     Ok(())
 }
@@ -156,6 +173,54 @@ impl PowFrame {
 }
 
 impl PowFrame {
+    // exponent bits are peeled `ilog2(limit)` times; an exponent the chain does not exhaust, or a negative one, takes `power`
+    fn integer_power(
+        &self,
+        program: &mut Vec<Op>,
+        node: &NodeProto<'_>,
+        base: NodeId,
+        exponent: NodeId,
+    ) -> Result<NodeId, LowerError> {
+        let limit = exact_integer_limit(self.dtype).ok_or_else(|| {
+            let dtype = self.dtype;
+            extra::reject(
+                node,
+                format!("integer Pow needs an exact-integer compute type, {dtype:?} has none"),
+            )
+        })?;
+        let one = self.constant(program, 1.0);
+        let mut state = (one, base, exponent);
+        for _ in 0..limit.ilog2() {
+            state = self.square_step(program, state, one);
+        }
+        let exhausted = self.with_constant(program, ScalarOp::Equal, state.2, 0.0);
+        let fallback = self.power(program, base, exponent);
+        let chosen = self.apply(program, ScalarOp::Select, &[exhausted, state.0, fallback]);
+        let whole = self.apply(program, ScalarOp::Trunc, &[chosen]);
+        let integral = self.is_integer(program, exponent);
+        let nan = self.constant(program, ConstantLiteral::NAN);
+        let defined = self.apply(program, ScalarOp::Select, &[integral, whole, nan]);
+        let pattern = identity_pattern(self.shape.len());
+        let cap = (limit - 1) as ConstantLiteral;
+        Ok(extra::nan_beyond(program, (defined, pattern), cap))
+    }
+
+    fn square_step(
+        &self,
+        program: &mut Vec<Op>,
+        (acc, power, rem): (NodeId, NodeId, NodeId),
+        one: NodeId,
+    ) -> (NodeId, NodeId, NodeId) {
+        let halved = self.with_constant(program, ScalarOp::Multiply, rem, 0.5);
+        let next = self.apply(program, ScalarOp::Floor, &[halved]);
+        let doubled = self.with_constant(program, ScalarOp::Multiply, next, 2.0);
+        let bit = self.apply(program, ScalarOp::Subtract, &[rem, doubled]);
+        let picked = self.apply(program, ScalarOp::Select, &[bit, power, one]);
+        let product = self.apply(program, ScalarOp::Multiply, &[acc, picked]);
+        let squared = self.apply(program, ScalarOp::Multiply, &[power, power]);
+        (product, squared, next)
+    }
+
     fn power(&self, program: &mut Vec<Op>, base: NodeId, exponent: NodeId) -> NodeId {
         let magnitude = self.magnitude(program, base, exponent);
         let signed = self.odd_power_of_negative(program, magnitude, base, exponent);

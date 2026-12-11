@@ -3502,14 +3502,23 @@ fn live_binary(
     op_type: &'static str,
     element_type: i32,
     attribute: Vec<AttributeProto<'static>>,
+    operands: (&[ConstantLiteral], &[ConstantLiteral]),
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    live_binary_typed(op_type, (element_type, element_type), attribute, operands)
+}
+
+fn live_binary_typed(
+    op_type: &'static str,
+    (lhs_type, rhs_type): (i32, i32),
+    attribute: Vec<AttributeProto<'static>>,
     (dividend, divisor): (&[ConstantLiteral], &[ConstantLiteral]),
 ) -> Result<Vec<ConstantLiteral>, LowerError> {
     let graph = GraphProto {
         node: vec![node(op_type, &["x", "z"], "y", attribute)],
         name: "live_binary",
         input: vec![
-            live_input("x", element_type, dividend.len() as i64),
-            live_input("z", element_type, divisor.len() as i64),
+            live_input("x", lhs_type, dividend.len() as i64),
+            live_input("z", rhs_type, divisor.len() as i64),
         ],
         output: vec![ValueInfoProto {
             name: "y",
@@ -3620,6 +3629,36 @@ fn onnx_lower_extra_div_signed_integer_truncates_toward_zero() {
         [-2.0, 1.0, 1.0, -2.0],
         "control: a floor would differ"
     );
+}
+
+// node tests test_pow_types_int32_int32 and test_pow_types_int32_float32: [1, 2, 3] ^ [4, 5, 6]
+#[test]
+fn onnx_lower_extra_pow_integer_base_is_exact() {
+    let base = [1.0, 2.0, 3.0];
+    let exponent = [4.0, 5.0, 6.0];
+    let same = live_binary("Pow", 6, Vec::new(), (&base, &exponent)).expect("int32 Pow lowers");
+    let mixed = live_binary_typed("Pow", (6, 1), Vec::new(), (&base, &exponent))
+        .expect("mixed-type Pow lowers");
+
+    assert_eq!(same, [1.0, 32.0, 729.0]);
+    assert_eq!(mixed, [1.0, 32.0, 729.0]);
+    assert_ne!(same, [1.0, 31.0, 729.0], "control: an inexact 31 differs");
+}
+
+#[test]
+fn onnx_lower_extra_pow_integer_base_refuses_a_non_integral_exponent() {
+    let outcome = live_binary_typed("Pow", (6, 1), Vec::new(), (&[4.0], &[0.5]));
+
+    assert!(outcome.is_err() || outcome.as_ref().is_ok_and(|data| data[0].is_nan()));
+    assert_ne!(outcome.ok(), Some(vec![2.0]), "control: 2 is not produced");
+}
+
+#[test]
+fn onnx_lower_extra_pow_integer_base_refuses_a_result_past_the_limit() {
+    let outcome = live_binary("Pow", 6, Vec::new(), (&[3.0], &[16.0]));
+
+    assert!(outcome.is_err() || outcome.as_ref().is_ok_and(|data| data[0].is_nan()));
+    assert_ne!(outcome.ok(), Some(vec![43_046_721.0]), "control: no value");
 }
 
 // node test test_div_uint8 shape: an unsigned quotient with a fraction drops it
