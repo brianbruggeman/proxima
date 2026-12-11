@@ -3493,11 +3493,20 @@ fn live_input(name: &'static str, element_type: i32, length: i64) -> ValueInfoPr
 fn live_mod(
     element_type: i32,
     attribute: Vec<AttributeProto<'static>>,
+    operands: (&[ConstantLiteral], &[ConstantLiteral]),
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    live_binary("Mod", element_type, attribute, operands)
+}
+
+fn live_binary(
+    op_type: &'static str,
+    element_type: i32,
+    attribute: Vec<AttributeProto<'static>>,
     (dividend, divisor): (&[ConstantLiteral], &[ConstantLiteral]),
 ) -> Result<Vec<ConstantLiteral>, LowerError> {
     let graph = GraphProto {
-        node: vec![node("Mod", &["x", "z"], "y", attribute)],
-        name: "live_mod",
+        node: vec![node(op_type, &["x", "z"], "y", attribute)],
+        name: "live_binary",
         input: vec![
             live_input("x", element_type, dividend.len() as i64),
             live_input("z", element_type, divisor.len() as i64),
@@ -3592,6 +3601,35 @@ fn onnx_lower_extra_mod_integer_constant_past_the_exact_range_is_refused_by_limi
         matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("16777216")),
         "{outcome:?}"
     );
+}
+
+// node test test_div_int32_trunc: x = [-3, 3, -3, 3], y = [2, 2, -2, -2] -> [-1, 1, 1, -1]
+#[test]
+fn onnx_lower_extra_div_signed_integer_truncates_toward_zero() {
+    let actual = live_binary(
+        "Div",
+        6,
+        Vec::new(),
+        (&[-3.0, 3.0, -3.0, 3.0], &[2.0, 2.0, -2.0, -2.0]),
+    )
+    .expect("signed integer Div lowers");
+
+    assert_eq!(actual, [-1.0, 1.0, 1.0, -1.0]);
+    assert_ne!(
+        actual,
+        [-2.0, 1.0, 1.0, -2.0],
+        "control: a floor would differ"
+    );
+}
+
+// node test test_div_uint8 shape: an unsigned quotient with a fraction drops it
+#[test]
+fn onnx_lower_extra_div_unsigned_integer_drops_the_fraction() {
+    let actual = live_binary("Div", 2, Vec::new(), (&[23.0, 7.0, 5.0], &[5.0, 2.0, 8.0]))
+        .expect("unsigned integer Div lowers");
+
+    assert_eq!(actual, [4.0, 3.0, 0.0]);
+    assert_ne!(actual, [5.0, 4.0, 1.0], "control: a ceiling would differ");
 }
 
 #[test]

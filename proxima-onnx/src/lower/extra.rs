@@ -3464,6 +3464,39 @@ pub(super) fn require_exact_integer_operands(
     Ok(())
 }
 
+/// `Div(a, b)`: a plain [`ScalarOp::Divide`] for a float, and for a declared integer type
+/// (`declared_dtype`, never the compute dtype) the quotient followed by [`ScalarOp::Trunc`],
+/// ONNX's `astype(a.dtype)` toward zero, behind [`require_exact_integer_operands`].
+pub(super) fn lower_div(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let lhs = lookup(values, node, 0)?.clone();
+    let rhs = lookup(values, node, 1)?.clone();
+    let dividend = node
+        .input
+        .first()
+        .ok_or_else(|| reject(node, "Div has no dividend".to_string()))?;
+    if declared_dtype(program, values, fold, (node, dividend))?.is_float() {
+        return super::lower_binary(program, values, node, ScalarOp::Divide);
+    }
+    require_exact_integer_operands(program, fold, node, &lhs)?;
+    let out_shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
+    let rank = out_shape.len();
+    let reads = [&lhs, &rhs].map(|value| {
+        (
+            value.node,
+            IndexMap::Affine(operand_pattern(value, &out_shape)),
+        )
+    });
+    let quotient = build_elementwise(program, ScalarOp::Divide, alloc::vec::Vec::from(reads));
+    let whole = pointwise(program, ScalarOp::Trunc, quotient, rank);
+    bind_output(values, node, 0, whole, out_shape);
+    Ok(())
+}
+
 /// The rounding `Mod` applies to the quotient: [`ScalarOp::Trunc`] for `fmod = 1` (the dividend's
 /// sign), [`ScalarOp::Floor`] for an integer input at `fmod = 0` (the divisor's sign). The class
 /// comes from the declared element type, never the compute dtype an integer is stored in.

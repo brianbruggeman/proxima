@@ -1386,7 +1386,7 @@ fn lower_node(
         "Add" => lower_binary(program, values, node, ScalarOp::Add),
         "Sub" => lower_binary(program, values, node, ScalarOp::Subtract),
         "Mul" => lower_binary(program, values, node, ScalarOp::Multiply),
-        "Div" => lower_binary(program, values, node, ScalarOp::Divide),
+        "Div" => extra::lower_div(program, values, fold, node),
         "Relu" => lower_relu(program, values, node),
         "Sigmoid" => lower_sigmoid(program, values, node),
         "Tanh" => lower_unary(program, values, node, ScalarOp::Tanh),
