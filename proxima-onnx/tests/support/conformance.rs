@@ -29,8 +29,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use proxima_onnx::lower::{
-    InputStructure, NamedStructures, NamedTensors, decode_initializers, element_format,
-    lower_graph_pinned_structured, lower_time_inputs,
+    InputStructure, NamedStrings, NamedStructures, NamedTensors, StringTensor, decode_initializers,
+    decode_string_tensor, element_format, lower_graph_with_strings, lower_time_inputs,
 };
 use proxima_onnx::messages::DimensionValue;
 use proxima_onnx::{
@@ -42,6 +42,7 @@ use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named};
 use proxima_tensor::op::ConstantLiteral;
 
 const FLOAT_DATA_TYPE: i32 = 1;
+const STRING_DATA_TYPE: i32 = 8;
 const DATA_SET_PREFIX: &str = "test_data_set_";
 
 /// The pipeline stage an [`Outcome::Error`] was raised at.
@@ -174,13 +175,14 @@ fn run_graph(graph: &GraphProto<'_>, dir: &Path) -> Outcome {
 }
 
 // a graph with no lower-time input lowers once; otherwise each data set lowers its own
-fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<Lowered>, Outcome> {
+fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<LoweredStrings>, Outcome> {
     let structured = graph.input.iter().any(|input| {
         let value = input
             .r#type
             .as_ref()
             .and_then(|declared| declared.value.as_ref());
         matches!(value, Some(TypeValue::Sequence(_) | TypeValue::Optional(_)))
+            || is_string_declared(value)
     });
     if structured || !lower_time_inputs(graph).is_empty() || has_symbolic_dim(graph) {
         return Ok(None);
@@ -191,6 +193,13 @@ fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<Lowered>, Outcome> {
         &BTreeMap::new(),
     )
     .map(Some)
+}
+
+/// A lowered graph and the string tensors it computes.
+type LoweredStrings = (Lowered, NamedStrings);
+
+fn is_string_declared(declared: Option<&TypeValue<'_>>) -> bool {
+    matches!(declared, Some(TypeValue::Tensor(tensor)) if tensor.elem_type == STRING_DATA_TYPE)
 }
 
 fn declared_dims<'a, 'graph>(
@@ -391,14 +400,14 @@ fn lower_with(
     graph: &GraphProto<'_>,
     (pinned, structures): (&NamedTensors, &NamedStructures),
     extents: &BTreeMap<String, u64>,
-) -> Result<Lowered, Outcome> {
+) -> Result<LoweredStrings, Outcome> {
     let pins = extents
         .iter()
         .map(|(name, &extent)| (name.as_str(), extent))
         .collect();
     let lowering = || {
         let decoded = decode_initializers(graph)?;
-        lower_graph_pinned_structured(graph, &pins, &decoded, (pinned, structures))
+        lower_graph_with_strings(graph, &pins, &decoded, (pinned, structures))
     };
     match guarded(lowering) {
         Ok(Ok(lowered)) => Ok(lowered),
@@ -408,7 +417,11 @@ fn lower_with(
     }
 }
 
-fn run_data_set(graph: &GraphProto<'_>, fixed: Option<&Lowered>, data_set: &Path) -> Outcome {
+fn run_data_set(
+    graph: &GraphProto<'_>,
+    fixed: Option<&LoweredStrings>,
+    data_set: &Path,
+) -> Outcome {
     let (input_files, output_files) =
         match (pb_files(data_set, "input_"), pb_files(data_set, "output_")) {
             (Ok(inputs), Ok(outputs)) => (inputs, outputs),
@@ -454,6 +467,13 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
             .r#type
             .as_ref()
             .and_then(|declared_type| declared_type.value.as_ref());
+        if is_string_declared(value) {
+            let strings = string_input(group).map_err(|source| error(Stage::Decode, source))?;
+            split
+                .structures
+                .insert(info.name.to_string(), InputStructure::Strings(strings));
+            continue;
+        }
         let words = group
             .iter()
             .flatten()
@@ -479,6 +499,12 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
     Ok(split)
 }
 
+fn string_input(group: &Option<Vec<TensorProto<'_>>>) -> Result<StringTensor, String> {
+    let tensor = group.iter().flatten().next();
+    let tensor = tensor.ok_or_else(|| "input: a string input has no tensor".to_string())?;
+    decode_string_tensor(tensor).map_err(|source| format!("input: {source}"))
+}
+
 fn check_feed_count(graph_inputs: usize, files: usize) -> Result<(), Outcome> {
     if files == graph_inputs {
         return Ok(());
@@ -489,17 +515,96 @@ fn check_feed_count(graph_inputs: usize, files: usize) -> Result<(), Outcome> {
 
 fn run_lowered(
     graph: &GraphProto<'_>,
-    fixed: Option<&Lowered>,
+    fixed: Option<&LoweredStrings>,
     split: &SplitInputs,
     wants: &[TensorProto<'_>],
 ) -> Outcome {
     let live = split.live.as_slice();
     match fixed {
-        Some(lowered) => evaluate_and_compare(lowered, live, wants),
+        Some(lowered) => compare_all(graph, lowered, live, wants),
         None => match lower_with(graph, (&split.pinned, &split.structures), &split.extents) {
-            Ok(lowered) => evaluate_and_compare(&lowered, live, wants),
+            Ok(lowered) => compare_all(graph, &lowered, live, wants),
             Err(outcome) => outcome,
         },
+    }
+}
+
+fn is_string_want(want: &TensorProto<'_>) -> bool {
+    want.data_type == STRING_DATA_TYPE
+}
+
+// string outputs have no node: they compare against the lowering's string map, the rest against the evaluator
+fn compare_all(
+    graph: &GraphProto<'_>,
+    (lowered, strings): &LoweredStrings,
+    live: &[Vec<ConstantLiteral>],
+    wants: &[TensorProto<'_>],
+) -> Outcome {
+    if wants.is_empty() {
+        return error(Stage::Compare, "no output files to compare");
+    }
+    let string_wants = wants.iter().filter(|want| is_string_want(want));
+    let numeric_wants = wants
+        .iter()
+        .filter(|want| !is_string_want(want))
+        .cloned()
+        .collect::<Vec<_>>();
+    match compare_strings(graph, strings, &string_wants.collect::<Vec<_>>()) {
+        Outcome::Pass => evaluate_and_compare(lowered, live, &numeric_wants),
+        failed => failed,
+    }
+}
+
+fn compare_strings(
+    graph: &GraphProto<'_>,
+    strings: &NamedStrings,
+    wants: &[&TensorProto<'_>],
+) -> Outcome {
+    let names = graph
+        .output
+        .iter()
+        .map(|output| output.name)
+        .filter(|name| strings.contains_key(*name))
+        .collect::<Vec<_>>();
+    if names.len() != wants.len() {
+        let message = format!(
+            "{} string outputs lowered, {} string output files",
+            names.len(),
+            wants.len()
+        );
+        return error(Stage::Compare, message);
+    }
+    let compared = names.iter().zip(wants).enumerate();
+    compared
+        .filter_map(|(output, (name, want))| {
+            let got = strings.get(*name)?;
+            Some(compare_string_output(output, got, want))
+        })
+        .find(|outcome| *outcome != Outcome::Pass)
+        .unwrap_or(Outcome::Pass)
+}
+
+fn compare_string_output(
+    output: usize,
+    (dims, elements): &StringTensor,
+    want: &TensorProto<'_>,
+) -> Outcome {
+    if !shape_matches(dims, &want.dims) {
+        let (got, want) = (dims.clone(), want.dims.clone());
+        return Outcome::ShapeFail { output, got, want };
+    }
+    let mismatch = elements
+        .iter()
+        .zip(&want.string_data)
+        .position(|(got, wanted)| got.as_bytes() != *wanted);
+    match mismatch {
+        Some(index) => Outcome::Fail {
+            output,
+            index,
+            got: elements[index].clone(),
+            want: String::from_utf8_lossy(want.string_data[index]).into_owned(),
+        },
+        None => Outcome::Pass,
     }
 }
 
@@ -508,6 +613,10 @@ fn evaluate_and_compare(
     live: &[Vec<ConstantLiteral>],
     wants: &[TensorProto<'_>],
 ) -> Outcome {
+    if wants.is_empty() && lowered.graph_outputs.is_empty() {
+        return Outcome::Pass;
+    }
+    // a graph with no numeric output reaches here only after its string outputs compared
     if live.len() != lowered.graph_inputs.len() || wants.len() != lowered.graph_outputs.len() {
         return error(
             Stage::Decode,

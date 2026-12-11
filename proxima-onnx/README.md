@@ -16,6 +16,10 @@ Elementwise ops whose operands are all lower-time constants (`Add`, `Sub`, `Div`
 
 `QuantizeLinear` to a float layout (float8, float4) is `x / scale + zero_point` followed by the same `saturate` steps and retag `Cast` runs (`narrowed_for_cast` in `src/lower.rs`); an integer target rounds to even and clamps to the layout's range.
 
+## String tensors
+
+A string tensor never enters the `Op` algebra. It is lower-time structure beside sequences: `decode_string_tensor` reads a `TensorProto`'s `string_data`, `InputStructure::Strings` pins it per data set, and `lower_graph_with_strings` returns the strings the graph computes. Covered by `tests/onnx_string_tensors.rs` on `test_equal_string`'s real input files.
+
 ## Tiers and features
 
 `alloc` is the floor (`no_std` + alloc); `std` (default) adds `std::error::Error`, forwards `proxima-protocols/std` and enables the conflaguration-backed `config` module. Diagnostic and bench features are listed under `[features]` in `Cargo.toml`.

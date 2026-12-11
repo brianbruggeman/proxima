@@ -63,6 +63,8 @@ use crate::messages::{
 use crate::sized::ONNX_ELEMENT_NAMES;
 use crate::types::DataType;
 
+pub use string_tensor::{NamedStrings, StringTensor, decode_string_tensor};
+
 mod affine_grid;
 mod attention;
 mod batch_norm;
@@ -99,6 +101,7 @@ mod scatter;
 mod seeded;
 mod sequence;
 mod stft;
+mod string_tensor;
 mod tensor_scatter;
 mod tfidf;
 mod topk;
@@ -230,6 +233,8 @@ pub enum InputStructure {
     Sequence(Vec<Vec<u64>>),
     /// An optional: `None` is absent, `Some` holds the payload structure.
     Optional(Option<Box<InputStructure>>),
+    /// A string tensor: dims and elements, both lower-time.
+    Strings(StringTensor),
 }
 
 /// [`InputStructure`] by graph input name.
@@ -270,6 +275,9 @@ struct FoldState {
     /// [`Value`]. A sequence has no IR node of its own; its length is a
     /// lower-time fact.
     sequences: BTreeMap<String, Vec<Value>>,
+    /// A string tensor by name: its dims and elements, lower-time only. It has
+    /// no IR node and no element type in the numeric format table.
+    strings: NamedStrings,
     /// Names of optionals known to hold no value at lower time. A present
     /// optional is its payload bound under its own name.
     absent: BTreeSet<String>,
@@ -383,8 +391,21 @@ pub fn lower_graph_pinned_structured(
     graph: &GraphProto<'_>,
     pins: &BTreeMap<&str, u64>,
     decoded: &NamedTensors,
-    (pinned_values, structures): (&NamedTensors, &NamedStructures),
+    structured: (&NamedTensors, &NamedStructures),
 ) -> Result<Lowered, LowerError> {
+    lower_graph_with_strings(graph, pins, decoded, structured).map(|(lowered, _)| lowered)
+}
+
+/// [`lower_graph_pinned_structured`], plus every string tensor the graph
+/// computes, by name. A string tensor has no IR node, so a string graph output
+/// is not in [`Lowered::graph_outputs`]; it is read from the returned
+/// [`NamedStrings`].
+pub fn lower_graph_with_strings(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    decoded: &NamedTensors,
+    (pinned_values, structures): (&NamedTensors, &NamedStructures),
+) -> Result<(Lowered, NamedStrings), LowerError> {
     let (mut program, mut values) = (Vec::new(), BTreeMap::new());
     let mut fold = FoldState::default();
     let inputs = (graph, pins, decoded, (pinned_values, structures));
@@ -392,7 +413,7 @@ pub fn lower_graph_pinned_structured(
     let matmul_names = lower_nodes(graph, &mut program, &mut values, &mut fold)?;
     let (graph_outputs, graph_output_shapes) =
         bind_graph_outputs(graph, &mut program, &values, &mut fold)?;
-    Ok(Lowered {
+    let lowered = Lowered {
         program,
         initializers: fold.initializers,
         initializer_bytes: fold.initializer_bytes,
@@ -400,7 +421,8 @@ pub fn lower_graph_pinned_structured(
         graph_outputs,
         graph_output_shapes,
         matmul_names,
-    })
+    };
+    Ok((lowered, fold.strings))
 }
 
 /// The graph's pinned values, initializers and live inputs, in that order;
@@ -545,6 +567,10 @@ fn bind_graph_inputs(
         if values.contains_key(input.name) || pinned_inputs.contains(input.name) {
             continue;
         }
+        if string_tensor::is_string_type(input.r#type.as_ref()) {
+            bind_string_graph_input(input, structures, fold)?;
+            continue;
+        }
         if is_structured_type(input) {
             let structure = pinned_structure(input, structures)?;
             let dtype = live_leaf_dtype(graph, input, structured_leaf_dtype(input)?);
@@ -556,6 +582,25 @@ fn bind_graph_inputs(
         graph_inputs.push(input.name.to_string());
     }
     Ok(graph_inputs)
+}
+
+// a string input is always lower-time: its pinned strings become fold data, never a leaf
+fn bind_string_graph_input(
+    input: &ValueInfoProto<'_>,
+    structures: &NamedStructures,
+    fold: &mut FoldState,
+) -> Result<(), LowerError> {
+    match pinned_structure(input, structures)? {
+        InputStructure::Strings(strings) => {
+            string_tensor::bind_string_input(fold, input.name, strings);
+            Ok(())
+        }
+        other => Err(LowerError::UnsupportedShape {
+            name: input.name.to_string(),
+            op_type: "graph_input".to_string(),
+            reason: format!("string input pinned as {other:?}, not as strings"),
+        }),
+    }
 }
 
 fn is_structured_type(input: &ValueInfoProto<'_>) -> bool {
@@ -634,6 +679,10 @@ fn bind_structured_input(
         InputStructure::Optional(Some(payload)) => {
             bind_structured_input(input, payload, dtype, program, values, fold)
         }
+        InputStructure::Strings(strings) => {
+            string_tensor::bind_string_input(fold, input.name, strings);
+            Vec::new()
+        }
     }
 }
 
@@ -642,6 +691,10 @@ fn bind_structured_input(
 fn forward(fold: &mut FoldState, from: &str, to: &str) -> bool {
     if let Some(sequence) = fold.sequences.get(from).cloned() {
         fold.sequences.insert(to.to_string(), sequence);
+        return true;
+    }
+    if let Some(strings) = fold.strings.get(from).cloned() {
+        fold.strings.insert(to.to_string(), strings);
         return true;
     }
     if fold.absent.contains(from) {
@@ -720,6 +773,9 @@ fn bind_graph_outputs(
 ) -> Result<(GraphOutputs, GraphOutputShapes), LowerError> {
     let (mut graph_outputs, mut graph_output_shapes) = (Vec::new(), Vec::new());
     for output in &graph.output {
+        if fold.strings.contains_key(output.name) {
+            continue;
+        }
         if let Some(elements) = structured_output_elements(output, fold) {
             for (index, element) in elements.iter().enumerate() {
                 let name = format!("{}[{index}]", output.name);
