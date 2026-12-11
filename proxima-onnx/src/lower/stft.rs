@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 
 use proxima_tensor::Op;
 
-use super::dft::{DftSpec, constant_scalar, dft_steps};
+use super::dft::{DftSpec, constant_scalar};
+use super::dft_matrix::dft_steps;
 use super::extra::reject;
 use super::function::{BodyStep, lower_body};
 use super::{FoldState, LowerError, Value, attr_int, lookup, optional_input};
