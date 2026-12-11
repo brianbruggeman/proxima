@@ -94,6 +94,7 @@ mod non_max_suppression;
 mod non_zero;
 mod optimizer;
 mod pow;
+mod qlinear_conv;
 mod qlinear_matmul;
 mod quantize;
 mod recurrence;
@@ -1410,6 +1411,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ConvInteger",
     "MatMulInteger",
     "QLinearMatMul",
+    "QLinearConv",
     "RNN",
     "GRU",
     "LSTM",
@@ -1666,6 +1668,7 @@ fn lower_node(
         "ConvInteger" => conv_integer::lower_conv_integer(program, values, fold, node),
         "MatMulInteger" => matmul_integer::lower_matmul_integer(program, values, fold, node),
         "QLinearMatMul" => qlinear_matmul::lower_qlinear_matmul(program, values, fold, node),
+        "QLinearConv" => qlinear_conv::lower_qlinear_conv(program, values, fold, node),
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "GRU" => recurrence::lower_gru(program, values, fold, node),
         "LSTM" => recurrence::lower_lstm(program, values, fold, node),

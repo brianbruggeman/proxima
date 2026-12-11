@@ -39,13 +39,14 @@ pub(super) fn lower_conv_integer(
     lower_body(program, values, fold, &body)
 }
 
-fn require_notset_auto_pad(node: &NodeProto<'_>) -> Result<(), LowerError> {
+pub(super) fn require_notset_auto_pad(node: &NodeProto<'_>) -> Result<(), LowerError> {
     match attr_str(node, "auto_pad").unwrap_or(b"NOTSET") {
         b"NOTSET" => Ok(()),
         other => Err(reject(
             node,
             format!(
-                "ConvInteger lowering supports auto_pad NOTSET only, got {}",
+                "{} lowering supports auto_pad NOTSET only, got {}",
+                node.op_type,
                 String::from_utf8_lossy(other)
             ),
         )),
@@ -110,7 +111,7 @@ fn body_steps(
         optional_input(node, 2),
         None,
     ));
-    let channel_shape = channel_shape(values, node, weight_shape)?;
+    let channel_shape = channel_shape(values, node, weight_shape, 3)?;
     steps.extend(shifted_operand(
         &name,
         "Weight",
@@ -125,12 +126,13 @@ fn body_steps(
 }
 
 // `[M, 1, ..]` for a per-output-channel weight zero point, empty for a scalar one
-fn channel_shape(
+pub(super) fn channel_shape(
     values: &BTreeMap<String, Value>,
     node: &NodeProto<'_>,
     weight_shape: &[u64],
+    zero_index: usize,
 ) -> Result<Vec<i64>, LowerError> {
-    let Some(name) = optional_input(node, 3) else {
+    let Some(name) = optional_input(node, zero_index) else {
         return Ok(Vec::new());
     };
     let zero_point = super::lookup_by_name(values, name, node.op_type, node.name)?;
@@ -144,7 +146,8 @@ fn channel_shape(
         other => Err(reject(
             node,
             format!(
-                "ConvInteger w_zero_point shape {other:?} is neither a scalar nor one per output channel of {weight_shape:?}"
+                "{} w_zero_point shape {other:?} is neither a scalar nor one per output channel of {weight_shape:?}",
+                node.op_type
             ),
         )),
     }
@@ -152,7 +155,7 @@ fn channel_shape(
 
 /// `operand` cast to the compute float, less its zero point when one is given; the
 /// result is bound to `Shifted<role>`.
-fn shifted_operand(
+pub(super) fn shifted_operand(
     name: &dyn Fn(&str) -> String,
     role: &str,
     operand: &str,
@@ -189,7 +192,7 @@ fn shifted_operand(
     steps
 }
 
-fn conv_step(node: &NodeProto<'_>, input: &str, weight: &str, output: &str) -> BodyStep {
+pub(super) fn conv_step(node: &NodeProto<'_>, input: &str, weight: &str, output: &str) -> BodyStep {
     let mut step = BodyStep::new("Conv", &[input, weight], &[output]);
     for key in CONV_INT_LIST_ATTRIBUTES {
         if let Some(values) = attr_ints(node, key) {

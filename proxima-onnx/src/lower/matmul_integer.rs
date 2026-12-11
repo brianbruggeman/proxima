@@ -63,7 +63,18 @@ pub(super) fn require_exact_sum(
     node: &NodeProto<'_>,
     terms: Option<u64>,
 ) -> Result<(), LowerError> {
-    let bound = terms.and_then(|count| count.checked_mul(EIGHT_BIT_SPAN * EIGHT_BIT_SPAN));
+    require_exact_sum_with(node, terms, 0)
+}
+
+// `extra` is a further addend to the sum, such as the largest magnitude of a bias
+pub(super) fn require_exact_sum_with(
+    node: &NodeProto<'_>,
+    terms: Option<u64>,
+    extra: u64,
+) -> Result<(), LowerError> {
+    let bound = terms
+        .and_then(|count| count.checked_mul(EIGHT_BIT_SPAN * EIGHT_BIT_SPAN))
+        .and_then(|sum| sum.checked_add(extra));
     let compute = element_format(COMPUTE_ELEMENT_ID as i32)?
         .to_dtype()
         .ok_or(LowerError::UnknownElementType {

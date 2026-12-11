@@ -15,7 +15,7 @@ use proxima_tensor::Op;
 
 use super::function::{BodyStep, lower_body};
 use super::matmul_integer::{Role, require_eight_bit, require_exact_sum, shifted_operand};
-use super::requantize::{requantize_steps, require_scalar_scale};
+use super::requantize::{Saturate, requantize_steps, require_scalar_scale};
 use super::{FoldState, LowerError, Value, lookup};
 use crate::messages::NodeProto;
 
@@ -40,7 +40,12 @@ pub(super) fn lower_qlinear_matmul(
     let (left, right) = (Role::Left.shifted(scope), Role::Right.shifted(scope));
     let product = format!("{scope}/Product");
     steps.push(BodyStep::new("MatMul", &[&left, &right], &[&product]));
-    let tail = requantize_steps(fold, node, (scope, &product, output), None)?;
+    let tail = requantize_steps(
+        fold,
+        node,
+        (scope, &product, output),
+        (None, Saturate::AfterRound),
+    )?;
     steps.extend(tail);
     lower_body(program, values, fold, &steps)
 }

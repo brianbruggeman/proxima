@@ -25,6 +25,14 @@ use super::quantize::integer_range;
 use super::{FoldState, LowerError, Value, element_format, lookup, optional_input};
 use crate::messages::NodeProto;
 
+/// Where the clip sits against the rounding: `QLinearMatMul` rounds then
+/// clips, `QLinearConv` clips then rounds, each as its reference orders them.
+#[derive(Clone, Copy)]
+pub(super) enum Saturate {
+    AfterRound,
+    BeforeRound,
+}
+
 /// A scale input that is not one element is refused by name.
 pub(super) fn require_scalar_scale(
     values: &BTreeMap<String, Value>,
@@ -78,7 +86,7 @@ pub(super) fn requantize_steps(
     fold: &FoldState,
     node: &NodeProto<'_>,
     (scope, accumulator, output): (&str, &str, &str),
-    channel_scale: Option<&[i64]>,
+    (channel_scale, saturate): (Option<&[i64]>, Saturate),
 ) -> Result<Vec<BodyStep>, LowerError> {
     let (element_id, target) = output_type(fold, node)?;
     let scale_id = declared_id(fold, node, 1)?;
@@ -116,8 +124,12 @@ pub(super) fn requantize_steps(
         None => name("ScaleRight"),
     };
     steps.extend(rescale(&name, (accumulator, &right), (scale_id, has_zero)));
-    steps.extend(saturated(&name, (low, high)));
-    let cast = BodyStep::new("Cast", &[&name("Held")], &[output]);
+    steps.extend(saturated(&name, (low, high), saturate));
+    let last = match saturate {
+        Saturate::AfterRound => name("Held"),
+        Saturate::BeforeRound => name("Rounded"),
+    };
+    let cast = BodyStep::new("Cast", &[&last], &[output]);
     steps.push(cast.int("to", i64::from(element_id)));
     Ok(steps)
 }
@@ -172,6 +184,7 @@ fn rescale(
 fn saturated(
     name: &dyn Fn(&str) -> String,
     (low, high): (ConstantLiteral, ConstantLiteral),
+    saturate: Saturate,
 ) -> Vec<BodyStep> {
     let (low_name, high_name) = (name("Low"), name("High"));
     let bounds = [
@@ -183,6 +196,9 @@ fn saturated(
     };
     let round = |input: &str, output: &str| BodyStep::new("Round", &[input], &[output]);
     let (moved, rounded, held) = (name("Moved"), name("Rounded"), name("Held"));
-    let tail = [round(&moved, &rounded), clip(&rounded, &held)];
+    let tail = match saturate {
+        Saturate::AfterRound => [round(&moved, &rounded), clip(&rounded, &held)],
+        Saturate::BeforeRound => [clip(&moved, &held), round(&held, &rounded)],
+    };
     bounds.into_iter().chain(tail).collect()
 }
