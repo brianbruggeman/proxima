@@ -887,6 +887,9 @@ pub(super) fn elementwise_width_generic_step(
         | ScalarOp::ShiftRight => {
             unreachable!("bind refuses a bitwise body on a non-integer operand")
         }
+        ScalarOp::BitCast => {
+            unreachable!("a bitcast runs through its own runner, never a word kernel")
+        }
     }
 }
 
@@ -1070,6 +1073,9 @@ pub(super) fn elementwise_width_unary(op: ScalarOp, span: OperandSpan, out: &mut
         | ScalarOp::ShiftRight => {
             unreachable!("bind refuses a bitwise body on a non-integer operand")
         }
+        ScalarOp::BitCast => {
+            unreachable!("a bitcast runs through its own runner, never a word kernel")
+        }
     }
 }
 
@@ -1175,6 +1181,9 @@ pub(super) fn elementwise_width_binary(
         | ScalarOp::ShiftLeft
         | ScalarOp::ShiftRight => {
             unreachable!("bind refuses a bitwise body on a non-integer operand")
+        }
+        ScalarOp::BitCast => {
+            unreachable!("a bitcast runs through its own runner, never a word kernel")
         }
     }
 }
@@ -1786,6 +1795,9 @@ pub(super) fn apply_scalar_op(op: ScalarOp, operands: &[f32]) -> f32 {
         | ScalarOp::ShiftLeft
         | ScalarOp::ShiftRight => {
             unreachable!("bind refuses a bitwise body on a non-integer operand")
+        }
+        ScalarOp::BitCast => {
+            unreachable!("a bitcast runs through its own runner, never a word kernel")
         }
     }
 }

@@ -73,8 +73,7 @@ fn walk<D: Dialect + ?Sized>(
     let result = declare_steps(
         source,
         body,
-        operand_prefix,
-        step_prefix,
+        (operand_prefix, step_prefix, element_type),
         |op, args| {
             dialect.scalar_op(op, args).unwrap_or_else(|| {
                 refusal = Some(Refusal::NoSpelling("scalar op"));

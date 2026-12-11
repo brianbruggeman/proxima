@@ -543,6 +543,7 @@ pub(super) struct StepPrepared {
     pub(super) unadjusted: Vec<BoundOp>,
     resolved: Vec<BoundOp>,
     elements: Box<[ComputeElement]>,
+    node_elements: Box<[ComputeElement]>,
     retires: Vec<Vec<NodeId>>,
     epilogue_fuse_plan: SingleHopEpiloguePlan,
     layer_norm_cluster_plan: BTreeMap<NodeId, LayerNormClusterPlan>,
@@ -902,6 +903,7 @@ pub(super) fn assemble_step(
     let (shapes, root, effective_outputs, planning_outputs) = request;
     let resolved = unadjusted.clone();
     let elements = ComputeElement::plan(&resolved);
+    let node_elements = ComputeElement::plan_nodes(program);
     let remaining_weights: BTreeMap<NodeId, QuantizedBlock> = quantized_weights
         .iter()
         .map(|(node, block)| (*node, *block))
@@ -944,6 +946,7 @@ pub(super) fn assemble_step(
         unadjusted,
         resolved,
         elements,
+        node_elements,
         retires,
         epilogue_fuse_plan,
         layer_norm_cluster_plan,
@@ -1013,6 +1016,7 @@ pub(super) fn run_prepared_step(
         effective_outputs,
         resolved,
         elements,
+        node_elements,
         retires,
         epilogue_fuse_plan,
         layer_norm_cluster_plan,
@@ -1161,7 +1165,7 @@ pub(super) fn run_prepared_step(
                 &mut wide,
                 typed_pool,
                 free_buffers,
-                program.len(),
+                node_elements,
             )?;
             let live = island.live_buffers();
             if let Some(values) = island.into_f32() {
@@ -2153,13 +2157,13 @@ pub(super) fn evaluate_pooled(
     let mut live_now = peak_live_buffers;
     let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
     let mut exact: Vec<Option<TypedBuffer>> = vec![None; buffers.len()];
+    let node_elements = ComputeElement::plan_nodes(program);
     for (position, computed) in resolved.iter().enumerate() {
         super::run_int8_activation_dot::refuse_quantized_activation_reader(
             computed,
             &activation_layouts,
         )?;
         let element = ComputeElement::of(computed.dtype);
-        let program_len = buffers.len();
         let island = float64_island::step(
             computed,
             element,
@@ -2168,7 +2172,7 @@ pub(super) fn evaluate_pooled(
             &mut wide,
             typed_pool,
             free_buffers,
-            program_len,
+            &node_elements,
         )?;
         let live = island.live_buffers().max(1);
         let output = match island {
@@ -2460,6 +2464,7 @@ pub fn evaluate_parallel(
     let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
     let mut typed_pool: Vec<TypedBuffer> = Vec::new();
     let mut narrow_pool: Vec<Vec<f32>> = Vec::new();
+    let node_elements = ComputeElement::plan_nodes(program);
     let mut exact: Vec<Option<TypedBuffer>> = vec![None; buffers.len()];
     let activation_layouts =
         super::run_int8_activation_dot::quantized_activation_layouts(&resolved);
@@ -2469,7 +2474,6 @@ pub fn evaluate_parallel(
             &activation_layouts,
         )?;
         let element = ComputeElement::of(computed.dtype);
-        let program_len = buffers.len();
         let island = float64_island::step(
             computed,
             element,
@@ -2478,7 +2482,7 @@ pub fn evaluate_parallel(
             &mut wide,
             &mut typed_pool,
             &mut narrow_pool,
-            program_len,
+            &node_elements,
         )?;
         let island_live = island.live_buffers();
         if island_live > 0 {

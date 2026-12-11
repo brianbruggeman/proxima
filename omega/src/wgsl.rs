@@ -400,9 +400,11 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
         .element_body()
         .steps
         .iter()
-        .any(|step| step.op.requires_integer())
+        .any(|step| step.op.runs_only_in_exact_row())
     {
-        // an integer node's type token is the f32 fallback of `type_token`, which no bitwise op may run on
+        // an integer node's type token is the f32 fallback of `type_token`, which no bitwise op may
+        // run on; a bitcast reads a format other than the one it writes, and this dialect spells
+        // one row of each width, so its source (an integer, or a 64-bit pair) has no spelling
         return Err(EmitError::UnsupportedDType {
             node: resolved.node,
             dtype: resolved.dtype,

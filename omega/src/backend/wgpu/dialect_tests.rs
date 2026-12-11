@@ -48,6 +48,17 @@ fn a_right_shift_past_the_word_is_clamped_to_the_sign_fill_in_the_text() {
 }
 
 #[test]
+fn a_bitcast_step_reinterprets_to_the_type_the_walk_declares_it_as() {
+    let body = proxima_tensor::ComposedBody::leaf(ScalarOp::BitCast);
+    let mut source = String::new();
+
+    render::body_steps(&Wgsl::default(), &mut source, &body, "", "u32")
+        .expect("wgsl spells a bitcast");
+
+    assert_eq!(source, "let step0: u32 = bitcast<u32>(scratch[0]);\n");
+}
+
+#[test]
 fn exactly_one_hardware_row_has_the_wgsl_word_width() {
     let rows: Vec<HardwareScalar> = HardwareScalar::all(&Wgsl::default()).collect();
 

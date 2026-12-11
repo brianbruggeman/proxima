@@ -130,7 +130,9 @@ impl ShapeTable {
         let resolved = match expr {
             Op::Input { shape, .. } => resolve_leaf_shape(shape, &self.symbols)?,
             Op::Elementwise { body, operands, .. } => {
-                self.infer_elementwise(node, *body, operands)?
+                let extents = self.infer_elementwise(node, *body, operands)?;
+                self.check_bitcast_width(node, expr.dtype(), *body, operands)?;
+                extents
             }
             Op::Reduce(reduce) => self.infer_reduce(node, reduce)?,
             Op::Iota { extent, .. } => {
@@ -408,6 +410,31 @@ impl ShapeTable {
             });
         }
         Ok(())
+    }
+
+    /// A [`ScalarOp::BitCast`] reads the operand's bytes as the node's own format, so the two
+    /// formats must be the same size; the error names both.
+    fn check_bitcast_width(
+        &self,
+        here: NodeId,
+        target: DType,
+        body: ScalarOp,
+        operands: &[(NodeId, IndexMap)],
+    ) -> Result<(), TensorError> {
+        let Some((operand, _)) = operands.first().filter(|_| body == ScalarOp::BitCast) else {
+            return Ok(());
+        };
+        let from = self.dtypes.borrow()[operand.0 as usize];
+        if from.size_bytes() == target.size_bytes() {
+            return Ok(());
+        }
+        Err(TensorError::BitCastWidth {
+            node: here,
+            from,
+            target,
+            from_bytes: from.size_bytes(),
+            target_bytes: target.size_bytes(),
+        })
     }
 
     fn check_indices_dtype(&self, here: NodeId, map: &IndexMap) -> Result<(), TensorError> {

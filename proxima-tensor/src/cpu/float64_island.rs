@@ -1,3 +1,4 @@
+use super::bitcast_row;
 use super::compute_element::ComputeElement;
 use super::row_elementwise::RowRun;
 use super::*;
@@ -51,8 +52,14 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
     wide: &mut Vec<Option<Cow<'static, [f64]>>>,
     typed_pool: &mut Vec<TypedBuffer>,
     narrow_pool: &mut Vec<Vec<f32>>,
-    program_len: usize,
+    node_elements: &[ComputeElement],
 ) -> Result<IslandStep, TensorError> {
+    let program_len = buffers.len();
+    match bitcast_row::run(computed, element, buffers, exact, wide, node_elements)? {
+        Some(bitcast_row::Placed::Words(words)) => return Ok(IslandStep::Narrowed(words)),
+        Some(bitcast_row::Placed::Held) => return Ok(IslandStep::Wide),
+        None => {}
+    }
     if exact_store::runs_in_row(computed, element) {
         let mut words = take_or_allocate(narrow_pool, computed.output_len());
         let pools = (&mut *typed_pool, &mut words);
@@ -100,18 +107,7 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
 /// at offset zero in row-major order, so each output is the operand's element at the same index.
 fn copies_row_major(computed: &BoundOp, layout: &Layout, source_len: usize) -> bool {
     is_plain_convert(computed.element_body())
-        && source_len == computed.output_len()
-        && layout.base == 0
-        && layout.strides.len() == computed.extents.len()
-        && layout
-            .strides
-            .iter()
-            .zip(&computed.extents)
-            .rev()
-            .try_fold(1_i64, |expected, (&stride, &extent)| {
-                (stride == expected).then_some(expected * extent as i64)
-            })
-            .is_some()
+        && bitcast_row::reads_row_major(computed, layout, source_len)
 }
 
 /// [`narrow_through_map`] for a row-major plain convert: narrows each wide element straight into

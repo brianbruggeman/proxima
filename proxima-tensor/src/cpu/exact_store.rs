@@ -201,14 +201,27 @@ pub(super) fn admits_input(program: &[Op], node: NodeId) -> bool {
         return false;
     };
     let reads_in_row = |consumer: &Op| match consumer {
-        Op::Elementwise { operands, .. } => {
+        Op::Elementwise { operands, body, .. } => {
             let reads = operands.iter().any(|(operand, _)| *operand == node);
-            !reads || consumer.dtype() == expr.dtype()
+            !reads || consumer.dtype() == expr.dtype() || *body == ScalarOp::BitCast
         }
         Op::Reduce(fold) => fold.operand != node,
         _ => true,
     };
-    matches!(expr, Op::Input { .. }) && admits(expr.dtype()) && program.iter().all(reads_in_row)
+    let reads_as_bits = |consumer: &Op| match consumer {
+        Op::Elementwise { operands, body, .. } => {
+            operands.iter().all(|(operand, _)| *operand != node) || *body == ScalarOp::BitCast
+        }
+        other => !other_reads(other, node),
+    };
+    let held = admits(expr.dtype())
+        || (ComputeElement::of(expr.dtype()).is_wide() && program.iter().all(reads_as_bits));
+    matches!(expr, Op::Input { .. }) && held && program.iter().all(reads_in_row)
+}
+
+// whether a non-elementwise node reads `node` as its fold operand
+fn other_reads(consumer: &Op, node: NodeId) -> bool {
+    matches!(consumer, Op::Reduce(fold) if fold.operand == node)
 }
 
 /// Whether `expr` is a node [`float64_island::step`] runs in the wide row: an elementwise, reduce,

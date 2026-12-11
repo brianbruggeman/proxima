@@ -101,7 +101,6 @@ pub(super) trait Element: Copy + Default + 'static {
     /// [`BoundOpKind::Constant`]'s exact value in this element's own type: the
     /// bits [`ConstantValue`] holds in its dtype, decoded without a trip
     /// through single precision.
-    #[cfg_attr(not(test), expect(dead_code, reason = "PROXIMAONNX-94 reads it"))]
     fn from_value(value: ConstantValue) -> Self;
 
     /// The inverse of [`Element::from_value`]: this element's own bits as a
@@ -112,10 +111,16 @@ pub(super) trait Element: Copy + Default + 'static {
     /// value the row holds exactly.
     fn to_word(self) -> ConstantLiteral;
 
-    /// One element read from its little-endian bytes, `None` when the row has no integer payload
-    /// form or `chunk` is not exactly one element wide.
-    fn from_le_chunk(_chunk: &[u8]) -> Option<Self> {
-        None
+    /// One element read from its little-endian bytes through [`Element::from_value`], `None` when
+    /// `chunk` is not exactly one element wide or the element is wider than [`ConstantValue`]
+    /// holds. The integer rows override it with their own byte reader.
+    fn from_le_chunk(chunk: &[u8]) -> Option<Self> {
+        let width = core::mem::size_of::<Self>();
+        let mut bytes = [0u8; 8];
+        let held = bytes.get_mut(..chunk.len())?;
+        held.copy_from_slice(chunk);
+        (chunk.len() == width)
+            .then(|| Self::from_value(ConstantValue::from_bits(u64::from_le_bytes(bytes))))
     }
 
     /// A word stored into this row: `NotRepresentable` at `node` when the row cannot hold it
@@ -140,7 +145,7 @@ pub(super) trait Element: Copy + Default + 'static {
 }
 
 fn refuse_bitwise(node: NodeId, body: ScalarOp, dtype: DType) -> Result<(), TensorError> {
-    if body.requires_integer() {
+    if body.runs_only_in_exact_row() {
         return Err(TensorError::UnsupportedScalarOp {
             node,
             op: body,
@@ -235,7 +240,8 @@ macro_rules! impl_element_signed_integer {
                     | ScalarOp::Cosh
                     | ScalarOp::Asinh
                     | ScalarOp::Acosh
-                    | ScalarOp::Atanh => {
+                    | ScalarOp::Atanh
+                    | ScalarOp::BitCast => {
                         return Err(TensorError::UnsupportedScalarOp {
                             node,
                             op,
@@ -371,7 +377,8 @@ macro_rules! impl_element_unsigned_integer {
                     | ScalarOp::Cosh
                     | ScalarOp::Asinh
                     | ScalarOp::Acosh
-                    | ScalarOp::Atanh => {
+                    | ScalarOp::Atanh
+                    | ScalarOp::BitCast => {
                         return Err(TensorError::UnsupportedScalarOp {
                             node,
                             op,
@@ -580,7 +587,8 @@ impl Element for f64 {
             | ScalarOp::Xor
             | ScalarOp::Not
             | ScalarOp::ShiftLeft
-            | ScalarOp::ShiftRight => {
+            | ScalarOp::ShiftRight
+            | ScalarOp::BitCast => {
                 return Err(TensorError::UnsupportedScalarOp {
                     node,
                     op,
@@ -871,6 +879,28 @@ impl TypedBuffer {
             .is_some_and(|element| (element.words_exact)(self))
     }
 
+    /// Each element as the bits its row stores (the element's own bit encoding); `None` when no row backs
+    /// the dtype.
+    #[must_use]
+    pub fn bit_values(&self) -> Option<Vec<ConstantValue>> {
+        let dtype = self.dtype();
+        ELEMENT_ROWS
+            .iter()
+            .find(|element| element.dtype == dtype)
+            .and_then(|element| (element.bits)(self))
+    }
+
+    /// A buffer of `dtype` whose elements read `bits` (the element's own bit decoding); `None` when no
+    /// row backs the dtype. A bitcast reads one buffer's [`TypedBuffer::bit_values`] into another
+    /// dtype's row this way, so no value passes through a word.
+    #[must_use]
+    pub fn from_bit_values(dtype: DType, bits: &[ConstantValue]) -> Option<Self> {
+        ELEMENT_ROWS
+            .iter()
+            .find(|element| element.dtype == dtype)
+            .map(|element| (element.from_bits)(bits))
+    }
+
     /// The first element this buffer and `other` hold differently, each side as the bits its
     /// element row stores, compared without a trip through the evaluator's word; `None` when
     /// they agree over their common length or no row backs the dtype.
@@ -1064,11 +1094,26 @@ pub(super) struct ElementRow {
     from_le: LeReader,
     words_exact: WordsExact,
     difference: Difference,
+    bits: BitsReader,
+    from_bits: BitsWriter,
 }
 
 type LeReader = fn(&[u8]) -> Option<TypedBuffer>;
 
 type WordsExact = fn(&TypedBuffer) -> bool;
+
+type BitsReader = fn(&TypedBuffer) -> Option<Vec<ConstantValue>>;
+
+type BitsWriter = fn(&[ConstantValue]) -> TypedBuffer;
+
+// each element as the bits its row stores, the form a bitcast hands to another row
+fn buffer_bits<T: Element>(buffer: &TypedBuffer) -> Option<Vec<ConstantValue>> {
+    T::unwrap_block(buffer).map(|data| data.iter().map(|&value| value.to_value()).collect())
+}
+
+fn buffer_from_bits<T: Element>(bits: &[ConstantValue]) -> TypedBuffer {
+    T::wrap(bits.iter().map(|&value| T::from_value(value)).collect())
+}
 
 type Difference = fn(&TypedBuffer, &TypedBuffer) -> Option<(usize, ConstantValue, ConstantValue)>;
 
@@ -1246,6 +1291,8 @@ const fn row<T: Element>() -> ElementRow {
         from_le: buffer_from_le::<T>,
         words_exact: buffer_words_exact::<T>,
         difference: buffer_difference::<T>,
+        bits: buffer_bits::<T>,
+        from_bits: buffer_from_bits::<T>,
     }
 }
 

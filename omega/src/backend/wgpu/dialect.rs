@@ -64,6 +64,8 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
             args[1],
             top = WORD_BITS - 1
         ),
+        // the walk appends the destination's spelling as the second argument
+        ScalarOp::BitCast => format!("bitcast<{}>({})", args[1], args[0]),
     }
 }
 
@@ -108,7 +110,8 @@ fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Xor
         | ScalarOp::Not
         | ScalarOp::ShiftLeft
-        | ScalarOp::ShiftRight => None,
+        | ScalarOp::ShiftRight
+        | ScalarOp::BitCast => None,
     }
 }
 

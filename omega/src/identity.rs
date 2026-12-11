@@ -578,6 +578,7 @@ pub(crate) fn op_token(op: ScalarOp) -> &'static str {
         ScalarOp::Not => "not",
         ScalarOp::ShiftLeft => "shift_left",
         ScalarOp::ShiftRight => "shift_right",
+        ScalarOp::BitCast => "bit_cast",
     }
 }
 

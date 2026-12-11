@@ -41,7 +41,7 @@ impl MilForm {
 }
 
 /// Every [`ScalarOp`] MIL names an operator for, in declaration order; [`scalar_form`] is
-/// exhaustive over the enum and maps the six bitwise bodies, which [`Refusal::IntegerBitwise`]
+/// exhaustive over the enum and maps the six bitwise bodies and the bitcast, which [`Refusal::IntegerBitwise`]
 /// refuses, to no operators.
 pub const SCALAR_OPS: [ScalarOp; 32] = [
     ScalarOp::Identity,
@@ -123,7 +123,8 @@ pub const fn scalar_form(body: ScalarOp) -> MilForm {
         | ScalarOp::Xor
         | ScalarOp::Not
         | ScalarOp::ShiftLeft
-        | ScalarOp::ShiftRight => MilForm::Composition(&[]),
+        | ScalarOp::ShiftRight
+        | ScalarOp::BitCast => MilForm::Composition(&[]),
     }
 }
 
@@ -281,7 +282,7 @@ fn classify(
         Op::Input { .. } | Op::Constant { .. } => Ok(Vec::new()),
         Op::Iota { .. } => Ok(alloc::vec!["range_1d"]),
         Op::Elementwise { body, operands, .. } => {
-            if body.requires_integer() {
+            if body.runs_only_in_exact_row() {
                 return Err(Refusal::IntegerBitwise { body: *body });
             }
             let extents = shapes.of(node);

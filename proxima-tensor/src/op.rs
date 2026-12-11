@@ -146,6 +146,10 @@ pub enum ScalarOp {
     /// `lhs` shifted right by `rhs` bits (arithmetic on a signed format, logical on an unsigned one);
     /// a shift of the format's width or more yields the sign fill (zero when unsigned).
     ShiftRight,
+    /// The operand's bytes read as the output's format: a reinterpretation, never a conversion.
+    /// Bind refuses a pair of formats of unequal width; a dialect spells it natively (`as_type`,
+    /// `bitcast`, `__float_as_int`) and no evaluator narrows it through a word.
+    BitCast,
 }
 
 impl ScalarOp {
@@ -178,7 +182,8 @@ impl ScalarOp {
             | Self::Asinh
             | Self::Acosh
             | Self::Atanh
-            | Self::Not => 1,
+            | Self::Not
+            | Self::BitCast => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply
@@ -204,6 +209,14 @@ impl ScalarOp {
             self,
             Self::And | Self::Or | Self::Xor | Self::Not | Self::ShiftLeft | Self::ShiftRight
         )
+    }
+
+    /// Whether the body runs only in an exact element row: an integer-only body, or a
+    /// reinterpretation whose bits a word would narrow. A leaf feeding such a body is bound at its
+    /// declared element and fed exactly.
+    #[must_use]
+    pub const fn runs_only_in_exact_row(self) -> bool {
+        self.requires_integer() || matches!(self, Self::BitCast)
     }
 
     /// Whether reducing with this body is order-independent. Only

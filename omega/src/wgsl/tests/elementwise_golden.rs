@@ -378,6 +378,27 @@ fn integer_golden_program(body: ScalarOp, dtype: DType) -> BoundOp {
 }
 
 #[test]
+fn a_bitcast_node_is_refused_naming_its_dtype_over_every_layout_of_the_word_width_and_wider() {
+    let mut checked = 0;
+    for (layout, _) in NAMED_LAYOUTS
+        .iter()
+        .filter(|(layout, _)| layout.width() >= WORD_BITS)
+    {
+        let dtype = DType::Layout(*layout);
+        let bound = integer_golden_program(ScalarOp::BitCast, dtype);
+
+        let refused = emit_wgsl(&bound, WgslCaps::default());
+
+        assert!(
+            matches!(&refused, Err(EmitError::UnsupportedDType { dtype: named, backend: "wgsl", .. }) if *named == dtype),
+            "{layout:?}: {refused:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 1, "no layout was checked: N={checked}");
+}
+
+#[test]
 fn a_bitwise_node_is_refused_naming_its_dtype_over_every_integer_layout_the_word_holds() {
     let mut checked = 0;
     let mut signs = Vec::new();

@@ -3404,8 +3404,7 @@ pub(super) fn push_broadcast_epilogue_write(
             source,
             &mut element_body,
             epilogue_body,
-            "epi_scratch",
-            "epi_step",
+            ("epi_scratch", "epi_step", element_type),
             is_invariant_operand,
             scalar_op_expr,
             |source, index, expr| {

@@ -1783,6 +1783,11 @@ pub struct Interpreter<'buffers, B: Deref<Target = [f32]> + Sync> {
     /// buffer holds its packed bytes: a later batch's reader is refused against it, since the
     /// interpreter has no int8 dot and would read those bytes as f32.
     activation_layouts: RefCell<BTreeMap<NodeId, BlockLayout>>,
+    /// One element per program node, from [`Interpreter::with_program`]: the row a reader of any
+    /// node, an input leaf included, finds its source in. The interpreter is handed bound ops
+    /// and a buffer table, never the program, so without it the plan is empty and a bitcast is
+    /// refused by name.
+    node_elements: Box<[super::compute_element::ComputeElement]>,
 }
 
 impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'buffers, B> {
@@ -1800,7 +1805,17 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             wide: RefCell::new(Vec::new()),
             exact: RefCell::new(exact),
             activation_layouts: RefCell::new(BTreeMap::new()),
+            node_elements: Box::default(),
         }
+    }
+
+    /// The interpreter with the element row of every node of `program`, planned once: the one
+    /// program the bound ops it folds were bound from, so a bitcast finds the row of its source,
+    /// an input leaf included.
+    #[must_use]
+    pub fn with_program(mut self, program: &[Op]) -> Self {
+        self.node_elements = super::compute_element::ComputeElement::plan_nodes(program);
+        self
     }
 
     /// Reads a node's computed data back out of the buffer table. Separate
@@ -1924,7 +1939,6 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
     /// retires and the pools only ever hand out fresh storage.
     fn fold_island(&self, resolved: &BoundOp) -> Result<bool, TensorError> {
         let mut buffers = self.buffers.borrow_mut();
-        let program_len = buffers.len();
         let island = float64_island::step(
             resolved,
             super::compute_element::ComputeElement::of(resolved.dtype),
@@ -1933,7 +1947,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             &mut self.wide.borrow_mut(),
             &mut Vec::new(),
             &mut Vec::new(),
-            program_len,
+            &self.node_elements,
         )?;
         let handled = island.live_buffers() > 0;
         if let Some(values) = island.into_f32() {

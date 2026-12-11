@@ -634,6 +634,9 @@ pub fn evaluate_with_scratch(
 /// before").
 pub struct StaticArena {
     pub(super) elements: Box<[ComputeElement]>,
+    /// One element per program node, input leaves included, from the program's own dtypes
+    /// ([`ComputeElement::plan_nodes`]); a bitcast reads its source's row here.
+    pub(super) node_elements: Box<[ComputeElement]>,
     pub(super) resolved: Vec<BoundOp>,
     pub(super) shapes: shape::Shapes,
     pub(super) effective_outputs: Vec<NodeId>,
@@ -1033,6 +1036,7 @@ pub(super) fn build_static_arena_with_packed(
     }
 
     let elements = ComputeElement::plan(&resolved);
+    let node_elements = ComputeElement::plan_nodes(program);
     let mut exact = vec![None; buffers.len()];
     for (position, computed) in resolved.iter().enumerate() {
         if !static_nodes.contains(&computed.node) {
@@ -1070,6 +1074,7 @@ pub(super) fn build_static_arena_with_packed(
 
     let mut arena = StaticArena {
         elements,
+        node_elements,
         resolved,
         shapes,
         effective_outputs,
@@ -1473,7 +1478,6 @@ pub(super) fn run_resolved_nodes_in_arena(
         let computed = &arena.resolved[position];
         let node = computed.node;
         if !arena.dead.contains(&node) {
-            let program_len = arena.buffers.len();
             match float64_island::step(
                 computed,
                 arena.elements[position],
@@ -1482,7 +1486,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 &mut arena.wide,
                 &mut arena.typed_pool,
                 &mut arena.free_buffers,
-                program_len,
+                &arena.node_elements,
             )? {
                 float64_island::IslandStep::NotIsland => {}
                 float64_island::IslandStep::Wide => {
@@ -2079,6 +2083,13 @@ fn bind_exact_inputs(
             .map(|(node, _)| *node)
             .ok_or_else(|| TensorError::UnboundInputName((*name).to_string()))?;
         let index = node.0 as usize;
+        let program_len = arena.buffers.len();
+        if ComputeElement::of(buffer.dtype()).is_wide()
+            && hold_wide(&mut arena.wide, program_len, index, buffer)
+        {
+            fed.push((node, None));
+            continue;
+        }
         let slot = arena
             .exact
             .get_mut(index)
@@ -2093,15 +2104,45 @@ fn bind_exact_inputs(
     Ok(())
 }
 
+/// Holds a wide-row `buffer` in the wide table, where the wide row reads its inputs, instead of
+/// the exact table: the wide table is the one a wide node's reader consults. `false` when the
+/// buffer is not the table's element.
+fn hold_wide<E: Element>(
+    wide: &mut Vec<Option<Cow<'static, [E]>>>,
+    program_len: usize,
+    index: usize,
+    buffer: &TypedBuffer,
+) -> bool {
+    let Some(values) = E::unwrap_block(buffer) else {
+        return false;
+    };
+    if wide.is_empty() {
+        wide.resize(program_len, None);
+    }
+    match wide.get_mut(index) {
+        Some(slot) => {
+            *slot = Some(Cow::Owned(values.to_vec()));
+            true
+        }
+        None => false,
+    }
+}
+
 /// Puts every exact-fed input's word slot back and empties its exact slot, so the cached arena
 /// the next call checks out binds words exactly as it did before this call.
 fn release_exact_inputs(arena: &mut StaticArena, fed: &[FedInput]) {
     for (node, given_up) in fed {
         let index = node.0 as usize;
         arena.exact[index] = None;
+        if let Some(slot) = arena.wide.get_mut(index) {
+            *slot = None;
+        }
         if let Some(length) = given_up {
             arena.buffers[index] = Some(vec![0.0; *length]);
         }
+    }
+    if arena.wide.iter().all(Option::is_none) {
+        arena.wide.clear();
     }
 }
 

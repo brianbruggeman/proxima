@@ -299,6 +299,19 @@ pub enum TensorError {
         dtype: DType,
     },
 
+    /// A [`ScalarOp::BitCast`] between formats of unequal width: a reinterpretation reads the same
+    /// bytes, so the operand's format and the node's own must be the same size.
+    #[error(
+        "node {node} bitcasts {from:?} ({from_bytes} bytes) to {target:?} ({target_bytes} bytes)"
+    )]
+    BitCastWidth {
+        node: NodeId,
+        from: DType,
+        target: DType,
+        from_bytes: usize,
+        target_bytes: usize,
+    },
+
     /// An integer [`ScalarOp::Divide`] hit a divisor of zero, or the one
     /// signed overflow case (`T::MIN / -1`) `checked_div` also refuses —
     /// unlike float division, neither has a representable result.

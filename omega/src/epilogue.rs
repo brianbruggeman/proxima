@@ -19,8 +19,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use proxima_tensor::{BodyStep, BoundOperand, ComposedBody, ScalarOp, StepArg};
 use proxima_tensor::{BoundOp, BoundOpKind};
-use proxima_tensor::{BoundOperand, ComposedBody, ScalarOp, StepArg};
 
 use crate::lowering::Codec;
 
@@ -40,25 +40,40 @@ use crate::lowering::Codec;
 pub(crate) fn declare_steps(
     source: &mut String,
     body: &ComposedBody,
-    operand_prefix: &str,
-    step_prefix: &str,
+    (operand_prefix, step_prefix, element_type): (&str, &str, &str),
     mut scalar_op_expr: impl FnMut(ScalarOp, &[&str]) -> String,
     mut declare_step: impl FnMut(&mut String, usize, &str),
 ) -> String {
     for (index, step) in body.steps.iter().enumerate() {
-        let args: Vec<String> = step
-            .args
-            .iter()
-            .map(|arg| match arg {
-                StepArg::Operand(operand_index) => format!("{operand_prefix}[{operand_index}]"),
-                StepArg::Step(step_index) => format!("{step_prefix}{step_index}"),
-            })
-            .collect();
+        let args = step_args(step, operand_prefix, step_prefix, element_type);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let expr = scalar_op_expr(step.op, &arg_refs);
         declare_step(source, index, &expr);
     }
     format!("{step_prefix}{}", body.steps.len().saturating_sub(1))
+}
+
+/// One step's argument names, in order. A [`ScalarOp::BitCast`] step takes the spelling of the type
+/// it produces (`element_type`, the dialect's own spelling of the node's scalar) as one more
+/// argument, since the expression names its destination and the step's operands do not.
+fn step_args(
+    step: &BodyStep,
+    operand_prefix: &str,
+    step_prefix: &str,
+    element_type: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = step
+        .args
+        .iter()
+        .map(|arg| match arg {
+            StepArg::Operand(operand_index) => format!("{operand_prefix}[{operand_index}]"),
+            StepArg::Step(step_index) => format!("{step_prefix}{step_index}"),
+        })
+        .collect();
+    if step.op == ScalarOp::BitCast {
+        args.push(element_type.into());
+    }
+    args
 }
 
 /// [`declare_steps`]'s split form for a body rendered inside a per-lane write
@@ -78,8 +93,7 @@ pub(crate) fn declare_steps_partitioned(
     invariant_source: &mut String,
     element_source: &mut String,
     body: &ComposedBody,
-    operand_prefix: &str,
-    step_prefix: &str,
+    (operand_prefix, step_prefix, element_type): (&str, &str, &str),
     is_operand_invariant: impl Fn(usize) -> bool,
     mut scalar_op_expr: impl FnMut(ScalarOp, &[&str]) -> String,
     mut declare_invariant_step: impl FnMut(&mut String, usize, &str),
@@ -92,14 +106,7 @@ pub(crate) fn declare_steps_partitioned(
             StepArg::Step(step_index) => invariant[usize::from(*step_index)],
         });
         invariant[index] = step_is_invariant;
-        let args: Vec<String> = step
-            .args
-            .iter()
-            .map(|arg| match arg {
-                StepArg::Operand(operand_index) => format!("{operand_prefix}[{operand_index}]"),
-                StepArg::Step(step_index) => format!("{step_prefix}{step_index}"),
-            })
-            .collect();
+        let args = step_args(step, operand_prefix, step_prefix, element_type);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let expr = scalar_op_expr(step.op, &arg_refs);
         if step_is_invariant {

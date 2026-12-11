@@ -251,6 +251,7 @@ mod gemm_q8k;
 mod width_kernels;
 #[macro_use]
 mod typed_eval;
+mod bitcast_row;
 mod compute_element;
 mod exact_store;
 mod float64_island;
@@ -306,6 +307,8 @@ mod tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+mod bitcast_tests;
+#[cfg(test)]
 mod exact_feed_tests;
 
 #[cfg(test)]

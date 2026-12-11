@@ -73,6 +73,8 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
             "(({1} < sizeof({0}) * 8) ? ({0} >> {1}) : (({0} >> (sizeof({0}) * 8 - 1)) >> 1))",
             args[0], args[1]
         ),
+        // the walk appends the destination's spelling as the second argument
+        ScalarOp::BitCast => format!("__builtin_bit_cast({}, {})", args[1], args[0]),
     }
 }
 
@@ -127,7 +129,8 @@ pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -
         | ScalarOp::Xor
         | ScalarOp::Not
         | ScalarOp::ShiftLeft
-        | ScalarOp::ShiftRight => None,
+        | ScalarOp::ShiftRight
+        | ScalarOp::BitCast => None,
     }
 }
 
@@ -752,6 +755,20 @@ mod tests {
             source,
             "((b < sizeof(a) * 8) ? (a >> b) : ((a >> (sizeof(a) * 8 - 1)) >> 1))"
         );
+    }
+
+    #[test]
+    fn a_bitcast_step_reinterprets_to_the_type_the_walk_declares_it_as() {
+        let body = proxima_tensor::ComposedBody::leaf(ScalarOp::BitCast);
+        let dialect = Cuda {
+            target: Target::CUDA,
+        };
+        let mut source = String::new();
+
+        crate::render::body_steps(&dialect, &mut source, &body, "", "int")
+            .expect("cuda spells a bitcast");
+
+        assert_eq!(source, "int step0 = __builtin_bit_cast(int, scratch[0]);\n");
     }
 
     #[test]

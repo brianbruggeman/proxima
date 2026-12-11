@@ -1,6 +1,6 @@
 use super::typed_eval::{ELEMENT_ROWS, Element, layout_row_check};
-use crate::BoundOp;
 use crate::op::ConstantLiteral;
+use crate::{BoundOp, Op};
 use proxima_numeric::DType;
 
 /// Which element a node computes in, chosen once from its [`DType`] so the
@@ -68,6 +68,13 @@ impl ComputeElement {
     /// One element per bound op, indexed like the bound ops.
     pub(super) fn plan(ops: &[BoundOp]) -> Box<[Self]> {
         ops.iter().map(|op| Self::of(op.dtype)).collect()
+    }
+
+    /// One element per program node, indexed like the program: unlike [`ComputeElement::plan`] it
+    /// covers the input leaves no bound op stands for, so a reader of any node (a bitcast
+    /// reading its source) finds that node's row from the program's own dtype.
+    pub(super) fn plan_nodes(program: &[Op]) -> Box<[Self]> {
+        program.iter().map(|node| Self::of(node.dtype())).collect()
     }
 
     /// Whether this is the widest float row, the one the f64 island runs; read

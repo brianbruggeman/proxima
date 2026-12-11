@@ -849,7 +849,8 @@ fn differentiate_elementwise(
         | ScalarOp::Xor
         | ScalarOp::Not
         | ScalarOp::ShiftLeft
-        | ScalarOp::ShiftRight => {
+        | ScalarOp::ShiftRight
+        | ScalarOp::BitCast => {
             return Err(AutogradError::UnsupportedElementwiseBody { node, body });
         }
         ScalarOp::Select => {

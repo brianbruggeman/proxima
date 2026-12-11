@@ -103,6 +103,8 @@ use proxima_tensor::{
 };
 use thiserror::Error;
 
+use crate::lower::element_format;
+use crate::sized::ONNX_ELEMENT_NAMES;
 use crate::writer::{push_i32, push_i64, push_len, push_packed_f32, push_packed_i64, push_str};
 
 /// Everything a faithful, primitive-to-primitive lift cannot express for a
@@ -137,6 +139,8 @@ pub enum LiftError {
     UnboundInput { node: NodeId, name: String },
     #[error("initializer {name:?} has no data among the initializers this lift was given")]
     MissingInitializerData { name: String },
+    #[error("node {node}: element type {dtype:?} has no ONNX element type id to name in `to`")]
+    UnmappedElementType { node: NodeId, dtype: DType },
 }
 
 /// Mirrors [`crate::lower::Lowered`] in reverse: everything [`lift_graph`]
@@ -194,17 +198,40 @@ fn scalar_op_type(body: ScalarOp) -> &'static str {
         ScalarOp::Xor => "BitwiseXor",
         ScalarOp::Not => "BitwiseNot",
         ScalarOp::ShiftLeft | ScalarOp::ShiftRight => "BitShift",
+        ScalarOp::BitCast => "BitCast",
     }
 }
 
-/// The attributes the ONNX op for `body` carries: `BitShift` names its direction, every other
-/// primitive has none.
-fn scalar_op_attributes(body: ScalarOp) -> Vec<Vec<u8>> {
+/// The attributes the ONNX op for `body` carries: `BitShift` names its direction, `BitCast` names
+/// the element type it produces (`to`, the node's own `dtype` read back through the element map),
+/// every other primitive has none.
+fn scalar_op_attributes(
+    node: NodeId,
+    body: ScalarOp,
+    dtype: DType,
+) -> Result<Vec<Vec<u8>>, LiftError> {
     match body {
-        ScalarOp::ShiftLeft => alloc::vec![attr_string("direction", "LEFT")],
-        ScalarOp::ShiftRight => alloc::vec![attr_string("direction", "RIGHT")],
-        _ => Vec::new(),
+        ScalarOp::ShiftLeft => Ok(alloc::vec![attr_string("direction", "LEFT")]),
+        ScalarOp::ShiftRight => Ok(alloc::vec![attr_string("direction", "RIGHT")]),
+        ScalarOp::BitCast => element_id(dtype)
+            .map(|element| alloc::vec![attr_int("to", i64::from(element))])
+            .ok_or(LiftError::UnmappedElementType { node, dtype }),
+        _ => Ok(Vec::new()),
     }
+}
+
+/// The ONNX element type id whose format is `dtype`, the inverse of [`crate::lower::element_format`]
+/// over the build-baked element map; `None` when no id names it.
+fn element_id(dtype: DType) -> Option<i32> {
+    ONNX_ELEMENT_NAMES
+        .iter()
+        .map(|(element, _)| *element)
+        .find(|element| {
+            element_format(*element)
+                .ok()
+                .and_then(|format| format.to_dtype())
+                == Some(dtype)
+        })
 }
 
 fn attr_string(name: &str, value: &str) -> Vec<u8> {
@@ -1080,7 +1107,12 @@ pub fn lift_graph(input: LiftInput<'_>) -> Result<Vec<u8>, LiftError> {
                 // alignment with `program` holds, but nothing references it.
                 let _ = (body, operands);
             }
-            Op::Elementwise { body, operands, .. } => {
+            Op::Elementwise {
+                body,
+                operands,
+                dtype,
+                ..
+            } => {
                 let known_extents = known_iter_extents(operands, input.program);
                 let mut operand_names: Vec<String> = Vec::with_capacity(operands.len());
                 for (operand_id, map) in operands {
@@ -1123,7 +1155,7 @@ pub fn lift_graph(input: LiftInput<'_>) -> Result<Vec<u8>, LiftError> {
                     &[primary_name.as_str()],
                     &primary_name,
                     scalar_op_type(*body),
-                    &scalar_op_attributes(*body),
+                    &scalar_op_attributes(node_id, *body, *dtype)?,
                 );
             }
             Op::Reduce(reduce) if matmul_shapes.contains_key(&node_id.0) => {

@@ -2379,8 +2379,7 @@ fn hoisted_broadcast_epilogue(
         &mut before_loop,
         &mut in_loop,
         epilogue_body,
-        "epi_scratch",
-        "epi_step",
+        ("epi_scratch", "epi_step", element_type),
         |operand| operand == operand_count || invariant_operand[operand],
         scalar_op_expr,
         |source, index, expr| {

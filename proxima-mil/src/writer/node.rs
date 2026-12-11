@@ -230,10 +230,10 @@ fn scalar_operation(
     } else {
         Name::step(node.0, "b", 0)
     };
-    if body.requires_integer() {
+    if body.runs_only_in_exact_row() {
         return Err(not_emitted(
             node,
-            "bitwise body, mil names no integer bitwise operator",
+            "bitwise or bitcast body, mil names no such operator",
         ));
     }
     let operator = single_operator(node, scalar_form(body))?;
