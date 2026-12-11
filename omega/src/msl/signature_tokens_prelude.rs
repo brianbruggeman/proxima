@@ -163,9 +163,7 @@ pub(super) fn grid_threads_with_schedule(
                     .iter()
                     .map(|dim| resolved.extents[*dim as usize]),
             )?;
-            if let Some(block) =
-                tiled_gemm_block(resolved, quantized, output_axes, knobs)
-            {
+            if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
                 // TILED_GEMM_NSG simdgroups per BLOCK_M x BLOCK_N output
                 // tile, tiled over BOTH the feature axis and the token axis
                 // — the amortization the row-blocked path does not do (it
@@ -187,7 +185,7 @@ pub(super) fn grid_threads_with_schedule(
                     }),
                     block.tile,
                 )?
-            } else if let Some(block) = dense_batched_gemm_block(
+            } else if let Ok(block) = classify_dense_batched_gemm(
                 resolved,
                 quantized,
                 numeric_policy,
@@ -196,7 +194,7 @@ pub(super) fn grid_threads_with_schedule(
                 // Same tile-grid shape as the arm above -- the batch axes
                 // dispatch over `GridSpec::depth` (z), never widen this `x`
                 // thread count. Must stay in lock-step with
-                // `tiled_gemm_threadgroup_width`'s own `dense_batched_gemm_block`
+                // `tiled_gemm_threadgroup_width`'s own `classify_dense_batched_gemm`
                 // arm: losing this arm (as opposed to that one) silently
                 // routes a dense-admitted op to the `reduce_is_cooperative_
                 // dispatch` branch below instead, dispatching `output_total
@@ -253,7 +251,7 @@ pub(super) fn grid_threads_with_schedule(
         // `round_zero_reduce_bound`'s own doc: the per-round thread count is
         // whatever the round-0 `Reduce` this fold replaced would dispatch --
         // `GridSpec::depth` (not this) carries the round axis. Delegating
-        // (rather than re-deriving `packed_row_block`/`tiled_gemm_block`
+        // (rather than re-deriving `packed_row_block`/`classify_tiled_gemm`
         // classification here) is what keeps this in lock-step with
         // `render_reduce(round_zero, ..)`'s own dispatch-style decision.
         #[cfg(feature = "metal-moe-mul-mat-id")]

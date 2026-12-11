@@ -143,11 +143,11 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
   - [ ] 2.4.4 Metal reads the form first; gates the product facts already enforce are deleted.
     Why: `BACKEND_DECISIONS` stays 31 through the gate deletions. It falls to 29 only when `lower` reads `Executes::unsafe_expert_sources` and `tiled_gemm_disabled` into both forms (stated at `omega/src/msl/executes.rs:153,155`, which nothing reads yet). Then `tiled_gemm_block` and `dense_batched_gemm_block` (`omega/src/msl/emit_and_classify.rs:3568`, `:4748`) are empty and both go.
     - [x] S4 the gathered single-row collapse reads `grouped_min_tokens` (`omega/src/lowering/token_split.rs:107`, `9935e04d7af`).
-    - [ ] S0 pin: a golden of emitted source digest, kernel cache key, and Ok/Err of both diagnose seams over these cells: dense packed at min-1/min, gathered top-8 at 8/64, unit batch, broadcast epilogue, packed pair, dense batched below/at the grid minimum, and knob variants. Plus a `lower` property test that Tiled/Grouped imply the product facts.
-    - [ ] 2.4.3b `lower` reads the two facts. Watch `packed_row_unserved` (`omega/src/lowering.rs:666`) and the op-timing labels.
-    - [ ] S1 both classifiers read the form first. The rejection asserts in `omega/src/msl/tests.rs` still hold.
-    - [ ] S2 delete the form-enforced gates. S3 drop the now-unused `reduce_op`/`init` parameters.
-    - [ ] delete the two wrappers, and fix `docs/omega/08-the-ir.md:123` ("keeps only the grid decision") in the same change. Acceptance: `git wt cargo val -p proxima-omega --test backend_last_counts` with `BACKEND_DECISIONS` at 29, the S0 golden unchanged, and the rows from `scripts/feature-target-gate.sh --list` green.
+    - [x] S0 pin: a golden of emitted source digest, kernel cache key, and Ok/Err of both diagnose seams over these cells: dense packed at min-1/min, gathered top-8 at 8/64, unit batch, broadcast epilogue, packed pair, dense batched below/at the grid minimum, and knob variants. Plus a `lower` property test that Tiled/Grouped imply the product facts.
+    - [x] 2.4.3b `lower` reads the two facts. Watch `packed_row_unserved` (`omega/src/lowering.rs:666`) and the op-timing labels.
+    - [x] S1 both classifiers read the form first. The rejection asserts in `omega/src/msl/tests.rs` still hold.
+    - [x] S2 delete the form-enforced gates. S3 drop the now-unused `reduce_op`/`init` parameters.
+    - [x] delete the two wrappers, and fix `docs/omega/08-the-ir.md:123` ("keeps only the grid decision") in the same change. Acceptance: `git wt cargo val -p proxima-omega --test backend_last_counts` with `BACKEND_DECISIONS` at 29, the S0 golden unchanged, and the rows from `scripts/feature-target-gate.sh --list` green.
     - Keep: `NotExactlyOnePackedOperand` (packed-pair `weight_slot`, `omega/src/lowering.rs:895-911`), the unit-batch gates until 2.4.5, and the knob gates until they are facts.
   - [ ] 2.4.5 a unit-batch fit fact; the disagreement is named, not hidden.
   - [ ] 2.4.6 the device matrix-operand format as an `Executes` value (CUDA `Target::mma_operand_codec`'s name lookup, Metal's `dequant_out` reads).

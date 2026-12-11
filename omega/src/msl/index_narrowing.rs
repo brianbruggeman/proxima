@@ -24,14 +24,16 @@ pub(super) fn index_family(
             epilogue_operands,
             ..
         } => {
-            if tiled_gemm_block(resolved, quantized, output_axes, knobs)
+            if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+                .ok()
                 .is_some()
-                || dense_batched_gemm_block(
+                || classify_dense_batched_gemm(
                     resolved,
                     quantized,
                     numeric_policy,
                     output_axes,
                     knobs,)
+                .ok()
                 .is_some()
             {
                 return Ok(Some(IndexFamily::TiledGemm));

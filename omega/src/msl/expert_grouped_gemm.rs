@@ -1672,7 +1672,8 @@ fn grouped_block(resolved: &BoundOp, quantized: &[Option<Codec>], knobs: &EmitKn
     else {
         return None;
     };
-    tiled_gemm_block(resolved, quantized, output_axes, knobs)
+    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        .ok()
         .filter(|block| is_expert_grouped(block) && grouped_route_compacted(block))
 }
 
@@ -1773,7 +1774,8 @@ pub(super) fn push_grouped_route_prepass_if_compacted(
     else {
         return Ok(());
     };
-    let Some(block) = tiled_gemm_block(resolved, quantized, output_axes, knobs)
+    let Some(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        .ok()
         .filter(|block| is_expert_grouped(block) && grouped_route_compacted(block))
     else {
         return Ok(());

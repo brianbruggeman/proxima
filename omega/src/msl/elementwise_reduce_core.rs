@@ -170,7 +170,8 @@ pub(super) fn render_reduce(
                 expert_source_mode,
                 knobs,
             )
-            || tiled_gemm_block(resolved, quantized, output_axes, knobs)
+            || classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+                .ok()
                 .is_some()
             || packed_row_block(resolved, quantized, knobs).is_some()
         {
@@ -190,7 +191,7 @@ pub(super) fn render_reduce(
     // the accumulator. The one shape it still cannot express -- a
     // broadcast-reduce epilogue -- is declined at admission time by
     // `classify_tiled_gemm`'s own `BroadcastEpilogueNotSupported` gate, so
-    // `tiled_gemm_block` never returns `Some` for that shape and there is
+    // `classify_tiled_gemm` never returns `Some` for that shape and there is
     // nothing left to reject here.
 
     let mut source = String::new();

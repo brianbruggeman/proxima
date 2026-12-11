@@ -2994,10 +2994,10 @@ fn dense_batched_gemm_admission_is_switch_gated() {
 }
 
 /// Regression: `grid_threads`' own `Reduce` arm lost its
-/// `dense_batched_gemm_block` check somewhere between the design session
+/// `classify_dense_batched_gemm` check somewhere between the design session
 /// that added it and the commit that landed the feature on main -- it
 /// stayed in `tiled_gemm_threadgroup_width` (that function's own
-/// `dense_batched_gemm_block` arm, just above), so a dense-admitted op fell
+/// `classify_dense_batched_gemm` arm, just above), so a dense-admitted op fell
 /// through to the `reduce_is_cooperative_dispatch` branch below and
 /// dispatched `output_total * cooperative_reduce_width` threads (`feature *
 /// token * batch * SIMD_WIDTH`) while the body still rendered
@@ -3026,12 +3026,13 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
             else {
                 panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
             };
-            let block = dense_batched_gemm_block(
+            let block = classify_dense_batched_gemm(
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
                 output_axes,
                 &knobs,)
+            .ok()
             .unwrap_or_else(|| panic!("{name} must admit to the dense-batched-gemm path"));
             let _ = block;
 
@@ -3784,12 +3785,13 @@ fn decode_shape_stays_on_the_row_blocked_path_with_tiled_gemm_compiled_in() {
     let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert!(
-        tiled_gemm_block(
+        classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
             &EmitKnobs::default()
         )
+        .ok()
         .is_none(),
         "one token must never clear TILED_GEMM_MIN_TOKENS"
     );
@@ -4240,12 +4242,13 @@ fn many_token_matmul_takes_the_tiled_gemm_path() {
     let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert!(
-        tiled_gemm_block(
+        classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
             &EmitKnobs::default()
         )
+        .ok()
         .is_some(),
         "TILED_GEMM_MIN_TOKENS tokens must clear TILED_GEMM_MIN_TOKENS"
     );
@@ -5035,12 +5038,13 @@ fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
     );
 
     assert!(
-        tiled_gemm_block(
+        classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
             &knobs
         )
+        .ok()
         .is_none(),
         "a Q4_0 weight must never take the tiled GEMM path with the switch explicitly off"
     );
@@ -5065,12 +5069,13 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
     let default_knobs = EmitKnobs::default();
 
     assert!(
-        tiled_gemm_block(
+        classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
             &default_knobs
         )
+        .ok()
         .is_some(),
         "a Q4_0 weight must take the tiled GEMM path with the default knobs"
     );
@@ -5113,12 +5118,13 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
         .with_tiled_gemm_q4_0(true)
         .with_tiled_gemm_wide_weight_stage(false);
     assert!(
-        tiled_gemm_block(
+        classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
             &knobs
         )
+        .ok()
         .is_some(),
         "a Q4_0 weight must take the tiled GEMM path with the switch on"
     );
@@ -5303,12 +5309,13 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
         panic!("multi_head_matmul_op always builds a Keep::Reduce fold")
     };
     assert!(
-        tiled_gemm_block(
+        classify_tiled_gemm(
             &bound,
             &codecs,
             output_axes,
             &EmitKnobs::default()
         )
+        .ok()
         .is_none(),
         "a 3-output-axis matmul must never take the 2-D tiled GEMM path"
     );
@@ -10631,11 +10638,12 @@ mod tiled_decode_description {
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-        let block = tiled_gemm_block(
+        let block = classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
             &default_schedule(),)
+        .ok()
         .unwrap_or_else(|| panic!("{codec:?} must take the tiled GEMM at prefill width"));
         assert_eq!(block.codec, codec);
         assert_eq!(block.gathered, None);
@@ -11046,11 +11054,12 @@ mod expert_grouped_decode_description {
             else {
                 panic!("{codec:?}: a gathered product lowers to a reduce");
             };
-            if tiled_gemm_block(
+            if classify_tiled_gemm(
                 &lowered_op,
                 &quantized,
                 output_axes,
                 &knobs,)
+            .ok()
             .is_none()
             {
                 continue;

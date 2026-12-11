@@ -1386,7 +1386,7 @@ fn push_tiled_gemm_restage_writeback(
 /// = "metal-tiled-gemm"))]` arm always returns `None`, so no caller ever
 /// holds a `&TiledGemmBlock` to pass here without the feature -- this stub
 /// exists only so [`push_cooperative_reduce_body`]'s `if let Some(block) =
-/// tiled_gemm_block(...)` arm still type-checks in that build.
+/// classify_tiled_gemm(...)` arm still type-checks in that build.
 #[cfg(not(feature = "metal-tiled-gemm"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_tiled_gemm_body(
@@ -2472,15 +2472,16 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         ..
     } = &resolved.kind
     {
-        if tiled_gemm_block(resolved, quantized, output_axes, knobs).is_some() {
+        if classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some() {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
-        if dense_batched_gemm_block(
+        if classify_dense_batched_gemm(
             resolved,
             quantized,
             numeric_policy,
             output_axes,
             knobs,)
+        .ok()
         .is_some()
         {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
@@ -2645,8 +2646,7 @@ pub(super) fn push_cooperative_reduce_body(
     // `output_index` nor `lane` the way the row-blocked path below does, see
     // `kernel_cache_key`'s own comment for why the two are mutually
     // exclusive by construction.
-    if let Some(block) = tiled_gemm_block(resolved, quantized, output_axes, knobs)
-    {
+    if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
         if is_expert_grouped(&block) {
             push_expert_grouped_gemm_body(
                 source,
@@ -2677,7 +2677,7 @@ pub(super) fn push_cooperative_reduce_body(
     // above by construction: `classify_dense_batched_gemm` requires BOTH
     // operands unquantized, `classify_tiled_gemm` requires exactly ONE
     // packed. Same preamble ownership as the arm above.
-    if let Some(block) = dense_batched_gemm_block(
+    if let Ok(block) = classify_dense_batched_gemm(
         resolved,
         quantized,
         numeric_policy,

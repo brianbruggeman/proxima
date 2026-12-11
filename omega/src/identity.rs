@@ -302,7 +302,7 @@ pub(crate) struct MetalOnlyExtras {
     /// operand index and activation operand index. The renderer bakes all five
     /// into addressing source, so operand-order changes must not share a cache
     /// entry even when codecs and axes are otherwise equal. `None` for every op
-    /// [`crate::msl::dense_batched_gemm_block`] does not admit. Default ON
+    /// [`crate::msl::classify_dense_batched_gemm`] does not admit. Default ON
     /// (unset admits; only explicit `"0"` disables), so the UNSET-env default
     /// now folds this token; the explicit-`"0"` default is what stays
     /// byte-identical to before this field existed.

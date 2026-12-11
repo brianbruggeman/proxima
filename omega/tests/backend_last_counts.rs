@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 31;
+const BACKEND_DECISIONS: usize = 29;
 const KERNEL_BODY_FILES: usize = 39;
 const INFER_SITES: usize = 22;
 const BIND_SITES: usize = 5;
@@ -35,11 +35,9 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 31] = [
+const DECISION_SITES: [DecisionSite; 29] = [
     site("2.4", &[MSL_EMIT], "fn classify_tiled_gemm("),
-    site("2.4", &[MSL_EMIT], "fn tiled_gemm_block("),
     site("2.4", &[MSL_EMIT], "fn classify_dense_batched_gemm("),
-    site("2.4", &[MSL_EMIT], "fn dense_batched_gemm_block("),
     site(
         "2.4.3",
         &["omega/src/msl/kernel_types_identity.rs"],
