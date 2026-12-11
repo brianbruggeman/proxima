@@ -15,6 +15,7 @@ use proxima_onnx::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
     TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
+use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -2240,6 +2241,52 @@ fn onnx_lower_extra_average_pool_3d_ceil_overhang_is_not_counted() {
 
     assert_close!("AveragePool", actual, [3.0, 5.0, 6.0]);
     assert_eq!(shape, vec![1, 1, 1, 1, 3]);
+}
+
+macro_rules! node_values {
+    ($name:literal, $file:literal) => {{
+        let bytes: &[u8] =
+            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
+        let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
+        let values = decode_numeric_tensor(&tensor).expect("fixture decodes");
+        (tensor.dims.clone(), values)
+    }};
+}
+
+// test_maxpool_1d_default: rank-3 [1, 3, 32] input, kernel 2, one spatial axis
+#[test]
+fn onnx_lower_extra_max_pool_1d_takes_the_window_maximum() {
+    let (dims, input) = node_values!("test_maxpool_1d_default", "input_0");
+    let (expected_dims, expected) = node_values!("test_maxpool_1d_default", "output_0");
+    let attribute = vec![ints_attribute("kernel_shape", &[2])];
+    let (actual, shape) =
+        single_input!("MaxPool", attribute, &dims, &input).expect("lower MaxPool");
+
+    assert_close!("MaxPool", actual, expected);
+    assert_eq!(shape, vec![1, 3, 31]);
+    assert_eq!(expected_dims, vec![1, 3, 31]);
+}
+
+// test_averagepool_1d_default: rank-3 [1, 3, 32] input, kernel 2, no padding
+#[test]
+fn onnx_lower_extra_average_pool_1d_averages_each_window() {
+    let (dims, input) = node_values!("test_averagepool_1d_default", "input_0");
+    let (_, expected) = node_values!("test_averagepool_1d_default", "output_0");
+    let attribute = vec![ints_attribute("kernel_shape", &[2])];
+    let (actual, shape) =
+        single_input!("AveragePool", attribute, &dims, &input).expect("lower AveragePool");
+
+    assert_close!("AveragePool", actual, expected);
+    assert_eq!(shape, vec![1, 3, 31]);
+}
+
+// the spatial rank is outside 1..=3: a rank-6 input has four spatial axes
+#[test]
+fn onnx_lower_extra_pool_over_four_spatial_axes_is_refused_by_rank() {
+    let attribute = vec![ints_attribute("kernel_shape", &[1, 1, 1, 1])];
+    let outcome = single_input!("MaxPool", attribute, &[1, 1, 1, 1, 1, 2], &[1.0, 2.0]);
+
+    assert_rejected(&outcome, "MaxPool", "spatial rank 4");
 }
 
 macro_rules! lrn_input {

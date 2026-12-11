@@ -8054,25 +8054,37 @@ fn conv_output_extent_ceil(
     Some((out, pad_after + extra_pad_after))
 }
 
-/// The stride/dilation/output-extent parameters [`window_materialize`] and
-/// [`conv_output_extent`] share -- one field group traveling together
-/// (`Reduce`'s own doc names this idiom), not ten positional arguments.
-#[derive(Debug, Clone, Copy)]
+/// The per-spatial-axis stride/dilation/output-extent parameters
+/// [`window_materialize`] and [`conv_output_extent`] share -- one field group
+/// traveling together (`Reduce`'s own doc names this idiom). Every vector has
+/// one entry per spatial axis, so the same spec describes a 1-, 2- or 3-D
+/// window.
+#[derive(Debug, Clone)]
 struct WindowSpec {
-    out_h: u64,
-    out_w: u64,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_h: i64,
-    dilation_w: i64,
+    out: Vec<u64>,
+    kernel: Vec<u64>,
+    stride: Vec<i64>,
+    dilation: Vec<i64>,
 }
 
-/// Materializes `image`'s (already-padded, rank-4 `[n, c, h, w]`) sliding
-/// window as a concrete rank-6 `[n, c, out_h, out_w, kh, kw]` tensor: the
-/// two-term window axis multiplied against an all-ones [`Op::Constant`]
-/// stamp shaped `[out_h, out_w, kh, kw]`.
+impl WindowSpec {
+    fn spatial(&self) -> usize {
+        self.out.len()
+    }
+
+    fn iter_rank(&self) -> usize {
+        2 + 2 * self.spatial()
+    }
+
+    fn kept_axes(&self) -> Vec<u16> {
+        (0..(2 + self.spatial()) as u16).collect()
+    }
+}
+
+/// Materializes `image`'s (already-padded, `[n, c, spatial...]`) sliding
+/// window as a concrete `[n, c, out..., kernel...]` tensor, one window axis
+/// per spatial axis: each two-term window axis multiplied against an
+/// all-ones [`Op::Constant`] stamp shaped `[out..., kernel...]`.
 ///
 /// The stamp is not decoration -- [`shape::infer`](proxima_tensor::shape)'s
 /// `unify_iteration_space` (`proxima-tensor/src/shape.rs:195-213`) resolves
@@ -8085,36 +8097,42 @@ struct WindowSpec {
 /// spelled with a cheap all-ones marker instead of duplicated real weight
 /// data -- both pay im2col's inherent `O(out_h*out_w*kh*kw)` materialization
 /// cost; neither is a new ISA primitive.
-fn window_materialize(program: &mut Vec<Op>, image: &Value, spec: WindowSpec) -> Value {
-    let image_pattern = IndexPattern {
-        iter_rank: 6,
-        axes: alloc::vec![
-            AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(0)).collect(),
-                offset: 0,
-                len: None
-            },
-            AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(1)).collect(),
-                offset: 0,
-                len: None
-            },
-            window_axis(2, 4, spec.stride_h, spec.dilation_h),
-            window_axis(3, 5, spec.stride_w, spec.dilation_w),
-        ],
+fn window_materialize(program: &mut Vec<Op>, image: &Value, spec: &WindowSpec) -> Value {
+    let spatial = spec.spatial();
+    let leading = |axis: u16| AxisIndex {
+        terms: core::iter::once(AxisTerm::projection(axis)).collect(),
+        offset: 0,
+        len: None,
     };
+    let mut axes = alloc::vec![leading(0), leading(1)];
+    axes.extend((0..spatial).map(|index| {
+        let out_axis = 2 + index as u16;
+        let kernel_axis = (2 + spatial + index) as u16;
+        window_axis(
+            out_axis,
+            kernel_axis,
+            spec.stride[index],
+            spec.dilation[index],
+        )
+    }));
+    let image_pattern = IndexPattern {
+        iter_rank: spec.iter_rank() as u16,
+        axes,
+    };
+    let stamp_shape: Vec<u64> = spec.out.iter().chain(&spec.kernel).copied().collect();
     let stamp = append(
         program,
         Op::Constant {
             dtype: DType::FLOAT32,
-            shape: alloc::vec![spec.out_h, spec.out_w, spec.kernel_h, spec.kernel_w]
+            shape: stamp_shape
                 .iter()
                 .map(|&extent| Extent::Static(extent as u32))
                 .collect(),
             value: 1.0,
         },
     );
-    let stamp_pattern = projection(6, &[2, 3, 4, 5]);
+    let window_axes: Vec<u16> = (2..spec.iter_rank() as u16).collect();
+    let stamp_pattern = projection(spec.iter_rank() as u16, &window_axes);
     let windowed = build_elementwise(
         program,
         ScalarOp::Multiply,
@@ -8123,14 +8141,8 @@ fn window_materialize(program: &mut Vec<Op>, image: &Value, spec: WindowSpec) ->
             (stamp, IndexMap::Affine(stamp_pattern))
         ],
     );
-    let shape = alloc::vec![
-        image.shape[0],
-        image.shape[1],
-        spec.out_h,
-        spec.out_w,
-        spec.kernel_h,
-        spec.kernel_w
-    ];
+    let mut shape = image.shape[..2].to_vec();
+    shape.extend(stamp_shape);
     Value {
         node: windowed,
         shape,
@@ -8139,146 +8151,26 @@ fn window_materialize(program: &mut Vec<Op>, image: &Value, spec: WindowSpec) ->
     }
 }
 
-/// Rank-3 (`[n, c, w]`) analogue of [`window_materialize`]: one spatial axis
-/// instead of two, materializing a rank-4 `[n, c, out_w, kw]` tensor via the
-/// same two-term `window_axis` + all-ones stamp technique. `Conv1d`'s whole
-/// reason for existing as its own function rather than a generalized-rank
-/// [`window_materialize`]: the iteration-space axis positions (`2,3` here vs
-/// `2,3,4,5` for 2D) are fixed per rank, not data, so genericizing over rank
-/// would trade a second small function for a rank-indexed axis-layout table
-/// -- no simpler, and this crate's own convention (`lower_gather` aside,
-/// which *is* genuinely rank-generic) is one function per fixed spatial rank.
-fn window_materialize1d(
+/// `Reduce(body)` over a [`window_materialize`]d tensor's trailing kernel
+/// axes, keeping `[n, c, out...]`: the one reduction every pool shares at any
+/// spatial rank.
+fn reduce_windows(
     program: &mut Vec<Op>,
-    image: &Value,
-    out_w: u64,
-    kernel_w: u64,
-    stride_w: i64,
-    dilation_w: i64,
-) -> Value {
-    let image_pattern = IndexPattern {
-        iter_rank: 4,
-        axes: alloc::vec![
-            AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(0)).collect(),
-                offset: 0,
-                len: None
-            },
-            AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(1)).collect(),
-                offset: 0,
-                len: None
-            },
-            window_axis(2, 3, stride_w, dilation_w),
-        ],
-    };
-    let stamp = append(
+    body: ScalarOp,
+    init: ReduceInit,
+    windowed: NodeId,
+    spec: &WindowSpec,
+    name: &str,
+) -> NodeId {
+    build_reduce(
         program,
-        Op::Constant {
-            dtype: DType::FLOAT32,
-            shape: alloc::vec![out_w, kernel_w]
-                .iter()
-                .map(|&extent| Extent::Static(extent as u32))
-                .collect(),
-            value: 1.0,
-        },
-    );
-    let stamp_pattern = projection(4, &[2, 3]);
-    let windowed = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (image.node, IndexMap::Affine(image_pattern)),
-            (stamp, IndexMap::Affine(stamp_pattern))
-        ],
-    );
-    let shape = alloc::vec![image.shape[0], image.shape[1], out_w, kernel_w];
-    Value {
-        node: windowed,
-        shape,
-        view: None,
-        flatten_source: None,
-    }
-}
-
-/// Rank-5 (`[n, c, d, h, w]`) analogue of [`window_materialize`]: three
-/// spatial axes instead of two, materializing a rank-8 `[n, c, od, oh, ow,
-/// kd, kh, kw]` tensor via the same two-term `window_axis` + all-ones stamp
-/// technique -- the window machinery is axis-generic, this is the third
-/// (and, past rank 5, the pattern this crate's own convention would repeat
-/// again) fixed-spatial-rank instantiation alongside [`window_materialize1d`]
-/// and [`window_materialize`].
-#[allow(clippy::too_many_arguments)]
-fn window_materialize3d(
-    program: &mut Vec<Op>,
-    image: &Value,
-    out_d: u64,
-    out_h: u64,
-    out_w: u64,
-    kernel_d: u64,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_d: i64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_d: i64,
-    dilation_h: i64,
-    dilation_w: i64,
-) -> Value {
-    let image_pattern = IndexPattern {
-        iter_rank: 8,
-        axes: alloc::vec![
-            AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(0)).collect(),
-                offset: 0,
-                len: None
-            },
-            AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(1)).collect(),
-                offset: 0,
-                len: None
-            },
-            window_axis(2, 5, stride_d, dilation_d),
-            window_axis(3, 6, stride_h, dilation_h),
-            window_axis(4, 7, stride_w, dilation_w),
-        ],
-    };
-    let stamp = append(
-        program,
-        Op::Constant {
-            dtype: DType::FLOAT32,
-            shape: alloc::vec![out_d, out_h, out_w, kernel_d, kernel_h, kernel_w]
-                .iter()
-                .map(|&extent| Extent::Static(extent as u32))
-                .collect(),
-            value: 1.0,
-        },
-    );
-    let stamp_pattern = projection(8, &[2, 3, 4, 5, 6, 7]);
-    let windowed = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (image.node, IndexMap::Affine(image_pattern)),
-            (stamp, IndexMap::Affine(stamp_pattern))
-        ],
-    );
-    let shape = alloc::vec![
-        image.shape[0],
-        image.shape[1],
-        out_d,
-        out_h,
-        out_w,
-        kernel_d,
-        kernel_h,
-        kernel_w
-    ];
-    Value {
-        node: windowed,
-        shape,
-        view: None,
-        flatten_source: None,
-    }
+        body,
+        init,
+        windowed,
+        identity_pattern(spec.iter_rank()),
+        projection(spec.iter_rank() as u16, &spec.kept_axes()),
+        Some(format!("{name}{}d", spec.spatial())),
+    )
 }
 
 /// `Conv`, rank-3 `[n, ci, w]` image and rank-3 `[co, ci, kw]` weight
@@ -8318,14 +8210,13 @@ fn conv1d_core(
             reason: "Conv1d kernel does not fit the padded input width".to_string(),
         })?;
 
-    let windowed = window_materialize1d(
-        program,
-        &padded,
-        out_w,
-        kernel_w,
-        attrs.stride_w,
-        attrs.dilation_w,
-    );
+    let spec = WindowSpec {
+        out: alloc::vec![out_w],
+        kernel: alloc::vec![kernel_w],
+        stride: alloc::vec![attrs.stride_w],
+        dilation: alloc::vec![attrs.dilation_w],
+    };
+    let windowed = window_materialize(program, &padded, &spec);
 
     // shared iteration space: 0=n 1=co 2=ow 3=ci 4=kw
     let windowed_pattern = projection(5, &[0, 3, 2, 4]);
@@ -8738,15 +8629,11 @@ fn conv2d_core(
     let windowed = window_materialize(
         program,
         &padded,
-        WindowSpec {
-            out_h,
-            out_w,
-            kernel_h,
-            kernel_w,
-            stride_h: attrs.stride_h,
-            stride_w: attrs.stride_w,
-            dilation_h: attrs.dilation_h,
-            dilation_w: attrs.dilation_w,
+        &WindowSpec {
+            out: alloc::vec![out_h, out_w],
+            kernel: alloc::vec![kernel_h, kernel_w],
+            stride: alloc::vec![attrs.stride_h, attrs.stride_w],
+            dilation: alloc::vec![attrs.dilation_h, attrs.dilation_w],
         },
     );
 
@@ -8958,22 +8845,13 @@ fn conv3d_core(
             reason: "Conv kernel does not fit the padded image width".to_string(),
         })?;
 
-    let windowed = window_materialize3d(
-        program,
-        &padded,
-        out_d,
-        out_h,
-        out_w,
-        kernel_d,
-        kernel_h,
-        kernel_w,
-        attrs.stride_d,
-        attrs.stride_h,
-        attrs.stride_w,
-        attrs.dilation_d,
-        attrs.dilation_h,
-        attrs.dilation_w,
-    );
+    let spec = WindowSpec {
+        out: alloc::vec![out_d, out_h, out_w],
+        kernel: alloc::vec![kernel_d, kernel_h, kernel_w],
+        stride: alloc::vec![attrs.stride_d, attrs.stride_h, attrs.stride_w],
+        dilation: alloc::vec![attrs.dilation_d, attrs.dilation_h, attrs.dilation_w],
+    };
+    let windowed = window_materialize(program, &padded, &spec);
 
     // shared iteration space: 0=n 1=co 2=od 3=oh 4=ow 5=ci 6=kd 7=kh 8=kw
     let windowed_pattern = projection(9, &[0, 5, 2, 3, 4, 6, 7, 8]);
@@ -9338,181 +9216,196 @@ fn lower_conv(
 /// runs, minus the weight operand pooling has none of.
 struct PoolPlan {
     padded: Value,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_h: i64,
-    dilation_w: i64,
+    spec: WindowSpec,
     out_shape: Vec<u64>,
-    /// The actual `(top, left, bottom, right)` padding this plan applied --
-    /// post `auto_pad`/`ceil_mode` resolution, so a caller needing a
-    /// *parallel* pad (e.g. [`lower_averagepool`]'s valid-count divisor,
-    /// padded with `0.0` the same way the data was) reproduces the exact
-    /// same padding without re-deriving `auto_pad`/`ceil_mode` itself.
-    pads: (u64, u64, u64, u64),
-    /// The `(bottom, right)` padding `ceil_mode` added past the declared
-    /// pads: counted by no average divisor, unlike a declared pad.
-    overhang: (u64, u64),
+    /// Per spatial axis, the padding this plan applied before the axis and
+    /// after it -- post `auto_pad`/`ceil_mode` resolution, so a caller
+    /// needing a *parallel* pad (e.g. [`lower_averagepool`]'s valid-count
+    /// divisor, padded with `0.0` the same way the data was) reproduces the
+    /// exact same padding without re-deriving `auto_pad`/`ceil_mode` itself.
+    begins: Vec<u64>,
+    ends: Vec<u64>,
+    /// Per spatial axis, the trailing padding `ceil_mode` added past the
+    /// declared pads: counted by no average divisor, unlike a declared pad.
+    overhang: Vec<u64>,
 }
 
+/// The input's spatial rank (`rank - 2`), refused by name and value outside
+/// `1..=3`.
+fn pool_spatial_rank(node: &NodeProto<'_>, image: &Value) -> Result<usize, LowerError> {
+    let spatial = image.shape.len().saturating_sub(2);
+    if (1..=3).contains(&spatial) {
+        return Ok(spatial);
+    }
+    Err(extra::reject(
+        node,
+        format!(
+            "{} lowering supports spatial rank 1 to 3, got spatial rank {spatial} (input rank {})",
+            node.op_type,
+            image.shape.len()
+        ),
+    ))
+}
+
+/// `name` as `count` entries, defaulting to `fill` repeated; a wrong length
+/// refuses with the op, the attribute and both lengths.
+fn pool_vector(
+    node: &NodeProto<'_>,
+    name: &str,
+    fill: i64,
+    count: usize,
+) -> Result<Vec<i64>, LowerError> {
+    let values = attr_ints_or(node, name, &alloc::vec![fill; count]);
+    if values.len() == count {
+        return Ok(values);
+    }
+    Err(extra::reject(
+        node,
+        format!(
+            "{} {name} must have {count} entries, got {}",
+            node.op_type,
+            values.len()
+        ),
+    ))
+}
+
+/// `(begins, ends)` per spatial axis for `auto_pad`: `NOTSET` reads `pads`
+/// (ONNX lays them out as all begins, then all ends), `VALID` is zero, and
+/// `SAME_UPPER`/`SAME_LOWER` come from [`same_pad_axis`].
+fn pool_pads(
+    node: &NodeProto<'_>,
+    image: &Value,
+    spec: &WindowSpec,
+) -> Result<(Vec<i64>, Vec<i64>), LowerError> {
+    let spatial = spec.kernel.len();
+    match attr_str(node, "auto_pad").unwrap_or(b"NOTSET") {
+        b"NOTSET" => {
+            let pads = pool_vector(node, "pads", 0, 2 * spatial)?;
+            Ok((pads[..spatial].to_vec(), pads[spatial..].to_vec()))
+        }
+        b"VALID" => Ok((alloc::vec![0; spatial], alloc::vec![0; spatial])),
+        side @ (b"SAME_UPPER" | b"SAME_LOWER") => Ok((0..spatial)
+            .map(|axis| {
+                let lower = side == b"SAME_LOWER";
+                let (extent, kernel) = (image.shape[2 + axis], spec.kernel[axis]);
+                same_pad_axis(
+                    extent,
+                    kernel,
+                    spec.stride[axis],
+                    spec.dilation[axis],
+                    lower,
+                )
+            })
+            .unzip()),
+        _ => Err(extra::reject(
+            node,
+            format!(
+                "{} lowering supports auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER only",
+                node.op_type
+            ),
+        )),
+    }
+}
+
+/// One axis's `(out extent, trailing pad)`: `ceil_mode` grows the trailing
+/// pad to fit the last window, otherwise the declared pads stand.
+fn pool_axis(
+    ceil_mode: bool,
+    extent: u64,
+    pads: (u64, u64),
+    kernel: u64,
+    stride: i64,
+    dilation: i64,
+) -> Option<(u64, u64)> {
+    let (begin, end) = pads;
+    if ceil_mode {
+        return conv_output_extent_ceil(extent, begin, end, kernel, stride, dilation);
+    }
+    conv_output_extent(extent + begin + end, kernel, stride, dilation).map(|out| (out, end))
+}
+
+/// The window spec with its kernel, strides and dilations resolved and no
+/// output extents yet (those come from [`pool_axis`]).
+fn pool_spec(node: &NodeProto<'_>, spatial: usize) -> Result<WindowSpec, LowerError> {
+    let kernel = attr_ints(node, "kernel_shape").ok_or_else(|| {
+        extra::reject(
+            node,
+            format!("{} requires a kernel_shape attribute", node.op_type),
+        )
+    })?;
+    if kernel.len() != spatial {
+        let reason = format!(
+            "{} kernel_shape must have {spatial} entries, got {}",
+            node.op_type,
+            kernel.len()
+        );
+        return Err(extra::reject(node, reason));
+    }
+    Ok(WindowSpec {
+        out: Vec::new(),
+        kernel: kernel.iter().map(|&extent| extent as u64).collect(),
+        stride: pool_vector(node, "strides", 1, spatial)?,
+        dilation: pool_vector(node, "dilations", 1, spatial)?,
+    })
+}
+
+/// The `MaxPool`/`AveragePool`/`LpPool` plan over 1, 2 or 3 spatial axes:
+/// parse `kernel_shape`/`strides`/`dilations`/`pads`, pad the input with
+/// `fill`, and derive the pooled output shape.
 fn plan_pool(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     image: &Value,
     fill: f32,
 ) -> Result<PoolPlan, LowerError> {
-    let name = node.name.to_string();
-    let op_type = node.op_type.to_string();
-    if image.shape.len() != 4 {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: format!("{} lowering supports rank-4 NCHW input only", node.op_type),
-        });
-    }
-    let kernel_shape =
-        attr_ints(node, "kernel_shape").ok_or_else(|| LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("{} requires a kernel_shape attribute", node.op_type),
-        })?;
-    if kernel_shape.len() != 2 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("{} lowering supports 2D pooling only", node.op_type),
-        });
-    }
-    let (kernel_h, kernel_w) = (kernel_shape[0] as u64, kernel_shape[1] as u64);
-    let strides = attr_ints_or(node, "strides", &[1, 1]);
-    let dilations = attr_ints_or(node, "dilations", &[1, 1]);
-    if strides.len() != 2 || dilations.len() != 2 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!(
-                "{} lowering supports 2D strides/dilations only",
-                node.op_type
-            ),
-        });
-    }
-    let (stride_h, stride_w) = (strides[0], strides[1]);
-    let (dilation_h, dilation_w) = (dilations[0], dilations[1]);
-
-    let auto_pad = attr_str(node, "auto_pad").unwrap_or(b"NOTSET");
-    let (pad_top, pad_bottom, pad_left, pad_right) = match auto_pad {
-        b"NOTSET" => {
-            let pads = attr_ints_or(node, "pads", &[0, 0, 0, 0]);
-            if pads.len() != 4 {
-                return Err(LowerError::UnsupportedShape {
-                    name,
-                    op_type,
-                    reason: format!("{} lowering supports 2D pads only", node.op_type),
-                });
-            }
-            (pads[0], pads[2], pads[1], pads[3])
-        }
-        b"VALID" => (0, 0, 0, 0),
-        b"SAME_UPPER" | b"SAME_LOWER" => {
-            let lower = auto_pad == b"SAME_LOWER";
-            let (top, bottom) =
-                same_pad_axis(image.shape[2], kernel_h, stride_h, dilation_h, lower);
-            let (left, right) =
-                same_pad_axis(image.shape[3], kernel_w, stride_w, dilation_w, lower);
-            (top, bottom, left, right)
-        }
-        _ => {
-            return Err(LowerError::UnsupportedShape {
-                name,
-                op_type,
-                reason: format!(
-                    "{} lowering supports auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER only",
-                    node.op_type
-                ),
-            });
-        }
-    };
-
+    let spatial = pool_spatial_rank(node, image)?;
+    let mut spec = pool_spec(node, spatial)?;
+    let (begins, declared_ends) = pool_pads(node, image, &spec)?;
     let ceil_mode = attr_int(node, "ceil_mode").unwrap_or(0) != 0;
-    let declared_end = (pad_bottom as u64, pad_right as u64);
-    let (pad_bottom, pad_right, out_h, out_w) = if ceil_mode {
-        let (out_h, pad_bottom) = conv_output_extent_ceil(
-            image.shape[2],
-            pad_top as u64,
-            pad_bottom as u64,
-            kernel_h,
-            stride_h,
-            dilation_h,
+    let (mut begin_pads, mut end_pads, mut overhang) = (Vec::new(), Vec::new(), Vec::new());
+    for axis in 0..spatial {
+        let (begin, declared) = (begins[axis] as u64, declared_ends[axis] as u64);
+        let extent = image.shape[2 + axis];
+        let (kernel, stride, dilation) =
+            (spec.kernel[axis], spec.stride[axis], spec.dilation[axis]);
+        let (out, end) = pool_axis(
+            ceil_mode,
+            extent,
+            (begin, declared),
+            kernel,
+            stride,
+            dilation,
         )
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: name.clone(),
-            op_type: op_type.clone(),
-            reason: format!(
-                "{} kernel does not fit the padded input height",
+        .ok_or_else(|| {
+            let reason = format!(
+                "{} kernel does not fit the padded spatial axis {axis}",
                 node.op_type
-            ),
+            );
+            extra::reject(node, reason)
         })?;
-        let (out_w, pad_right) = conv_output_extent_ceil(
-            image.shape[3],
-            pad_left as u64,
-            pad_right as u64,
-            kernel_w,
-            stride_w,
-            dilation_w,
+        spec.out.push(out);
+        begin_pads.push(begin);
+        end_pads.push(end);
+        overhang.push(end - declared);
+    }
+    let padded = (0..spatial).fold(image.clone(), |value, axis| {
+        pad_axis(
+            program,
+            &value,
+            2 + axis,
+            begin_pads[axis],
+            end_pads[axis],
+            fill,
         )
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: name.clone(),
-            op_type: op_type.clone(),
-            reason: format!(
-                "{} kernel does not fit the padded input width",
-                node.op_type
-            ),
-        })?;
-        (pad_bottom, pad_right, out_h, out_w)
-    } else {
-        (pad_bottom as u64, pad_right as u64, 0, 0)
-    };
-
-    let padded_w = pad_axis(program, image, 3, pad_left as u64, pad_right, fill);
-    let padded = pad_axis(program, &padded_w, 2, pad_top as u64, pad_bottom, fill);
-
-    let (out_h, out_w) = if ceil_mode {
-        (out_h, out_w)
-    } else {
-        let out_h = conv_output_extent(padded.shape[2], kernel_h, stride_h, dilation_h)
-            .ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!(
-                    "{} kernel does not fit the padded input height",
-                    node.op_type
-                ),
-            })?;
-        let out_w = conv_output_extent(padded.shape[3], kernel_w, stride_w, dilation_w)
-            .ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!(
-                    "{} kernel does not fit the padded input width",
-                    node.op_type
-                ),
-            })?;
-        (out_h, out_w)
-    };
-
-    let out_shape = alloc::vec![image.shape[0], image.shape[1], out_h, out_w];
+    });
+    let out_shape = image.shape[..2].iter().chain(&spec.out).copied().collect();
     Ok(PoolPlan {
         padded,
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        dilation_h,
-        dilation_w,
+        spec,
         out_shape,
-        pads: (pad_top as u64, pad_left as u64, pad_bottom, pad_right),
-        overhang: (pad_bottom - declared_end.0, pad_right - declared_end.1),
+        begins: begin_pads,
+        ends: end_pads,
+        overhang,
     })
 }
 
@@ -9587,13 +9480,12 @@ fn maxpool_indices(
     windowed: &Value,
     row_max: NodeId,
     padded_shape: &[u64],
-    original_h: u64,
-    original_w: u64,
-    pad_top: u64,
-    pad_left: u64,
-    spec: WindowSpec,
+    original: (u64, u64),
+    pads: (u64, u64),
+    spec: &WindowSpec,
     storage_order: i64,
 ) -> NodeId {
+    let ((original_h, original_w), (pad_top, pad_left)) = (original, pads);
     let (n, channels) = (padded_shape[0], padded_shape[1]);
 
     let row_image = coordinate_image(program, padded_shape, 2);
@@ -9626,10 +9518,10 @@ fn maxpool_indices(
             shape: alloc::vec![
                 n,
                 channels,
-                spec.out_h,
-                spec.out_w,
-                spec.kernel_h,
-                spec.kernel_w
+                spec.out[0],
+                spec.out[1],
+                spec.kernel[0],
+                spec.kernel[1]
             ]
             .iter()
             .map(|&value| Extent::Static(value as u32))
@@ -9767,58 +9659,40 @@ fn maxpool_indices(
 
 /// `MaxPool`: [`window_materialize`] (padded with `-inf` so a padded cell
 /// never wins the max), then `Reduce(Maximum)` over the window's trailing
-/// `kh`/`kw` axes -- the same sliding-window shape as [`lower_conv`], with no
+/// kernel axes -- the same sliding-window shape as [`lower_conv`], with no
 /// weight operand and no channel reduction (`ScalarOp::Maximum` is not
 /// `ScalarOp::Add`, so `-inf * 1.0` from the stamp multiply staying `-inf`,
 /// never `NaN`, is what makes the padding value safe to carry through
-/// [`window_materialize`]'s multiply). The optional second (`Indices`)
-/// output, when the node names one, is [`maxpool_indices`].
-///
-/// Deferred: rank other than 4 or 5 (1D `MaxPool`), `Indices` for the rank-5
-/// (`MaxPool3d`) path.
+/// [`window_materialize`]'s multiply). One plan serves 1, 2 and 3 spatial
+/// axes ([`plan_pool`]). The optional second (`Indices`) output, when the
+/// node names one, is [`maxpool_indices`] and is lowered for two spatial
+/// axes only.
 fn lower_maxpool(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let image = materialize_view(program, node, lookup(values, node, 0)?)?;
-    if image.shape.len() == 5 {
-        return lower_maxpool3d(program, values, node, image);
-    }
     let plan = plan_pool(program, node, &image, f32::NEG_INFINITY)?;
-    let spec = WindowSpec {
-        out_h: plan.out_shape[2],
-        out_w: plan.out_shape[3],
-        kernel_h: plan.kernel_h,
-        kernel_w: plan.kernel_w,
-        stride_h: plan.stride_h,
-        stride_w: plan.stride_w,
-        dilation_h: plan.dilation_h,
-        dilation_w: plan.dilation_w,
-    };
-    let windowed = window_materialize(program, &plan.padded, spec);
-    let result = build_reduce(
+    let windowed = window_materialize(program, &plan.padded, &plan.spec);
+    let result = reduce_windows(
         program,
         ScalarOp::Maximum,
         ReduceInit::NegativeInfinity,
         windowed.node,
-        identity_pattern(6),
-        projection(6, &[0, 1, 2, 3]),
-        Some("maxpool2d".to_string()),
+        &plan.spec,
+        "maxpool",
     );
-    if node.output.get(1).is_some() {
-        let (pad_top, pad_left, _, _) = plan.pads;
+    if node.output.get(1).is_some() && plan.spec.spatial() == 2 {
         let storage_order = attr_int(node, "storage_order").unwrap_or(0);
         let indices = maxpool_indices(
             program,
             &windowed,
             result,
             &plan.padded.shape,
-            image.shape[2],
-            image.shape[3],
-            pad_top,
-            pad_left,
-            spec,
+            (image.shape[2], image.shape[3]),
+            (plan.begins[0], plan.begins[1]),
+            &plan.spec,
             storage_order,
         );
         bind_output(values, node, 1, indices, plan.out_shape.clone());
@@ -9828,11 +9702,11 @@ fn lower_maxpool(
 }
 
 /// A same-shape all-`1.0` [`Value`], zero-padded by the identical
-/// `(top, left, bottom, right)` a data pool already applied
-/// ([`plan_pool`]'s own `pads` field), windowed, and `Reduce(Add)`'d: the
-/// count of *actually-present* input cells at every output position, never
-/// the fixed `kh*kw` a `count_include_pad=0` average must exclude padding
-/// from. [`lower_averagepool`]'s own doc explains why the divisor must
+/// per-axis `(begins, ends)` a data pool already applied
+/// ([`plan_pool`]'s own `begins`/`ends` fields), windowed, and `Reduce(Add)`'d:
+/// the count of *actually-present* input cells at every output position,
+/// never the fixed kernel volume a `count_include_pad=0` average must exclude
+/// padding from. [`lower_averagepool`]'s own doc explains why the divisor must
 /// switch on `count_include_pad`; this is the composed "denominator" half
 /// -- an `Op::Constant` ones tensor, [`pad_axis`], [`window_materialize`],
 /// `Reduce(Add)`, all four already used by the numerator path, no new `Op`/
@@ -9841,10 +9715,10 @@ fn valid_window_count(
     program: &mut Vec<Op>,
     dtype: DType,
     image_shape: &[u64],
-    pads: (u64, u64, u64, u64),
-    spec: WindowSpec,
+    pads: (&[u64], &[u64]),
+    spec: &WindowSpec,
 ) -> NodeId {
-    let (pad_top, pad_left, pad_bottom, pad_right) = pads;
+    let (begins, ends) = pads;
     let ones = append(
         program,
         Op::Constant {
@@ -9862,487 +9736,106 @@ fn valid_window_count(
         view: None,
         flatten_source: None,
     };
-    let padded_w = pad_axis(program, &ones_value, 3, pad_left, pad_right, 0.0);
-    let padded = pad_axis(program, &padded_w, 2, pad_top, pad_bottom, 0.0);
+    let padded = (0..begins.len()).fold(ones_value, |value, axis| {
+        pad_axis(program, &value, 2 + axis, begins[axis], ends[axis], 0.0)
+    });
     let windowed = window_materialize(program, &padded, spec);
-    build_reduce(
+    reduce_windows(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
         windowed.node,
-        identity_pattern(6),
-        projection(6, &[0, 1, 2, 3]),
-        Some("averagepool2d_count".to_string()),
+        spec,
+        "averagepool_count",
     )
 }
 
 /// The tensor and padding [`valid_window_count`] counts taps over: with
 /// `include_pad` the declared pads are counted and only the `ceil_mode`
-/// overhang is not; without it only the input itself is counted.
+/// overhang is not; without it only the input itself is counted. Returns
+/// `(shape, begins, ends)`.
 fn counted_extent(
     plan: &PoolPlan,
     image_shape: &[u64],
     include_pad: bool,
-) -> (Vec<u64>, (u64, u64, u64, u64)) {
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     if !include_pad {
-        return (image_shape.to_vec(), plan.pads);
+        return (image_shape.to_vec(), plan.begins.clone(), plan.ends.clone());
     }
-    let (over_h, over_w) = plan.overhang;
     let mut shape = plan.padded.shape.clone();
-    shape[2] -= over_h;
-    shape[3] -= over_w;
-    (shape, (0, 0, over_h, over_w))
+    for (extent, over) in shape[2..].iter_mut().zip(&plan.overhang) {
+        *extent -= over;
+    }
+    (
+        shape,
+        alloc::vec![0; plan.begins.len()],
+        plan.overhang.clone(),
+    )
+}
+
+/// Divides the window `summed` by its divisor: the fixed constant
+/// `1/kernel volume` when no counted pad exists (where every divisor
+/// agrees), otherwise [`valid_window_count`]'s per-position tap count over
+/// [`counted_extent`].
+fn divide_by_window(
+    program: &mut Vec<Op>,
+    plan: &PoolPlan,
+    image_shape: &[u64],
+    include_pad: bool,
+    summed: NodeId,
+    dtype: DType,
+) -> NodeId {
+    let rank = plan.out_shape.len();
+    let (shape, begins, ends) = counted_extent(plan, image_shape, include_pad);
+    if begins.iter().chain(&ends).any(|&pad| pad != 0) {
+        let count = valid_window_count(program, dtype, &shape, (&begins, &ends), &plan.spec);
+        return build_elementwise(
+            program,
+            ScalarOp::Divide,
+            alloc::vec![
+                (summed, IndexMap::Affine(identity_pattern(rank))),
+                (count, IndexMap::Affine(identity_pattern(rank)))
+            ],
+        );
+    }
+    let window_size = plan.spec.kernel.iter().product::<u64>() as ConstantLiteral;
+    let inverse = constant_scalar_of(program, dtype, 1.0 / window_size);
+    build_elementwise(
+        program,
+        ScalarOp::Multiply,
+        alloc::vec![
+            (summed, IndexMap::Affine(identity_pattern(rank))),
+            (inverse, IndexMap::Affine(scalar_broadcast_pattern(rank)))
+        ],
+    )
 }
 
 /// `AveragePool`: [`window_materialize`] (zero-padded), `Reduce(Add)` over
-/// `kh`/`kw`, then divided by the correct per-`count_include_pad` divisor.
-/// `count_include_pad=1` (and the common no-padding case, where the two
-/// divisors agree) uses the fixed constant `1/(kh*kw)`; `count_include_pad=0`
-/// (ONNX's default) with any padding present -- explicit `pads`, a resolved
-/// `auto_pad`, or [`plan_pool`]'s own `ceil_mode` overhang -- instead divides
-/// by [`valid_window_count`]'s per-position valid-cell count, so a padded
-/// window never dilutes its average with the padding value.
+/// the kernel axes, then divided by the correct per-`count_include_pad`
+/// divisor ([`divide_by_window`]): with `count_include_pad=1` the declared
+/// pads are counted but not [`plan_pool`]'s `ceil_mode` overhang; with
+/// `count_include_pad=0` (ONNX's default) only real input cells are counted,
+/// so a padded window never dilutes its average with the padding value. One
+/// plan serves 1, 2 and 3 spatial axes.
 fn lower_averagepool(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let image = materialize_view(program, node, lookup(values, node, 0)?)?;
-    if image.shape.len() == 5 {
-        return lower_averagepool3d(program, values, node, image);
-    }
-    let count_include_pad = attr_int(node, "count_include_pad").unwrap_or(0);
+    let include_pad = attr_int(node, "count_include_pad").unwrap_or(0) != 0;
     let plan = plan_pool(program, node, &image, 0.0)?;
-    let spec = WindowSpec {
-        out_h: plan.out_shape[2],
-        out_w: plan.out_shape[3],
-        kernel_h: plan.kernel_h,
-        kernel_w: plan.kernel_w,
-        stride_h: plan.stride_h,
-        stride_w: plan.stride_w,
-        dilation_h: plan.dilation_h,
-        dilation_w: plan.dilation_w,
-    };
-    let windowed = window_materialize(program, &plan.padded, spec);
-    let summed = build_reduce(
+    let windowed = window_materialize(program, &plan.padded, &plan.spec);
+    let summed = reduce_windows(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
         windowed.node,
-        identity_pattern(6),
-        projection(6, &[0, 1, 2, 3]),
-        Some("averagepool2d".to_string()),
+        &plan.spec,
+        "averagepool",
     );
     let dtype = dtype_or_error(program, summed, node)?;
-    let (counted_shape, counted_pads) = counted_extent(&plan, &image.shape, count_include_pad != 0);
-    let result = if counted_pads != (0, 0, 0, 0) {
-        let count = valid_window_count(program, dtype, &counted_shape, counted_pads, spec);
-        build_elementwise(
-            program,
-            ScalarOp::Divide,
-            alloc::vec![
-                (summed, IndexMap::Affine(identity_pattern(4))),
-                (count, IndexMap::Affine(identity_pattern(4)))
-            ],
-        )
-    } else {
-        let window_size = (plan.kernel_h * plan.kernel_w) as ConstantLiteral;
-        let inverse = constant_scalar_of(program, dtype, 1.0 / window_size);
-        build_elementwise(
-            program,
-            ScalarOp::Multiply,
-            alloc::vec![
-                (summed, IndexMap::Affine(identity_pattern(4))),
-                (inverse, IndexMap::Affine(scalar_broadcast_pattern(4)))
-            ],
-        )
-    };
-    bind_output(values, node, 0, result, plan.out_shape);
-    Ok(())
-}
-
-type PoolPads3d = (u64, u64, u64, u64, u64, u64);
-
-/// [`PoolPlan`]'s rank-5 mirror -- three spatial axes instead of two.
-struct PoolPlan3d {
-    padded: Value,
-    kernel_d: u64,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_d: i64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_d: i64,
-    dilation_h: i64,
-    dilation_w: i64,
-    out_shape: Vec<u64>,
-    /// The actual `(d0, h0, w0, d1, h1, w1)` padding applied -- see
-    /// [`PoolPlan::pads`]'s own doc for why a caller needs this.
-    pads: PoolPads3d,
-    /// The `(d, h, w)` trailing padding `ceil_mode` added past the declared
-    /// pads, as [`PoolPlan::overhang`].
-    overhang: (u64, u64, u64),
-}
-
-/// [`plan_pool`]'s rank-5 mirror: same `kernel_shape`/`strides`/
-/// `dilations`/`pads`/`auto_pad` resolution (via [`parse_conv3d_attrs`]'s
-/// `pads`-ordering convention), three spatial axes instead of two.
-fn plan_pool3d(
-    program: &mut Vec<Op>,
-    node: &NodeProto<'_>,
-    image: &Value,
-    fill: f32,
-) -> Result<PoolPlan3d, LowerError> {
-    let kernel_shape =
-        attr_ints(node, "kernel_shape").ok_or_else(|| LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("{} requires a kernel_shape attribute", node.op_type),
-        })?;
-    if kernel_shape.len() != 3 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("{} lowering supports 2D or 3D pooling only", node.op_type),
-        });
-    }
-    let (kernel_d, kernel_h, kernel_w) = (
-        kernel_shape[0] as u64,
-        kernel_shape[1] as u64,
-        kernel_shape[2] as u64,
-    );
-
-    let attrs = parse_conv3d_attrs(
-        node,
-        image.shape[2],
-        image.shape[3],
-        image.shape[4],
-        kernel_d,
-        kernel_h,
-        kernel_w,
-    )?;
-    let name = node.name.to_string();
-    let op_type = node.op_type.to_string();
-
-    let ceil_mode = attr_int(node, "ceil_mode").unwrap_or(0) != 0;
-    let (pad_d1, pad_h1, pad_w1, out_d, out_h, out_w) = if ceil_mode {
-        let (out_d, pad_d1) = conv_output_extent_ceil(
-            image.shape[2],
-            attrs.pad_d0 as u64,
-            attrs.pad_d1 as u64,
-            kernel_d,
-            attrs.stride_d,
-            attrs.dilation_d,
-        )
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: name.clone(),
-            op_type: op_type.clone(),
-            reason: format!(
-                "{} kernel does not fit the padded input depth",
-                node.op_type
-            ),
-        })?;
-        let (out_h, pad_h1) = conv_output_extent_ceil(
-            image.shape[3],
-            attrs.pad_h0 as u64,
-            attrs.pad_h1 as u64,
-            kernel_h,
-            attrs.stride_h,
-            attrs.dilation_h,
-        )
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: name.clone(),
-            op_type: op_type.clone(),
-            reason: format!(
-                "{} kernel does not fit the padded input height",
-                node.op_type
-            ),
-        })?;
-        let (out_w, pad_w1) = conv_output_extent_ceil(
-            image.shape[4],
-            attrs.pad_w0 as u64,
-            attrs.pad_w1 as u64,
-            kernel_w,
-            attrs.stride_w,
-            attrs.dilation_w,
-        )
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: name.clone(),
-            op_type: op_type.clone(),
-            reason: format!(
-                "{} kernel does not fit the padded input width",
-                node.op_type
-            ),
-        })?;
-        (pad_d1, pad_h1, pad_w1, out_d, out_h, out_w)
-    } else {
-        (
-            attrs.pad_d1 as u64,
-            attrs.pad_h1 as u64,
-            attrs.pad_w1 as u64,
-            0,
-            0,
-            0,
-        )
-    };
-
-    let padded_w = pad_axis(program, image, 4, attrs.pad_w0 as u64, pad_w1, fill);
-    let padded_h = pad_axis(program, &padded_w, 3, attrs.pad_h0 as u64, pad_h1, fill);
-    let padded = pad_axis(program, &padded_h, 2, attrs.pad_d0 as u64, pad_d1, fill);
-
-    let (out_d, out_h, out_w) = if ceil_mode {
-        (out_d, out_h, out_w)
-    } else {
-        let out_d = conv_output_extent(padded.shape[2], kernel_d, attrs.stride_d, attrs.dilation_d)
-            .ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!(
-                    "{} kernel does not fit the padded input depth",
-                    node.op_type
-                ),
-            })?;
-        let out_h = conv_output_extent(padded.shape[3], kernel_h, attrs.stride_h, attrs.dilation_h)
-            .ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!(
-                    "{} kernel does not fit the padded input height",
-                    node.op_type
-                ),
-            })?;
-        let out_w = conv_output_extent(padded.shape[4], kernel_w, attrs.stride_w, attrs.dilation_w)
-            .ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!(
-                    "{} kernel does not fit the padded input width",
-                    node.op_type
-                ),
-            })?;
-        (out_d, out_h, out_w)
-    };
-
-    let out_shape = alloc::vec![image.shape[0], image.shape[1], out_d, out_h, out_w];
-    Ok(PoolPlan3d {
-        padded,
-        kernel_d,
-        kernel_h,
-        kernel_w,
-        stride_d: attrs.stride_d,
-        stride_h: attrs.stride_h,
-        stride_w: attrs.stride_w,
-        dilation_d: attrs.dilation_d,
-        dilation_h: attrs.dilation_h,
-        dilation_w: attrs.dilation_w,
-        out_shape,
-        pads: (
-            attrs.pad_d0 as u64,
-            attrs.pad_h0 as u64,
-            attrs.pad_w0 as u64,
-            pad_d1,
-            pad_h1,
-            pad_w1,
-        ),
-        overhang: (
-            pad_d1 - attrs.pad_d1 as u64,
-            pad_h1 - attrs.pad_h1 as u64,
-            pad_w1 - attrs.pad_w1 as u64,
-        ),
-    })
-}
-
-/// `MaxPool`, rank-5 (3D): [`lower_maxpool`]'s rank-5 mirror, called from
-/// its rank dispatch.
-fn lower_maxpool3d(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    node: &NodeProto<'_>,
-    image: Value,
-) -> Result<(), LowerError> {
-    let plan = plan_pool3d(program, node, &image, f32::NEG_INFINITY)?;
-    let windowed = window_materialize3d(
-        program,
-        &plan.padded,
-        plan.out_shape[2],
-        plan.out_shape[3],
-        plan.out_shape[4],
-        plan.kernel_d,
-        plan.kernel_h,
-        plan.kernel_w,
-        plan.stride_d,
-        plan.stride_h,
-        plan.stride_w,
-        plan.dilation_d,
-        plan.dilation_h,
-        plan.dilation_w,
-    );
-    let result = build_reduce(
-        program,
-        ScalarOp::Maximum,
-        ReduceInit::NegativeInfinity,
-        windowed.node,
-        identity_pattern(8),
-        projection(8, &[0, 1, 2, 3, 4]),
-        Some("maxpool3d".to_string()),
-    );
-    bind_output(values, node, 0, result, plan.out_shape);
-    Ok(())
-}
-
-/// [`valid_window_count`]'s rank-5 mirror -- three spatial axes instead of
-/// two, otherwise the identical ones-tensor-through-the-same-padding
-/// composition.
-#[allow(clippy::too_many_arguments)]
-fn valid_window_count3d(
-    program: &mut Vec<Op>,
-    dtype: DType,
-    image_shape: &[u64],
-    pads: (u64, u64, u64, u64, u64, u64),
-    out_d: u64,
-    out_h: u64,
-    out_w: u64,
-    kernel_d: u64,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_d: i64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_d: i64,
-    dilation_h: i64,
-    dilation_w: i64,
-) -> NodeId {
-    let (pad_d0, pad_h0, pad_w0, pad_d1, pad_h1, pad_w1) = pads;
-    let ones = append(
-        program,
-        Op::Constant {
-            dtype,
-            shape: image_shape
-                .iter()
-                .map(|&extent| Extent::Static(extent as u32))
-                .collect(),
-            value: 1.0,
-        },
-    );
-    let ones_value = Value {
-        node: ones,
-        shape: image_shape.to_vec(),
-        view: None,
-        flatten_source: None,
-    };
-    let padded_w = pad_axis(program, &ones_value, 4, pad_w0, pad_w1, 0.0);
-    let padded_h = pad_axis(program, &padded_w, 3, pad_h0, pad_h1, 0.0);
-    let padded = pad_axis(program, &padded_h, 2, pad_d0, pad_d1, 0.0);
-    let windowed = window_materialize3d(
-        program, &padded, out_d, out_h, out_w, kernel_d, kernel_h, kernel_w, stride_d, stride_h,
-        stride_w, dilation_d, dilation_h, dilation_w,
-    );
-    build_reduce(
-        program,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        windowed.node,
-        identity_pattern(8),
-        projection(8, &[0, 1, 2, 3, 4]),
-        Some("averagepool3d_count".to_string()),
-    )
-}
-
-/// [`counted_extent`]'s rank-5 mirror.
-fn counted_extent3d(
-    plan: &PoolPlan3d,
-    image_shape: &[u64],
-    include_pad: bool,
-) -> (Vec<u64>, PoolPads3d) {
-    if !include_pad {
-        return (image_shape.to_vec(), plan.pads);
-    }
-    let (over_d, over_h, over_w) = plan.overhang;
-    let mut shape = plan.padded.shape.clone();
-    shape[2] -= over_d;
-    shape[3] -= over_h;
-    shape[4] -= over_w;
-    (shape, (0, 0, 0, over_d, over_h, over_w))
-}
-
-/// `AveragePool`, rank-5 (3D): [`lower_averagepool`]'s rank-5 mirror, called
-/// from its rank dispatch. Same `count_include_pad`-driven divisor switch
-/// as the 2D path -- see [`lower_averagepool`]'s own doc.
-fn lower_averagepool3d(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    node: &NodeProto<'_>,
-    image: Value,
-) -> Result<(), LowerError> {
-    let count_include_pad = attr_int(node, "count_include_pad").unwrap_or(0);
-    let plan = plan_pool3d(program, node, &image, 0.0)?;
-    let windowed = window_materialize3d(
-        program,
-        &plan.padded,
-        plan.out_shape[2],
-        plan.out_shape[3],
-        plan.out_shape[4],
-        plan.kernel_d,
-        plan.kernel_h,
-        plan.kernel_w,
-        plan.stride_d,
-        plan.stride_h,
-        plan.stride_w,
-        plan.dilation_d,
-        plan.dilation_h,
-        plan.dilation_w,
-    );
-    let summed = build_reduce(
-        program,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        windowed.node,
-        identity_pattern(8),
-        projection(8, &[0, 1, 2, 3, 4]),
-        Some("averagepool3d".to_string()),
-    );
-    let dtype = dtype_or_error(program, summed, node)?;
-    let (counted_shape, counted_pads) =
-        counted_extent3d(&plan, &image.shape, count_include_pad != 0);
-    let result = if counted_pads != (0, 0, 0, 0, 0, 0) {
-        let count = valid_window_count3d(
-            program,
-            dtype,
-            &counted_shape,
-            counted_pads,
-            plan.out_shape[2],
-            plan.out_shape[3],
-            plan.out_shape[4],
-            plan.kernel_d,
-            plan.kernel_h,
-            plan.kernel_w,
-            plan.stride_d,
-            plan.stride_h,
-            plan.stride_w,
-            plan.dilation_d,
-            plan.dilation_h,
-            plan.dilation_w,
-        );
-        build_elementwise(
-            program,
-            ScalarOp::Divide,
-            alloc::vec![
-                (summed, IndexMap::Affine(identity_pattern(5))),
-                (count, IndexMap::Affine(identity_pattern(5)))
-            ],
-        )
-    } else {
-        let window_size = (plan.kernel_d * plan.kernel_h * plan.kernel_w) as ConstantLiteral;
-        let inverse = constant_scalar_of(program, dtype, 1.0 / window_size);
-        build_elementwise(
-            program,
-            ScalarOp::Multiply,
-            alloc::vec![
-                (summed, IndexMap::Affine(identity_pattern(5))),
-                (inverse, IndexMap::Affine(scalar_broadcast_pattern(5)))
-            ],
-        )
-    };
+    let result = divide_by_window(program, &plan, &image.shape, include_pad, summed, dtype);
     bind_output(values, node, 0, result, plan.out_shape);
     Ok(())
 }

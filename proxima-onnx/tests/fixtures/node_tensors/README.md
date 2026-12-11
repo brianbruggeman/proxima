@@ -41,3 +41,7 @@ add-reduction ScatterElements and compares against `output_0`.
 The `test_scatternd_multiply` files (`input_0` data, `input_1` indices, `input_2` updates,
 `output_0`) feed the same test, which lowers the mul-reduction ScatterND and compares
 against `output_0`.
+
+The `test_maxpool_1d_default` and `test_averagepool_1d_default` files (`input_0`,
+`output_0`) feed `../../onnx_lower_extra.rs`, which lowers the rank-3 MaxPool and
+AveragePool over one spatial axis and compares against `output_0`.

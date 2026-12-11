@@ -22,6 +22,7 @@
 //! disappears; `Expand` is [`super::lower_binary`]'s numpy broadcast, pinned
 //! to the target shape by a constant operand.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, TAU};
@@ -33,10 +34,10 @@ use proxima_tensor::{
 };
 
 use super::{
-    FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
-    attr_ints, attr_str, attribute_dtype, bind_output, broadcast_shapes, build_elementwise,
-    build_pointwise, build_reduce, constant_scalar, declared_dtype, dtype_or_error,
-    exact_integer_limit, folded_array, identity_pattern, lookup, lookup_materialized,
+    FoldState, LowerError, PhysicalRead, Value, attr_float, attr_int, attr_ints, attr_str,
+    attribute_dtype, bind_output, broadcast_shapes, build_elementwise, build_pointwise,
+    build_reduce, constant_scalar, declared_dtype, dtype_or_error, exact_integer_limit,
+    folded_array, identity_pattern, lookup, lookup_materialized,
     materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis,
     physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
     scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
@@ -2243,37 +2244,28 @@ pub(super) fn lower_global_lp_pool(
     Ok(())
 }
 
-fn window_spec(plan: &PoolPlan) -> WindowSpec {
-    WindowSpec {
-        out_h: plan.out_shape[2],
-        out_w: plan.out_shape[3],
-        kernel_h: plan.kernel_h,
-        kernel_w: plan.kernel_w,
-        stride_h: plan.stride_h,
-        stride_w: plan.stride_w,
-        dilation_h: plan.dilation_h,
-        dilation_w: plan.dilation_w,
-    }
-}
-
 /// `LpPool(X; p = 2, kernel_shape, strides, pads, dilations, ceil_mode,
 /// auto_pad)`: `(sum over the window of |x|^p)^(1/p)` for a rank-4 NCHW
 /// input. `|x|^p` is [`lower_global_lp_pool`]'s pointwise `abs` and integer
 /// power, computed before [`plan_pool`] pads it with zero so a padded cell
 /// adds nothing to the sum; the window is [`window_materialize`] over
-/// [`super::lower_averagepool`]'s [`WindowSpec`], the sum is the same
-/// `Reduce(+)` over the window axes, and the root is [`root_of`]. Ranks
-/// other than 4 are [`plan_pool`]'s typed error, naming the form.
+/// [`plan_pool`]'s window spec, the sum is the same `Reduce(+)` over the
+/// window axes, and the root is [`root_of`]. Ranks other than 4 are a typed
+/// error, naming the form.
 pub(super) fn lower_lp_pool(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let image = lookup_materialized(program, values, node, 0)?;
+    if image.shape.len() != 4 {
+        let reason = format!("{} lowering supports rank-4 NCHW input only", node.op_type);
+        return Err(reject(node, reason));
+    }
     let order = norm_order(node)?;
     let powered = powered_magnitude(program, &image, order);
     let plan = plan_pool(program, node, &powered, 0.0)?;
-    let windowed = window_materialize(program, &plan.padded, window_spec(&plan));
+    let windowed = window_materialize(program, &plan.padded, &plan.spec);
     let total = sum_pool_windows(program, windowed.node);
     let norm = root_of(program, total, order, 4);
     bind_output(values, node, 0, norm, plan.out_shape);
