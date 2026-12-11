@@ -133,6 +133,18 @@ fn single_wide_operand<'wide>(
     (data.len() == computed.output_len()).then_some(data)
 }
 
+fn convert_through_map<E: Element, V: Copy>(
+    computed: &BoundOp,
+    source: usize,
+    narrow: &[V],
+    (output, convert): (&mut [E], impl Fn(V) -> E),
+) -> Result<(), TensorError> {
+    let widened: Vec<E> = narrow.iter().map(|&value| convert(value)).collect();
+    let mut table: Vec<Option<Cow<'_, [E]>>> = (0..=source).map(|_| None).collect();
+    table[source] = Some(Cow::Borrowed(widened.as_slice()));
+    run_elementwise_typed::<E>(computed, &table, &[], output)
+}
+
 fn run_wide<B: Deref<Target = [f32]>>(
     computed: &BoundOp,
     buffers: &[Option<B>],
@@ -150,22 +162,35 @@ fn run_wide<B: Deref<Target = [f32]>>(
             Ok(())
         }
         BoundOpKind::Elementwise { operands, .. } => match operands.as_slice() {
-            [(source, _, None, _)] if wide.get(source.0 as usize).is_some_and(Option::is_none) => {
+            [(source, layout, None, _)]
+                if wide.get(source.0 as usize).is_some_and(Option::is_none) =>
+            {
                 let narrow = buffers
                     .get(source.0 as usize)
                     .and_then(Option::as_deref)
                     .ok_or(not_lowerable(
                         "a widening convert's f32 operand has no buffer",
                     ))?;
-                if narrow.len() != output.len() {
-                    return Err(not_lowerable(
-                        "a widening convert must read its operand one to one",
-                    ));
+                let one_to_one = narrow.len() == output.len()
+                    && layout.base == 0
+                    && layout.strides.len() == computed.extents.len()
+                    && layout
+                        .strides
+                        .iter()
+                        .zip(row_major_strides(&computed.extents))
+                        .all(|(&stride, row_major)| stride == row_major as i64);
+                if one_to_one {
+                    for (slot, &value) in output.iter_mut().zip(narrow) {
+                        *slot = f64::from(value);
+                    }
+                    return Ok(());
                 }
-                for (slot, &value) in output.iter_mut().zip(narrow) {
-                    *slot = f64::from(value);
-                }
-                Ok(())
+                convert_through_map(
+                    computed,
+                    source.0 as usize,
+                    narrow,
+                    (output, Element::from_literal),
+                )
             }
             _ => run_elementwise_typed::<f64>(computed, wide, &[], output),
         },

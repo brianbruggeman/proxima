@@ -702,4 +702,75 @@ mod tests {
         assert!(!admits(wide));
         assert!(admits(supported), "control: a supported layout is admitted");
     }
+
+    fn mapped_wide_read(
+        extent: &[u32],
+        pattern: map::IndexPattern,
+        feed: &[ConstantLiteral],
+    ) -> Vec<ConstantLiteral> {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let mut program = Vec::new();
+        let shape = extent.iter().map(|&len| Extent::Static(len)).collect();
+        let source = input_leaf(&mut program, WORD, shape, "x");
+        let node = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: wide,
+                body: ScalarOp::Identity,
+                operands: vec![(source, IndexMap::Affine(pattern))],
+                name: None,
+            },
+        );
+        let named: [(&str, &[ConstantLiteral]); 1] = [("x", feed)];
+        let evaluated = evaluate_named(&program, &[], &named, &[node])
+            .expect("a widening convert reads its operand through the operand's map");
+        let (stored, _) = evaluated.get_typed(node).expect("the output is held");
+        stored.to_words().expect("the wide row reads as words")
+    }
+
+    fn windowed_pattern(coeff: i32, offset: i32, len: u32) -> map::IndexPattern {
+        map::IndexPattern {
+            iter_rank: 1,
+            axes: vec![map::AxisIndex {
+                terms: core::iter::once(AxisTerm::scaled(0, coeff)).collect(),
+                offset,
+                len: Some(Extent::Static(len)),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_widening_convert_reads_a_reversed_scan_back_in_reverse_order() {
+        let scanned = [1.0, 2.0, 3.0, 4.0, 5.0];
+
+        let words = mapped_wide_read(&[5], windowed_pattern(-1, 4, 5), &scanned);
+
+        assert_eq!(words, [5.0, 4.0, 3.0, 2.0, 1.0]);
+        assert_ne!(words, scanned, "control: an unmapped read keeps the order");
+    }
+
+    #[test]
+    fn a_widening_convert_reads_an_axis_zero_scan_through_its_transpose() {
+        let scanned = [1.0, 2.0, 3.0, 5.0, 7.0, 9.0];
+
+        let words = mapped_wide_read(&[2, 3], map::projection(2, &[1, 0]), &scanned);
+
+        assert_eq!(words, [1.0, 5.0, 2.0, 7.0, 3.0, 9.0]);
+        assert_ne!(words, scanned, "control: an unmapped read keeps the order");
+    }
+
+    #[test]
+    fn a_widening_convert_reads_an_exclusive_scan_as_the_window_of_its_padded_extent() {
+        let padded = [0.0, 1.0, 3.0, 6.0, 10.0, 15.0];
+
+        let words = mapped_wide_read(&[6], windowed_pattern(1, 0, 5), &padded);
+
+        assert_eq!(words, [0.0, 1.0, 3.0, 6.0, 10.0]);
+        assert_ne!(
+            words,
+            [1.0, 3.0, 6.0, 10.0, 15.0],
+            "control: the window starts at the padded zero"
+        );
+    }
 }
