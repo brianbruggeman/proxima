@@ -523,6 +523,39 @@ fn sequence_length_folds_to_the_element_count() {
     assert_ne!(counted, sequence_length(&[&[2], &[5]]));
 }
 
+fn counted_loop_shapes(shapes: &[&[u64]]) -> Result<Vec<Vec<u64>>, LowerError> {
+    let body = GraphProto {
+        node: vec![
+            node("Identity", &["cond"], "cond_out"),
+            node("Add", &["iter", "offset"], "step"),
+        ],
+        input: vec![tensor_info("iter", &[]), tensor_info("cond", &[])],
+        output: vec![tensor_info("cond_out", &[]), tensor_info("step", &[])],
+        ..GraphProto::default()
+    };
+    let mut looper = node("Loop", &["n", ""], "steps");
+    looper.attribute = vec![AttributeProto {
+        name: "body",
+        g: Some(body),
+        ..AttributeProto::default()
+    }];
+    let model = GraphProto {
+        node: vec![node("SequenceLength", &["s"], "n"), looper],
+        input: vec![sequence_info("s"), tensor_info("offset", &[])],
+        output: vec![tensor_info("steps", &[])],
+        ..GraphProto::default()
+    };
+    lower(&model, &sequence_of(shapes)).map(|lowered| output_shapes(&lowered))
+}
+
+#[test]
+fn sequence_length_sets_the_trip_count_of_a_loop() {
+    let counted = counted_loop_shapes(&[&[2], &[5], &[2]]).expect("loop lowers");
+
+    assert_eq!(counted, vec![vec![3]]);
+    assert_ne!(counted, vec![vec![2]]);
+}
+
 fn sequence_at_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(
         graph(

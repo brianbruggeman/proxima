@@ -78,6 +78,7 @@ fn position_input(
 fn fold_scalar(fold: &mut FoldState, name: &str, count: u64, kind: DataType) {
     fold.constant_arrays
         .insert(name.to_string(), alloc::vec![count as ConstantLiteral]);
+    fold.constant_values.insert(name.to_string(), count as _);
     fold.constant_dtypes
         .insert(name.to_string(), onnx_dtype_to_op_dtype(kind as i32));
     fold.constant_tensor_shapes
