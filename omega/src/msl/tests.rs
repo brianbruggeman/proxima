@@ -47,6 +47,22 @@ pub(crate) fn bind(
     Ok(ops)
 }
 
+/// [`reading_packed`] followed by [`lower`] under a granting policy and Metal's [`executes`]: the
+/// weight stage is lowered from the stamped format, so a fixture a classifier reads directly
+/// carries it as a bind, stamp, then lower sequence gives it (the fixture builders lower before
+/// the stamp, when the weight still reads as a plain float).
+#[cfg(any(feature = "metal-tiled-gemm", feature = "metal-grouped-gemm"))]
+pub(crate) fn reading_packed_lowered(bound: BoundOp, node: NodeId, format: Codec) -> BoundOp {
+    let mut ops = [reading_packed(bound, node, format)];
+    lower(
+        &mut ops,
+        NumericPolicy::bit_exact().with_input_rounding(true),
+        &executes(),
+    );
+    let [op] = ops;
+    op
+}
+
 /// The last node `program` builds -- what every fixture in this module
 /// treats as "the answer" by construction (`proxima_tensor::op`'s own
 /// doc: "the last element is the root"). `bind_plain`'s reachability
@@ -2420,7 +2436,11 @@ pub(super) const TILED_ADMITTED_BATCH: u32 = crate::sized::DENSE_TILED_MIN_THREA
 
 #[cfg(any(feature = "metal-tiled-gemm", feature = "metal-grouped-gemm"))]
 pub(super) fn default_dequant_target() -> FloatLayout {
-    EmitKnobs::default().grouped_gemm_formats().dequant_out
+    GroupedGemmFormats::granted_by(&crate::msl::with_contraction_grants(
+        proxima_tensor::Executes::BASE,
+    ))
+    .expect("the metal grant names a scalar mma operand")
+    .dequant_out
 }
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -2951,8 +2971,7 @@ fn dense_batched_gemm_admission_is_switch_gated() {
                 let bound = dense_batched_score_shaped_op(token, feature, batch, reduce_len);
                 let codecs = bound.operand_formats().collect::<Vec<_>>();
                 let BoundOpKind::Reduce {
-                    ref output_axes,
-                    ..
+                    ref output_axes, ..
                 } = bound.kind
                 else {
                     panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
@@ -2962,7 +2981,8 @@ fn dense_batched_gemm_admission_is_switch_gated() {
                     &codecs,
                     NumericPolicy::llama_relaxed(),
                     output_axes,
-                    knobs,)
+                    knobs,
+                )
                 .is_ok()
             })
             .count()
@@ -3020,8 +3040,7 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
             let bound = dense_batched_score_shaped_op(token, feature, batch, reduce_len);
             let codecs = bound.operand_formats().collect::<Vec<_>>();
             let BoundOpKind::Reduce {
-                ref output_axes,
-                ..
+                ref output_axes, ..
             } = bound.kind
             else {
                 panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
@@ -3031,7 +3050,8 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
                 &codecs,
                 NumericPolicy::llama_relaxed(),
                 output_axes,
-                &knobs,)
+                &knobs,
+            )
             .ok()
             .unwrap_or_else(|| panic!("{name} must admit to the dense-batched-gemm path"));
             let _ = block;
@@ -3094,8 +3114,7 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
 fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("dense fixture reduces")
@@ -3112,7 +3131,8 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
             &codecs,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .expect("supported float-storage codec pair admits");
         assert_eq!(block.weight_codec, codecs[0]);
         assert_eq!(block.other_codec, codecs[1]);
@@ -3124,8 +3144,7 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
 
     let single_token = dense_batched_score_shaped_op(1, 5, 1, 16);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = single_token.kind
     else {
         panic!("dense fixture reduces")
@@ -3136,7 +3155,8 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
             &[None, Some(Codec::BFloat16)],
             NumericPolicy::llama_relaxed().with_input_rounding(true),
             output_axes,
-            &EmitKnobs::default(),),
+            &EmitKnobs::default(),
+        ),
         Err(DenseBatchedGemmRejection::LoweredFormRowwise)
     ));
 }
@@ -3188,8 +3208,7 @@ fn programmable_tiled_f16_renderer_uses_existing_float_tiles() {
 fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("dense fixture reduces")
@@ -3206,7 +3225,8 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
                 &[Some(codec), None],
                 NumericPolicy::llama_relaxed(),
                 output_axes,
-                &EmitKnobs::default(),),
+                &EmitKnobs::default(),
+            ),
             Err(DenseBatchedGemmRejection::LoweredFormRowwise)
         ));
     }
@@ -3215,7 +3235,8 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
             &bound,
             &[Some(Codec::BFloat16), Some(Codec::Float16)],
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_err()
     );
 }
@@ -3264,8 +3285,7 @@ fn programmable_tiled_ragged_k_and_feature_tail_keep_bounds_masks() {
 fn programmable_tiled_numeric_policy_requires_both_rewrites() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("dense fixture reduces")
@@ -3295,7 +3315,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &[None, None],
             NumericPolicy::llama_relaxed(),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     );
 
@@ -3306,7 +3327,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &packed,
             NumericPolicy::llama_relaxed(),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     );
     assert!(
@@ -3315,7 +3337,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &packed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     );
 
@@ -3326,7 +3349,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &mixed,
             NumericPolicy::llama_relaxed(),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     );
     assert!(
@@ -3335,7 +3359,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &mixed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     );
 }
@@ -3418,8 +3443,7 @@ fn programmable_tiled_classifier_follows_ownership_for_reversed_operand_order() 
             reversed,
         );
         let BoundOpKind::Reduce {
-            ref output_axes,
-            ..
+            ref output_axes, ..
         } = bound.kind
         else {
             panic!("dense fixture reduces")
@@ -3436,7 +3460,8 @@ fn programmable_tiled_classifier_follows_ownership_for_reversed_operand_order() 
                 &codecs,
                 NumericPolicy::llama_relaxed().with_input_rounding(true),
                 output_axes,
-                &EmitKnobs::default(),)
+                &EmitKnobs::default(),
+            )
             .expect("supported float-storage codec pair admits in either operand order");
             assert_eq!(block.weight, weight_operand, "reversed={reversed}");
             assert_eq!(block.other, activation_operand, "reversed={reversed}");
@@ -3526,8 +3551,7 @@ fn programmable_tiled_cache_key_role_suffix_separates_operand_order() {
 fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("dense fixture reduces")
@@ -3539,7 +3563,8 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
                 &codecs,
                 NumericPolicy::llama_relaxed(),
                 output_axes,
-                &EmitKnobs::default(),)
+                &EmitKnobs::default(),
+            )
             .is_ok()
         );
     }
@@ -3550,7 +3575,8 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
                 &codecs,
                 NumericPolicy::llama_relaxed(),
                 output_axes,
-                &EmitKnobs::default(),)
+                &EmitKnobs::default(),
+            )
             .is_ok()
         );
     }
@@ -3560,7 +3586,8 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
             &[None, None],
             NumericPolicy::llama_relaxed(),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     );
 }
@@ -3574,8 +3601,7 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
 fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
     let bound = dense_batched_score_shaped_op_with_operand_order(512, 256, 1, 2048, true);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("dense fixture reduces")
@@ -3591,7 +3617,8 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
             &[None, Some(codec)],
             NumericPolicy::llama_relaxed(),
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .is_ok()
     };
     for codec in [Codec::Float8E4M3Fn, Codec::Float16, Codec::BFloat16] {
@@ -4239,7 +4266,7 @@ fn many_token_matmul_takes_the_tiled_gemm_path() {
     // proves the path is taken at all.
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let bound = reading_packed_lowered(bound, weight_node, Codec::Q4K);
 
     assert!(
         classify_tiled_gemm(
@@ -4528,7 +4555,7 @@ fn wide_weight_stage_emits_wide_decode_and_vector_stores_when_switch_on() {
 
     let on_source = emit_with_knobs(
         &bound,
-        NumericPolicy::default(),
+        NumericPolicy::bit_exact().with_input_rounding(true),
         &EmitKnobs::default().with_tiled_gemm_mm_layout(false),
     )
     .expect("emits")
@@ -4664,11 +4691,12 @@ fn mm_layout_default_on_renders_unless_explicitly_disabled_or_the_weight_stage_i
         let knobs = weight_stage.map_or(with_layout.clone(), |value| {
             with_layout.with_tiled_gemm_wide_weight_stage(value)
         });
-        let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
+        let production = NumericPolicy::bit_exact().with_input_rounding(true);
+        let source = emit_with_knobs(&bound, production, &knobs)
             .expect("emits")
             .source;
-        let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::default(), &knobs)
-            .expect("cache key derives");
+        let key =
+            kernel_cache_key_with_knobs(&bound, production, &knobs).expect("cache key derives");
         (source, key)
     };
 
@@ -4879,7 +4907,8 @@ fn dynamic_tgmem_kernel_argument_and_launch_length_always_agree() {
             .with_tiled_gemm_slim_tgmem(slim)
             .with_tiled_gemm_grid2d(grid2d)
             .with_tiled_gemm_dense(true);
-        let kernel = emit_with_knobs(bound, NumericPolicy::default(), &knobs).expect("emits");
+        let production = NumericPolicy::bit_exact().with_input_rounding(true);
+        let kernel = emit_with_knobs(bound, production, &knobs).expect("emits");
         let bytes = kernel.grid.grid2d.map_or(0, |spec| spec.threadgroup_bytes);
         (kernel.source.contains("[[threadgroup(0)]]"), bytes)
     };
@@ -4932,8 +4961,7 @@ fn wide_weight_stage_never_applies_to_the_dense_batched_gemm_path() {
     let bound = dense_batched_score_shaped_op(510, 512, 8, 128);
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
@@ -5065,7 +5093,7 @@ fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
 fn q4_0_takes_the_tiled_gemm_path_by_default() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
+    let bound = reading_packed_lowered(bound, weight_node, Codec::Q4_0);
     let default_knobs = EmitKnobs::default();
 
     assert!(
@@ -5112,7 +5140,7 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
 fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
+    let bound = reading_packed_lowered(bound, weight_node, Codec::Q4_0);
 
     let knobs = EmitKnobs::default()
         .with_tiled_gemm_q4_0(true)
@@ -5181,11 +5209,7 @@ fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
 
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(true);
-    let admission = classify_tiled_gemm(
-        &bound,
-        &codecs,
-        &[1, 0],
-        &knobs,);
+    let admission = classify_tiled_gemm(&bound, &codecs, &[1, 0], &knobs);
     assert!(
         matches!(
             admission,
@@ -5253,26 +5277,18 @@ fn classify_tiled_gemm_admits_todays_real_sized_block_k_for_both_codecs() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
 
-    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let bound = reading_packed_lowered(bound, weight_node, Codec::Q4K);
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(true);
-    let admission = classify_tiled_gemm(
-        &bound,
-        &codecs,
-        &[1, 0],
-        &knobs,);
+    let admission = classify_tiled_gemm(&bound, &codecs, &[1, 0], &knobs);
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_K"
     );
 
-    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
+    let bound = reading_packed_lowered(bound, weight_node, Codec::Q4_0);
     let codecs = bound.operand_formats().collect::<Vec<_>>();
-    let admission = classify_tiled_gemm(
-        &bound,
-        &codecs,
-        &[1, 0],
-        &knobs,);
+    let admission = classify_tiled_gemm(&bound, &codecs, &[1, 0], &knobs);
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_0"
@@ -5301,22 +5317,13 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
         packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default()).is_some(),
         "test fixture must actually clear the row-blocked gate for this assertion to mean anything"
     );
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &bound.kind
-    else {
+    let BoundOpKind::Reduce { output_axes, .. } = &bound.kind else {
         panic!("multi_head_matmul_op always builds a Keep::Reduce fold")
     };
     assert!(
-        classify_tiled_gemm(
-            &bound,
-            &codecs,
-            output_axes,
-            &EmitKnobs::default()
-        )
-        .ok()
-        .is_none(),
+        classify_tiled_gemm(&bound, &codecs, output_axes, &EmitKnobs::default())
+            .ok()
+            .is_none(),
         "a 3-output-axis matmul must never take the 2-D tiled GEMM path"
     );
     let source = emit(&bound, NumericPolicy::default())
@@ -9703,7 +9710,7 @@ mod expert_grouped_gemm {
     fn gathered_q8_0(tokens: u32) -> BoundOp {
         let bound = gathered_matmul_op(tokens, EXPERTS, ROWS, REDUCTION);
         let weight_node = bound.operands()[0].0;
-        reading_packed(bound, weight_node, Codec::Q8_0)
+        reading_packed_lowered(bound, weight_node, Codec::Q8_0)
     }
 
     fn classify(bound: &BoundOp) -> Result<TiledGemmBlock, TiledGemmRejection> {
@@ -9711,7 +9718,8 @@ mod expert_grouped_gemm {
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &OUTPUT_AXES,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
     }
 
     #[test]
@@ -9804,7 +9812,7 @@ mod expert_grouped_gemm {
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         emit_with_knobs(
             &bound,
-            NumericPolicy::default(),
+            NumericPolicy::bit_exact().with_input_rounding(true),
             &EmitKnobs::default().with_coord_index32(false),
         )
         .expect("grouped kernel emits")
@@ -9961,7 +9969,8 @@ mod expert_grouped_gemm {
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &OUTPUT_AXES,
-            &knobs,)
+            &knobs,
+        )
         .err()
         .expect("the grouped decode does not widen a scalar slab");
 
@@ -10000,7 +10009,7 @@ mod expert_grouped_gemm {
             activation_per_selected,
         );
         let weight_node = bound.operands()[0].0;
-        reading_packed(bound, weight_node, Codec::Q8_0)
+        reading_packed_lowered(bound, weight_node, Codec::Q8_0)
     }
 
     fn classify_stacked(bound: &BoundOp) -> Result<TiledGemmBlock, TiledGemmRejection> {
@@ -10008,7 +10017,8 @@ mod expert_grouped_gemm {
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &STACKED_OUTPUT_AXES,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
     }
 
     #[test]
@@ -10497,9 +10507,13 @@ mod tiled_decode_description {
     fn dense_source(codec: Codec, schedule: &EmitKnobs) -> String {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-        emit_with_knobs(&bound, NumericPolicy::default(), schedule)
-            .unwrap_or_else(|error| panic!("{codec:?} emits a tiled kernel: {error}"))
-            .source
+        emit_with_knobs(
+            &bound,
+            NumericPolicy::bit_exact().with_input_rounding(true),
+            schedule,
+        )
+        .unwrap_or_else(|error| panic!("{codec:?} emits a tiled kernel: {error}"))
+        .source
     }
 
     fn described(codec: Codec) -> TiledDecode {
@@ -10637,12 +10651,13 @@ mod tiled_decode_description {
         #[case] codec: Codec,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
-        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let bound = reading_packed_lowered(bound.clone(), bound.operands()[0].0, codec);
         let block = classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
-            &default_schedule(),)
+            &default_schedule(),
+        )
         .ok()
         .unwrap_or_else(|| panic!("{codec:?} must take the tiled GEMM at prefill width"));
         assert_eq!(block.codec, codec);
@@ -10775,14 +10790,10 @@ mod tiled_decode_description {
         #[case] reduction: u32,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, reduction, 4);
-        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let bound = reading_packed_lowered(bound.clone(), bound.operands()[0].0, codec);
         let codecs = bound.operand_formats().collect::<Vec<_>>();
 
-        let tiled = classify_tiled_gemm(
-            &bound,
-            &codecs,
-            &[1, 0],
-            &EmitKnobs::default(),);
+        let tiled = classify_tiled_gemm(&bound, &codecs, &[1, 0], &EmitKnobs::default());
         let row_blocked = classify_packed_row_block(&bound, &codecs, &EmitKnobs::default());
 
         assert!(
@@ -10810,7 +10821,8 @@ mod tiled_decode_description {
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .err();
 
         assert_eq!(
@@ -10833,7 +10845,8 @@ mod tiled_decode_description {
                 packed,
                 &packed.operand_formats().collect::<Vec<_>>(),
                 &[1, 0],
-                &knobs,)
+                &knobs,
+            )
             .err()
         };
 
@@ -10867,7 +10880,8 @@ mod tiled_decode_description {
                 &bound,
                 &bound.operand_formats().collect::<Vec<_>>(),
                 &[1, 0],
-                &knobs,)
+                &knobs,
+            )
             .err()
         };
         let others = ["q4_0", "q4k", "not_a_codec"];
@@ -10896,7 +10910,8 @@ mod tiled_decode_description {
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
-            knobs,)
+            knobs,
+        )
         .err()
     }
 
@@ -10956,7 +10971,7 @@ mod expert_grouped_decode_description {
 
     fn gathered(codec: Codec) -> BoundOp {
         let bound = gathered_matmul_op(TOKENS, EXPERTS, ROWS, REDUCTION);
-        reading_packed(bound.clone(), bound.operands()[0].0, codec)
+        reading_packed_lowered(bound.clone(), bound.operands()[0].0, codec)
     }
 
     const SHARED_STAGES: [&str; 12] = [
@@ -10996,8 +11011,9 @@ mod expert_grouped_decode_description {
     #[case::iq4_xs(Codec::Iq4Xs)]
     #[case::q5k(Codec::Q5K)]
     async fn explicit_half_staging_renders_the_half_activation_tile_and_mma(#[case] codec: Codec) {
-        let storage = GroupedGemmFormats::default();
-        let formats = GroupedGemmFormats::with_activation_tile(storage.weight_tile);
+        let storage = GroupedGemmFormats::staged_at(default_dequant_target());
+        let formats =
+            GroupedGemmFormats::with_activation_tile(storage.weight_tile, storage.weight_tile);
         assert_eq!(formats.activation_tile, storage.weight_tile);
         assert_eq!(formats.mma_b, formats.activation_tile);
         assert_eq!(formats.accumulator, storage.accumulator);
@@ -11022,14 +11038,14 @@ mod expert_grouped_decode_description {
     #[case::iq4_xs(Codec::Iq4Xs)]
     #[case::q5k(Codec::Q5K)]
     async fn default_staging_preserves_the_f32_activation_source(#[case] codec: Codec) {
-        let formats = GroupedGemmFormats::default();
+        let formats = GroupedGemmFormats::staged_at(default_dequant_target());
         assert_eq!(formats.activation_tile, formats.activation_source);
         assert_eq!(formats.mma_b, formats.activation_tile);
         let knobs = EmitKnobs::default().with_coord_index32(false);
         assert_renders_stages(
             codec,
             &knobs,
-            NumericPolicy::bit_exact(),
+            NumericPolicy::bit_exact().with_input_rounding(true),
             &[
                 "threadgroup float *act_tile = (threadgroup float *)(tg_shared + ",
                 "threadgroup float4 *a_slot = (threadgroup float4 *)(act_tile",
@@ -11047,20 +11063,12 @@ mod expert_grouped_decode_description {
             let bound = gathered(codec);
             let lowered_op = lowered(&bound, NumericPolicy::default(), &knobs);
             let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
-            let BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } = &lowered_op.kind
-            else {
+            let BoundOpKind::Reduce { output_axes, .. } = &lowered_op.kind else {
                 panic!("{codec:?}: a gathered product lowers to a reduce");
             };
-            if classify_tiled_gemm(
-                &lowered_op,
-                &quantized,
-                output_axes,
-                &knobs,)
-            .ok()
-            .is_none()
+            if classify_tiled_gemm(&lowered_op, &quantized, output_axes, &knobs)
+                .ok()
+                .is_none()
             {
                 continue;
             }
@@ -11091,7 +11099,7 @@ mod expert_grouped_decode_description {
                 .expect("one tile decoder"),
         );
         let node = bound.operands()[1].0;
-        let storage = GroupedGemmFormats::default();
+        let storage = GroupedGemmFormats::staged_at(default_dequant_target());
         let narrow =
             layout_render::hardware_stage_type(&storage.weight_tile).expect("the tile scalar");
         let knobs = EmitKnobs::default()
@@ -11144,29 +11152,79 @@ mod expert_grouped_decode_description {
     }
 
     #[test]
-    fn the_default_knobs_resolve_to_the_default_formats_and_staging_seeds_the_activation_tile() {
-        assert_eq!(
-            EmitKnobs::default().grouped_gemm_formats(),
-            GroupedGemmFormats::default()
+    fn a_weight_lowered_to_another_stage_renders_that_stage_and_changes_the_kernel_key() {
+        let codec = Codec::ALL
+            .into_iter()
+            .find(|codec| {
+                matches!(
+                    tiled_decode(*codec).map(|decode| decode.source),
+                    Some(DecodeSource::Static(_))
+                )
+            })
+            .expect("a codec with a described decode");
+        let bound = gathered(codec);
+        let knobs = EmitKnobs::default().with_coord_index32(false);
+        let granted = NumericPolicy::bit_exact().with_input_rounding(true);
+        let refused = NumericPolicy::bit_exact();
+        let stage_under = |policy| lowered(&bound, policy, &knobs).contraction_weight_stage;
+        let operand = default_dequant_target();
+        assert_eq!(stage_under(granted), Some(Codec::Scalar(operand)));
+        assert_ne!(
+            stage_under(refused),
+            stage_under(granted),
+            "the policy moves the stage"
         );
-        let config = GroupedGemmFormats::default();
+
+        let granted_key =
+            kernel_cache_key_with_knobs(&bound, granted, &knobs).expect("granted keys");
+        let refused_key =
+            kernel_cache_key_with_knobs(&bound, refused, &knobs).expect("refused keys");
+        assert!(refused_key.contains("_gdequant_out_"), "{refused_key}");
+        assert!(!granted_key.contains("_gdequant_out_"), "{granted_key}");
+        assert_ne!(granted_key, refused_key);
+
+        let narrow = layout_render::hardware_stage_type(&operand)
+            .expect("the operand has a metal type")
+            .scalar;
+        let signature = format!("thread {narrow} *out");
+        let granted_source = emit_with_knobs(&bound, granted, &knobs)
+            .expect("granted emits")
+            .source;
+        let refused_source = emit_with_knobs(&bound, refused, &knobs)
+            .expect("refused emits")
+            .source;
+        assert!(granted_source.contains(&signature), "{granted_source}");
+        assert!(!refused_source.contains(&signature), "{refused_source}");
+    }
+
+    #[test]
+    fn the_default_knobs_resolve_to_the_default_formats_and_staging_seeds_the_activation_tile() {
+        let stage = default_dequant_target();
+        assert_eq!(
+            EmitKnobs::default().grouped_gemm_formats(stage),
+            GroupedGemmFormats::staged_at(stage)
+        );
+        let config = GroupedGemmFormats::staged_at(stage);
         let source =
             EmitKnobs::default().with_grouped_gemm_activation_source(Some(config.weight_tile));
         assert_eq!(
-            source.grouped_gemm_formats().activation_tile,
+            source.grouped_gemm_formats(stage).activation_tile,
             config.weight_tile
         );
         let staged = source.with_tiled_gemm_staging(Some(config.activation_source));
         assert_eq!(
-            staged.grouped_gemm_formats().activation_tile,
+            staged.grouped_gemm_formats(stage).activation_tile,
             config.activation_source
         );
         let explicit = staged.with_grouped_gemm_activation_tile(Some(config.weight_tile));
         assert_eq!(
-            explicit.grouped_gemm_formats().activation_tile,
+            explicit.grouped_gemm_formats(stage).activation_tile,
             config.weight_tile
         );
-        assert_eq!(explicit.grouped_gemm_formats().mma_b, config.weight_tile);
+        assert_eq!(
+            explicit.grouped_gemm_formats(stage).mma_b,
+            config.weight_tile
+        );
     }
 
     #[test]
@@ -11175,7 +11233,7 @@ mod expert_grouped_decode_description {
         let codec = Codec::Q5K;
         let bound = gathered(codec);
         let activation = bound.operands()[1].0;
-        let storage = GroupedGemmFormats::default();
+        let storage = GroupedGemmFormats::staged_at(default_dequant_target());
         let overrides: [(&str, EmitKnobs); 3] = [
             (
                 "bound activation producer",
@@ -11200,10 +11258,7 @@ mod expert_grouped_decode_description {
         let default_key = grouped_key(codec, &base);
         let mut keys = vec![default_key];
         for (name, knobs) in &overrides {
-            assert!(
-                knobs.grouped_gemm_formats().stage_faults().is_empty(),
-                "{name}"
-            );
+            assert!(knobs.grouped_gemm_stage_faults().is_empty(), "{name}");
             assert_ne!(
                 grouped_source(codec, knobs),
                 default_source,
@@ -11243,7 +11298,7 @@ mod expert_grouped_decode_description {
             weight_regs: FloatLayout::E4M3FN,
             mma_a: FloatLayout::E4M3FN,
             dequant_out: FloatLayout::E4M3FN,
-            ..GroupedGemmFormats::default()
+            ..GroupedGemmFormats::staged_at(default_dequant_target())
         };
         let refusal = GroupedStages::resolve(node, &formats)
             .err()
@@ -11288,11 +11343,16 @@ mod expert_grouped_decode_description {
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[0, 1],
-            &knobs,)
+            &knobs,
+        )
         .unwrap_or_else(|rejection| panic!("{codec:?} experts at prefill width: {rejection:?}"));
-        let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
-            .expect("grouped kernel emits")
-            .source;
+        let source = emit_with_knobs(
+            &bound,
+            NumericPolicy::bit_exact().with_input_rounding(true),
+            &knobs,
+        )
+        .expect("grouped kernel emits")
+        .source;
         assert_eq!(
             block.gathered,
             Some(ExpertGather {
@@ -11948,11 +12008,12 @@ mod expert_grouped_route_segments {
             gathered_matmul_op(300, 8, 192, 512),
             gathered_matmul_op(301, 8, 192, 512),
         ]
-        .map(|op| reading_packed(op.clone(), op.operands()[0].0, Codec::Q8_0));
+        .map(|op| reading_packed_lowered(op.clone(), op.operands()[0].0, Codec::Q8_0));
 
-        let prepass = route_prepass(&bound, NumericPolicy::default(), &EmitKnobs::default())
-            .expect("prepass emits");
-        let source = emit(&bound, NumericPolicy::default())
+        let production = NumericPolicy::bit_exact().with_input_rounding(true);
+        let prepass =
+            route_prepass(&bound, production, &EmitKnobs::default()).expect("prepass emits");
+        let source = emit(&bound, production)
             .expect("grouped kernel emits")
             .source;
 
@@ -12446,8 +12507,7 @@ fn moe_topk_selected_score_kernel_reads_unbiased_scores_and_shifts_every_later_s
 fn a_dense_product_whose_tile_grid_cannot_occupy_the_device_stays_on_the_cooperative_kernel() {
     let decode_scores = dense_batched_score_shaped_op(96, 8, 4, 64);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = decode_scores.kind
     else {
         panic!("dense fixture reduces")
@@ -12458,7 +12518,8 @@ fn a_dense_product_whose_tile_grid_cannot_occupy_the_device_stays_on_the_coopera
         &[None, None],
         NumericPolicy::llama_relaxed(),
         output_axes,
-        &EmitKnobs::default(),)
+        &EmitKnobs::default(),
+    )
     .err()
     .expect("96 positions pass the token minimum but 4 batches of one tile do not fill the grid");
 
@@ -13158,8 +13219,7 @@ fn router_shaped_op(tokens: u32, k: u32, features: u32) -> (BoundOp, proxima_ten
 fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma() {
     let (bound, weight_node) = router_shaped_op(512, 2048, 256);
     let BoundOpKind::Reduce {
-        ref output_axes,
-        ..
+        ref output_axes, ..
     } = bound.kind
     else {
         panic!("router fixture reduces")
@@ -13181,7 +13241,8 @@ fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma
             &codecs,
             serving_policy,
             output_axes,
-            &EmitKnobs::default(),)
+            &EmitKnobs::default(),
+        )
         .expect("a bf16 weight with f32 activations admits without the rounding permission");
         assert_eq!(bound.extents[usize::from(block.feature_axes[0])], 256);
         assert_eq!(bound.extents[usize::from(block.token_axes[0])], 512);
@@ -13519,7 +13580,8 @@ mod tiled_gemm_kernel_text_pin {
         for (class, codec) in decode_classes() {
             for (schedule, knobs) in tiled_schedules() {
                 let bound = reading_packed(bound.clone(), weight_node, codec);
-                let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
+                let production = NumericPolicy::bit_exact().with_input_rounding(true);
+                let source = emit_with_knobs(&bound, production, &knobs)
                     .expect("tiled kernel emits")
                     .source;
                 assert!(
@@ -13533,12 +13595,61 @@ mod tiled_gemm_kernel_text_pin {
         assert!(pinned > 0, "no decode class was pinned");
     }
 
+    #[cfg(feature = "metal-tiled-gemm")]
+    #[test]
+    fn the_tiled_kernel_under_a_refusing_policy_stages_the_decoded_element_the_pins_do_not_cover() {
+        let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 1536, 128);
+        let granted = NumericPolicy::bit_exact().with_input_rounding(true);
+        let refused = NumericPolicy::bit_exact();
+        let operand = default_dequant_target();
+        let (mut moved, mut kept) = (0, 0);
+        for (class, codec) in decode_classes() {
+            for (schedule, knobs) in tiled_schedules() {
+                let bound = reading_packed(bound.clone(), weight_node, codec);
+                let stage = match lowered(&bound, refused, &knobs).contraction_weight_stage {
+                    Some(Codec::Scalar(layout)) => layout,
+                    other => {
+                        panic!("{class}: the refusing policy lowers a scalar stage, got {other:?}")
+                    }
+                };
+                let signature = format!(
+                    "thread {} *out",
+                    layout_render::hardware_type(&stage).expect("the stage has a metal type")
+                );
+                let at_refused = emit_with_knobs(&bound, refused, &knobs)
+                    .expect("refused kernel emits")
+                    .source;
+                let at_granted = emit_with_knobs(&bound, granted, &knobs)
+                    .expect("granted kernel emits")
+                    .source;
+                assert!(
+                    at_refused.contains(&signature),
+                    "{class} {schedule}:\n{at_refused}"
+                );
+                if stage.same_format(&operand) {
+                    assert_eq!(
+                        at_refused, at_granted,
+                        "{class} {schedule}: nothing is rounded"
+                    );
+                    kept += 1;
+                } else {
+                    assert_ne!(
+                        at_refused, at_granted,
+                        "{class} {schedule}: the stage moved"
+                    );
+                    moved += 1;
+                }
+            }
+        }
+        assert!(moved > 0 && kept > 0, "moved {moved} kept {kept}");
+    }
+
     #[cfg(feature = "metal-grouped-gemm")]
     #[test]
     fn the_expert_grouped_kernel_text_is_pinned() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
         // The captures use the weight tile layout for their activation tile.
-        let captured_tile = GroupedGemmFormats::default().weight_tile;
+        let captured_tile = GroupedGemmFormats::staged_at(default_dequant_target()).weight_tile;
         let knobs = EmitKnobs::default()
             .with_coord_index32(false)
             .with_grouped_gemm_activation_tile(Some(captured_tile));

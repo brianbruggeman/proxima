@@ -2,7 +2,7 @@ use super::pipeline_disk_cache::{pipeline_from_function, probe_function};
 use super::*;
 
 use crate::msl::layout_render::hardware_type;
-use crate::msl::{DecodeSource, EmitKnobs, GridSpec, tiled_decode};
+use crate::msl::{DecodeSource, GridSpec, tiled_decode};
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{NumericFormat, PackedRows};
 
@@ -75,8 +75,16 @@ fn run_widening_decode(
         encoder.setBuffer_offset_atIndex(Some(&output), 0, 1);
     }
     encoder.dispatchThreads_threadsPerThreadgroup(
-        MTLSize { width: 65_536 / 16, height: 1, depth: 1 },
-        MTLSize { width: 64, height: 1, depth: 1 },
+        MTLSize {
+            width: 65_536 / 16,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 64,
+            height: 1,
+            depth: 1,
+        },
     );
     encoder.endEncoding();
     command_buffer.commit();
@@ -92,7 +100,9 @@ fn the_widening_decode_matches_the_host_conversion_for_every_stored_code() {
     let Ok((device, queue)) = device_and_queue() else {
         return;
     };
-    let target = EmitKnobs::default().grouped_gemm_formats().dequant_out;
+    let target = crate::msl::GroupedGemmFormats::granted_by(&crate::msl::executes())
+        .expect("the metal executes name a scalar mma operand")
+        .dequant_out;
     let (decode, stored) = crate::msl::Codec::ALL
         .into_iter()
         .filter_map(tiled_decode)
@@ -101,11 +111,22 @@ fn the_widening_decode_matches_the_host_conversion_for_every_stored_code() {
             _ => None,
         })
         .expect("a flat scalar codec other than the dequant target has a tiled decode description");
-    assert_eq!(stored.width(), 16, "the exhaustive input is every 16-bit stored code");
-    assert_eq!(target.width(), 16, "the output buffer holds one 16-bit code per element");
+    assert_eq!(
+        stored.width(),
+        16,
+        "the exhaustive input is every 16-bit stored code"
+    );
+    assert_eq!(
+        target.width(),
+        16,
+        "the output buffer holds one 16-bit code per element"
+    );
     let scalar = hardware_type(&target).expect("the dequant target has a metal type");
     let stored_codes: Vec<u16> = (0..=u16::MAX).collect();
-    let stored_bytes: Vec<u8> = stored_codes.iter().flat_map(|code| code.to_le_bytes()).collect();
+    let stored_bytes: Vec<u8> = stored_codes
+        .iter()
+        .flat_map(|code| code.to_le_bytes())
+        .collect();
     let mut host_values = Vec::new();
     PackedRows::from_bytes(&NumericFormat::Scalar(stored), stored_bytes.clone())
         .expect("stored codes are whole elements")
@@ -130,7 +151,8 @@ fn the_widening_decode_matches_the_host_conversion_for_every_stored_code() {
     let mut report = Vec::new();
     for math_mode in [MathMode::Safe, MathMode::Relaxed, MathMode::Fast] {
         let function = probe_function(&device, &kernel, math_mode);
-        let pipeline = pipeline_from_function(&device, &function).expect("the widening kernel compiles");
+        let pipeline =
+            pipeline_from_function(&device, &function).expect("the widening kernel compiles");
         let gpu_codes = run_widening_decode(&device, &queue, &pipeline, &stored_bytes);
         let mut mismatches = ConversionMismatches::default();
         let mut compared = 0usize;
@@ -149,12 +171,20 @@ fn the_widening_decode_matches_the_host_conversion_for_every_stored_code() {
                 mismatches.subnormal_range += 1;
             } else {
                 mismatches.other += 1;
-                mismatches.first_other.get_or_insert((stored_codes[index], host, gpu));
+                mismatches
+                    .first_other
+                    .get_or_insert((stored_codes[index], host, gpu));
             }
         }
-        assert_eq!(compared, 65_536, "every stored code is compared in {math_mode:?}");
+        assert_eq!(
+            compared, 65_536,
+            "every stored code is compared in {math_mode:?}"
+        );
         if mismatches.total() != 0 {
-            report.push(format!("{math_mode:?}: {} of {compared} differ: {mismatches:?}", mismatches.total()));
+            report.push(format!(
+                "{math_mode:?}: {} of {compared} differ: {mismatches:?}",
+                mismatches.total()
+            ));
         }
     }
 

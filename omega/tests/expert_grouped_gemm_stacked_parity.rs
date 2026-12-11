@@ -22,16 +22,22 @@ use omega::MetalError;
 use omega::msl::GroupedGemmFormats;
 use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
 use proxima_numeric::codec::Codec;
-use proxima_tensor::map::{self, AxisIndex, AxisTerm};
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError, append};
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::map::{self, AxisIndex, AxisTerm};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError,
+    append,
+};
 
 #[path = "support/grouped_gemm_oracle.rs"]
 mod grouped_gemm_oracle;
 
-use grouped_gemm_oracle::{staged_operands, worst_relative_row_error_with_specials};
+use grouped_gemm_oracle::{
+    kernel_weight_stage, production_formats, staged_operands,
+    worst_relative_row_error_with_specials,
+};
 
 const MIN_TOKENS_FOR_TILES: usize = omega::sized::TILED_GEMM_MIN_TOKENS as usize;
 const RELATIVE_TOLERANCE: f32 = 2.0e-3;
@@ -268,19 +274,27 @@ fn activation_len(case: &Case) -> usize {
 /// the read side.
 static STAGING_ENV: RwLock<()> = RwLock::new(());
 
+fn half_activation_formats() -> GroupedGemmFormats {
+    let weight_tile = production_formats().weight_tile;
+    GroupedGemmFormats::with_activation_tile(weight_tile, weight_tile)
+}
+
 fn with_staging_env<T>(formats: &GroupedGemmFormats, body: impl FnOnce() -> T) -> T {
-    if *formats == GroupedGemmFormats::default() {
+    if *formats == production_formats() {
         let _reading = STAGING_ENV.read().expect("staging env lock");
         return body();
     }
     assert_eq!(
         *formats,
-        GroupedGemmFormats::with_activation_tile(GroupedGemmFormats::default().weight_tile),
+        half_activation_formats(),
         "the knob selects the default or the half activation tile"
     );
     let _writing = STAGING_ENV.write().expect("staging env lock");
     // SAFETY: the write lock excludes every other planning thread in this binary
-    let layout = formats.activation_tile.format_name().expect("the tile format has a name");
+    let layout = formats
+        .activation_tile
+        .format_name()
+        .expect("the tile format has a name");
     unsafe { std::env::set_var("PROXIMA_TILED_GEMM_STAGING", layout) };
     let result = body();
     unsafe { std::env::remove_var("PROXIMA_TILED_GEMM_STAGING") };
@@ -289,7 +303,7 @@ fn with_staging_env<T>(formats: &GroupedGemmFormats, body: impl FnOnce() -> T) -
 
 fn run(case: &Case) -> Outputs {
     let activation = unit_values(2000, activation_len(case), -1.0, 1.0);
-    run_with_activation(case, activation, &GroupedGemmFormats::default())
+    run_with_activation(case, activation, &production_formats())
 }
 
 fn run_with_activation(case: &Case, activation: Vec<f32>, formats: &GroupedGemmFormats) -> Outputs {
@@ -300,7 +314,21 @@ fn run_with_activation(case: &Case, activation: Vec<f32>, formats: &GroupedGemmF
         ..
     } = case.shape;
     let stack = quantized_expert_stack(&case.shape);
-    let (reference_stack, staged_activation) = staged_operands(formats, &dequantized(&case.shape, &stack), &activation);
+    let packed_stack = QuantizedBlock::Packed {
+        codec: Codec::Q8_0,
+        bytes: &stack,
+    };
+    let policy = NumericPolicy::default()
+        .with_input_rounding(formats.activation_tile != formats.activation_source);
+    let kernel_formats = GroupedGemmFormats {
+        weight_tile: kernel_weight_stage(policy, packed_stack.format()),
+        ..*formats
+    };
+    let (reference_stack, staged_activation) = staged_operands(
+        &kernel_formats,
+        &dequantized(&case.shape, &stack),
+        &activation,
+    );
     let gate = unit_values(3000, sequence * selected * rows, 0.5, 1.5);
     let (reference_program, reference_output) = program(case, DType::FLOAT32);
     let reference_named = named_blocks(
@@ -321,17 +349,8 @@ fn run_with_activation(case: &Case, activation: Vec<f32>, formats: &GroupedGemmF
     )
     .expect("cpu evaluates the stacked expert product over the dequantized stack");
     let (program, output) = program(case, DType::UINT8);
-    let named = named_blocks(
-        case,
-        QuantizedBlock::Packed {
-            codec: Codec::Q8_0,
-            bytes: &stack,
-        },
-        &activation,
-        &gate,
-    );
+    let named = named_blocks(case, packed_stack, &activation, &gate);
     let outputs = [output];
-    let policy = NumericPolicy::default().with_input_rounding(formats.activation_tile != formats.activation_source);
     let (kernel_keys, metal) = with_staging_env(formats, || {
         let plan = omega::plan_named(&program, &[], &named, &outputs, policy)
             .expect("metal plans the stacked q8_0 expert product");
@@ -566,10 +585,18 @@ fn half_range_case() -> (Case, Vec<f32>) {
 #[test]
 fn explicit_half_staging_matches_the_half_staged_oracle_including_overflow() {
     let (case, activation) = half_range_case();
-    let formats = GroupedGemmFormats::with_activation_tile(GroupedGemmFormats::default().weight_tile);
+    let formats = half_activation_formats();
     let outputs = run_with_activation(&case, activation, &formats);
-    let oracle_non_finite = outputs.oracle.iter().filter(|value| !value.is_finite()).count();
-    let metal_non_finite = outputs.metal.iter().filter(|value| !value.is_finite()).count();
+    let oracle_non_finite = outputs
+        .oracle
+        .iter()
+        .filter(|value| !value.is_finite())
+        .count();
+    let metal_non_finite = outputs
+        .metal
+        .iter()
+        .filter(|value| !value.is_finite())
+        .count();
     assert!(
         oracle_non_finite > 0,
         "degenerate: a half-staged oracle must overflow on these rows"
@@ -583,7 +610,8 @@ fn explicit_half_staging_matches_the_half_staged_oracle_including_overflow() {
         "the stacked expert-grouped kernel was never selected: {:?}",
         outputs.kernel_keys
     );
-    let worst = worst_relative_row_error_with_specials(&outputs.oracle, &outputs.metal, case.shape.rows);
+    let worst =
+        worst_relative_row_error_with_specials(&outputs.oracle, &outputs.metal, case.shape.rows);
     assert!(
         worst <= RELATIVE_TOLERANCE,
         "metal drifted from the half-staged oracle by {worst:e} of a row's norm"
@@ -594,7 +622,7 @@ fn explicit_half_staging_matches_the_half_staged_oracle_including_overflow() {
 #[test]
 fn default_staging_keeps_the_captured_flint_activations_finite_and_matches_the_oracle() {
     let (case, activation) = half_range_case();
-    let formats = GroupedGemmFormats::default();
+    let formats = production_formats();
     let outputs = run_with_activation(&case, activation, &formats);
     let non_finite = outputs
         .metal
@@ -754,7 +782,14 @@ fn assert_matches_oracle_below_the_tile_minimum(case: &Case) -> Vec<String> {
     // below the minimum the dense gather or packed matvec runs, not the grouped kernel, so its
     // activation is not staged in half: the oracle keeps f32 activations
     let activation = unit_values(2000, activation_len(case), -1.0, 1.0);
-    let outputs = run_with_activation(case, activation, &GroupedGemmFormats::with_activation_tile(FloatLayout::BF32));
+    let outputs = run_with_activation(
+        case,
+        activation,
+        &GroupedGemmFormats::with_activation_tile(
+            production_formats().weight_tile,
+            FloatLayout::BF32,
+        ),
+    );
     let Shape {
         sequence,
         selected,

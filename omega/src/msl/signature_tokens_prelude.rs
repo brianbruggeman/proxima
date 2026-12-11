@@ -185,12 +185,9 @@ pub(super) fn grid_threads_with_schedule(
                     }),
                     block.tile,
                 )?
-            } else if let Ok(block) = classify_dense_batched_gemm(
-                resolved,
-                quantized,
-                numeric_policy,
-                output_axes,
-                knobs,) {
+            } else if let Ok(block) =
+                classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            {
                 // Same tile-grid shape as the arm above -- the batch axes
                 // dispatch over `GridSpec::depth` (z), never widen this `x`
                 // thread count. Must stay in lock-step with
@@ -936,9 +933,9 @@ pub(super) fn resolve_preamble_splices(source: String) -> String {
 pub(super) fn push_tiled_decode(
     source: &mut String,
     tiled_decode_codec: Option<Codec>,
-    target: FloatLayout,
+    target: Option<FloatLayout>,
 ) {
-    if let Some(decode) = tiled_decode_codec.and_then(tiled_decode) {
+    if let (Some(decode), Some(target)) = (tiled_decode_codec.and_then(tiled_decode), target) {
         source.push_str(&decode.msl(target));
         source.push('\n');
     }

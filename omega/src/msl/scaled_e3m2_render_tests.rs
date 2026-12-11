@@ -5,11 +5,13 @@ use proxima_numeric::float_layout::FloatLayout;
 ))]
 use proxima_tensor::QuantizedBlock;
 
-#[cfg(feature = "metal-tiled-gemm")]
-use super::golden_support::{e3m2_kernel_source, full_matvec_source};
 use super::golden_support::matvec_source;
 #[cfg(feature = "metal-tiled-gemm")]
-use super::tests::{TILED_ADMITTED_TOKENS, default_dequant_target, gathered_matmul_op, tiled_gemm_op};
+use super::golden_support::{e3m2_kernel_source_under, full_matvec_source};
+#[cfg(feature = "metal-tiled-gemm")]
+use super::tests::{
+    TILED_ADMITTED_TOKENS, default_dequant_target, gathered_matmul_op, tiled_gemm_op,
+};
 use super::*;
 
 const ROW_BLOCKED_1024X512: &str =
@@ -87,17 +89,18 @@ const GROUPED_REDUCTION: u32 = 512;
 
 #[cfg(feature = "metal-tiled-gemm")]
 fn tiled_source() -> String {
-    e3m2_kernel_source(&tiled_gemm_op(TILED_ADMITTED_TOKENS, 512, 192))
+    e3m2_kernel_source_under(
+        &tiled_gemm_op(TILED_ADMITTED_TOKENS, 512, 192),
+        NumericPolicy::bit_exact().with_input_rounding(true),
+    )
 }
 
 #[cfg(feature = "metal-tiled-gemm")]
 fn grouped_source() -> String {
-    e3m2_kernel_source(&gathered_matmul_op(
-        300,
-        GROUPED_EXPERTS,
-        GROUPED_ROWS,
-        GROUPED_REDUCTION,
-    ))
+    e3m2_kernel_source_under(
+        &gathered_matmul_op(300, GROUPED_EXPERTS, GROUPED_ROWS, GROUPED_REDUCTION),
+        NumericPolicy::bit_exact().with_input_rounding(true),
+    )
 }
 
 #[cfg(feature = "metal-tiled-gemm")]

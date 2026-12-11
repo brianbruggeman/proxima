@@ -870,6 +870,15 @@ pub(crate) fn contraction_slot(op: &BoundOp) -> Option<usize> {
     }
 }
 
+/// The node a contraction reads as its weight when that operand carries no format slot (a plain
+/// float read), whose producer dtype then names the weight's own format.
+pub(crate) fn plain_weight_node(op: &BoundOp) -> Option<NodeId> {
+    contraction_slot(op)
+        .and_then(|slot| op.operands().get(slot))
+        .filter(|(_, _, _, format)| format.is_none())
+        .map(|(node, _, _, _)| *node)
+}
+
 /// The format the contraction's weight stages at, read from the bound weight's own format
 /// (`BoundOperand`'s format slot, or `BoundOp::contraction_weight_dtype` for a plain float read):
 /// its decoded element, replaced by the device's MMA operand only when the policy grants input

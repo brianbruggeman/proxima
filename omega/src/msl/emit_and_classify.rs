@@ -4,7 +4,6 @@ use proxima_numeric::float_layout::FloatLayout;
 
 use super::dialect::{Msl, operand_read};
 use super::*;
-use crate::lowering::lone_packed_weight;
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 use crate::lowering::packed_row::{activation_buffer_is_word, packed_row_not_served};
@@ -12,6 +11,7 @@ use crate::lowering::packed_row::{activation_buffer_is_word, packed_row_not_serv
 use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
 #[cfg(feature = "metal-tiled-gemm")]
 use crate::lowering::token_split::axes_fold_contiguously;
+use crate::lowering::{lone_packed_weight, plain_weight_node};
 use crate::render::{self, Dialect};
 
 /// The tile layout a dense MMA stages its operands in when the config does not name one: bfloat16
@@ -110,6 +110,12 @@ pub(crate) fn lowered(
     knobs: &EmitKnobs,
 ) -> BoundOp {
     let mut ops = [resolved.clone()];
+    let [op] = &mut ops;
+    if op.contraction_weight_dtype.is_none() {
+        let dtype = op.dtype;
+        op.contraction_weight_dtype =
+            plain_weight_node(op).map(|node| knobs.operand_dtype(node, dtype));
+    }
     lower(&mut ops, numeric_policy, &executes_for(knobs));
     let [op] = ops;
     op
@@ -527,6 +533,8 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         reduce_epilogue_unroll: resolved.reduce_epilogue_unroll,
         reduce_lane_run: resolved.reduce_lane_run,
         contraction_form: resolved.contraction_form,
+        contraction_weight_stage: resolved.contraction_weight_stage,
+        contraction_weight_dtype: resolved.contraction_weight_dtype,
         batched_contraction_form: resolved.batched_contraction_form,
         ..BoundOp::new(
             resolved.node,
@@ -1297,11 +1305,7 @@ pub(super) fn packed_row_block_shape_token(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> char {
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return 'S';
     };
     if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
@@ -1673,15 +1677,12 @@ pub(super) fn coord_index32_active(
             ),
         );
     };
-    if classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some()
-        || classify_dense_batched_gemm(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,)
+    if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
         .ok()
         .is_some()
+        || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()
+            .is_some()
     {
         return Ok(
             index_family(resolved, quantized, numeric_policy, knobs, row_schedule)?.is_some_and(
@@ -1930,14 +1931,46 @@ pub(super) fn metal_specialization(
     let packed_geometry = packed_row_block(resolved, &quantized, knobs)
         .map(|_| packed_row_geometry(resolved))
         .transpose()?;
-    let grouped_gemm_formats =
+    let mma_operand_layout = executes_for(knobs)
+        .contraction
+        .and_then(|limits| limits.mma_operand)
+        .and_then(|operand| match operand {
+            Codec::Scalar(layout) => Some(layout),
+            _ => None,
+        });
+    // a contraction `lower` routed to the tiled or grouped form stages its weight at the lowered
+    // stage (a routed one takes the knob overrides, its dequant_out override beating the lowered
+    // stage; any other the lowered stage alone, as an unrouted op's formats never read the knobs).
+    // Any other op stages nothing, so its formats sit at the device operand and its identity never
+    // names a stage.
+    let lowered_stage = match resolved.contraction_weight_stage {
+        Some(Codec::Scalar(lowered)) => Some(lowered),
+        _ => None,
+    };
+    let staged_form = match &resolved.kind {
+        BoundOpKind::Reduce { output_axes, .. } => {
+            classify_tiled_gemm(resolved, &quantized, output_axes, knobs).is_ok()
+        }
+        _ => false,
+    };
+    let formats_stage = if staged_form {
+        lowered_stage
+    } else {
+        mma_operand_layout.or(lowered_stage)
+    };
+    let grouped_gemm_formats = formats_stage.map(|stage| {
         crate::bind_plan::routed_contraction_input(resolved, &knobs.operand_dtypes, numeric_policy)
             .and_then(|(_, input)| {
                 let token = device_scalar_token(DType::Layout(input.source()))?;
                 let stored = layout_render::hardware_scalar_layout(token)?;
-                Some(knobs.grouped_gemm_formats_for(input.with_storage_layout(stored)))
+                let stage = knobs
+                    .grouped_gemm_dequant_out
+                    .filter(|_| staged_form)
+                    .unwrap_or(stage);
+                Some(knobs.grouped_gemm_formats_for(input.with_storage_layout(stored), stage))
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| GroupedGemmFormats::staged_at(stage))
+    });
     let reduction_literal = match &resolved.kind {
         BoundOpKind::Reduce { output_axes, .. } => {
             reduction_literal_value(resolved, &quantized, output_axes, knobs)
@@ -2009,10 +2042,7 @@ pub(super) fn metal_specialization(
         )?,
         softmax_runtime_rows: knobs.softmax_runtime_rows,
         tiled_gemm_q4_0: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => {
+            BoundOpKind::Reduce { output_axes, .. } => {
                 tiled_gemm_q4_0_active(resolved, &quantized, output_axes, knobs)
             }
             _ => false,
@@ -2024,15 +2054,13 @@ pub(super) fn metal_specialization(
             !reduce_is_cooperative_dispatch(resolved, &quantized, numeric_policy, false, knobs)
         }),
         dense_batched_gemm_axes: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => classify_dense_batched_gemm(
+            BoundOpKind::Reduce { output_axes, .. } => classify_dense_batched_gemm(
                 resolved,
                 &quantized,
                 numeric_policy,
                 output_axes,
-                knobs,)
+                knobs,
+            )
             .ok()
             .map(|block| {
                 (
@@ -2046,28 +2074,15 @@ pub(super) fn metal_specialization(
             _ => None,
         },
         tiled_gemm_wide_act_load: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => wide_activation_load_active(
-                resolved,
-                &quantized,
-                output_axes,
-                knobs,
-            ),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                wide_activation_load_active(resolved, &quantized, output_axes, knobs)
+            }
             _ => false,
         },
         tiled_gemm_slim_tgmem: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => slim_tgmem_active(
-                resolved,
-                &quantized,
-                numeric_policy,
-                output_axes,
-                knobs,
-            ),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                slim_tgmem_active(resolved, &quantized, numeric_policy, output_axes, knobs)
+            }
             _ => false,
         },
         tiled_gemm_direct_store: match &resolved.kind {
@@ -2088,56 +2103,35 @@ pub(super) fn metal_specialization(
             _ => false,
         },
         tiled_gemm_wide_weight_stage: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => wide_weight_stage_active(
-                resolved,
-                &quantized,
-                output_axes,
-                knobs,
-            ),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                wide_weight_stage_active(resolved, &quantized, output_axes, knobs)
+            }
             _ => false,
         },
         tiled_gemm_grid2d: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => tiled_gemm_grid2d_active(
-                resolved,
-                &quantized,
-                numeric_policy,
-                output_axes,
-                knobs,
-            ),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                tiled_gemm_grid2d_active(resolved, &quantized, numeric_policy, output_axes, knobs)
+            }
             _ => false,
         },
         tiled_gemm_mm_layout: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => mm_layout_active(resolved, &quantized, output_axes, knobs),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                mm_layout_active(resolved, &quantized, output_axes, knobs)
+            }
             _ => false,
         },
         tiled_gemm_dynamic_tgmem: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => dynamic_tgmem_active(
-                resolved,
-                &quantized,
-                numeric_policy,
-                output_axes,
-                knobs,
-            ),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                dynamic_tgmem_active(resolved, &quantized, numeric_policy, output_axes, knobs)
+            }
             _ => false,
         },
         tiled_gemm_tile: match &resolved.kind {
-            BoundOpKind::Reduce {
-                output_axes,
-                ..
-            } => classify_tiled_gemm(resolved, &quantized, output_axes, knobs).ok()
-                .map(|block| (block.tile.block_m, block.tile.block_n, block.tile.block_k)),
+            BoundOpKind::Reduce { output_axes, .. } => {
+                classify_tiled_gemm(resolved, &quantized, output_axes, knobs)
+                    .ok()
+                    .map(|block| (block.tile.block_m, block.tile.block_n, block.tile.block_k))
+            }
             _ => None,
         },
         // only a reduce can render a GEMM schedule; any other kind never reads the staging layout
@@ -2146,6 +2140,7 @@ pub(super) fn metal_specialization(
             _ => None,
         },
         grouped_gemm_formats,
+        mma_operand_layout,
         wide_grid: matches!(
             grid.grid2d,
             Some(Grid2DSpec {
@@ -2432,11 +2427,7 @@ pub(super) fn reduce_is_cooperative_dispatch(
     expert_source_mode: bool,
     knobs: &EmitKnobs,
 ) -> bool {
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return false;
     };
     // the dense tile launch (`tiled_gemm_grid2d_spec`, `grid_threads`,
@@ -2444,14 +2435,9 @@ pub(super) fn reduce_is_cooperative_dispatch(
     // alone, which never reads the generic fold's length rules; asking
     // `reduce_admits_tree` here would render the serial body into a tile
     // launch and leave every output past the first `gid` row unwritten
-    if classify_dense_batched_gemm(
-        resolved,
-        quantized,
-        policy,
-        output_axes,
-        knobs,)
-    .ok()
-    .is_some()
+    if classify_dense_batched_gemm(resolved, quantized, policy, output_axes, knobs)
+        .ok()
+        .is_some()
     {
         return true;
     }
@@ -2465,7 +2451,9 @@ pub(super) fn reduce_is_cooperative_dispatch(
     // below ever fires for it).
     if expert_source_mode
         || reduce_has_broadcast_epilogue(resolved)
-        || classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some()
+        || classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+            .ok()
+            .is_some()
         || packed_row_block_admitted(resolved, quantized, knobs)
     {
         resolved.reduce_admits_tree
@@ -2581,12 +2569,7 @@ pub(crate) fn debug_tiled_gemm_classification(
     // `[None, None]`; `classify_dense_batched_gemm` itself already declines
     // fast (`OperandCountNotTwo`/`OperandIsPacked`) for anything else, so no
     // extra guard is needed here to avoid double-counting a packed op.
-    match classify_dense_batched_gemm(
-        resolved,
-        quantized,
-        numeric_policy,
-        output_axes,
-        knobs,) {
+    match classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs) {
         Ok(block) => {
             // `classify_dense_batched_gemm`'s own `NotReduceKeepReduce` gate already
             // requires this shape for `Ok`; a non-`Reduce` kind here would mean that
@@ -2980,6 +2963,27 @@ fn tiled_gemm_extent_multiple(codec: Codec) -> Option<usize> {
     tiled_decode(codec).map(|decode| decode.block_elements as usize)
 }
 
+/// The layout the contraction's weight stages at: the `grouped_gemm_dequant_out` override when
+/// configuration names one, otherwise the stage `lower` wrote to
+/// [`BoundOp::contraction_weight_stage`]. An op `lower` gave no stage, or one that is not a scalar
+/// layout, has none to stage at, so this refuses rather than choosing a format.
+pub(super) fn weight_stage_layout(
+    resolved: &BoundOp,
+    knobs: &EmitKnobs,
+) -> Result<FloatLayout, EmitError> {
+    if let Some(layout) = knobs.grouped_gemm_dequant_out {
+        return Ok(layout);
+    }
+    match resolved.contraction_weight_stage {
+        Some(Codec::Scalar(layout)) => Ok(layout),
+        _ => Err(EmitError::RenderKindMismatch {
+            node: resolved.node,
+            expected: "a scalar weight stage lowered onto the op (contraction_weight_stage)",
+            found: "no lowered weight stage",
+        }),
+    }
+}
+
 /// Whether a flat scalar weight may stage through the tiled GEMM: its stored layout is the
 /// resolved dequant target, or configuration names a compute layout that differs from it. A
 /// codec whose decode is not a scalar array has no such constraint.
@@ -2987,13 +2991,18 @@ pub(super) fn scalar_weight_admitted(codec: Codec, knobs: &EmitKnobs) -> bool {
     !scalar_weight_widens(codec, knobs) || knobs.grouped_gemm_dequant_out.is_some()
 }
 
-/// Whether `codec` is a flat scalar array whose stored layout is not the resolved dequant target,
-/// so staging it converts each element.
+/// Whether `codec` is a flat scalar array whose stored layout is not the device's granted weight
+/// stage (the MMA operand, or the `grouped_gemm_dequant_out` override), so staging it converts
+/// each element. Admission reads the granted stage, not the op's own lowered one, so a weight
+/// the operand cannot hold (bf16 against f16) is refused under every policy, as it always was.
 pub(super) fn scalar_weight_widens(codec: Codec, knobs: &EmitKnobs) -> bool {
     let Some(DecodeSource::Scalar(stored)) = tiled_decode(codec).map(|decode| decode.source) else {
         return false;
     };
-    !stored.same_format(&knobs.grouped_gemm_formats().dequant_out)
+    let granted = knobs.grouped_gemm_dequant_out.or_else(|| {
+        GroupedGemmFormats::granted_by(&executes_for(knobs)).map(|formats| formats.dequant_out)
+    });
+    granted.is_none_or(|stage| !stored.same_format(&stage))
 }
 
 pub(crate) fn require_packed_row_lowered(resolved: &BoundOp) -> Result<(), EmitError> {
@@ -3076,6 +3085,8 @@ pub enum TiledGemmRejection {
     /// The resolved dequant target has no Metal hardware type, so the weight tile has no element
     /// type to be declared or sized in.
     WeightStageHasNoHardwareType,
+    /// `lower` wrote no scalar weight stage onto the op, and configuration names none.
+    WeightStageNotLowered,
     /// Every output axis partitions into a token group (activation-owned)
     /// and a feature group (weight-owned) by nonzero-stride ownership; an
     /// axis neither or both operands depend on, an empty group, or the two
@@ -3340,10 +3351,11 @@ pub(super) fn classify_tiled_gemm(
         // An expert-grouped launch cuts its token axis by the route, not by
         // `N`, so it keeps the configured tile; every dense matmul takes the
         // tile its own output shape can hold.
-        let weight_bytes =
-            layout_render::hardware_stage_type(&knobs.grouped_gemm_formats().dequant_out)
-                .ok_or(TiledGemmRejection::WeightStageHasNoHardwareType)?
-                .bytes;
+        let stage = weight_stage_layout(resolved, knobs)
+            .map_err(|_| TiledGemmRejection::WeightStageNotLowered)?;
+        let weight_bytes = layout_render::hardware_stage_type(&stage)
+            .ok_or(TiledGemmRejection::WeightStageHasNoHardwareType)?
+            .bytes;
         let tile = if gathered.is_some() {
             TiledGemmTile::CONFIGURED
         } else {
@@ -3522,9 +3534,7 @@ pub(super) fn wide_activation_load_active(
     if !knobs.tiled_gemm_wide_act_load {
         return false;
     }
-    let Some(block) =
-        tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs)
-    else {
+    let Some(block) = tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs) else {
         return false;
     };
     // A `float4` read of 4 consecutive `a_k` values is only byte-correct
@@ -3567,15 +3577,12 @@ pub(super) fn slim_tgmem_active(
     if !knobs.tiled_gemm_slim_tgmem {
         return false;
     }
-    classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some()
-        || classify_dense_batched_gemm(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,)
+    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
         .ok()
         .is_some()
+        || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()
+            .is_some()
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
@@ -3625,16 +3632,10 @@ pub(super) fn direct_store_active(
     if !crate::identity::reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
         return false;
     }
-    tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs)
-        .is_some()
-        || classify_dense_batched_gemm(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,)
-        .ok()
-        .is_some()
+    tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs).is_some()
+        || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()
+            .is_some()
 }
 
 /// see `docs/model-interop/discipline.md` ROW C4.12: `true` only when `EmitKnobs::tiled_gemm_wide_weight_stage`
@@ -3653,8 +3654,7 @@ pub(super) fn wide_weight_stage_active(
     if !knobs.tiled_gemm_wide_weight_stage {
         return false;
     }
-    tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs)
-        .is_some()
+    tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs).is_some()
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
@@ -3683,16 +3683,10 @@ pub(super) fn tiled_gemm_grid2d_active(
     if !knobs.tiled_gemm_grid2d {
         return false;
     }
-    tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs)
-        .is_some()
-        || classify_dense_batched_gemm(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,)
-        .ok()
-        .is_some()
+    tiled_gemm_dense_weight_block(resolved, quantized, output_axes, knobs).is_some()
+        || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()
+            .is_some()
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
@@ -3719,7 +3713,8 @@ pub(super) fn mm_layout_active(
     knobs: &EmitKnobs,
 ) -> bool {
     knobs.tiled_gemm_mm_layout
-        && classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok()
+        && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+            .ok()
             .is_some_and(|block| mm_layout_geometry_supported(block.tile))
         && wide_weight_stage_active(resolved, quantized, output_axes, knobs)
 }
@@ -3752,21 +3747,11 @@ pub(super) fn dynamic_tgmem_active(
     knobs: &EmitKnobs,
 ) -> bool {
     knobs.tiled_gemm_dynamic_tgmem
-        && classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some()
-        && slim_tgmem_active(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,
-        )
-        && tiled_gemm_grid2d_active(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,
-        )
+        && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+            .ok()
+            .is_some()
+        && slim_tgmem_active(resolved, quantized, numeric_policy, output_axes, knobs)
+        && tiled_gemm_grid2d_active(resolved, quantized, numeric_policy, output_axes, knobs)
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
@@ -3797,53 +3782,43 @@ pub(super) fn tiled_gemm_grid2d_spec(
     output_axes: &[u16],
     knobs: &EmitKnobs,
 ) -> Result<Option<Grid2DSpec>, EmitError> {
-    if !tiled_gemm_grid2d_active(
-        resolved,
-        quantized,
-        numeric_policy,
-        output_axes,
-        knobs,
-    ) {
+    if !tiled_gemm_grid2d_active(resolved, quantized, numeric_policy, output_axes, knobs) {
         return Ok(None);
     }
-    let (feature_extent, token_extent, tile) = if let Ok(block) =
-        classify_tiled_gemm(resolved, quantized, output_axes, knobs)
-    {
-        (
-            block
-                .feature_axes
-                .iter()
-                .map(|&axis| resolved.extents[axis as usize])
-                .product::<u64>(),
-            block
-                .token_axes
-                .iter()
-                .map(|&axis| resolved.extents[axis as usize])
-                .product::<u64>(),
-            block.tile,
-        )
-    } else if let Ok(block) = classify_dense_batched_gemm(
-        resolved,
-        quantized,
-        numeric_policy,
-        output_axes,
-        knobs,) {
-        (
-            block
-                .feature_axes
-                .iter()
-                .map(|&axis| resolved.extents[axis as usize])
-                .product::<u64>(),
-            block
-                .token_axes
-                .iter()
-                .map(|&axis| resolved.extents[axis as usize])
-                .product::<u64>(),
-            TiledGemmTile::CONFIGURED,
-        )
-    } else {
-        return Ok(None);
-    };
+    let (feature_extent, token_extent, tile) =
+        if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
+            (
+                block
+                    .feature_axes
+                    .iter()
+                    .map(|&axis| resolved.extents[axis as usize])
+                    .product::<u64>(),
+                block
+                    .token_axes
+                    .iter()
+                    .map(|&axis| resolved.extents[axis as usize])
+                    .product::<u64>(),
+                block.tile,
+            )
+        } else if let Ok(block) =
+            classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+        {
+            (
+                block
+                    .feature_axes
+                    .iter()
+                    .map(|&axis| resolved.extents[axis as usize])
+                    .product::<u64>(),
+                block
+                    .token_axes
+                    .iter()
+                    .map(|&axis| resolved.extents[axis as usize])
+                    .product::<u64>(),
+                TiledGemmTile::CONFIGURED,
+            )
+        } else {
+            return Ok(None);
+        };
     let (row_tiles, col_tiles) = tile.tiles(feature_extent, token_extent);
     Ok(Some(Grid2DSpec {
         form: Grid2DForm::TileCoordinates,
@@ -3859,7 +3834,7 @@ pub(super) fn tiled_gemm_grid2d_spec(
             knobs,
         ) {
             tile.threadgroup_bytes(
-                weight_stage_type(resolved.node, &knobs.grouped_gemm_formats().dequant_out)?.bytes,
+                weight_stage_type(resolved.node, &weight_stage_layout(resolved, knobs)?)?.bytes,
             )
         } else {
             0
@@ -3909,17 +3884,9 @@ pub(super) fn grid2d_for(
     schedule: AttentionRowSchedule,
     knobs: &EmitKnobs,
 ) -> Result<Option<Grid2DSpec>, EmitError> {
-    if let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-        && let Some(tiles) = tiled_gemm_grid2d_spec(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,
-        )?
+    if let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind
+        && let Some(tiles) =
+            tiled_gemm_grid2d_spec(resolved, quantized, numeric_policy, output_axes, knobs)?
     {
         return Ok(Some(tiles));
     }
@@ -3983,15 +3950,12 @@ fn pinned_width_is_shape_neutral(
     else {
         return false;
     };
-    if classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some()
-        || classify_dense_batched_gemm(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,)
+    if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
         .ok()
         .is_some()
+        || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()
+            .is_some()
     {
         return false;
     }
@@ -4017,7 +3981,8 @@ pub(super) fn tiled_decode_codec_of(
     output_axes: &[u16],
     knobs: &EmitKnobs,
 ) -> Option<Codec> {
-    classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok()
+    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        .ok()
         .map(|block| block.codec)
 }
 
@@ -4058,12 +4023,7 @@ pub fn diagnose_tiled_gemm_block(
     quantized: &[Option<Codec>],
     output_axes: &[u16],
 ) -> Result<(), TiledGemmRejection> {
-    classify_tiled_gemm(
-        resolved,
-        quantized,
-        output_axes,
-        &ambient_knobs(),)
-    .map(drop)
+    classify_tiled_gemm(resolved, quantized, output_axes, &ambient_knobs()).map(drop)
 }
 
 /// Public diagnostic seam: which condition, if any, rejected `resolved`
@@ -4176,11 +4136,10 @@ pub(super) fn packed_row_level_stage_words(
     knobs: &EmitKnobs,
 ) -> Option<usize> {
     packed_row_block(resolved, quantized, knobs)?;
-    if let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-        && classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some()
+    if let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind
+        && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+            .ok()
+            .is_some()
     {
         return None;
     }
@@ -4366,13 +4325,7 @@ pub(super) fn classify_dense_batched_gemm(
 ) -> Result<DenseBatchedGemmBlock, DenseBatchedGemmRejection> {
     #[cfg(not(feature = "metal-tiled-gemm"))]
     {
-        let _ = (
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,
-        );
+        let _ = (resolved, quantized, numeric_policy, output_axes, knobs);
         Err(DenseBatchedGemmRejection::FeatureDisabled)
     }
     #[cfg(feature = "metal-tiled-gemm")]
@@ -4494,11 +4447,7 @@ pub(crate) fn has_dense_bf16_mma_candidate(
     if !quantized.contains(&Some(Codec::BFloat16)) {
         return false;
     }
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return false;
     };
     classify_dense_batched_gemm(
@@ -4506,7 +4455,8 @@ pub(crate) fn has_dense_bf16_mma_candidate(
         &quantized,
         numeric_policy.with_input_rounding(true),
         output_axes,
-        knobs,)
+        knobs,
+    )
     .is_ok()
 }
 
@@ -4529,7 +4479,8 @@ pub fn diagnose_dense_batched_gemm_block(
         quantized,
         numeric_policy,
         output_axes,
-        &ambient_knobs(),)
+        &ambient_knobs(),
+    )
     .map(drop)
 }
 
@@ -4547,20 +4498,12 @@ pub(super) fn dense_batched_gemm_depth(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Option<u64> {
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return None;
     };
-    let block = classify_dense_batched_gemm(
-        resolved,
-        quantized,
-        numeric_policy,
-        output_axes,
-        knobs,)
-    .ok()?;
+    let block =
+        classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()?;
     Some(
         block
             .batch_axes

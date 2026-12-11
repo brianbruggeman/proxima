@@ -4,9 +4,9 @@ use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{RowBlockShape, row_block_shape};
 
 use super::layout_render::{hardware_stage_type, layout_unpack_msl};
+use super::*;
 use crate::epilogue::operand_aliases;
 use crate::lowering::packed_rows_for;
-use super::*;
 
 /// MSL source for one `Q2_K` element. The byte layout and index arithmetic
 /// mirror `proxima_gguf::quant::q2_k::dequantize_block`: sixteen scale/min
@@ -1394,7 +1394,9 @@ pub(crate) fn codec_row_block_step_bytes(codec: Codec) -> usize {
         return codec_block_bytes(codec);
     }
     match row_block_shape(&codec) {
-        Some(RowBlockShape::Block { span_step_bytes, .. }) => span_step_bytes as usize,
+        Some(RowBlockShape::Block {
+            span_step_bytes, ..
+        }) => span_step_bytes as usize,
         // legacy arm until the plane body can read straddling codes: row_block_shape refuses
         // fp6 (its 6-bit codes straddle bytes) but the generic arm steps it eight blocks
         _ if matches!(codec, Codec::Fp6E3M2) => {
@@ -1645,7 +1647,8 @@ static inline void q6k_dequant_half16(device const uchar *block, uint slot, thre
 ///
 /// The decode contract is `function(block, slot, out)`: write the
 /// [`DECODE_RUN_ELEMENTS`] elements starting at element `slot` of the block that
-/// begins at `block` into `out` as `half`. `slot` is a multiple of
+/// begins at `block` into `out` as the weight stage `lower` chose
+/// (`BoundOp::contraction_weight_stage`; [`Self::msl`] spells it). `slot` is a multiple of
 /// [`DECODE_RUN_ELEMENTS`] for every blocked codec; the flat `Float16` accepts any
 /// offset. The stagers keep a `(block pointer, slot)` cursor per weight row and
 /// advance it by [`STAGED_K_STEP_ELEMENTS`] per K step, so a decode run never
@@ -1704,7 +1707,12 @@ impl TiledDecode {
         function: &'static str,
         msl: &'static str,
     ) -> Self {
-        Self::with_source(block_elements, block_bytes, function, DecodeSource::Static(msl))
+        Self::with_source(
+            block_elements,
+            block_bytes,
+            function,
+            DecodeSource::Static(msl),
+        )
     }
 
     const fn with_source(
@@ -1725,13 +1733,16 @@ impl TiledDecode {
     /// The MSL defining [`Self::function`], decoding into `target` where the source is a scalar array.
     pub(crate) fn msl(&self, target: FloatLayout) -> Cow<'static, str> {
         match self.source {
-            DecodeSource::Static(source) => Cow::Borrowed(source),
+            DecodeSource::Static(source) => staged_output(Cow::Borrowed(source), &target),
             DecodeSource::Element(element, codec) => {
-                let mut source = scaled_float_render::level_half16_decode_msl(self.function, element, codec);
+                let mut source =
+                    scaled_float_render::level_half16_decode_msl(self.function, element, codec);
                 source.push_str(&self.word_variant_msl().unwrap_or_default());
-                Cow::Owned(source)
+                staged_output(Cow::Owned(source), &target)
             }
-            DecodeSource::Scalar(layout) => Cow::Owned(scalar_decode_msl(self.function, &layout, &target)),
+            DecodeSource::Scalar(layout) => {
+                Cow::Owned(scalar_decode_msl(self.function, &layout, &target))
+            }
         }
     }
 
@@ -1746,7 +1757,11 @@ impl TiledDecode {
         let DecodeSource::Element(element, codec) = self.source else {
             return None;
         };
-        scaled_float_render::level_half16_word_decode_msl(&format!("{}_words", self.function), element, codec)
+        scaled_float_render::level_half16_word_decode_msl(
+            &format!("{}_words", self.function),
+            element,
+            codec,
+        )
     }
 
     /// The MSL expression that decodes the run at `(block, slot)` into `out`.
@@ -1773,6 +1788,39 @@ impl TiledDecode {
         }
         format!("    bool {WORD_ALIGNED_FLAG} = (((ulong){weight_bytes}) & 3ul) == 0ul;\n")
     }
+}
+
+/// `source` with the decode's output type spelled as the Metal type of `target`: the one place a
+/// described decode learns its stage. A described decode names its output type only in the
+/// `thread <type> *out` parameter and as the `] = (<type>)` cast on each store, so the type it
+/// writes is read from its own signature and replaced in those two places; the scale reads
+/// (`as_type<..>`) are the codec's own storage and stay. A source with no `out` parameter is
+/// returned as is, and a `target` with no Metal type yields empty text, which the compiler
+/// rejects at the call site (the posture of [`scalar_decode_msl`]).
+fn staged_output(source: Cow<'static, str>, target: &FloatLayout) -> Cow<'static, str> {
+    let Some(stage) = hardware_stage_type(target) else {
+        return Cow::Borrowed("");
+    };
+    let Some(written) = source.find(" *out)").and_then(|end| {
+        source[..end]
+            .rfind("thread ")
+            .map(|start| &source[start + 7..end])
+    }) else {
+        return source;
+    };
+    if written == stage.scalar {
+        return source;
+    }
+    let replaced = source
+        .replace(
+            &format!("thread {written} *out"),
+            &format!("thread {} *out", stage.scalar),
+        )
+        .replace(
+            &format!("] = ({written})"),
+            &format!("] = ({})", stage.scalar),
+        );
+    Cow::Owned(replaced)
 }
 
 /// The decode of a flat `stored` scalar array into `thread` memory of the `target` layout: the
@@ -2032,7 +2080,10 @@ pub(crate) fn default_packed_rows(codec: &Codec) -> Option<usize> {
 /// environment is parsed.
 #[cfg(test)]
 pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool {
-    knobs.packed_row_disable.iter().any(|name| name.as_str() == codec_cache_key(codec))
+    knobs
+        .packed_row_disable
+        .iter()
+        .any(|name| name.as_str() == codec_cache_key(codec))
 }
 
 /// The tiled-GEMM disable knob: a list of codec names ([`codec_cache_token`]
@@ -2043,7 +2094,10 @@ pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool
 /// description. Empty disables nothing (the default). Read from
 /// [`EmitKnobs::tiled_gemm_disable`], the one place the environment is parsed.
 pub(super) fn tiled_gemm_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool {
-    knobs.tiled_gemm_disable.iter().any(|name| name.as_str() == codec_cache_key(codec))
+    knobs
+        .tiled_gemm_disable
+        .iter()
+        .any(|name| name.as_str() == codec_cache_key(codec))
 }
 
 /// `PROXIMA_REDUCTION_LITERAL` A/B/C switch, admitted only when the
@@ -2160,8 +2214,8 @@ pub(crate) fn operand_alias_cache_token(resolved: &BoundOp) -> Option<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod codec_cache_key_tests {
-    use proxima_numeric::float_layout::FloatLayout;
     use proxima_numeric::NumericFormat;
+    use proxima_numeric::float_layout::FloatLayout;
 
     use super::{codec_cache_key, codec_cache_token};
 
@@ -2194,7 +2248,11 @@ mod codec_cache_key_tests {
 
         assert!(!named.is_empty(), "no named codec was checked");
         for codec in named {
-            assert_eq!(codec_cache_key(codec), codec_cache_token(codec), "{codec:?}");
+            assert_eq!(
+                codec_cache_key(codec),
+                codec_cache_token(codec),
+                "{codec:?}"
+            );
         }
     }
 }
@@ -2204,11 +2262,11 @@ mod codec_cache_key_tests {
 mod row_block_step_bytes_tests {
     use proxima_numeric::NumericFormat;
 
-    use crate::lowering::packed_row::{block_rendered_elements, row_block_extent_multiple};
     use super::{
         Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES,
         Q8_0_BLOCK_ELEMENTS, codec_block_bytes, codec_row_block_step_bytes,
     };
+    use crate::lowering::packed_row::{block_rendered_elements, row_block_extent_multiple};
 
     /// `codec_row_block_step_bytes` exactly as it read at e21dfb81, the per-codec match.
     fn step_bytes_at_e21dfb81(codec: NumericFormat) -> usize {
@@ -2234,7 +2292,11 @@ mod row_block_step_bytes_tests {
             .filter(|codec| block_rendered_elements(*codec, &facts).is_none())
             .collect();
 
-        let q2k = NumericFormat::ALL.iter().copied().find(|format| format.debug_name() == Some("Q2K")).expect("q2_k is a named format");
+        let q2k = NumericFormat::ALL
+            .iter()
+            .copied()
+            .find(|format| format.debug_name() == Some("Q2K"))
+            .expect("q2_k is a named format");
         for required in [
             q2k,
             NumericFormat::Q3K,
@@ -2247,7 +2309,11 @@ mod row_block_step_bytes_tests {
         ] {
             assert!(admitted.contains(&required), "{required:?} not admitted");
         }
-        assert!(admitted.len() > 7, "no level format was checked: {}", admitted.len());
+        assert!(
+            admitted.len() > 7,
+            "no level format was checked: {}",
+            admitted.len()
+        );
         for codec in admitted {
             assert_eq!(
                 codec_row_block_step_bytes(codec),
@@ -2266,8 +2332,9 @@ mod row_block_step_bytes_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(feature = "metal-tiled-gemm", feature = "metal-grouped-gemm"))]
 mod scalar_decode_tests {
-    use super::{Codec, DecodeSource, EmitKnobs, FloatLayout, TiledDecode, scalar_decode_msl, tiled_decode};
+    use super::{Codec, DecodeSource, FloatLayout, TiledDecode, scalar_decode_msl, tiled_decode};
     use crate::msl::layout_render::hardware_type;
 
     #[test]
@@ -2279,40 +2346,120 @@ static inline void f16_dequant_half16(device const uchar *block, uint slot, thre
 }
 "#;
 
-        let target = EmitKnobs::default().grouped_gemm_formats().dequant_out;
+        let target = super::tests::default_dequant_target();
         let scalar_decodes = Codec::ALL
             .iter()
             .filter_map(|codec| tiled_decode(*codec))
             .filter(|decode| matches!(decode.source, DecodeSource::Scalar(stored) if stored.same_format(&target)))
             .collect::<Vec<_>>();
 
-        assert_eq!(scalar_decodes.len(), 1, "exactly one codec stores a flat array of the dequant target");
+        assert_eq!(
+            scalar_decodes.len(),
+            1,
+            "exactly one codec stores a flat array of the dequant target"
+        );
         assert_eq!(scalar_decodes[0].msl(target), expected);
     }
 
+    #[test]
+    fn a_described_decode_writes_the_stage_it_is_given_and_keeps_its_scale_reads() {
+        let target = super::tests::default_dequant_target();
+        let wider = crate::msl::GroupedGemmFormats::without_weight().dequant_out;
+        let narrow_name = hardware_type(&target).expect("the stage has a metal type");
+        let wider_name = hardware_type(&wider).expect("the wider stage has a metal type");
+        assert_ne!(narrow_name, wider_name, "two different stages");
+        let mut checked = 0;
+        for decode in Codec::ALL
+            .iter()
+            .filter_map(|codec| tiled_decode(*codec))
+            .filter(|decode| !matches!(decode.source, DecodeSource::Scalar(_)))
+        {
+            let at_operand = decode.msl(target);
+            let at_wider = decode.msl(wider);
+            if let DecodeSource::Static(source) = decode.source {
+                assert_eq!(
+                    &*at_operand, source,
+                    "{}: the operand stage is the text as written",
+                    decode.function
+                );
+            }
+            assert!(
+                at_operand.contains(&format!("thread {narrow_name} *out")),
+                "{}",
+                decode.function
+            );
+            assert!(
+                !at_wider.contains(&format!("thread {narrow_name} *out")),
+                "{}",
+                decode.function
+            );
+            assert!(
+                at_wider.contains(&format!("thread {wider_name} *out")),
+                "{}",
+                decode.function
+            );
+            let stores = |text: &str, name: &str| text.matches(&format!("] = ({name})")).count();
+            assert!(
+                stores(&at_operand, narrow_name) > 0,
+                "{}: the decode stores through a cast to its stage",
+                decode.function
+            );
+            assert_eq!(
+                stores(&at_wider, narrow_name),
+                0,
+                "{}: no store keeps the old stage",
+                decode.function
+            );
+            assert_eq!(
+                stores(&at_wider, wider_name),
+                stores(&at_operand, narrow_name),
+                "{}: every store follows the stage",
+                decode.function
+            );
+            assert_eq!(
+                at_operand.matches("as_type<").count(),
+                at_wider.matches("as_type<").count(),
+                "{}: the scale reads are the codec's own storage",
+                decode.function
+            );
+            checked += 1;
+        }
+        assert!(checked > 8, "every described decode ran: {checked}");
+    }
+
     fn widened_scalar_decode() -> (TiledDecode, FloatLayout) {
-        let target = EmitKnobs::default().grouped_gemm_formats().dequant_out;
+        let target = super::tests::default_dequant_target();
         Codec::ALL
             .iter()
             .filter_map(|codec| tiled_decode(*codec))
             .find_map(|decode| match decode.source {
-                DecodeSource::Scalar(stored) if !stored.same_format(&target) => Some((decode, stored)),
+                DecodeSource::Scalar(stored) if !stored.same_format(&target) => {
+                    Some((decode, stored))
+                }
                 _ => None,
             })
-            .expect("a flat scalar codec other than the dequant target has a tiled decode description")
+            .expect(
+                "a flat scalar codec other than the dequant target has a tiled decode description",
+            )
     }
 
     #[test]
-    fn a_scalar_array_of_another_layout_renders_its_accessor_and_widens_each_element_into_the_target() {
-        let target = EmitKnobs::default().grouped_gemm_formats().dequant_out;
+    fn a_scalar_array_of_another_layout_renders_its_accessor_and_widens_each_element_into_the_target()
+     {
+        let target = super::tests::default_dequant_target();
         let (_, stored) = widened_scalar_decode();
         let scalar = hardware_type(&target).expect("the dequant target has a metal type");
 
         let source = scalar_decode_msl("widen_decode", &stored, &target);
 
-        assert!(source.contains("widen_decode_element(device const uchar *payload, uint index)"), "{source}");
         assert!(
-            source.contains(&format!("out[i] = {scalar}(widen_decode_element(block + 2u * slot, i));")),
+            source.contains("widen_decode_element(device const uchar *payload, uint index)"),
+            "{source}"
+        );
+        assert!(
+            source.contains(&format!(
+                "out[i] = {scalar}(widen_decode_element(block + 2u * slot, i));"
+            )),
             "{source}"
         );
     }

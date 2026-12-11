@@ -12,6 +12,31 @@
 use omega::msl::GroupedGemmFormats;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::float_layout_codec::{decode, encode};
+use proxima_numeric::{NumericFormat, NumericPolicy, NumericRewrite, admit};
+
+/// The formats a weight stages at under the Metal device's granted input rounding: every weight
+/// stage at the device's MMA operand, which is what `lower` writes for the weights it narrows.
+pub fn production_formats() -> GroupedGemmFormats {
+    GroupedGemmFormats::granted_by(&omega::msl::executes())
+        .expect("the metal executes name a scalar mma operand")
+}
+
+/// The layout a weight in `format` stages at under `policy` on the Metal device: what `lower`
+/// writes to `BoundOp::contraction_weight_stage`, so an oracle models the kernel under test and not
+/// the production stage. The decoded element, or the device's MMA operand when the policy grants
+/// input rounding and the operand narrows it.
+pub fn kernel_weight_stage(policy: NumericPolicy, format: Option<NumericFormat>) -> FloatLayout {
+    let operand = NumericFormat::Scalar(production_formats().weight_tile);
+    let decoded = format
+        .unwrap_or_else(NumericFormat::host_element)
+        .decoded_element();
+    let rounds =
+        admit(policy, NumericRewrite::InputRounding).is_ok() && decoded.narrows_to(&operand);
+    match if rounds { operand } else { decoded } {
+        NumericFormat::Scalar(layout) => layout,
+        _ => unreachable!("a decoded element is a scalar"),
+    }
+}
 
 /// `values` rounded to `layout` (nearest, ties to even; overflow per the layout's specials) and
 /// widened back to `f32`.
@@ -37,7 +62,11 @@ pub fn staged_operands(
 /// Worst relative difference over a row, treating a non-finite element as equal only when the
 /// other side is the same kind of non-finite (same-signed infinity, or NaN); a mismatch is
 /// `f32::INFINITY`.
-pub fn worst_relative_row_error_with_specials(oracle: &[f32], metal: &[f32], row_width: usize) -> f32 {
+pub fn worst_relative_row_error_with_specials(
+    oracle: &[f32],
+    metal: &[f32],
+    row_width: usize,
+) -> f32 {
     oracle
         .chunks_exact(row_width)
         .zip(metal.chunks_exact(row_width))

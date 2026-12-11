@@ -27,7 +27,7 @@ use proxima_tensor::{QuantizedBlock, infer};
 use crate::block_contract::{BlockContractError, check_block_contract};
 #[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
-use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes, contraction_slot};
+use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes, plain_weight_node};
 #[cfg(feature = "std")]
 use proxima_telemetry::counter;
 #[cfg(feature = "std")]
@@ -308,10 +308,7 @@ pub fn finish_bound(
 /// operand when that operand carries no format slot.
 fn record_weight_dtypes(resolved: &mut [BoundOp], dtypes: &OperandDtypes) {
     for op in resolved {
-        let weight = contraction_slot(op)
-            .and_then(|slot| op.operands().get(slot))
-            .filter(|(_, _, _, format)| format.is_none())
-            .and_then(|(node, _, _, _)| dtypes.get(node).copied());
+        let weight = plain_weight_node(op).and_then(|node| dtypes.get(&node).copied());
         op.contraction_weight_dtype = weight;
     }
 }

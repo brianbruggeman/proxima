@@ -60,29 +60,65 @@ pub struct GroupedGemmFormats {
 }
 
 impl GroupedGemmFormats {
-    /// The default weight, accumulator and out formats with `activation_tile` (and the MMA B operand
-    /// loaded from it) as given.
-    pub const fn with_activation_tile(activation_tile: FloatLayout) -> Self {
-        Self::from_staging(Some(activation_tile))
+    /// The default accumulator and out formats, every weight stage at `weight_stage` (the format
+    /// `lower` wrote to `BoundOp::contraction_weight_stage`), and `activation_tile` (and the MMA B
+    /// operand loaded from it) as given.
+    pub const fn with_activation_tile(
+        weight_stage: FloatLayout,
+        activation_tile: FloatLayout,
+    ) -> Self {
+        Self::from_staging(Some(activation_tile), weight_stage)
     }
 
-    /// Use an explicit tile layout, or carry the activation source layout into the tile.
-    pub const fn from_staging(staging: Option<FloatLayout>) -> Self {
-        let activation_source = FloatLayout::BF32;
+    /// The formats a weight stages at when the policy grants input rounding on `executes`: every
+    /// weight stage at the device's MMA operand (`ContractionLimits::mma_operand`), the stage
+    /// `lower` writes for a weight that operand narrows. `None` when the device states no scalar
+    /// operand.
+    #[must_use]
+    pub fn granted_by(executes: &proxima_tensor::Executes) -> Option<Self> {
+        match executes.contraction?.mma_operand? {
+            proxima_numeric::NumericFormat::Scalar(layout) => Some(Self::staged_at(layout)),
+            _ => None,
+        }
+    }
+
+    /// Every weight stage at `weight_stage`, the activation tile at the activation source layout.
+    pub const fn staged_at(weight_stage: FloatLayout) -> Self {
+        Self::from_staging(None, weight_stage)
+    }
+
+    /// Use an explicit tile layout, or carry the activation source layout into the tile; the
+    /// decode output, weight tile, registers and MMA A operand all stage at `weight_stage`.
+    pub const fn from_staging(staging: Option<FloatLayout>, weight_stage: FloatLayout) -> Self {
+        Self::assemble(staging, Some(weight_stage))
+    }
+
+    /// The formats a record's overrides alone select: no weight is named, so the weight stages
+    /// follow the activation source. Only validation of a record, which has no weight, reads it.
+    pub const fn without_weight() -> Self {
+        Self::assemble(None, None)
+    }
+
+    const fn assemble(staging: Option<FloatLayout>, weight: Option<FloatLayout>) -> Self {
+        let wide = FloatLayout::BF32;
         let activation_tile = match staging {
             Some(layout) => layout,
-            None => activation_source,
+            None => wide,
+        };
+        let weight_stage = match weight {
+            Some(layout) => layout,
+            None => wide,
         };
         Self {
-            dequant_out: FloatLayout::F16,
-            weight_tile: FloatLayout::F16,
-            weight_regs: FloatLayout::F16,
-            activation_source,
+            dequant_out: weight_stage,
+            weight_tile: weight_stage,
+            weight_regs: weight_stage,
+            activation_source: wide,
             activation_tile,
-            mma_a: FloatLayout::F16,
+            mma_a: weight_stage,
             mma_b: activation_tile,
-            accumulator: FloatLayout::BF32,
-            out_tile: FloatLayout::BF32,
+            accumulator: wide,
+            out_tile: wide,
         }
     }
 
@@ -90,8 +126,7 @@ impl GroupedGemmFormats {
     /// weight tile and the MMA A operand, the activation tile is the MMA B operand, and the
     /// accumulators leave through an out tile of their own type.
     fn joined(&self) -> bool {
-        self.dequant_out == FloatLayout::F16
-            && self.dequant_out == self.weight_regs
+        self.dequant_out == self.weight_regs
             && self.weight_regs == self.weight_tile
             && self.weight_tile == self.mma_a
             && self.activation_tile == self.mma_b
@@ -110,13 +145,6 @@ impl GroupedGemmFormats {
                     "has no Metal hardware type; expected float32, float16 or bfloat16",
                 ));
             }
-        }
-        // the tiled decode signature writes `thread half *out` (`push_tiled_decode_signature`)
-        if self.dequant_out != FloatLayout::F16 {
-            faults.push((
-                "dequant_out",
-                "must be float16: the decode signature writes `thread half *out`",
-            ));
         }
         if !self.joined() {
             faults.push((
@@ -144,12 +172,6 @@ impl GroupedGemmFormats {
             ("accumulator", self.accumulator),
             ("out_tile", self.out_tile),
         ]
-    }
-}
-
-impl Default for GroupedGemmFormats {
-    fn default() -> Self {
-        Self::from_staging(None)
     }
 }
 
@@ -182,7 +204,9 @@ impl GroupedStages {
                 .ok_or_else(|| mismatch("stage layout with a metal hardware type"))
         };
         if !formats.joined() {
-            return Err(mismatch("stage layouts the decode, tile loads and stores can join"));
+            return Err(mismatch(
+                "stage layouts the decode, tile loads and stores can join",
+            ));
         }
         Ok(Self {
             staging: ActivationStaging::new(node, &formats.activation_tile)?,
@@ -299,8 +323,14 @@ pub(super) fn push_expert_grouped_gemm_body(
         compacted: compaction_buffer.is_some(),
     };
     if decode.has_word_variant() {
-        let words = TiledDecode { variant: DecodeVariant::Words, ..decode };
-        let guarded = TiledDecode { variant: DecodeVariant::Guarded, ..decode };
+        let words = TiledDecode {
+            variant: DecodeVariant::Words,
+            ..decode
+        };
+        let guarded = TiledDecode {
+            variant: DecodeVariant::Guarded,
+            ..decode
+        };
         source.push_str(&format!("    if ({WORD_ALIGNED_FLAG}) {{\n"));
         tail.push(source, &words)?;
         source.push_str("    } else {\n");
@@ -328,14 +358,52 @@ struct GroupedTail<'a> {
 #[cfg(feature = "metal-grouped-gemm")]
 impl GroupedTail<'_> {
     fn push(&self, source: &mut String, decode: &TiledDecode) -> Result<(), EmitError> {
-        let Self { resolved, block, geometry, element_type, epilogue, stages, expert_slot, compacted } = *self;
-    if compacted {
-        push_grouped_locate(source, resolved, block)?;
+        let Self {
+            resolved,
+            block,
+            geometry,
+            element_type,
+            epilogue,
+            stages,
+            expert_slot,
+            compacted,
+        } = *self;
+        if compacted {
+            push_grouped_locate(source, resolved, block)?;
+            source.push_str(&format!(
+                "    long grouped_expert_base = grouped_expert * u.gather_element_stride[{}];\n",
+                expert_slot
+            ));
+            source.push_str("    {\n");
+            push_grouped_tile(
+                source,
+                block,
+                geometry,
+                decode,
+                element_type,
+                epilogue,
+                stages,
+            )?;
+            source.push_str("    }\n");
+            return Ok(());
+        }
         source.push_str(&format!(
             "    long grouped_expert_base = grouped_expert * u.gather_element_stride[{}];\n",
             expert_slot
         ));
-        source.push_str("    {\n");
+        source.push_str("    uint pending_fill = 0u;\n");
+        push_route_segment_bounds(source, geometry);
+        source.push_str("    for (;;) {\n");
+        push_grouped_refill(source, block.weight, expert_slot, geometry);
+        source.push_str("        if (pending_fill == 0u) { break; }\n");
+        source.push_str(&format!(
+            "        uint tile_count = min(pending_fill, {GROUPED_TILE_TOKENS}u);\n"
+        ));
+        source.push_str(&format!(
+            "        bool has_hi = tile_count > {}u;\n",
+            GROUPED_TILE_TOKENS / 2
+        ));
+        source.push_str("        {\n");
         push_grouped_tile(
             source,
             block,
@@ -345,40 +413,11 @@ impl GroupedTail<'_> {
             epilogue,
             stages,
         )?;
+        source.push_str("        }\n");
+        push_grouped_consume(source, geometry);
         source.push_str("    }\n");
-        return Ok(());
+        Ok(())
     }
-    source.push_str(&format!(
-        "    long grouped_expert_base = grouped_expert * u.gather_element_stride[{}];\n",
-        expert_slot
-    ));
-    source.push_str("    uint pending_fill = 0u;\n");
-    push_route_segment_bounds(source, geometry);
-    source.push_str("    for (;;) {\n");
-    push_grouped_refill(source, block.weight, expert_slot, geometry);
-    source.push_str("        if (pending_fill == 0u) { break; }\n");
-    source.push_str(&format!(
-        "        uint tile_count = min(pending_fill, {GROUPED_TILE_TOKENS}u);\n"
-    ));
-    source.push_str(&format!(
-        "        bool has_hi = tile_count > {}u;\n",
-        GROUPED_TILE_TOKENS / 2
-    ));
-    source.push_str("        {\n");
-    push_grouped_tile(
-        source,
-        block,
-        geometry,
-        decode,
-        element_type,
-        epilogue,
-        stages,
-    )?;
-    source.push_str("        }\n");
-    push_grouped_consume(source, geometry);
-    source.push_str("    }\n");
-    Ok(())
-}
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
@@ -434,7 +473,11 @@ impl GroupedGeometry {
             token_axes: block.token_axes.clone(),
             token_positions,
             route_flat,
-            token_list: if grouped_route_compacted(block) { "tile_list" } else { "tile_token" },
+            token_list: if grouped_route_compacted(block) {
+                "tile_list"
+            } else {
+                "tile_token"
+            },
             feature_extent_expr: group_extent(node, output_axes, &block.feature_axes)?,
             token_extent_expr: group_extent(node, output_axes, &block.token_axes)?,
         })
@@ -849,7 +892,10 @@ fn push_grouped_tile(
     stages: &GroupedStages,
 ) -> Result<(), EmitError> {
     let (epilogue_body, epilogue_operands) = epilogue;
-    source.push_str(&format!("            {} acc[8];\n", stages.accumulator.matrix()));
+    source.push_str(&format!(
+        "            {} acc[8];\n",
+        stages.accumulator.matrix()
+    ));
     source.push_str(&format!(
         "            for (int i = 0; i < 8; ++i) {{ acc[i] = make_filled_simdgroup_matrix<{}, 8>({}); }}\n",
         stages.accumulator.scalar,
@@ -859,7 +905,10 @@ fn push_grouped_tile(
     source.push_str(&format!(
         "            for (long k0 = 0; k0 < u.reduction_total; k0 += {GROUPED_TILE_DEPTH}) {{\n"
     ));
-    source.push_str(&format!("                {} a_regs[2];\n", stages.activation_source.vector()));
+    source.push_str(&format!(
+        "                {} a_regs[2];\n",
+        stages.activation_source.vector()
+    ));
     push_grouped_load(source, decode, stages, "                ");
     source.push_str("                threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     push_grouped_store(source, stages);
@@ -940,13 +989,7 @@ fn push_grouped_stage_pointers(
     source.push_str(&format!(
         "            threadgroup {vector} *a_slot = (threadgroup {vector} *)(act_tile + 64 * (4 * a_k_block + a_row / 8) + 8 * (a_row % 8));\n"
     ));
-    push_token_coordinates(
-        source,
-        geometry,
-        "            ",
-        "a_tok",
-        "a_c",
-    );
+    push_token_coordinates(source, geometry, "            ", "a_tok", "a_c");
     let activation_scalar = stages.activation_source.scalar;
     let activation_offset = token_offset_expr(geometry, "a_c", |axis| {
         format!("u.operand_strides[{other}][{axis}]")
@@ -970,9 +1013,17 @@ fn push_grouped_stage_pointers(
 /// [`push_grouped_stage_pointers`]), the activation row's
 /// eight floats are two `float4` loads kept as `float`.
 #[cfg(feature = "metal-grouped-gemm")]
-fn push_grouped_load(source: &mut String, decode: &TiledDecode, stages: &GroupedStages, indent: &str) {
+fn push_grouped_load(
+    source: &mut String,
+    decode: &TiledDecode,
+    stages: &GroupedStages,
+    indent: &str,
+) {
     let weight_load = [
-        format!("{} w_regs[{DECODE_RUN_ELEMENTS}];", stages.weight_regs.scalar),
+        format!(
+            "{} w_regs[{DECODE_RUN_ELEMENTS}];",
+            stages.weight_regs.scalar
+        ),
         format!("{};", decode.call("w_blk", "w_pos", "w_regs")),
     ];
     for line in weight_load {
@@ -1035,7 +1086,10 @@ fn push_grouped_multiply_accumulate(source: &mut String, stages: &GroupedStages)
         "                    threadgroup const {} *lsmb = act_tile + 2 * 64 * (sgitg / 2);\n",
         stages.staging.element()
     ));
-    source.push_str(&format!("                    {} ma[4];\n", stages.mma_a.matrix()));
+    source.push_str(&format!(
+        "                    {} ma[4];\n",
+        stages.mma_a.matrix()
+    ));
     source.push_str(&format!(
         "                    {} mb[2];\n",
         stages.mma_b.matrix()
@@ -1105,7 +1159,9 @@ fn push_grouped_writeback(
         "            for (long j = 2 * sgitg + (grouped_lane >> 4); \
 j < (long)tile_count; j += {step}) {{\n"
     ));
-    source.push_str(&format!("                long o_tok = (long){token_list}[j];\n"));
+    source.push_str(&format!(
+        "                long o_tok = (long){token_list}[j];\n"
+    ));
     push_token_coordinates(source, geometry, "                ", "o_tok", "o_c");
     let output_token_offset =
         token_offset_expr(geometry, "o_c", |axis| format!("u.out_strides[{axis}]"));
@@ -1113,7 +1169,8 @@ j < (long)tile_count; j += {step}) {{\n"
     source.push_str(&format!(
         "                long o_feat = row_tile * {GROUPED_TILE_ROWS} + o_col;\n"
     ));
-    source.push_str("                long o_valid = min((long)4, (long)feature_extent - o_feat);\n");
+    source
+        .push_str("                long o_valid = min((long)4, (long)feature_extent - o_feat);\n");
     source.push_str("                if (o_valid > 0) {\n");
     for (ordinal, axis) in geometry.token_axes.iter().enumerate() {
         source.push_str(&format!(
@@ -1124,7 +1181,9 @@ j < (long)tile_count; j += {step}) {{\n"
         "                    long out_offset = u.out_base \
 + o_feat * u.out_strides[{feature_axis}] + {output_token_offset};\n"
     ));
-    source.push_str(&format!("                    {element_type} out_vals[4];\n"));
+    source.push_str(&format!(
+        "                    {element_type} out_vals[4];\n"
+    ));
     source.push_str("                    _Pragma(\"clang loop unroll(full)\") ");
     source.push_str("for (short lane_elem = 0; lane_elem < 4; ++lane_elem) {\n");
     source.push_str("                        if (lane_elem < o_valid) {\n");
@@ -1145,7 +1204,9 @@ j < (long)tile_count; j += {step}) {{\n"
         &accumulator_expr,
     )
     .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
-    source.push_str(&format!("                            out_vals[lane_elem] = {value};\n"));
+    source.push_str(&format!(
+        "                            out_vals[lane_elem] = {value};\n"
+    ));
     source.push_str("                        }\n");
     source.push_str("                    }\n");
     if element_type == out_scalar {
@@ -1261,11 +1322,7 @@ pub(super) const GROUPED_ROUTE_HEADER_WORDS: u64 =
 
 /// Row tiles of output features `resolved` launches, the index of its indirect
 /// slot in the compaction header.
-#[cfg(all(
-    feature = "metal-grouped-gemm",
-    feature = "metal",
-    target_os = "macos"
-))]
+#[cfg(all(feature = "metal-grouped-gemm", feature = "metal", target_os = "macos"))]
 fn grouped_row_tiles(resolved: &BoundOp, block: &TiledGemmBlock) -> u64 {
     block
         .feature_axes
@@ -1277,11 +1334,7 @@ fn grouped_row_tiles(resolved: &BoundOp, block: &TiledGemmBlock) -> u64 {
 
 /// Byte offset into the compaction buffer of the indirect dispatch arguments a
 /// compacted grouped op launches through; `None` for every other op.
-#[cfg(all(
-    feature = "metal-grouped-gemm",
-    feature = "metal",
-    target_os = "macos"
-))]
+#[cfg(all(feature = "metal-grouped-gemm", feature = "metal", target_os = "macos"))]
 pub(crate) fn route_compaction_indirect_offset(
     resolved: &BoundOp,
     knobs: &EmitKnobs,
@@ -1604,9 +1657,8 @@ fn push_prepass_offsets(source: &mut String) {
         crate::sized::GROUPED_GEMM_COMPACTED_MAX_ROW_TILES
     ));
     source.push_str("                uint slot_word = 1u + 3u * (row_tiles_slot - 1u);\n");
-    source.push_str(
-        "                route_compaction[slot_word] = tile_running * row_tiles_slot;\n",
-    );
+    source
+        .push_str("                route_compaction[slot_word] = tile_running * row_tiles_slot;\n");
     source.push_str("                route_compaction[slot_word + 1u] = 1u;\n");
     source.push_str("                route_compaction[slot_word + 2u] = 1u;\n");
     source.push_str("            }\n");
@@ -1663,13 +1715,16 @@ pub(crate) fn route_prepass(
     )))
 }
 
-#[cfg(all(feature = "metal-grouped-gemm", any(test, all(feature = "metal", target_os = "macos"))))]
-fn grouped_block(resolved: &BoundOp, quantized: &[Option<Codec>], knobs: &EmitKnobs) -> Option<TiledGemmBlock> {
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
+#[cfg(all(
+    feature = "metal-grouped-gemm",
+    any(test, all(feature = "metal", target_os = "macos"))
+))]
+fn grouped_block(
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    knobs: &EmitKnobs,
+) -> Option<TiledGemmBlock> {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return None;
     };
     classify_tiled_gemm(resolved, quantized, output_axes, knobs)
@@ -1718,10 +1773,7 @@ pub(crate) fn route_prepass(
     feature = "metal",
     target_os = "macos"
 ))]
-pub(crate) fn route_prepass_active(
-    _resolved: &BoundOp,
-    _knobs: &EmitKnobs,
-) -> bool {
+pub(crate) fn route_prepass_active(_resolved: &BoundOp, _knobs: &EmitKnobs) -> bool {
     false
 }
 
@@ -1731,7 +1783,10 @@ pub(crate) fn route_prepass_active(
 /// Two compacted grouped ops with equal keys produce byte-identical
 /// compactions, so the host runs [`route_prepass`] once for both. `None` for
 /// every op that has no prepass.
-#[cfg(all(feature = "metal-grouped-gemm", any(test, all(feature = "metal", target_os = "macos"))))]
+#[cfg(all(
+    feature = "metal-grouped-gemm",
+    any(test, all(feature = "metal", target_os = "macos"))
+))]
 pub(crate) fn route_compaction_key(
     resolved: &BoundOp,
     knobs: &EmitKnobs,
@@ -1749,7 +1804,10 @@ pub(crate) fn route_compaction_key(
     ))
 }
 
-#[cfg(all(not(feature = "metal-grouped-gemm"), any(test, all(feature = "metal", target_os = "macos"))))]
+#[cfg(all(
+    not(feature = "metal-grouped-gemm"),
+    any(test, all(feature = "metal", target_os = "macos"))
+))]
 pub(crate) fn route_compaction_key(
     _resolved: &BoundOp,
     _knobs: &EmitKnobs,
@@ -1767,11 +1825,7 @@ pub(super) fn push_grouped_route_prepass_if_compacted(
     entry: &str,
     knobs: &EmitKnobs,
 ) -> Result<(), EmitError> {
-    let BoundOpKind::Reduce {
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return Ok(());
     };
     let Some(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs)

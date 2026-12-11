@@ -322,7 +322,14 @@ pub(super) fn push_tiled_gemm_body(
     let act_element_type = staging.element();
     let act_simdgroup_type = staging.matrix();
     let slim_tgmem_active = metal.tiled_gemm_slim_tgmem;
-    let weight_stage = weight_stage_type(node, &metal.grouped_gemm_formats.dequant_out)?;
+    let formats = metal
+        .grouped_gemm_formats
+        .ok_or(EmitError::RenderKindMismatch {
+            node,
+            expected: "grouped gemm formats resolved from a lowered weight stage",
+            found: "no lowered weight stage",
+        })?;
+    let weight_stage = weight_stage_type(node, &formats.dequant_out)?;
     let weight_element = weight_stage.scalar;
     let weight_tile_bytes = weight_tile_elems * weight_stage.bytes;
     if slim_tgmem_active {
@@ -2472,17 +2479,15 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         ..
     } = &resolved.kind
     {
-        if classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok().is_some() {
+        if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+            .ok()
+            .is_some()
+        {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
-        if classify_dense_batched_gemm(
-            resolved,
-            quantized,
-            numeric_policy,
-            output_axes,
-            knobs,)
-        .ok()
-        .is_some()
+        if classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            .ok()
+            .is_some()
         {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
@@ -2655,7 +2660,13 @@ pub(super) fn push_cooperative_reduce_body(
                 &block,
                 element_type,
                 (epilogue_body, epilogue_operands),
-                &metal.grouped_gemm_formats,
+                &metal
+                    .grouped_gemm_formats
+                    .ok_or(EmitError::RenderKindMismatch {
+                        node: resolved.node,
+                        expected: "grouped gemm formats resolved from a lowered weight stage",
+                        found: "no lowered weight stage",
+                    })?,
             )?;
             return Ok(());
         }
@@ -2677,12 +2688,9 @@ pub(super) fn push_cooperative_reduce_body(
     // above by construction: `classify_dense_batched_gemm` requires BOTH
     // operands unquantized, `classify_tiled_gemm` requires exactly ONE
     // packed. Same preamble ownership as the arm above.
-    if let Ok(block) = classify_dense_batched_gemm(
-        resolved,
-        quantized,
-        numeric_policy,
-        output_axes,
-        knobs,) {
+    if let Ok(block) =
+        classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+    {
         let operand_types = elementwise_operand_types(resolved, knobs)?;
         let weight_binding =
             operand_binding_type(quantized[block.weight], operand_types[block.weight]);

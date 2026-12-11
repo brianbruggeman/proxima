@@ -4,7 +4,7 @@ use proxima_tensor::{gathered_reach, index32_reach_fits};
 
 use super::tests::embedding_lookup_op;
 #[cfg(feature = "metal-grouped-gemm")]
-use super::tests::gathered_matmul_op;
+use super::tests::{default_dequant_target, gathered_matmul_op};
 use super::*;
 #[cfg(feature = "metal-attn-variants")]
 use proxima_numeric::float_layout::FloatLayout;
@@ -401,7 +401,7 @@ fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate
     let bound = flint_down(256, 2048, 512);
 
     // The captured shaders stage activations in the same layout as the weight tile.
-    let captured_tile = GroupedGemmFormats::default().weight_tile;
+    let captured_tile = GroupedGemmFormats::staged_at(default_dequant_target()).weight_tile;
     let captured_knobs =
         EmitKnobs::default().with_grouped_gemm_activation_tile(Some(captured_tile));
     let captured_policy = NumericPolicy::bit_exact().with_input_rounding(true);
@@ -415,7 +415,7 @@ fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate
 
     let default_base = emitted(&bound, false);
     let default_tip = emitted(&bound, true);
-    let source_layout = GroupedGemmFormats::default().activation_source;
+    let source_layout = GroupedGemmFormats::staged_at(default_dequant_target()).activation_source;
     let source_stage = layout_render::hardware_stage_type(&source_layout)
         .expect("the source layout has a Metal type");
     assert!(default_base.contains(&format!("threadgroup {} *act_tile", source_stage.scalar)));

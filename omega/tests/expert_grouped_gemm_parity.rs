@@ -17,18 +17,21 @@
 mod fixture_format;
 
 use omega::MetalError;
-use omega::msl::GroupedGemmFormats;
 use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
 use proxima_numeric::codec::Codec;
+use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::map::{self, AxisIndex, AxisTerm};
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError, append};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError,
+    append,
+};
 
 #[path = "support/grouped_gemm_oracle.rs"]
 mod grouped_gemm_oracle;
 
-use grouped_gemm_oracle::staged_operands;
+use grouped_gemm_oracle::{kernel_weight_stage, production_formats, staged_operands};
+use omega::msl::GroupedGemmFormats;
 
 const MIN_TOKENS_FOR_TILES: usize = omega::sized::TILED_GEMM_MIN_TOKENS as usize;
 const RELATIVE_TOLERANCE: f32 = 2.0e-3;
@@ -204,6 +207,10 @@ struct Outputs {
 }
 
 fn run(case: &Case) -> Outputs {
+    run_under(case, NumericPolicy::default())
+}
+
+fn run_under(case: &Case, policy: NumericPolicy) -> Outputs {
     let Case {
         shape,
         route,
@@ -213,24 +220,26 @@ fn run(case: &Case) -> Outputs {
     let stack = quantized_expert_stack(shape);
     let activation = unit_values(2000, shape.tokens * shape.k, -1.0, 1.0);
     let gate = unit_values(3000, shape.tokens * shape.rows, 0.5, 1.5);
-    let formats = GroupedGemmFormats::default();
+    let packed_weight = QuantizedBlock::Packed {
+        codec: Codec::Q8_0,
+        bytes: &stack,
+    };
+    let formats = GroupedGemmFormats {
+        weight_tile: kernel_weight_stage(policy, packed_weight.format()),
+        ..production_formats()
+    };
     let mut dequantized = vec![0.0f32; shape.experts * shape.rows * shape.k];
     dequantize(&stack, &mut dequantized).expect("the stack is whole q8_0 blocks");
     let (staged_weight, staged_activation) = staged_operands(&formats, &dequantized, &activation);
-    let (reference_program, reference_output) = program_with_weight(shape, *fuse_gate, DType::FLOAT32);
+    let (reference_program, reference_output) =
+        program_with_weight(shape, *fuse_gate, DType::FLOAT32);
     let mut reference_named = vec![
         ("weight", QuantizedBlock::Float32(&staged_weight)),
         ("route", QuantizedBlock::Float32(route)),
         ("activation", QuantizedBlock::Float32(&staged_activation)),
     ];
     let mut named = vec![
-        (
-            "weight",
-            QuantizedBlock::Packed {
-                codec: Codec::Q8_0,
-                bytes: &stack,
-            },
-        ),
+        ("weight", packed_weight),
         ("route", QuantizedBlock::Float32(route)),
         ("activation", QuantizedBlock::Float32(&activation)),
     ];
@@ -250,7 +259,7 @@ fn run(case: &Case) -> Outputs {
         &mut validated,
     )
     .expect("cpu evaluates the gathered q8_0 expert product over the half-staged operands");
-    let plan = omega::plan_named(&program, &[], &named, &outputs, NumericPolicy::default())
+    let plan = omega::plan_named(&program, &[], &named, &outputs, policy)
         .expect("metal plans the gathered q8_0 expert product");
     let kernel_keys = plan.kernel_keys().expect("plan exposes its kernel keys");
     let metal = omega::execute_plan_named(&plan, &named)
@@ -532,12 +541,19 @@ fn the_compacted_pipeline_declares_exactly_the_staging_tile_of_threadgroup_memor
         experts: 8,
     };
     let route = heavy_expert_route(shape.tokens, shape.experts);
-    let outputs = run(&Case {
-        shape,
-        route,
-        fuse_gate: false,
-    });
-    assert!(grouped_kernel_ran(&outputs.kernel_keys), "{:?}", outputs.kernel_keys);
+    let outputs = run_under(
+        &Case {
+            shape,
+            route,
+            fuse_gate: false,
+        },
+        NumericPolicy::default().with_input_rounding(true),
+    );
+    assert!(
+        grouped_kernel_ran(&outputs.kernel_keys),
+        "{:?}",
+        outputs.kernel_keys
+    );
     let lengths: Vec<(String, usize)> = omega::pipeline_cache_keys()
         .into_iter()
         .filter(|key| key.contains("_g10") && key.contains("E_w128") && !key.contains("prepass"))
@@ -545,7 +561,10 @@ fn the_compacted_pipeline_declares_exactly_the_staging_tile_of_threadgroup_memor
             omega::pipeline_static_threadgroup_memory(&key).map(|length| (key, length))
         })
         .collect();
-    assert!(!lengths.is_empty(), "degenerate: no grouped pipeline was compiled");
+    assert!(
+        !lengths.is_empty(),
+        "degenerate: no grouped pipeline was compiled"
+    );
     for (key, length) in &lengths {
         assert_eq!(*length, STAGING_TILE_BYTES, "{key}");
     }
@@ -570,7 +589,12 @@ mod iq4_xs_binding_origin {
 
     fn synthesize_iq4_xs(row: &[f32], out: &mut [u8]) {
         const HALF_SCALE: [u8; 2] = 0x10AFu16.to_le_bytes();
-        for (values, block) in row.as_chunks::<{ iq4_xs::QK_K }>().0.iter().zip(out.as_chunks_mut::<{ iq4_xs::BLOCK_BYTES }>().0.iter_mut()) {
+        for (values, block) in row
+            .as_chunks::<{ iq4_xs::QK_K }>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<{ iq4_xs::BLOCK_BYTES }>().0.iter_mut())
+        {
             let byte_of = |value: f32| ((value + 1.0) * 127.5) as u8;
             block[..2].copy_from_slice(&HALF_SCALE);
             let scales_h = u16::from_le_bytes([byte_of(values[0]), byte_of(values[1])]);
@@ -588,7 +612,10 @@ mod iq4_xs_binding_origin {
         let row_bytes = shape.k / iq4_xs::QK_K * iq4_xs::BLOCK_BYTES;
         let mut stack = vec![0u8; shape.experts * shape.rows * row_bytes];
         let values = unit_values(1000, shape.experts * shape.rows * shape.k, -1.0, 1.0);
-        for (row, target) in values.chunks_exact(shape.k).zip(stack.chunks_exact_mut(row_bytes)) {
+        for (row, target) in values
+            .chunks_exact(shape.k)
+            .zip(stack.chunks_exact_mut(row_bytes))
+        {
             synthesize_iq4_xs(row, target);
         }
         stack
@@ -600,19 +627,30 @@ mod iq4_xs_binding_origin {
 
     impl Mapping {
         fn holding(regions: &[(usize, &[u8])], total: usize) -> Self {
-            let mut buffer = AlignedBuffer::new(total.div_ceil(4), omega::page_size()).expect("page-aligned mapping");
+            let mut buffer = AlignedBuffer::new(total.div_ceil(4), omega::page_size())
+                .expect("page-aligned mapping");
             let base = buffer.as_mut_ptr().cast::<u8>();
             for (origin, bytes) in regions {
-                assert!(origin + bytes.len() <= buffer.len() * 4, "region fits the mapping");
+                assert!(
+                    origin + bytes.len() <= buffer.len() * 4,
+                    "region fits the mapping"
+                );
                 // SAFETY: the region lies inside the allocation (asserted above) and `bytes` is a distinct borrow, so the ranges cannot overlap.
-                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(*origin), bytes.len()) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(*origin), bytes.len())
+                };
             }
             Self { buffer }
         }
 
         fn all_bytes(&self) -> &[u8] {
             // SAFETY: the allocation is `len * 4` initialized bytes, alive as long as `self`.
-            unsafe { core::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), self.buffer.len() * 4) }
+            unsafe {
+                core::slice::from_raw_parts(
+                    self.buffer.as_ptr().cast::<u8>(),
+                    self.buffer.len() * 4,
+                )
+            }
         }
 
         fn region(&self, origin: usize, length: usize) -> &[u8] {
@@ -633,18 +671,33 @@ mod iq4_xs_binding_origin {
         let base = mapping.all_bytes().as_ptr() as usize;
         let activation = unit_values(2000, case.shape.tokens * case.shape.k, -1.0, 1.0);
         let named = [
-            ("weight", QuantizedBlock::Packed { codec: Codec::Iq4Xs, bytes: weight }),
+            (
+                "weight",
+                QuantizedBlock::Packed {
+                    codec: Codec::Iq4Xs,
+                    bytes: weight,
+                },
+            ),
             ("route", QuantizedBlock::Float32(&case.route)),
             ("activation", QuantizedBlock::Float32(&activation)),
         ];
         let outputs = [output];
         let mut free_buffers = proxima_tensor::cpu::BufferPools::default();
         let mut validated = None;
-        let oracle = proxima_tensor::cpu::evaluate_quantized_named_with_scratch(&program, &[], &named, &outputs, &mut free_buffers, &mut validated)
-            .expect("cpu evaluates the gathered iq4_xs expert product");
-        let plan = omega::plan_named(&program, &[], &named, &outputs, NumericPolicy::default()).expect("metal plans the gathered iq4_xs expert product");
+        let oracle = proxima_tensor::cpu::evaluate_quantized_named_with_scratch(
+            &program,
+            &[],
+            &named,
+            &outputs,
+            &mut free_buffers,
+            &mut validated,
+        )
+        .expect("cpu evaluates the gathered iq4_xs expert product");
+        let plan = omega::plan_named(&program, &[], &named, &outputs, NumericPolicy::default())
+            .expect("metal plans the gathered iq4_xs expert product");
         let kernel_keys = plan.kernel_keys().expect("plan exposes its kernel keys");
-        let metal = omega::execute_plan_named(&plan, &named).expect("metal runs the gathered iq4_xs expert product");
+        let metal = omega::execute_plan_named(&plan, &named)
+            .expect("metal runs the gathered iq4_xs expert product");
         Bound {
             output: metal.root().to_vec(),
             oracle: oracle.root().to_vec(),
@@ -656,42 +709,103 @@ mod iq4_xs_binding_origin {
     fn emitted_source(shape: &Shape) -> String {
         let (program, output) = program(shape, false);
         let shapes = proxima_tensor::infer(&program, &[]).expect("the program infers");
-        let bound = proxima_tensor::bind(&program, &shapes, &[output], NumericPolicy::default()).expect("the program binds");
-        let bound: Vec<_> = bound.into_iter().map(|op| fixture_format::reading_packed(op, NodeId(0), Codec::Iq4Xs)).collect();
-        let resolved = bound.iter().find(|op| op.node == output).expect("the reduce node is bound");
-        omega::emit(resolved, NumericPolicy::default()).expect("the grouped kernel emits").source
+        let bound = proxima_tensor::bind(&program, &shapes, &[output], NumericPolicy::default())
+            .expect("the program binds");
+        let bound: Vec<_> = bound
+            .into_iter()
+            .map(|op| fixture_format::reading_packed(op, NodeId(0), Codec::Iq4Xs))
+            .collect();
+        let resolved = bound
+            .iter()
+            .find(|op| op.node == output)
+            .expect("the reduce node is bound");
+        omega::emit(resolved, NumericPolicy::default())
+            .expect("the grouped kernel emits")
+            .source
     }
 
     fn assert_source_has_both_tile_loops(source: &str) {
-        assert!(source.contains("bool weight_words_aligned = (((ulong)weight_bytes) & 3ul) == 0ul;"), "the kernel derives the flag from the bound address");
-        assert!(source.contains("if (weight_words_aligned) {"), "the aligned branch is rendered");
-        assert!(source.contains("    } else {\n"), "the guarded branch is rendered");
+        assert!(
+            source.contains("bool weight_words_aligned = (((ulong)weight_bytes) & 3ul) == 0ul;"),
+            "the kernel derives the flag from the bound address"
+        );
+        assert!(
+            source.contains("if (weight_words_aligned) {"),
+            "the aligned branch is rendered"
+        );
+        assert!(
+            source.contains("    } else {\n"),
+            "the guarded branch is rendered"
+        );
     }
 
     #[test]
-    fn iq4_xs_experts_bound_at_a_non_word_origin_take_the_guarded_loop_and_match_the_aligned_run_bit_for_bit() {
-        let shape = Shape { tokens: 161, rows: 100, k: 512, experts: 6 };
+    fn iq4_xs_experts_bound_at_a_non_word_origin_take_the_guarded_loop_and_match_the_aligned_run_bit_for_bit()
+     {
+        let shape = Shape {
+            tokens: 161,
+            rows: 100,
+            k: 512,
+            experts: 6,
+        };
         let route = heavy_expert_route(shape.tokens, shape.experts);
         let stack = iq4_xs_expert_stack(&shape);
         let misaligned_origin = stack.len().next_multiple_of(4) + MISALIGNED_ORIGIN;
-        let mapping = Mapping::holding(&[(0, &stack), (misaligned_origin, &stack)], misaligned_origin + stack.len());
+        let mapping = Mapping::holding(
+            &[(0, &stack), (misaligned_origin, &stack)],
+            misaligned_origin + stack.len(),
+        );
         omega::backend::register_checkpoint_mapping(mapping.all_bytes());
-        let case = Case { shape, route, fuse_gate: false };
+        let case = Case {
+            shape,
+            route,
+            fuse_gate: false,
+        };
 
         let aligned = run_at(&case, &mapping, 0, stack.len());
         let misaligned = run_at(&case, &mapping, misaligned_origin, stack.len());
         omega::backend::unregister_checkpoint_mapping(mapping.all_bytes());
 
-        assert_eq!(aligned.origin % 4, 0, "the control binds the weights at a word origin");
-        assert_eq!(misaligned.origin % 4, MISALIGNED_ORIGIN, "the weights are bound {MISALIGNED_ORIGIN} bytes past a word");
+        assert_eq!(
+            aligned.origin % 4,
+            0,
+            "the control binds the weights at a word origin"
+        );
+        assert_eq!(
+            misaligned.origin % 4,
+            MISALIGNED_ORIGIN,
+            "the weights are bound {MISALIGNED_ORIGIN} bytes past a word"
+        );
         assert_source_has_both_tile_loops(&emitted_source(&case.shape));
         for run in [&aligned, &misaligned] {
-            assert!(grouped_kernel_ran(&run.kernel_keys), "the expert-grouped tiled kernel was never selected: {:?}", run.kernel_keys);
-            assert_eq!(run.output.len(), case.shape.tokens * case.shape.rows, "degenerate: metal produced no output");
+            assert!(
+                grouped_kernel_ran(&run.kernel_keys),
+                "the expert-grouped tiled kernel was never selected: {:?}",
+                run.kernel_keys
+            );
+            assert_eq!(
+                run.output.len(),
+                case.shape.tokens * case.shape.rows,
+                "degenerate: metal produced no output"
+            );
             let worst = worst_relative_row_error(&run.oracle, &run.output, case.shape.rows);
-            assert!(worst <= RELATIVE_TOLERANCE, "origin {} drifted from the f32 oracle by {worst:e} of a row's norm", run.origin);
+            assert!(
+                worst <= RELATIVE_TOLERANCE,
+                "origin {} drifted from the f32 oracle by {worst:e} of a row's norm",
+                run.origin
+            );
         }
-        let differing = aligned.output.iter().zip(&misaligned.output).filter(|(left, right)| left.to_bits() != right.to_bits()).count();
-        assert_eq!(differing, 0, "{differing} of {} outputs differ between the aligned and the misaligned binding", aligned.output.len());
+        let differing = aligned
+            .output
+            .iter()
+            .zip(&misaligned.output)
+            .filter(|(left, right)| left.to_bits() != right.to_bits())
+            .count();
+        assert_eq!(
+            differing,
+            0,
+            "{differing} of {} outputs differ between the aligned and the misaligned binding",
+            aligned.output.len()
+        );
     }
 }

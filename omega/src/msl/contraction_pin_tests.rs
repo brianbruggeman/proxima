@@ -40,9 +40,22 @@ const CELLS: [&str; 9] = [
     "dense_batched_at_grid_minimum",
 ];
 
+/// `stamped` with the weight stage a lowering after the stamp writes under the production policy
+/// and nothing else, so every other recorded column keeps reading the op as the cell built it.
+fn with_stage_lowered_after_the_stamp(mut stamped: BoundOp) -> BoundOp {
+    let mut relowered = [stamped.clone()];
+    lower(
+        &mut relowered,
+        NumericPolicy::bit_exact().with_input_rounding(true),
+        &executes(),
+    );
+    stamped.contraction_weight_stage = relowered[0].contraction_weight_stage;
+    stamped
+}
+
 fn with_weight(bound: BoundOp, codec: Codec) -> BoundOp {
     let weight = bound.operands()[0].0;
-    reading_packed(bound, weight, codec)
+    with_stage_lowered_after_the_stamp(reading_packed(bound, weight, codec))
 }
 
 fn with_broadcast_epilogue(mut bound: BoundOp) -> BoundOp {
@@ -59,7 +72,11 @@ fn with_broadcast_epilogue(mut bound: BoundOp) -> BoundOp {
 
 fn with_activation_pair(bound: BoundOp, weight: Codec, activation: Codec) -> BoundOp {
     let other = bound.operands()[1].0;
-    reading_packed(with_weight(bound, weight), other, activation)
+    with_stage_lowered_after_the_stamp(reading_packed(
+        with_weight(bound, weight),
+        other,
+        activation,
+    ))
 }
 
 fn packed_cells(codec: Codec, activation: Codec) -> Vec<(&'static str, BoundOp)> {
@@ -139,13 +156,10 @@ fn render_row(
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let (_, _, axes) = reduce_fields(bound);
     let diagnose_tiled = diagnose_tiled_gemm_block(bound, &codecs, &axes);
-    let diagnose_dense =
-        diagnose_dense_batched_gemm_block(bound, &codecs, numeric, &axes);
+    let diagnose_dense = diagnose_dense_batched_gemm_block(bound, &codecs, numeric, &axes);
     let low = lowered(bound, numeric, knobs);
     let class_tiled = classify_tiled_gemm(&low, &codecs, &axes, knobs).map(drop);
-    let class_dense =
-        classify_dense_batched_gemm(&low, &codecs, numeric, &axes, knobs)
-            .map(drop);
+    let class_dense = classify_dense_batched_gemm(&low, &codecs, numeric, &axes, knobs).map(drop);
     format!(
         "{cell} codec={codec} policy={policy_label} knobs={knob_label} \
          form={:?} batched_form={:?} diagnose_tiled={diagnose_tiled:?} \

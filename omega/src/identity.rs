@@ -39,20 +39,30 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use proxima_numeric::NumericPolicy;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::{BoundOperand, ComposedBody, Keep, ReduceInit, ScalarOp, StepArg};
-use proxima_numeric::{NumericPolicy};
 
 /// A proved name for a format or layout: FNV-1a over its `Debug` text, which prints every field of
 /// the description, as 16 hex digits. Two descriptions that differ in any field get different
 /// names, so a cache key or helper name built from it cannot let two formats share a kernel.
 // only the kernel-rendering backends name kernels; a build with none of them has no caller
-#[cfg_attr(not(any(test, all(feature = "metal", target_os = "macos"), feature = "wgpu-backend", feature = "cuda")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "metal", target_os = "macos"),
+        feature = "wgpu-backend",
+        feature = "cuda"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn description_fingerprint(description: &impl core::fmt::Debug) -> String {
     let hash = format!("{description:?}")
         .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |state, byte| (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+        .fold(0xcbf2_9ce4_8422_2325_u64, |state, byte| {
+            (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
     format!("{hash:016x}")
 }
 
@@ -432,7 +442,11 @@ pub(crate) struct MetalOnlyExtras {
     /// that differs from what `tiled_gemm_staging_layout` alone selects appends a `_g<stage><name>`
     /// suffix, so two configs that render different grouped kernels never share a pipeline while
     /// the default and staging-only identities stay what they were.
-    pub grouped_gemm_formats: crate::msl::GroupedGemmFormats,
+    pub grouped_gemm_formats: Option<crate::msl::GroupedGemmFormats>,
+    /// The layout of the device's MMA operand (`ContractionLimits::mma_operand`), the weight
+    /// stage a granted policy lowers to. A weight lowered to any other stage appends `_g<stage>`
+    /// suffixes against it; `None` when the device states none.
+    pub mma_operand_layout: Option<FloatLayout>,
 }
 
 impl MetalOnlyExtras {
@@ -582,10 +596,7 @@ pub(crate) fn init_token(init: ReduceInit) -> &'static str {
 /// contributes nothing to [`kernel_identity`] when true, matching every
 /// renderer's own "no fused epilogue anywhere names exactly what it always
 /// did" posture.
-pub(crate) fn reduce_epilogue_is_identity(
-    body: &ComposedBody,
-    operands: &[BoundOperand],
-) -> bool {
+pub(crate) fn reduce_epilogue_is_identity(body: &ComposedBody, operands: &[BoundOperand]) -> bool {
     operands.is_empty()
         && body.steps.len() == 1
         && body.steps[0].op == ScalarOp::Identity
@@ -615,8 +626,8 @@ pub(crate) fn signed_name_part(value: i64) -> String {
 mod gated {
     use alloc::string::ToString;
 
+    use proxima_numeric::DType;
     use proxima_tensor::{BoundOp, BoundOpKind};
-    use proxima_numeric::{DType};
 
     use super::*;
     #[cfg(feature = "metal-attn-split-rows")]
@@ -737,7 +748,11 @@ mod gated {
                     format!("_r{rotary_dim}")
                 };
                 let sink_token = if *attention_sink { "_sk" } else { "" };
-                let plane_token = if *planes == proxima_tensor::bind::ScorePlanes::Whole { "_wp" } else { "" };
+                let plane_token = if *planes == proxima_tensor::bind::ScorePlanes::Whole {
+                    "_wp"
+                } else {
+                    ""
+                };
                 // the row-tiled source reads its row count from `u.total_elements`
                 // and the cached bound from `in8`, so the key names the tile class
                 // (rows per threadgroup, simdgroups, block) instead of `q`/`c`/`n`/`x`:
@@ -879,7 +894,11 @@ mod gated {
             } => format!(
                 "{prefix}_moe_topk_e{expert_count}_k{top_k}{}{}",
                 if stacked.is_some() { "_stacked" } else { "" },
-                if weighting.reads_weight_scores() { "_selected" } else { "" }
+                if weighting.reads_weight_scores() {
+                    "_selected"
+                } else {
+                    ""
+                }
             ),
             BoundOpKind::TopFractionSelect {
                 rows,
@@ -1029,7 +1048,13 @@ mod gated {
         }
         if let Some(extents) = &metal.serial_fold_extents {
             identity.push_str("_sf");
-            identity.push_str(&extents.iter().map(u64::to_string).collect::<Vec<_>>().join("x"));
+            identity.push_str(
+                &extents
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join("x"),
+            );
         }
         if let Some((feature_axis, token_axis, batch_axes, weight_operand, other_operand)) =
             metal.dense_batched_gemm_axes
@@ -1090,23 +1115,30 @@ mod gated {
             identity.push_str("_stg");
             identity.push_str(layout.format_name().unwrap_or("custom"));
         }
-        push_grouped_gemm_tokens(
-            &mut identity,
-            metal.tiled_gemm_staging_layout,
-            metal.grouped_gemm_formats,
-        );
+        if let Some(formats) = metal.grouped_gemm_formats {
+            push_grouped_gemm_tokens(
+                &mut identity,
+                (metal.tiled_gemm_staging_layout, metal.mma_operand_layout),
+                formats,
+            );
+        }
 
         identity
     }
 
     /// One `_g<stage>_<layout>` suffix per grouped-GEMM stage that differs from the formats
-    /// `tiled_gemm_staging_layout` alone selects, so a default config's identity is unchanged.
+    /// `tiled_gemm_staging_layout` alone selects with the weight staged at the device's configured
+    /// MMA operand, so a default config's identity is unchanged and a weight lowered to any other
+    /// stage never shares a pipeline with it.
     fn push_grouped_gemm_tokens(
         identity: &mut String,
-        staging: Option<FloatLayout>,
+        (staging, operand): (Option<FloatLayout>, Option<FloatLayout>),
         formats: crate::msl::GroupedGemmFormats,
     ) {
-        let baseline = crate::msl::GroupedGemmFormats::from_staging(staging);
+        let baseline = crate::msl::GroupedGemmFormats::from_staging(
+            staging,
+            operand.unwrap_or(formats.dequant_out),
+        );
         for ((stage, layout), (_, base)) in formats.stages().into_iter().zip(baseline.stages()) {
             if layout != base {
                 identity.push_str("_g");
@@ -1131,8 +1163,10 @@ mod gated {
 
         #[test]
         fn every_codec_gets_a_name_no_other_codec_shares() {
-            let tokens: Vec<(Codec, String)> =
-                Codec::ALL.iter().map(|codec| (*codec, token(*codec))).collect();
+            let tokens: Vec<(Codec, String)> = Codec::ALL
+                .iter()
+                .map(|codec| (*codec, token(*codec)))
+                .collect();
 
             let collisions: Vec<(Codec, Codec)> = tokens
                 .iter()
@@ -1146,7 +1180,11 @@ mod gated {
                 .collect();
 
             assert!(!tokens.is_empty(), "an empty codec list compares nothing");
-            assert_eq!(collisions, Vec::new(), "two codecs share a kernel identity token");
+            assert_eq!(
+                collisions,
+                Vec::new(),
+                "two codecs share a kernel identity token"
+            );
         }
 
         fn is_c_identifier(text: &str) -> bool {
@@ -1154,7 +1192,10 @@ mod gated {
             let starts_well = characters
                 .next()
                 .is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
-            starts_well && text.chars().all(|character| character.is_ascii_alphanumeric() || character == '_')
+            starts_well
+                && text
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
         }
 
         #[test]
@@ -1193,7 +1234,10 @@ mod gated {
                 assert_ne!(changed, format, "the edit must change the description");
                 let changed_token = token(changed);
                 assert_ne!(changed_token, token(format));
-                assert!(!originals.contains(&changed_token), "an edited format took a shipped format's token");
+                assert!(
+                    !originals.contains(&changed_token),
+                    "an edited format took a shipped format's token"
+                );
                 checked += 1;
             }
             assert_eq!(checked, 36);
@@ -1203,7 +1247,11 @@ mod gated {
         #[test]
         fn a_dense_operand_token_is_not_a_format_token() {
             assert_eq!(operand_format_token(None), "f");
-            assert!(Codec::ALL.iter().all(|format| token(*format).starts_with(FORMAT_MARKER)));
+            assert!(
+                Codec::ALL
+                    .iter()
+                    .all(|format| token(*format).starts_with(FORMAT_MARKER))
+            );
         }
 
         #[test]
@@ -1220,7 +1268,11 @@ mod gated {
                 .collect();
 
             assert_eq!(tokens.len(), Codec::ALL.len() + Codec::UNTAGGED.len() + 1);
-            assert_eq!(offenders, Vec::<&String>::new(), "a codec token is not identifier-safe");
+            assert_eq!(
+                offenders,
+                Vec::<&String>::new(),
+                "a codec token is not identifier-safe"
+            );
         }
 
         #[test]
@@ -1229,7 +1281,12 @@ mod gated {
             let weight_node = bound.operands()[0].0;
             let bound = crate::fixture_format::reading_packed(bound, weight_node, Codec::Ptq1_0);
 
-            for language in [KernelLanguage::Metal, KernelLanguage::Wgsl, KernelLanguage::Cuda, KernelLanguage::Hip] {
+            for language in [
+                KernelLanguage::Metal,
+                KernelLanguage::Wgsl,
+                KernelLanguage::Cuda,
+                KernelLanguage::Hip,
+            ] {
                 let identity = kernel_identity(
                     language,
                     &bound,

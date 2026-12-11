@@ -2,8 +2,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
-use proxima_numeric::{DType};
+use proxima_numeric::DType;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map,
+};
 
 use super::*;
 
@@ -66,10 +68,13 @@ pub fn matmul_op(m: u32, k: u32, n: u32) -> BoundOp {
 }
 
 pub fn e3m2_kernel_source(bound: &BoundOp) -> String {
-    let packed = crate::fixture_format::reading_packed(bound.clone(), bound.operands()[0].0, Codec::Fp6E3M2);
-    emit(&packed, NumericPolicy::default())
-        .expect("an e3m2 kernel emits")
-        .source
+    e3m2_kernel_source_under(bound, NumericPolicy::default())
+}
+
+pub fn e3m2_kernel_source_under(bound: &BoundOp, policy: NumericPolicy) -> String {
+    let packed =
+        crate::fixture_format::reading_packed(bound.clone(), bound.operands()[0].0, Codec::Fp6E3M2);
+    emit(&packed, policy).expect("an e3m2 kernel emits").source
 }
 
 pub fn full_matvec_source(rows: u32, reduction: u32) -> String {

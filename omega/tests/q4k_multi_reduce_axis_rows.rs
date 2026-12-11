@@ -28,7 +28,9 @@ use proxima_tensor::{
 #[path = "support/grouped_gemm_oracle.rs"]
 mod grouped_gemm_oracle;
 
-use grouped_gemm_oracle::{rounded_through, staged_operands};
+use grouped_gemm_oracle::{
+    kernel_weight_stage, production_formats, rounded_through, staged_operands,
+};
 
 const HEADS: u32 = 16;
 const HEAD_DIM: u32 = 128;
@@ -685,7 +687,10 @@ fn run_case_or_refusal(
     assert_eq!(cpu_out.len(), tokens * N, "{label} cpu output length");
     let effective = effective_activation(variant, &inputs, tokens);
     let expected = reference(fixture, &effective, tokens);
-    let formats = GroupedGemmFormats::default();
+    let formats = GroupedGemmFormats {
+        weight_tile: kernel_weight_stage(NumericPolicy::default(), blocks[0].format()),
+        ..production_formats()
+    };
     let (_, staged_activation) = staged_operands(&formats, &[], &decoded!(effective));
     let staged_expected = reference(
         &weight_tile_staged(fixture, &formats),

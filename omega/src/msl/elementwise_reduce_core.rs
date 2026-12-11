@@ -197,15 +197,22 @@ pub(super) fn render_reduce(
     let mut source = String::new();
     preamble(&mut source);
     push_scaled_float_decoders(&mut source, quantized);
-    push_tiled_decode(
-        &mut source,
-        tiled_decode_codec_of(resolved, quantized, output_axes, knobs),
-        knobs.grouped_gemm_formats().dequant_out,
-    );
+    let tiled_codec = tiled_decode_codec_of(resolved, quantized, output_axes, knobs);
+    let decode_stage = tiled_codec
+        .map(|_| weight_stage_layout(resolved, knobs))
+        .transpose()?;
+    push_tiled_decode(&mut source, tiled_codec, decode_stage);
 
     let mut operand_types = [element_type; 2];
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved) {
-        let layout = metal.grouped_gemm_formats.activation_source;
+        let layout = metal
+            .grouped_gemm_formats
+            .ok_or(EmitError::RenderKindMismatch {
+                node: resolved.node,
+                expected: "grouped gemm formats resolved from a lowered weight stage",
+                found: "no lowered weight stage",
+            })?
+            .activation_source;
         let activation =
             layout_render::hardware_stage_type(&layout).ok_or(EmitError::UnsupportedDType {
                 node: resolved.operands()[slot].0,
