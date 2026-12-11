@@ -57,6 +57,7 @@ pub(super) fn step<B: Deref<Target = [f32]>>(
         }
         let mut output = take_or_allocate(wide_pool, computed.output_len());
         output.fill(0.0);
+        widen_narrow_operands(computed, buffers, wide, wide_pool, Element::from_literal);
         run_wide(computed, buffers, exact, wide, &mut output)?;
         // an f64 constant's literal is an f32, so its f32 copy is exact: a
         // fused f32 kernel reading the count a norm divides by gets it there
@@ -82,6 +83,39 @@ pub(super) fn step<B: Deref<Target = [f32]>>(
             Ok(IslandStep::Narrowed(narrowed))
         }
         None => Ok(IslandStep::NotIsland),
+    }
+}
+
+/// Places each narrow operand of a fused elementwise wide node into the wide
+/// table, exactly: a graph input or a narrow node the wide body reads has no
+/// wide buffer of its own. The single-operand convert and the narrow-element
+/// fold read their narrow operand directly and are left alone.
+fn widen_narrow_operands<E: Element, V: Copy, B: Deref<Target = [V]>>(
+    computed: &BoundOp,
+    buffers: &[Option<B>],
+    wide: &mut [Option<Cow<'static, [E]>>],
+    wide_pool: &mut Vec<Vec<E>>,
+    convert: impl Fn(V) -> E,
+) {
+    let BoundOpKind::Elementwise { operands, .. } = &computed.kind else {
+        return;
+    };
+    if operands.len() < 2 {
+        return;
+    }
+    for (source, _, _, _) in operands {
+        let index = source.0 as usize;
+        let narrow = buffers.get(index).and_then(Option::as_deref);
+        let Some((narrow, slot)) = narrow.zip(wide.get_mut(index)) else {
+            continue;
+        };
+        if slot.is_none() {
+            let mut widened = take_or_allocate(wide_pool, narrow.len());
+            for (target, &value) in widened.iter_mut().zip(narrow) {
+                *target = convert(value);
+            }
+            *slot = Some(Cow::Owned(widened));
+        }
     }
 }
 

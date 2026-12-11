@@ -535,6 +535,69 @@ mod tests {
         assert_ne!(words, vec![0.0], "control: a narrow pass reads zero");
     }
 
+    fn wide_square_minus_one_program(wide: DType) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let shape = || vec![Extent::Static(4)];
+        let base = input_leaf(&mut program, WORD, shape(), "base");
+        let one = input_leaf(&mut program, WORD, shape(), "one");
+        let squared = elementwise(
+            &mut program,
+            wide,
+            ScalarOp::Multiply,
+            &[(base, "s->s"), (base, "s->s")],
+        )
+        .expect("a wide multiply of two graph inputs builds");
+        let operands = [(squared, "s->s"), (one, "s->s")];
+        let node = elementwise(&mut program, wide, ScalarOp::Subtract, &operands)
+            .expect("a wide subtract builds");
+        (program, node)
+    }
+
+    #[test]
+    fn a_graph_input_read_by_a_wide_node_is_widened_before_the_arithmetic() {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let (program, node) = wide_square_minus_one_program(wide);
+        let two: ConstantLiteral = 2.0;
+        let base = 1.0 + two.powi(-12);
+        let named: [(&str, &[ConstantLiteral]); 2] = [("base", &[base; 4]), ("one", &[1.0; 4])];
+
+        let evaluated = evaluate_named(&program, &[], &named, &[node]).expect("wide inputs run");
+
+        let (stored, _) = evaluated.get_typed(node).expect("the output is held");
+        let words = stored.to_words().expect("the wide row reads as words");
+        assert_eq!(words, vec![two.powi(-11) + two.powi(-24); 4]);
+        assert_ne!(
+            words,
+            vec![two.powi(-11); 4],
+            "control: a narrow multiply loses the low bit"
+        );
+    }
+
+    #[test]
+    fn a_wide_maximum_of_two_graph_inputs_picks_the_larger_per_element() {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let mut program = Vec::new();
+        let shape = || vec![Extent::Static(4)];
+        let left = input_leaf(&mut program, WORD, shape(), "left");
+        let right = input_leaf(&mut program, WORD, shape(), "right");
+        let operands = [(left, "s->s"), (right, "s->s")];
+        let node = elementwise(&mut program, wide, ScalarOp::Maximum, &operands)
+            .expect("a wide maximum builds");
+
+        let evaluated = evaluate(&program, node).expect("a wide maximum of inputs runs");
+
+        let (stored, _) = evaluated.get_typed(node).expect("the output is held");
+        let words = stored.to_words().expect("the wide row reads as words");
+        assert_eq!(words, vec![3.0, 1.5, 4.0, 7.0]);
+        assert_ne!(
+            words,
+            LEFT.to_vec(),
+            "control: the right operand wins at index 2"
+        );
+    }
+
     #[test]
     fn a_wide_output_that_is_not_an_island_node_is_refused_naming_the_node() {
         let fixture = crate::test_support::widened_sum_of_squares(1, 1);
