@@ -77,6 +77,8 @@ mod conv_integer;
 mod deform_conv;
 mod det;
 mod dft;
+#[cfg(test)]
+mod dft_plan;
 mod einsum;
 mod extra;
 mod flex_attention;
