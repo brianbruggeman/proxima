@@ -278,7 +278,7 @@ pub(super) fn finish(
     shapes: &shape::Shapes,
     effective_outputs: &[NodeId],
     mut buffers: Vec<Option<Cow<'_, [f32]>>>,
-    exact: Vec<Option<TypedBuffer>>,
+    exact: &[Option<TypedBuffer>],
     root: NodeId,
     peak_live_buffers: usize,
 ) -> Result<Evaluated, TensorError> {
@@ -688,9 +688,11 @@ pub struct StaticArena {
     /// to the next node that needs an output; persists across calls, so a
     /// steady-state call allocates nothing.
     pub(super) free_buffers: Vec<Vec<f32>>,
-    /// Retired f64 island buffers ([`float64_island`]), reused by the next
-    /// call's FLOAT64 nodes the way `free_buffers` serves the f32 ones.
-    pub(super) wide_pool: Vec<Vec<f64>>,
+    /// Retired typed buffers ([`float64_island`]'s f64 accumulation and the
+    /// exact table's Int32 index nodes), reused by the next call the way
+    /// `free_buffers` serves the f32 ones — one list matched by dtype and
+    /// capacity instead of a per-format `Vec<Vec<f64>>`.
+    pub(super) typed_pool: Vec<TypedBuffer>,
     /// The most buffers the retirement schedule holds live at once, counted
     /// the way `evaluate_quantized_with_scratch` counts them (inputs live
     /// from the start, one per produced node, one per fused fire, one less
@@ -993,7 +995,13 @@ pub(super) fn build_static_arena_with_packed(
             cpu_executes(false),
             &mut output,
         )?;
-        exact_store::step(computed, elements[position], &mut output, &mut exact)?;
+        let mut build_pool = Vec::new();
+        exact_store::step(
+            computed,
+            elements[position],
+            &mut output,
+            (&mut exact, &mut build_pool),
+        )?;
         buffers[node_index] = Some(output);
     }
 
@@ -1025,7 +1033,7 @@ pub(super) fn build_static_arena_with_packed(
         materialize_packed,
         retires,
         free_buffers: Vec::new(),
-        wide_pool: Vec::new(),
+        typed_pool: Vec::new(),
         peak_live_buffers: 0,
     };
     arena.peak_live_buffers = arena.peak_live_under(&logical_retires);
@@ -1415,7 +1423,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 &mut arena.buffers,
                 &arena.exact,
                 &mut wide,
-                &mut arena.wide_pool,
+                &mut arena.typed_pool,
                 &mut arena.free_buffers,
                 program_len,
             )? {
@@ -1423,7 +1431,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 float64_island::IslandStep::Wide => {
                     float64_island::retire(
                         &mut wide,
-                        &mut arena.wide_pool,
+                        &mut arena.typed_pool,
                         &arena.retires[position],
                         |_| false,
                     );
@@ -1437,7 +1445,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                     }
                     float64_island::retire(
                         &mut wide,
-                        &mut arena.wide_pool,
+                        &mut arena.typed_pool,
                         &arena.retires[position],
                         |_| false,
                     );
@@ -1529,7 +1537,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 computed,
                 arena.elements[position],
                 &mut output,
-                &mut arena.exact,
+                (&mut arena.exact, &mut arena.typed_pool),
             )?;
             arena.buffers[node_index] = Some(output);
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
@@ -1663,7 +1671,7 @@ pub(super) fn run_resolved_nodes_in_arena(
         }
         float64_island::retire(
             &mut wide,
-            &mut arena.wide_pool,
+            &mut arena.typed_pool,
             &arena.retires[position],
             |_| false,
         );

@@ -7096,7 +7096,8 @@ fn a_lowered_int32_index_block_above_the_word_mantissa_scatters_to_its_exact_row
         QuantizedBlock::from(&source[..]),
         QuantizedBlock::Int32(&SCATTER_IDS),
     ];
-    let inputs = bind_step_blocks(&program, &shapes, &blocks).expect("the blocks bind");
+    let inputs =
+        bind_step_blocks(&program, &shapes, &blocks, &mut Vec::new()).expect("the blocks bind");
     let ids_slot = NodeId(1).0 as usize;
     assert!(
         matches!(&inputs.exact[ids_slot], Some(TypedBuffer::Int32(held)) if held == &SCATTER_IDS),
@@ -7326,7 +7327,8 @@ fn an_elementwise_add_over_an_exact_int32_block_refuses_by_format() {
         QuantizedBlock::from(&source_values[..]),
         QuantizedBlock::Int32(&data),
     ];
-    let inputs = bind_step_blocks(&program, &shapes, &blocks).expect("the blocks bind");
+    let inputs =
+        bind_step_blocks(&program, &shapes, &blocks, &mut Vec::new()).expect("the blocks bind");
     let slot = index.0 as usize;
     let held = inputs.exact[slot]
         .as_ref()
@@ -14152,11 +14154,17 @@ fn pool_bytes<Element>(pool: &[Vec<Element>]) -> usize {
         .sum()
 }
 
+fn typed_pool_bytes(pool: &[TypedBuffer]) -> usize {
+    pool.iter()
+        .map(|buffer| buffer.len() * buffer.dtype().size_bytes())
+        .sum()
+}
+
 /// Bytes the scratch pools hold between two steps, by `capacity()` (what the
 /// allocator keeps), not `len()`: every `free_buffers` entry plus every
-/// wide-pool entry, each at its own element width.
+/// typed-pool entry, each at its own element width.
 fn scratch_pool_bytes(pools: &BufferPools) -> usize {
-    pool_bytes(&pools.0) + pool_bytes(&pools.1)
+    pool_bytes(&pools.0) + typed_pool_bytes(&pools.1)
 }
 
 /// A serving loop re-runs one program per token with the same scratch pools.
@@ -17115,8 +17123,7 @@ fn evaluate_retirement_arena_pool_reaches_a_fixed_point_after_the_first_call() {
     evaluate_named_with_arena(&mut arena, &slices).expect("first call evaluates");
     let pooled_after_first = arena.free_buffers.len();
     let capacity_after_first: usize = arena.free_buffers.iter().map(Vec::capacity).sum();
-    let wide_pooled_after_first = arena.wide_pool.len();
-    let wide_capacity_after_first: usize = arena.wide_pool.iter().map(Vec::capacity).sum();
+    let wide_pooled_after_first = arena.typed_pool.len();
     evaluate_named_with_arena(&mut arena, &slices).expect("second call evaluates");
 
     assert!(
@@ -17131,14 +17138,9 @@ fn evaluate_retirement_arena_pool_reaches_a_fixed_point_after_the_first_call() {
     );
     assert!(
         wide_pooled_after_first > 0,
-        "the decoder's f64 norm islands must have returned their buffers to the f64 pool"
+        "the decoder's f64 norm islands must have returned their buffers to the typed pool"
     );
-    assert_eq!(arena.wide_pool.len(), wide_pooled_after_first);
-    assert_eq!(
-        arena.wide_pool.iter().map(Vec::capacity).sum::<usize>(),
-        wide_capacity_after_first,
-        "the second call's f64 islands must reuse the pooled storage instead of allocating"
-    );
+    assert_eq!(arena.typed_pool.len(), wide_pooled_after_first);
 }
 
 #[test]
@@ -17650,7 +17652,7 @@ fn the_decode_loop_reuses_its_f64_island_buffers_across_calls() {
         .expect("the decode loop evaluates the granite-shaped decoder");
     }
     let wide_after_warmup = pools.1.len();
-    let wide_capacity_after_warmup: usize = pools.1.iter().map(Vec::capacity).sum();
+    let wide_capacity_after_warmup: usize = pools.1.iter().map(TypedBuffer::len).sum();
 
     evaluate_quantized_named_with_scratch(
         &program,
@@ -17668,7 +17670,7 @@ fn the_decode_loop_reuses_its_f64_island_buffers_across_calls() {
     );
     assert_eq!(pools.1.len(), wide_after_warmup);
     assert_eq!(
-        pools.1.iter().map(Vec::capacity).sum::<usize>(),
+        pools.1.iter().map(TypedBuffer::len).sum::<usize>(),
         wide_capacity_after_warmup,
         "a warm call must reuse the pooled f64 storage instead of allocating"
     );

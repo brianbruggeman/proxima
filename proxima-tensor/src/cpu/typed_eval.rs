@@ -68,6 +68,12 @@ pub(super) trait Element: Copy + Default + 'static {
     fn unwrap_block(buffer: &TypedBuffer) -> Option<&[Self]>;
     fn wrap(data: Vec<Self>) -> TypedBuffer;
     fn unwrap_owned(buffer: TypedBuffer) -> Result<Vec<Self>, TypedBuffer>;
+
+    /// The backing `Vec` capacity of a buffer of this element's dtype, `None`
+    /// for any other dtype — the mixed-dtype pool's best-fit axis, read
+    /// without naming a variant.
+    fn block_capacity(buffer: &TypedBuffer) -> Option<usize>;
+
     fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError>;
 
     /// The reduce seed for `init`, in this element's own type — the typed
@@ -147,6 +153,13 @@ macro_rules! impl_element_signed_integer {
                 match buffer {
                     TypedBuffer::$variant(data) => Ok(data),
                     other => Err(other),
+                }
+            }
+
+            fn block_capacity(buffer: &TypedBuffer) -> Option<usize> {
+                match buffer {
+                    TypedBuffer::$variant(data) => Some(data.capacity()),
+                    _ => None,
                 }
             }
 
@@ -260,6 +273,13 @@ macro_rules! impl_element_unsigned_integer {
                 match buffer {
                     TypedBuffer::$variant(data) => Ok(data),
                     other => Err(other),
+                }
+            }
+
+            fn block_capacity(buffer: &TypedBuffer) -> Option<usize> {
+                match buffer {
+                    TypedBuffer::$variant(data) => Some(data.capacity()),
+                    _ => None,
                 }
             }
 
@@ -381,6 +401,13 @@ macro_rules! impl_buffer_access {
             match buffer {
                 TypedBuffer::$variant(data) => Ok(data),
                 other => Err(other),
+            }
+        }
+
+        fn block_capacity(buffer: &TypedBuffer) -> Option<usize> {
+            match buffer {
+                TypedBuffer::$variant(data) => Some(data.capacity()),
+                _ => None,
             }
         }
     };
@@ -561,6 +588,13 @@ macro_rules! impl_element_narrow_float {
                 match buffer {
                     TypedBuffer::$variant(data) => Ok(data),
                     other => Err(other),
+                }
+            }
+
+            fn block_capacity(buffer: &TypedBuffer) -> Option<usize> {
+                match buffer {
+                    TypedBuffer::$variant(data) => Some(data.capacity()),
+                    _ => None,
                 }
             }
 

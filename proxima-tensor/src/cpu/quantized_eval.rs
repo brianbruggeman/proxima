@@ -6,9 +6,11 @@ use proxima_numeric::float_layout_codec;
 use smallvec::SmallVec;
 
 /// The buffers a CPU evaluation reuses across calls: `.0` holds freed f32
-/// node outputs, `.1` the f64 ones of a norm's widened accumulation. A caller
-/// that keeps one across decode steps allocates neither after the first.
-pub type BufferPools = (Vec<Vec<f32>>, Vec<Vec<f64>>);
+/// node outputs, `.1` one typed free list matched by dtype and capacity —
+/// the f64 island's widened accumulation and the exact table's Int32 index
+/// nodes draw from and return to it. A caller that keeps one across decode
+/// steps allocates neither after the first.
+pub type BufferPools = (Vec<Vec<f32>>, Vec<TypedBuffer>);
 
 /// [`evaluate`]'s counterpart for a program with one `Q4_K`-quantized weight
 /// operand — the entry point that actually reaches the fused decode path, which
@@ -653,7 +655,7 @@ pub(super) fn evaluate_quantized_with_shapes(
             &mut binder,
         )?;
     }
-    let mut inputs = bind_step_blocks(program, &shapes, blocks)?;
+    let mut inputs = bind_step_blocks(program, &shapes, blocks, &mut pools.1)?;
     effective_step_outputs(program, outputs)?;
     let quantized_weight_nodes: BTreeSet<NodeId> =
         inputs.quantized_weights.keys().copied().collect();
@@ -729,7 +731,7 @@ pub fn step_bind_request(
     outputs: &[NodeId],
 ) -> Result<(shape::Shapes, Vec<NodeId>, bind::LeafFormats), TensorError> {
     let shapes = shape::infer(program, symbols)?;
-    let inputs = bind_step_blocks(program, &shapes, blocks)?;
+    let inputs = bind_step_blocks(program, &shapes, blocks, &mut Vec::new())?;
     let (_, effective_outputs) = effective_step_outputs(program, outputs)?;
     let planning_outputs =
         quantized_gather_planning_outputs(program, &inputs.quantized_weights, &effective_outputs);
@@ -758,6 +760,7 @@ pub(super) fn bind_step_blocks<'call>(
     program: &[Op],
     shapes: &shape::Shapes,
     blocks: &[QuantizedBlock<'call>],
+    typed_pool: &mut Vec<TypedBuffer>,
 ) -> Result<StepInputs<'call>, TensorError> {
     let block_nodes = block_node_ids(program);
     if blocks.len() != block_nodes.len() {
@@ -791,7 +794,9 @@ pub(super) fn bind_step_blocks<'call>(
                         found: data.len(),
                     });
                 }
-                exact[node.0 as usize] = Some(TypedBuffer::Int32(data.to_vec()));
+                let mut held = take_or_allocate_element::<i32>(typed_pool, data.len());
+                held.copy_from_slice(data);
+                exact[node.0 as usize] = Some(Element::wrap(held));
             }
             QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. } => {
                 quantized_weights.insert(*node, block);
@@ -995,7 +1000,7 @@ pub(super) fn run_prepared_step(
     mode: (Executes, Option<u64>),
     #[cfg(feature = "instrument")] setup_ticks: u64,
 ) -> Result<Evaluated, TensorError> {
-    let (free_buffers, wide_pool) = pools;
+    let (free_buffers, typed_pool) = pools;
     let (executes, max_host_tensor_bytes) = mode;
     let StepInputs {
         mut buffers,
@@ -1154,7 +1159,7 @@ pub(super) fn run_prepared_step(
                 &mut buffers,
                 &exact,
                 &mut wide,
-                wide_pool,
+                typed_pool,
                 free_buffers,
                 program.len(),
             )?;
@@ -1246,7 +1251,12 @@ pub(super) fn run_prepared_step(
             );
             #[cfg(feature = "instrument")]
             let bookkeeping_started = instrument::read_ticks();
-            exact_store::step(computed, elements[position], &mut output, &mut exact)?;
+            exact_store::step(
+                computed,
+                elements[position],
+                &mut output,
+                (&mut exact, typed_pool),
+            )?;
             buffers[computed.node.0 as usize] = Some(Cow::Owned(output));
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
                 buffers[state_out.0 as usize] = Some(Cow::Owned(gdn_state));
@@ -1442,7 +1452,7 @@ pub(super) fn run_prepared_step(
         }
         live_now = live_now.saturating_sub(float64_island::retire(
             &mut wide,
-            wide_pool,
+            typed_pool,
             &retires[position],
             |node| buffers[node.0 as usize].is_some(),
         ));
@@ -1523,10 +1533,18 @@ pub(super) fn run_prepared_step(
         shapes,
         effective_outputs,
         buffers,
-        exact,
+        &exact,
         root,
         peak_live_buffers,
-    )?;
+    );
+    // every exact buffer (the Int32 index nodes) goes back to the typed pool;
+    // `finish` cloned the requested outputs out of `exact`, so handing the
+    // originals back loses nothing and lets the next call reuse them.
+    for slot in exact {
+        if let Some(buffer) = slot {
+            typed_pool.push(buffer);
+        }
+    }
     // real signal (peak live bytes, per-phase wall time) committed once per
     // call into the crate's own counter mechanism -- see
     // `instrument::record_evaluate_quantized_phase`'s own doc for why this
@@ -1550,7 +1568,7 @@ pub(super) fn run_prepared_step(
         instrument::elapsed_ticks(finish_started),
         peak_live_bytes as u64,
     );
-    Ok(result)
+    result
 }
 
 #[cfg(feature = "config")]
@@ -2112,7 +2130,7 @@ pub(super) fn evaluate_pooled(
     outputs: &[NodeId],
     pools: &mut BufferPools,
 ) -> Result<Evaluated, TensorError> {
-    let (free_buffers, wide_pool) = pools;
+    let (free_buffers, typed_pool) = pools;
     #[cfg(feature = "instrument")]
     let alloc_site_guard = instrument::AllocSiteGuard::enter(instrument::AllocSite::Prepare);
     let Prepared {
@@ -2150,7 +2168,7 @@ pub(super) fn evaluate_pooled(
             &mut buffers,
             &exact,
             &mut wide,
-            wide_pool,
+            typed_pool,
             free_buffers,
             program_len,
         )?;
@@ -2177,7 +2195,7 @@ pub(super) fn evaluate_pooled(
                 )?;
                 #[cfg(feature = "instrument")]
                 record_bound_op_operand_access(computed, &buffers);
-                exact_store::step(computed, element, &mut output, &mut exact)?;
+                exact_store::step(computed, element, &mut output, (&mut exact, typed_pool))?;
                 Some(output)
             }
         };
@@ -2188,7 +2206,7 @@ pub(super) fn evaluate_pooled(
         peak_live_buffers = peak_live_buffers.max(live_now);
         live_now = live_now.saturating_sub(float64_island::retire(
             &mut wide,
-            wide_pool,
+            typed_pool,
             &retires[position],
             |node| buffers[node.0 as usize].is_some(),
         ));
@@ -2210,7 +2228,7 @@ pub(super) fn evaluate_pooled(
         &shapes,
         &effective_outputs,
         buffers,
-        exact,
+        &exact,
         root,
         peak_live_buffers,
     )
@@ -2277,6 +2295,45 @@ pub(super) fn take_or_allocate<T: Copy + Default>(
             let mut buffer = pool.swap_remove(index);
             buffer.resize(required, T::default());
             buffer
+        }
+        None => vec![T::default(); required],
+    }
+}
+
+/// The typed counterpart of [`take_or_allocate`]: same best-fit-by-capacity
+/// search, but over one [`Vec<TypedBuffer>`] free list matched by dtype as
+/// well as capacity, so an f64 island buffer (`T = f64`) and an exact Int32
+/// index node (`T = i32`) share one pool instead of each minting a per-format
+/// `Vec<Vec<T>>`.
+pub(super) fn take_or_allocate_element<T: Element>(
+    pool: &mut Vec<TypedBuffer>,
+    required: usize,
+) -> Vec<T> {
+    let best_fit = pool
+        .iter()
+        .enumerate()
+        .filter_map(|(index, buffer)| {
+            T::block_capacity(buffer)
+                .filter(|capacity| *capacity >= required)
+                .map(|capacity| (index, capacity))
+        })
+        .min_by_key(|(_, capacity)| *capacity)
+        .map(|(index, _)| index);
+
+    match best_fit {
+        Some(index) => {
+            let buffer = pool.swap_remove(index);
+            let mut data = match T::unwrap_owned(buffer) {
+                Ok(data) => data,
+                // the dtype filter above makes this arm unreachable; return the
+                // buffer rather than dropping it and fall through to a fresh one
+                Err(buffer) => {
+                    pool.push(buffer);
+                    return vec![T::default(); required];
+                }
+            };
+            data.resize(required, T::default());
+            data
         }
         None => vec![T::default(); required],
     }
@@ -2403,7 +2460,7 @@ pub fn evaluate_parallel(
     let mut peak_live_buffers = live_count(&buffers);
     let mut live_now = peak_live_buffers;
     let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
-    let mut wide_pool: Vec<Vec<f64>> = Vec::new();
+    let mut typed_pool: Vec<TypedBuffer> = Vec::new();
     let mut narrow_pool: Vec<Vec<f32>> = Vec::new();
     let mut exact: Vec<Option<TypedBuffer>> = vec![None; buffers.len()];
     let activation_layouts =
@@ -2421,7 +2478,7 @@ pub fn evaluate_parallel(
             &mut buffers,
             &exact,
             &mut wide,
-            &mut wide_pool,
+            &mut typed_pool,
             &mut narrow_pool,
             program_len,
         )?;
@@ -2434,7 +2491,7 @@ pub fn evaluate_parallel(
             peak_live_buffers = peak_live_buffers.max(live_now);
             live_now = live_now.saturating_sub(float64_island::retire(
                 &mut wide,
-                &mut wide_pool,
+                &mut typed_pool,
                 &retires[position],
                 |node| buffers[node.0 as usize].is_some(),
             ));
@@ -2449,7 +2506,7 @@ pub fn evaluate_parallel(
         #[cfg(feature = "instrument")]
         let bookkeeping_start = instrument::read_ticks();
         let mut primary = node_output.primary;
-        exact_store::step(computed, element, &mut primary, &mut exact)?;
+        exact_store::step(computed, element, &mut primary, (&mut exact, &mut typed_pool))?;
         buffers[computed.node.0 as usize] = Some(Cow::Owned(primary));
         if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
             buffers[state_out.0 as usize] = Some(Cow::Owned(node_output.gdn_state));
@@ -2485,7 +2542,7 @@ pub fn evaluate_parallel(
         peak_live_buffers = peak_live_buffers.max(live_now);
         live_now = live_now.saturating_sub(float64_island::retire(
             &mut wide,
-            &mut wide_pool,
+            &mut typed_pool,
             &retires[position],
             |node| buffers[node.0 as usize].is_some(),
         ));
@@ -2512,7 +2569,7 @@ pub fn evaluate_parallel(
         &shapes,
         &effective_outputs,
         buffers,
-        exact,
+        &exact,
         root,
         peak_live_buffers,
     )?;

@@ -37,7 +37,7 @@ impl IslandStep {
 /// a buffer from `narrow_pool`, leaving every other op to the f32 kernels.
 /// `wide` grows to the program length on the first FLOAT64 node, so an
 /// f32-only program never allocates it; a FLOAT64 node's buffer comes from
-/// `wide_pool`, where [`retire`] returns it, so a steady-state call that keeps
+/// `typed_pool`, where [`retire`] returns it, so a steady-state call that keeps
 /// its pools allocates nothing here.
 /// `clippy::too_many_arguments`: `exact` is the word table's sibling, threaded beside `buffers`
 /// so a widened fold's epilogue read refuses an exact node by its format.
@@ -48,7 +48,7 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
     buffers: &mut [Option<B>],
     exact: &[Option<TypedBuffer>],
     wide: &mut Vec<Option<Cow<'static, [f64]>>>,
-    wide_pool: &mut Vec<Vec<f64>>,
+    typed_pool: &mut Vec<TypedBuffer>,
     narrow_pool: &mut Vec<Vec<f32>>,
     program_len: usize,
 ) -> Result<IslandStep, TensorError> {
@@ -56,9 +56,9 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
         if wide.is_empty() {
             wide.resize(program_len, None);
         }
-        let mut output = take_or_allocate(wide_pool, computed.output_len());
+        let mut output = take_or_allocate_element::<f64>(typed_pool, computed.output_len());
         output.fill(0.0);
-        widen_narrow_operands(computed, buffers, wide, wide_pool, Element::from_literal);
+        widen_narrow_operands(computed, buffers, wide, typed_pool, Element::from_literal);
         run_wide(computed, buffers, exact, wide, &mut output)?;
         // an f64 constant's literal is an f32, so its f32 copy is exact: a
         // fused f32 kernel reading the count a norm divides by gets it there
@@ -79,7 +79,7 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
         place_narrowed_operands(computed, buffers, wide, narrow_pool);
         return Ok(IslandStep::NotIsland);
     }
-    narrow_through_map(computed, wide, wide_pool, narrow_pool).map(IslandStep::Narrowed)
+    narrow_through_map(computed, wide, typed_pool, narrow_pool).map(IslandStep::Narrowed)
 }
 
 /// Runs the node's own read map and body over the wide table, then narrows
@@ -88,16 +88,16 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
 fn narrow_through_map<E: Element>(
     computed: &BoundOp,
     wide: &[Option<Cow<'static, [E]>>],
-    wide_pool: &mut Vec<Vec<E>>,
+    typed_pool: &mut Vec<TypedBuffer>,
     narrow_pool: &mut Vec<Vec<ConstantLiteral>>,
 ) -> Result<Vec<ConstantLiteral>, TensorError> {
-    let mut read = take_or_allocate(wide_pool, computed.output_len());
+    let mut read = take_or_allocate_element::<E>(typed_pool, computed.output_len());
     let ran = run_elementwise_typed::<E>(computed, wide, &[], &mut read);
     let mut narrowed = take_or_allocate(narrow_pool, read.len());
     for (slot, &value) in narrowed.iter_mut().zip(&read) {
         *slot = value.to_word();
     }
-    wide_pool.push(read);
+    typed_pool.push(E::wrap(read));
     ran.map(|()| narrowed)
 }
 
@@ -137,7 +137,7 @@ fn widen_narrow_operands<E: Element, V: Copy, B: Deref<Target = [V]>>(
     computed: &BoundOp,
     buffers: &[Option<B>],
     wide: &mut [Option<Cow<'static, [E]>>],
-    wide_pool: &mut Vec<Vec<E>>,
+    typed_pool: &mut Vec<TypedBuffer>,
     convert: impl Fn(V) -> E,
 ) {
     let BoundOpKind::Elementwise { operands, .. } = &computed.kind else {
@@ -153,7 +153,7 @@ fn widen_narrow_operands<E: Element, V: Copy, B: Deref<Target = [V]>>(
             continue;
         };
         if slot.is_none() {
-            let mut widened = take_or_allocate(wide_pool, narrow.len());
+            let mut widened = take_or_allocate_element::<E>(typed_pool, narrow.len());
             for (target, &value) in widened.iter_mut().zip(narrow) {
                 *target = convert(value);
             }
@@ -279,12 +279,12 @@ fn run_wide<B: Deref<Target = [f32]>>(
 }
 
 /// Returns the f64 buffer of every node retiring at this position to
-/// `wide_pool`, the f64 counterpart of each loop's own f32 retirement; the
+/// `typed_pool`, the f64 counterpart of each loop's own f32 retirement; the
 /// count is how many live nodes it ended, leaving a node that also holds an
 /// f32 copy to the f32 retirement.
 pub(super) fn retire(
     wide: &mut [Option<Cow<'static, [f64]>>],
-    wide_pool: &mut Vec<Vec<f64>>,
+    typed_pool: &mut Vec<TypedBuffer>,
     retiring: &[NodeId],
     counted_as_f32: impl Fn(NodeId) -> bool,
 ) -> usize {
@@ -295,7 +295,7 @@ pub(super) fn retire(
         };
         match slot.take() {
             Some(Cow::Owned(buffer)) => {
-                wide_pool.push(buffer);
+                typed_pool.push(Element::wrap(buffer));
                 dropped += usize::from(!counted_as_f32(*node));
             }
             Some(Cow::Borrowed(_)) => dropped += usize::from(!counted_as_f32(*node)),

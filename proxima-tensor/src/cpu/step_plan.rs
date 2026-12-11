@@ -175,7 +175,7 @@ impl CpuStepPlan {
         let blocks = resolve_named_blocks_with_experts(ops, named, expert_sources)?;
         self.settle(ops, program_key, symbols, outputs, &blocks)?;
         let state = self.state.as_ref().ok_or(TensorError::Empty)?;
-        let mut inputs = bind_step_blocks(ops, &state.prepared.shapes, &blocks)?;
+        let mut inputs = bind_step_blocks(ops, &state.prepared.shapes, &blocks, &mut scratch.1)?;
         materialize_step_inputs(ops, &state.prepared, &mut inputs, &mut scratch.0)?;
         run_prepared_step(
             &state.prepared,

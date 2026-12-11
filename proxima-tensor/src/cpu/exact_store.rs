@@ -7,12 +7,14 @@ use crate::op::ConstantLiteral;
 /// other than the wide float. The node's word path has already run into `words`; each word is
 /// converted into the node's row of `exact` (a float row rounds through the format codec, an
 /// integer or Bool row refuses a word it cannot hold as `NotRepresentable`), and `words` is
-/// rewritten with the row's own values, so a word reader and an output read agree.
+/// rewritten with the row's own values, so a word reader and an output read agree. An empty slot
+/// is first seeded from `typed_pool` with a buffer of the row's dtype, so the evaluator that
+/// returns every exact buffer to the pool at the end of a call draws them again on the next.
 pub(super) fn step(
     computed: &BoundOp,
     element: ComputeElement,
     words: &mut [ConstantLiteral],
-    exact: &mut [Option<TypedBuffer>],
+    (exact, typed_pool): (&mut [Option<TypedBuffer>], &mut Vec<TypedBuffer>),
 ) -> Result<(), TensorError> {
     if element == ComputeElement::Word || element.is_wide() {
         return Ok(());
@@ -22,9 +24,22 @@ pub(super) fn step(
         .get_mut(node.0 as usize)
         .ok_or(TensorError::SlotMissing { node })?;
     match element {
-        ComputeElement::Exact(row) => (ELEMENT_ROWS[usize::from(row)].store)(node, words, slot),
+        ComputeElement::Exact(row) => {
+            let store = &ELEMENT_ROWS[usize::from(row)];
+            seed_from_pool(slot, store.dtype, typed_pool);
+            (store.store)(node, words, slot)
+        }
         ComputeElement::Layout(dtype) => store_layout_words(node, dtype, words, slot),
         ComputeElement::Word => Ok(()),
+    }
+}
+
+fn seed_from_pool(slot: &mut Option<TypedBuffer>, dtype: DType, typed_pool: &mut Vec<TypedBuffer>) {
+    if slot.is_some() {
+        return;
+    }
+    if let Some(index) = typed_pool.iter().position(|held| held.dtype() == dtype) {
+        *slot = Some(typed_pool.swap_remove(index));
     }
 }
 
