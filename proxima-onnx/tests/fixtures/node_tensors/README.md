@@ -197,6 +197,13 @@ The `test_image_decoder_decode_png_rgb` files (`input_0` is the uint8 encoded im
 with bit depth 8, colour type 2 and no interlacing; `output_0` the uint8 `[32, 32, 3]` RGB image)
 feed the same test file, which folds `ImageDecoder` over the constant bytes.
 
+The `test_image_decoder_decode_jpeg_rgb`, `test_image_decoder_decode_jpeg_bgr` and
+`test_image_decoder_decode_jpeg_grayscale` files (the three `input_0` are the same 1072-byte
+uint8 baseline JPEG, 32x32, three components with 4:2:0 chroma; `output_0` is the uint8 `[32, 32, 3]`
+RGB image, the same image with the channel axis reversed for BGR, and the `[32, 32, 1]` luma image for
+Grayscale) feed `../../onnx_lower_image_decoder.rs`, which folds `ImageDecoder` over the constant
+bytes with each `pixel_format`.
+
 The `test_image_decoder_decode_tiff_rgb` files (`input_0` is the uint8 encoded image, a 32x32
 little-endian TIFF with one uncompressed strip, 8-bit RGB samples and chunky planar configuration;
 `output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder.rs`, which folds
