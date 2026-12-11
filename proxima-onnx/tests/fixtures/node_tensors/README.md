@@ -59,6 +59,12 @@ The `test_causal_conv_with_state_basic`, `test_causal_conv_with_state_silu` and
 `output_N`) feed `../../onnx_lower_causal_conv.rs`, which lowers CausalConvWithState
 through its function body and compares `output` and `present_state` against them.
 
+The `test_linear_attention_gated_delta` and `test_linear_attention_gated_delta_gqa` files
+(`input_0` query, `input_1` key, `input_2` value, `input_3` decay, `input_4` beta, `output_0`,
+`output_1`) feed `../../onnx_lower_linear_attention.rs`, which lowers LinearAttention through its
+function body (a Scan per update rule, with and without grouped query heads) and compares
+`output` and `present_state` against them.
+
 The `test_flexattention` and `test_flexattention_score_mod` files (every `input_N` and
 `output_0`) feed `../../onnx_lower_flex_attention.rs`, which lowers FlexAttention through
 its function body, with the score_mod subgraph rebuilt by hand, and compares `Y` against them.

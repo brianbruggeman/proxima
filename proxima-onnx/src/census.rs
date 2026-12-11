@@ -90,10 +90,10 @@ mod tests {
     use crate::pipe::parse_complete;
 
     const LOWER_RS_SOURCE: &str = include_str!("lower.rs");
-    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] = [("BitCast", 3), ("LinearAttention", 3)];
+    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] = [("BitCast", 3), ("Multinomial", 3)];
     const EXPECTED_UNLOWERABLE_RENDER: &str = "census nodes=7 distinct=3 unlowerable=2\n\
          unlowerable op=BitCast nodes=3\n\
-         unlowerable op=LinearAttention nodes=3\n";
+         unlowerable op=Multinomial nodes=3\n";
 
     fn node(op_type: &'static str, name: &'static str) -> NodeProto<'static> {
         NodeProto {
@@ -145,7 +145,7 @@ mod tests {
         let mut nodes: Vec<NodeProto<'static>> = Vec::new();
         for _ in 0..3 {
             nodes.push(node("BitCast", "deformable"));
-            nodes.push(node("LinearAttention", "detector"));
+            nodes.push(node("Multinomial", "detector"));
         }
         nodes.push(node("Add", "residual"));
         nodes

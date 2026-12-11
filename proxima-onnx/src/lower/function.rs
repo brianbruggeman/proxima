@@ -12,7 +12,7 @@ use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::{FoldState, LowerError, Value, lower_node};
-use crate::messages::{AttributeProto, NodeProto};
+use crate::messages::{AttributeProto, GraphProto, NodeProto, ValueInfoProto};
 
 /// One node of a function body: owned names so the body outlives the builder.
 pub(super) struct BodyStep {
@@ -20,6 +20,7 @@ pub(super) struct BodyStep {
     inputs: Vec<String>,
     outputs: Vec<String>,
     attributes: Vec<AttributeProto<'static>>,
+    graphs: Vec<(&'static str, BodyGraph)>,
 }
 
 impl BodyStep {
@@ -29,6 +30,7 @@ impl BodyStep {
             inputs: inputs.iter().map(|name| (*name).to_string()).collect(),
             outputs: outputs.iter().map(|name| (*name).to_string()).collect(),
             attributes: Vec::new(),
+            graphs: Vec::new(),
         }
     }
 
@@ -93,13 +95,60 @@ impl BodyStep {
         step
     }
 
+    /// Attaches a subgraph attribute (a `Scan` body) built from owned steps.
+    pub(super) fn graph(mut self, name: &'static str, body: BodyGraph) -> Self {
+        self.graphs.push((name, body));
+        self
+    }
+
     fn node(&self) -> NodeProto<'_> {
+        let mut attribute: Vec<AttributeProto<'_>> = self.attributes.clone();
+        for (name, body) in &self.graphs {
+            attribute.push(AttributeProto {
+                name,
+                g: Some(body.proto()),
+                ..AttributeProto::default()
+            });
+        }
         NodeProto {
             input: self.inputs.iter().map(String::as_str).collect(),
             output: self.outputs.iter().map(String::as_str).collect(),
             op_type: self.op_type,
-            attribute: self.attributes.clone(),
+            attribute,
             ..NodeProto::default()
+        }
+    }
+}
+
+fn value_info(name: &str) -> ValueInfoProto<'_> {
+    ValueInfoProto {
+        name,
+        ..ValueInfoProto::default()
+    }
+}
+
+/// A subgraph body as data: named inputs and outputs around owned steps.
+pub(super) struct BodyGraph {
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    steps: Vec<BodyStep>,
+}
+
+impl BodyGraph {
+    pub(super) fn new(inputs: &[&str], outputs: &[&str], steps: Vec<BodyStep>) -> Self {
+        Self {
+            inputs: inputs.iter().map(|name| (*name).to_string()).collect(),
+            outputs: outputs.iter().map(|name| (*name).to_string()).collect(),
+            steps,
+        }
+    }
+
+    fn proto(&self) -> GraphProto<'_> {
+        GraphProto {
+            node: self.steps.iter().map(BodyStep::node).collect(),
+            input: self.inputs.iter().map(|name| value_info(name)).collect(),
+            output: self.outputs.iter().map(|name| value_info(name)).collect(),
+            ..GraphProto::default()
         }
     }
 }

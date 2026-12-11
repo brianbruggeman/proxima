@@ -84,6 +84,7 @@ mod generate;
 mod grid_sample;
 mod image_decoder;
 mod integer_fold;
+mod linear_attention;
 mod loss;
 mod mel_weight_matrix;
 mod ml;
@@ -1402,6 +1403,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Attention",
     "RotaryEmbedding",
     "CausalConvWithState",
+    "LinearAttention",
     "ConvInteger",
     "RNN",
     "GRU",
@@ -1655,6 +1657,7 @@ fn lower_node(
         "CausalConvWithState" => {
             causal_conv::lower_causal_conv_with_state(program, values, fold, node)
         }
+        "LinearAttention" => linear_attention::lower_linear_attention(program, values, fold, node),
         "ConvInteger" => conv_integer::lower_conv_integer(program, values, fold, node),
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "GRU" => recurrence::lower_gru(program, values, fold, node),
