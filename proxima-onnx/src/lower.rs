@@ -95,6 +95,7 @@ mod resize;
 mod roi_align;
 mod rotary;
 mod scatter;
+mod seeded;
 mod sequence;
 mod stft;
 mod tensor_scatter;
@@ -6581,14 +6582,14 @@ fn lower_slice(
 /// third *input*, opset 12+ -- ONNX's own inference/training discriminator)
 /// absent, or present and a lower-time-constant `0`, is accepted; so is a
 /// training `Dropout` whose `ratio` is a lower-time-constant exactly `0`
-/// (deterministic: output is `data`). Anything else (present and nonzero, or
-/// present but not a lower-time constant) is a named [`LowerError::UnsupportedShape`] rather
-/// than silently dropping training-time stochastic behavior this pass
-/// cannot express as pure dataflow.
+/// (deterministic: output is `data`). A training `Dropout` with a nonzero ratio draws its mask at
+/// lower time from its `seed` attribute ([`seeded::lower_training_dropout`]); one with no seed,
+/// or a `training_mode` or `ratio` known only at run time, is a named
+/// [`LowerError::UnsupportedShape`] rather than a silently different draw.
 fn lower_dropout(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
-    fold: &FoldState,
+    fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let training_mode_active = match optional_input(node, 2) {
@@ -6601,12 +6602,7 @@ fn lower_dropout(
         .and_then(|name| constant_scalar_value(name, fold))
         .is_some_and(|ratio| ratio == 0.0);
     if training_mode_active && !zero_ratio {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "Dropout lowering supports inference (training_mode absent or 0) and a zero ratio in training only"
-                .to_string(),
-        });
+        return seeded::lower_training_dropout(program, values, fold, node);
     }
     let data = lookup(values, node, 0)?.clone();
     lower_unary(program, values, node, ScalarOp::Identity)?;
@@ -14403,16 +14399,80 @@ mod tests {
         assert_ne!(data, &[1.0, 2.0, 3.0, 4.0, 5.0, 7.0]);
     }
 
-    /// test_training_dropout_mask: a nonzero ratio draws from the RNG, which
-    /// this pass cannot express, so it stays the named refusal.
+    /// A nonzero ratio in training with no `seed` attribute is an unseeded draw, which no
+    /// lowering reproduces, so it is the named refusal.
     #[test]
-    fn dropout_with_a_nonzero_ratio_in_training_stays_unsupported() {
+    fn dropout_with_a_nonzero_ratio_and_no_seed_is_refused_naming_the_seed() {
         let ratio = constant_tensor_node("ratio", "ratio_const", alloc::vec![], alloc::vec![0.75]);
         let error = lower_graph(&training_dropout_graph(ratio))
-            .expect_err("a nonzero ratio in training is unsupported");
+            .expect_err("a nonzero ratio in training with no seed is unsupported");
         assert!(
-            matches!(error, LowerError::UnsupportedShape { .. }),
-            "expected UnsupportedShape, got {error:?}"
+            matches!(&error, LowerError::UnsupportedShape { reason, .. } if reason.contains("seed")),
+            "expected UnsupportedShape naming the seed, got {error:?}"
+        );
+    }
+
+    /// test_training_dropout_mask: seed 0, ratio 0.75, shape [3, 4, 5]. The expected mask is the
+    /// node test's own `output_1.pb`; the output is `x * mask * 4`.
+    #[test]
+    fn a_seeded_training_dropout_draws_the_node_tests_mask() {
+        const MASK: [ConstantLiteral; 60] = [
+            0., 0., 0., 0., 0., 0., 0., 1., 1., 0., 1., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1., 1.,
+            0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
+            0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0.,
+        ];
+        let feed: Vec<ConstantLiteral> = (1..=60).map(|step| step as ConstantLiteral).collect();
+        let ratio = constant_tensor_node("ratio", "ratio_const", alloc::vec![], alloc::vec![0.75]);
+        let training = constant_tensor_node(
+            "training_mode",
+            "mode_const",
+            alloc::vec![],
+            alloc::vec![1.0],
+        );
+        let node = NodeProto {
+            input: alloc::vec!["x", "ratio", "training_mode"],
+            output: alloc::vec!["y", "z"],
+            op_type: "Dropout",
+            name: "dropout",
+            attribute: alloc::vec![int_attribute("seed", 0)],
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: alloc::vec![training, ratio, node],
+            name: "seeded_dropout_graph",
+            input: alloc::vec![input_value_info("x", &[3, 4, 5])],
+            output: alloc::vec![typed_output("y", 1), typed_output("z", 9)],
+            ..GraphProto::default()
+        };
+
+        let lowered = lower_graph(&graph).expect("a seeded training Dropout lowers");
+        let named: Vec<(&str, &[ConstantLiteral])> = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .chain([("x", feed.as_slice())])
+            .collect();
+        let nodes = [lowered.graph_outputs[0].1, lowered.graph_outputs[1].1];
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &nodes)
+            .expect("evaluate the seeded training Dropout");
+
+        let (data, _) = evaluated.get(nodes[0]).expect("y present");
+        let mask = evaluated
+            .get_typed(nodes[1])
+            .and_then(|(typed, _)| typed.to_words());
+        let expected: Vec<ConstantLiteral> = feed
+            .iter()
+            .zip(MASK)
+            .map(|(value, keep)| value * keep * 4.0)
+            .collect();
+        assert_eq!(data, &expected);
+        assert_eq!(mask, Some(MASK.to_vec()));
+        let mut altered = MASK.to_vec();
+        altered[7] = 0.0;
+        assert_ne!(
+            mask,
+            Some(altered),
+            "an altered expected mask must not match"
         );
     }
 
