@@ -45,3 +45,7 @@ against `output_0`.
 The `test_maxpool_1d_default` and `test_averagepool_1d_default` files (`input_0`,
 `output_0`) feed `../../onnx_lower_extra.rs`, which lowers the rank-3 MaxPool and
 AveragePool over one spatial axis and compares against `output_0`.
+
+The `test_lppool_1d_default` and `test_lppool_3d_default` files (`input_0`, `output_0`) feed
+`../../onnx_lower_extra.rs`, which lowers LpPool with p = 3 over one and three spatial axes
+and compares against `output_0`.

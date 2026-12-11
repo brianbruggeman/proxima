@@ -22,7 +22,6 @@
 //! disappears; `Expand` is [`super::lower_binary`]'s numpy broadcast, pinned
 //! to the target shape by a constant operand.
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, TAU};
@@ -37,10 +36,10 @@ use super::{
     FoldState, LowerError, PhysicalRead, Value, attr_float, attr_int, attr_ints, attr_str,
     attribute_dtype, bind_output, broadcast_shapes, build_elementwise, build_pointwise,
     build_reduce, constant_scalar, declared_dtype, dtype_or_error, exact_integer_limit,
-    folded_array, identity_pattern, lookup, lookup_materialized,
-    materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis,
-    physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
-    scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
+    folded_array, identity_pattern, lookup, lookup_materialized, materialize_view,
+    onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis, physical_read, plain_value,
+    plan_pool, reduce_windows, require_merged, resolve_constant_array, scalar_broadcast_pattern,
+    single_term_axis, window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -2245,29 +2244,32 @@ pub(super) fn lower_global_lp_pool(
 }
 
 /// `LpPool(X; p = 2, kernel_shape, strides, pads, dilations, ceil_mode,
-/// auto_pad)`: `(sum over the window of |x|^p)^(1/p)` for a rank-4 NCHW
-/// input. `|x|^p` is [`lower_global_lp_pool`]'s pointwise `abs` and integer
+/// auto_pad)`: `(sum over the window of |x|^p)^(1/p)` over 1, 2 or 3 spatial
+/// axes. `|x|^p` is [`lower_global_lp_pool`]'s pointwise `abs` and integer
 /// power, computed before [`plan_pool`] pads it with zero so a padded cell
 /// adds nothing to the sum; the window is [`window_materialize`] over
-/// [`plan_pool`]'s window spec, the sum is the same `Reduce(+)` over the
-/// window axes, and the root is [`root_of`]. Ranks other than 4 are a typed
-/// error, naming the form.
+/// [`plan_pool`]'s window spec, the sum is [`reduce_windows`]'s `Reduce(+)`
+/// over the kernel axes, and the root is [`root_of`]. A spatial rank outside
+/// 1 to 3 is [`plan_pool`]'s typed error.
 pub(super) fn lower_lp_pool(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let image = lookup_materialized(program, values, node, 0)?;
-    if image.shape.len() != 4 {
-        let reason = format!("{} lowering supports rank-4 NCHW input only", node.op_type);
-        return Err(reject(node, reason));
-    }
     let order = norm_order(node)?;
     let powered = powered_magnitude(program, &image, order);
     let plan = plan_pool(program, node, &powered, 0.0)?;
     let windowed = window_materialize(program, &plan.padded, &plan.spec);
-    let total = sum_pool_windows(program, windowed.node);
-    let norm = root_of(program, total, order, 4);
+    let total = reduce_windows(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        windowed.node,
+        &plan.spec,
+        "lppool",
+    );
+    let norm = root_of(program, total, order, plan.out_shape.len());
     bind_output(values, node, 0, norm, plan.out_shape);
     Ok(())
 }
@@ -2282,18 +2284,6 @@ fn powered_magnitude(program: &mut Vec<Op>, image: &Value, order: u32) -> Value 
         view: None,
         flatten_source: None,
     }
-}
-
-fn sum_pool_windows(program: &mut Vec<Op>, windowed: NodeId) -> NodeId {
-    build_reduce(
-        program,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        windowed,
-        identity_pattern(6),
-        projection(6, &[0, 1, 2, 3]),
-        Some("lppool2d".to_string()),
-    )
 }
 
 fn pad_channels(program: &mut Vec<Op>, squares: NodeId, shape: &[u64], size: u64) -> Value {

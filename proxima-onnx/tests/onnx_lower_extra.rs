@@ -2174,17 +2174,49 @@ fn onnx_lower_extra_lp_pool_p_one_with_strides_sums_each_window() {
     assert_close!("LpPool", actual, [14.0, 22.0, 46.0, 54.0]);
 }
 
-// node test test_lppool_1d_default is rank 3: named as outside the rank-4 form
-#[test]
-fn onnx_lower_extra_lp_pool_rejects_rank_three() {
-    let outcome = single_input!(
-        "LpPool",
-        vec![ints_attribute("kernel_shape", &[2])],
-        &[1, 1, 4],
-        &[1.0, 2.0, 3.0, 4.0]
-    );
+macro_rules! node_values {
+    ($name:literal, $file:literal) => {{
+        let bytes: &[u8] =
+            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
+        let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
+        let values = decode_numeric_tensor(&tensor).expect("fixture decodes");
+        (tensor.dims.clone(), values)
+    }};
+}
 
-    assert_rejected(&outcome, "LpPool", "rank-4 NCHW");
+// node test test_lppool_1d_default: rank-3 [1, 3, 32] input, kernel 2, p = 3
+#[test]
+fn onnx_lower_extra_lp_pool_1d_takes_the_cube_norm_of_each_window() {
+    let (dims, input) = node_values!("test_lppool_1d_default", "input_0");
+    let (_, expected) = node_values!("test_lppool_1d_default", "output_0");
+    let attribute = vec![ints_attribute("kernel_shape", &[2]), int_attribute("p", 3)];
+    let (actual, shape) = single_input!("LpPool", attribute, &dims, &input).expect("lower LpPool");
+
+    assert_close!("LpPool", actual, expected);
+    assert_eq!(shape, vec![1, 3, 31]);
+}
+
+// node test test_lppool_3d_default: rank-5 [1, 3, 32, 32, 32] input, kernel 2x2x2, p = 3
+#[test]
+fn onnx_lower_extra_lp_pool_3d_takes_the_cube_norm_of_each_window() {
+    let (dims, input) = node_values!("test_lppool_3d_default", "input_0");
+    let (_, expected) = node_values!("test_lppool_3d_default", "output_0");
+    let attribute = vec![
+        ints_attribute("kernel_shape", &[2, 2, 2]),
+        int_attribute("p", 3),
+    ];
+    let (actual, shape) = single_input!("LpPool", attribute, &dims, &input).expect("lower LpPool");
+
+    assert_close!("LpPool", actual, expected);
+    assert_eq!(shape, vec![1, 3, 31, 31, 31]);
+}
+
+#[test]
+fn onnx_lower_extra_lp_pool_over_four_spatial_axes_is_refused_by_rank() {
+    let attribute = vec![ints_attribute("kernel_shape", &[1, 1, 1, 1])];
+    let outcome = single_input!("LpPool", attribute, &[1, 1, 1, 1, 1, 2], &[1.0, 2.0]);
+
+    assert_rejected(&outcome, "LpPool", "spatial rank 4");
 }
 
 fn average_pool_attributes(count_include_pad: i64, ceil_mode: i64) -> Vec<AttributeProto<'static>> {
@@ -2241,16 +2273,6 @@ fn onnx_lower_extra_average_pool_3d_ceil_overhang_is_not_counted() {
 
     assert_close!("AveragePool", actual, [3.0, 5.0, 6.0]);
     assert_eq!(shape, vec![1, 1, 1, 1, 3]);
-}
-
-macro_rules! node_values {
-    ($name:literal, $file:literal) => {{
-        let bytes: &[u8] =
-            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
-        let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
-        let values = decode_numeric_tensor(&tensor).expect("fixture decodes");
-        (tensor.dims.clone(), values)
-    }};
 }
 
 // test_maxpool_1d_default: rank-3 [1, 3, 32] input, kernel 2, one spatial axis
