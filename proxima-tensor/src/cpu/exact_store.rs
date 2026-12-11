@@ -54,6 +54,32 @@ pub(super) fn admits_node(expr: &Op) -> bool {
     ) && admits(expr.dtype())
 }
 
+/// Whether `expr` is a node [`float64_island::step`] runs in the wide row: an elementwise, reduce
+/// or constant whose element is the widest float. Both rejection passes call this, so an island
+/// node is one rule for inputs and for requested outputs.
+pub(super) fn is_wide_island_node(expr: &Op) -> bool {
+    matches!(
+        expr,
+        Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. }
+    ) && ComputeElement::of(expr.dtype()).is_wide()
+}
+
+/// Hands each requested output the wide table still holds back into `exact`, the carrier this
+/// store's outputs already use, so an evaluator's `finish` reads one table for every non-f32
+/// output. An output is never retired, so its wide buffer is still live here.
+pub(super) fn hand_back<E: Element>(
+    wide: &[Option<Cow<'static, [E]>>],
+    outputs: &[NodeId],
+    exact: &mut [Option<TypedBuffer>],
+) {
+    for node in outputs {
+        let held = wide.get(node.0 as usize).and_then(Option::as_deref);
+        if let (Some(values), Some(slot)) = (held, exact.get_mut(node.0 as usize)) {
+            *slot = Some(E::wrap(values.to_vec()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +456,102 @@ mod tests {
         let node = elementwise(&mut program, dtype, ScalarOp::Identity, &[(source, "s->s")])
             .expect("retag builds");
         (program, node)
+    }
+
+    const BASE: [ConstantLiteral; 4] = [1.0; 4];
+
+    fn step_feed() -> [ConstantLiteral; 4] {
+        let step: ConstantLiteral = 2.0;
+        [step.powi(-40); 4]
+    }
+
+    fn wide_difference_program(wide: DType, reduced: bool) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let shape = || vec![Extent::Static(4)];
+        let base = input_leaf(&mut program, WORD, shape(), "base");
+        let step = input_leaf(&mut program, WORD, shape(), "step");
+        let widen = |program: &mut Vec<Op>, node| {
+            elementwise(program, wide, ScalarOp::Identity, &[(node, "s->s")])
+                .expect("a widening convert builds")
+        };
+        let wide_base = widen(&mut program, base);
+        let wide_step = widen(&mut program, step);
+        let operands = [(wide_base, "s->s"), (wide_step, "s->s")];
+        let sum =
+            elementwise(&mut program, wide, ScalarOp::Add, &operands).expect("a wide add builds");
+        let operands = [(sum, "s->s"), (wide_base, "s->s")];
+        let difference = elementwise(&mut program, wide, ScalarOp::Subtract, &operands)
+            .expect("a wide subtract builds");
+        if !reduced {
+            return (program, difference);
+        }
+        let total = append(
+            &mut program,
+            Op::Reduce(crate::op::Reduce {
+                dtype: wide,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: difference,
+                in_map: IndexMap::Affine(map::projection(1, &[0])),
+                out_map: IndexMap::Affine(map::projection(1, &[])),
+                keep: crate::op::Keep::Reduce,
+                name: None,
+            }),
+        );
+        (program, total)
+    }
+
+    fn wide_words(program: &[Op], node: NodeId, wide: DType) -> Vec<ConstantLiteral> {
+        let feed = step_feed();
+        let named: [(&str, &[ConstantLiteral]); 2] = [("base", &BASE), ("step", &feed)];
+        let evaluated =
+            evaluate_named(program, &[], &named, &[node]).expect("a wide island output");
+        let (stored, _) = evaluated.get_typed(node).expect("the output is held");
+        assert_eq!(stored.dtype(), wide);
+        stored.to_words().expect("the wide row reads as words")
+    }
+
+    #[test]
+    fn a_wide_elementwise_output_keeps_the_bits_a_narrow_pass_loses() {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let (program, node) = wide_difference_program(wide, false);
+
+        let words = wide_words(&program, node, wide);
+
+        assert_eq!(words, vec![step_feed()[0]; 4]);
+        assert_ne!(words, vec![0.0; 4], "control: a narrow pass reads zero");
+    }
+
+    #[test]
+    fn a_wide_reduce_output_keeps_the_bits_a_narrow_pass_loses() {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let (program, node) = wide_difference_program(wide, true);
+
+        let words = wide_words(&program, node, wide);
+
+        assert_eq!(words, vec![4.0 * step_feed()[0]]);
+        assert_ne!(words, vec![0.0], "control: a narrow pass reads zero");
+    }
+
+    #[test]
+    fn a_wide_output_that_is_not_an_island_node_is_refused_naming_the_node() {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let mut program = Vec::new();
+        let node = input_leaf(&mut program, wide, vec![Extent::Static(4)], "base");
+        let named: [(&str, &[ConstantLiteral]); 1] = [("base", &BASE)];
+
+        let refused = evaluate_named(&program, &[], &named, &[node]);
+
+        assert!(
+            matches!(refused, Err(TensorError::NotLowerable { node: named, .. }) if named == node),
+            "a wide input is no island node and must be refused by name: {refused:?}"
+        );
+        let (island, island_node) = wide_difference_program(wide, false);
+        assert!(is_wide_island_node(&island[island_node.0 as usize]));
+        assert!(!is_wide_island_node(&program[node.0 as usize]));
     }
 
     #[test]

@@ -1518,6 +1518,7 @@ pub(super) fn run_prepared_step(
     #[cfg(feature = "instrument")]
     let finish_started = instrument::read_ticks();
 
+    exact_store::hand_back(&wide, effective_outputs, &mut exact);
     let result = finish(
         shapes,
         effective_outputs,
@@ -2203,6 +2204,7 @@ pub(super) fn evaluate_pooled(
         }
     }
 
+    exact_store::hand_back(&wide, &effective_outputs, &mut exact);
     finish(
         &shapes,
         &effective_outputs,
@@ -2503,6 +2505,7 @@ pub fn evaluate_parallel(
 
     #[cfg(feature = "instrument")]
     let finish_start = instrument::read_ticks();
+    exact_store::hand_back(&wide, &effective_outputs, &mut exact);
     let evaluated = finish(
         &shapes,
         &effective_outputs,
@@ -3041,11 +3044,7 @@ pub(super) fn reject_non_float32(
         let is_unreferenced_input =
             matches!(expr, Op::Input { .. }) && !referenced_nodes.contains(&node);
         let is_index_input = matches!(expr, Op::Input { .. }) && index_subgraph.contains(&node);
-        let is_wide_island_node = expr.dtype() == DType::FLOAT64
-            && matches!(
-                expr,
-                Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. }
-            );
+        let is_wide_island_node = exact_store::is_wide_island_node(expr);
         let is_exact_store_node = exact_store::admits_node(expr);
         if expr.dtype() != DType::FLOAT32
             && !index_nodes.contains(&node)
@@ -3095,10 +3094,12 @@ pub(super) fn reject_non_float32_outputs(
             && (is_quantized_matmul_operand(program, node)
                 || crate::partition::is_gather_only_operand(program, node));
         let is_exact_store_node = exact_store::admits_node(expr);
+        let is_wide_island_node = exact_store::is_wide_island_node(expr);
         if expr.dtype() != DType::FLOAT32
             && !index_nodes.contains(&node)
             && !is_quantized_weight
             && !is_exact_store_node
+            && !is_wide_island_node
         {
             return Err(TensorError::NotLowerable {
                 node,

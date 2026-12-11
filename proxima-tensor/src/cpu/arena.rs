@@ -1667,6 +1667,7 @@ pub(super) fn run_resolved_nodes_in_arena(
         );
         retire_arena_buffers(arena, position);
     }
+    exact_store::hand_back(&wide, &arena.effective_outputs, &mut arena.exact);
     Ok(())
 }
 
