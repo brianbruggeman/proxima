@@ -17,10 +17,6 @@ const RADIX_THREE: usize = 3;
 const RADIX_FOUR: usize = 4;
 const RADIX_EIGHT: usize = 8;
 
-pub(super) fn has_pass(factor: usize) -> bool {
-    factor >= RADIX_TWO
-}
-
 /// The output legs `CH(i, k, 0..radix)` of the pass, twiddled where the header twiddles.
 pub(super) fn legs(stage: &mut Stage<'_, '_>, pass: &Pass) -> Result<Vec<Complex>, LowerError> {
     match stage.factors[pass.step] {

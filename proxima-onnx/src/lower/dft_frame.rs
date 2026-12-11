@@ -11,9 +11,9 @@ use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{AxisIndex, AxisTerm, Extent, Op, ScalarOp};
 
 use super::dft::DftSpec;
+use super::dft_blue::bluestein;
 use super::dft_pass::{Stage, pattern, plain_axis};
 use super::dft_plan::{self, Engine};
-use super::dft_radix;
 use super::dft_twiddle::table_codec;
 use super::{
     FoldState, LowerError, Value, bind_output, build_elementwise, concat_pair, dtype_or_error,
@@ -30,10 +30,11 @@ pub(super) fn lower_complex(
     node: &NodeProto<'_>,
     spec: &DftSpec<'_>,
 ) -> Result<bool, LowerError> {
-    let factors = dft_plan::factorize(spec.length as usize);
-    if !covered(spec, &factors) {
+    if !covered(spec) {
         return Ok(false);
     }
+    let length = spec.length as usize;
+    let factors = dft_plan::factorize(length);
     let input = lookup_materialized(program, values, node, 0)?;
     let dtype = dtype_or_error(program, input.node, node)?;
     let codec = table_codec(node, dtype)?;
@@ -49,22 +50,24 @@ pub(super) fn lower_complex(
         pre: spec.shape[..axis].to_vec(),
         post: spec.shape[axis + 1..spec.shape.len() - 1].to_vec(),
         factors,
+        fct: spec.inverse.then(|| 1.0 / length as ConstantLiteral),
     };
     let sized = stage.resize(&input, axis, spec.length)?;
-    let output = stage.transform(&sized)?;
+    let output = match dft_plan::engine(length) {
+        Engine::Packed => stage.transform(&sized)?,
+        Engine::Bluestein => bluestein(&mut stage, &sized, (axis, length))?,
+    };
     bind_output(values, node, 0, output.node, output.shape);
     Ok(true)
 }
 
-fn covered(spec: &DftSpec<'_>, factors: &[usize]) -> bool {
-    let shaped = spec.shape.last() == Some(&2) && !spec.onesided;
-    let planned = factors.iter().all(|&factor| dft_radix::has_pass(factor));
-    shaped && planned && dft_plan::engine(spec.length as usize) == Engine::Packed
+fn covered(spec: &DftSpec<'_>) -> bool {
+    spec.shape.last() == Some(&2) && !spec.onesided
 }
 
 impl Stage<'_, '_> {
     /// `value` cropped to its first `length` entries along `axis`.
-    fn crop(&mut self, value: &Value, axis: usize, length: u64) -> Value {
+    pub(super) fn crop(&mut self, value: &Value, axis: usize, length: u64) -> Value {
         let rank = value.shape.len();
         let mut axes: Vec<AxisIndex> = (0..rank).map(plain_axis).collect();
         axes[axis] = AxisIndex {
@@ -94,7 +97,7 @@ impl Stage<'_, '_> {
         concat_pair(self.program, self.node, value, &zeros, axis)
     }
 
-    fn zero_leaf(&mut self, name: &str, shape: Vec<u64>) -> Result<Value, LowerError> {
+    pub(super) fn zero_leaf(&mut self, name: &str, shape: Vec<u64>) -> Result<Value, LowerError> {
         let cells = shape.iter().product::<u64>() as usize;
         let words = alloc::vec![ConstantLiteral::from(0u8); cells];
         let node = self.bind_words(name, &shape, words)?;

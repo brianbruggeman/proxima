@@ -40,6 +40,8 @@ pub(super) struct Stage<'frame, 'node> {
     pub(super) pre: Vec<u64>,
     pub(super) post: Vec<u64>,
     pub(super) factors: Vec<usize>,
+    /// The `fct` argument of pocketfft's `exec`: `1/n` for an inverse, none for a plain pass run.
+    pub(super) fct: Option<ConstantLiteral>,
 }
 
 /// One pass: the index `step` of its radix factor, where that digit sits in `phys` (the factor
@@ -64,7 +66,7 @@ pub(super) fn plain_axis(axis: usize) -> AxisIndex {
     axis_index(axis, 0, None)
 }
 
-fn fixed_axis(axis: usize, offset: usize) -> AxisIndex {
+pub(super) fn fixed_axis(axis: usize, offset: usize) -> AxisIndex {
     axis_index(axis, offset, Some(Extent::Static(1)))
 }
 
@@ -307,12 +309,12 @@ impl Stage<'_, '_> {
         plain_value(node, shape)
     }
 
-    fn scale(&mut self, value: Value) -> Value {
-        if self.forward {
+    /// `c[i] * fct` after the passes: `Some` only for the transform's own normalization.
+    pub(super) fn scale(&mut self, value: Value) -> Value {
+        let Some(fct) = self.fct else {
             return value;
-        }
-        let count = self.factors.iter().product::<usize>() as ConstantLiteral;
-        let factor = self.scalar(1.0 / count);
+        };
+        let factor = self.scalar(fct);
         let source = self.ident(value.node);
         let node = build_elementwise(
             self.program,

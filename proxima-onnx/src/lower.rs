@@ -77,6 +77,7 @@ mod conv_integer;
 mod deform_conv;
 mod det;
 mod dft;
+mod dft_blue;
 mod dft_frame;
 mod dft_generic;
 mod dft_matrix;

@@ -185,6 +185,31 @@ fn radix_four_matches_the_exact_transform_both_ways() {
 }
 
 #[test]
+fn bluestein_lengths_match_the_exact_transform_both_ways() {
+    for length in [101, 103] {
+        let samples = signal(length);
+        let forward = transform(&samples, false);
+        assert!(
+            within(&forward, &exact(&samples, false)),
+            "forward {length}"
+        );
+        let backward = transform(&samples, true);
+        assert!(
+            within(&backward, &exact(&samples, true)),
+            "inverse {length}"
+        );
+    }
+}
+
+#[test]
+fn bluestein_altered_control_a_perturbed_sample_does_not_match() {
+    let mut samples = signal(101);
+    let expected = exact(&samples, false);
+    samples[7] += 1.0;
+    assert!(!within(&transform(&samples, false), &expected));
+}
+
+#[test]
 fn mixed_radix_lengths_match_the_exact_transform() {
     for length in [6, 10, 12, 15, 16, 24, 26, 30, 39, 40, 56, 77, 85] {
         let samples = signal(length);
