@@ -760,6 +760,49 @@ mod tests {
         assert_ne!(words, scanned, "control: an unmapped read keeps the order");
     }
 
+    fn mapped_narrow_read(
+        pattern: map::IndexPattern,
+        feed: &[ConstantLiteral],
+    ) -> Vec<ConstantLiteral> {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let mut program = Vec::new();
+        let extent = u32::try_from(feed.len()).expect("a small feed");
+        let source = input_leaf(&mut program, WORD, vec![Extent::Static(extent)], "x");
+        let widened = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: wide,
+                body: ScalarOp::Identity,
+                operands: vec![(source, IndexMap::Affine(windowed_pattern(1, 0, extent)))],
+                name: None,
+            },
+        );
+        let node = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: WORD,
+                body: ScalarOp::Identity,
+                operands: vec![(widened, IndexMap::Affine(pattern))],
+                name: None,
+            },
+        );
+        let named: [(&str, &[ConstantLiteral]); 1] = [("x", feed)];
+        let evaluated = evaluate_named(&program, &[], &named, &[node])
+            .expect("a narrowing node reads the wide table through its map");
+        evaluated.get(node).expect("the output is held").0.to_vec()
+    }
+
+    #[test]
+    fn a_narrowing_node_reads_a_wide_node_through_a_reversed_map() {
+        let held = [1.0, 2.0, 3.0, 4.0, 5.0];
+
+        let words = mapped_narrow_read(windowed_pattern(-1, 4, 5), &held);
+
+        assert_eq!(words, [5.0, 4.0, 3.0, 2.0, 1.0]);
+        assert_ne!(words, held, "control: an unmapped read keeps the order");
+    }
+
     #[test]
     fn a_widening_convert_reads_an_exclusive_scan_as_the_window_of_its_padded_extent() {
         let padded = [0.0, 1.0, 3.0, 6.0, 10.0, 15.0];

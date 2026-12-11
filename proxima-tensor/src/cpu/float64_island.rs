@@ -1,5 +1,6 @@
 use super::compute_element::ComputeElement;
 use super::*;
+use crate::op::ConstantLiteral;
 use crate::{BodyStep, Layout};
 
 /// What [`step`] did with one bound op: nothing (the f32 path runs it), a
@@ -74,16 +75,29 @@ pub(super) fn step<B: Deref<Target = [f32]>>(
     if wide.is_empty() || element != ComputeElement::Word {
         return Ok(IslandStep::NotIsland);
     }
-    match single_wide_operand(computed, wide) {
-        Some(source) => {
-            let mut narrowed = take_or_allocate(narrow_pool, source.len());
-            for (slot, &value) in narrowed.iter_mut().zip(source) {
-                *slot = value as f32;
-            }
-            Ok(IslandStep::Narrowed(narrowed))
-        }
-        None => Ok(IslandStep::NotIsland),
+    if !reads_single_wide_operand(computed, wide) {
+        return Ok(IslandStep::NotIsland);
     }
+    narrow_through_map(computed, wide, wide_pool, narrow_pool).map(IslandStep::Narrowed)
+}
+
+/// Runs the node's own read map and body over the wide table, then narrows
+/// the result to the word table's element: the addressing is
+/// [`run_elementwise_typed`]'s, the same routine [`convert_through_map`] uses.
+fn narrow_through_map<E: Element>(
+    computed: &BoundOp,
+    wide: &[Option<Cow<'static, [E]>>],
+    wide_pool: &mut Vec<Vec<E>>,
+    narrow_pool: &mut Vec<Vec<ConstantLiteral>>,
+) -> Result<Vec<ConstantLiteral>, TensorError> {
+    let mut read = take_or_allocate(wide_pool, computed.output_len());
+    let ran = run_elementwise_typed::<E>(computed, wide, &[], &mut read);
+    let mut narrowed = take_or_allocate(narrow_pool, read.len());
+    for (slot, &value) in narrowed.iter_mut().zip(&read) {
+        *slot = value.to_word();
+    }
+    wide_pool.push(read);
+    ran.map(|()| narrowed)
 }
 
 /// Places each narrow operand of a fused elementwise wide node into the wide
@@ -119,18 +133,14 @@ fn widen_narrow_operands<E: Element, V: Copy, B: Deref<Target = [V]>>(
     }
 }
 
-fn single_wide_operand<'wide>(
-    computed: &BoundOp,
-    wide: &'wide [Option<Cow<'static, [f64]>>],
-) -> Option<&'wide [f64]> {
+fn reads_single_wide_operand(computed: &BoundOp, wide: &[Option<Cow<'static, [f64]>>]) -> bool {
     let BoundOpKind::Elementwise { operands, .. } = &computed.kind else {
-        return None;
+        return false;
     };
     let [(source, _, None, _)] = operands.as_slice() else {
-        return None;
+        return false;
     };
-    let data = wide.get(source.0 as usize)?.as_deref()?;
-    (data.len() == computed.output_len()).then_some(data)
+    wide.get(source.0 as usize).is_some_and(Option::is_some)
 }
 
 fn convert_through_map<E: Element, V: Copy>(
