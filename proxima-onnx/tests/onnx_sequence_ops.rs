@@ -503,3 +503,22 @@ fn split_to_sequence_at_a_runtime_split_is_refused_by_name() {
 
     assert!(refusal.to_string().contains("runtime_split"), "{refusal}");
 }
+
+fn sequence_length(shapes: &[&[u64]]) -> Option<ConstantLiteral> {
+    let model = graph(
+        node("SequenceLength", &["s"], "n"),
+        vec![sequence_info("s")],
+        tensor_info("n", &[]),
+    );
+    let lowered = lower(&model, &sequence_of(shapes)).ok()?;
+    let (_, data) = lowered.initializers.iter().find(|(name, _)| name == "n")?;
+    data.first().copied()
+}
+
+#[test]
+fn sequence_length_folds_to_the_element_count() {
+    let counted = sequence_length(&[&[2], &[5], &[2]]);
+
+    assert_eq!(counted, Some(3.0));
+    assert_ne!(counted, sequence_length(&[&[2], &[5]]));
+}

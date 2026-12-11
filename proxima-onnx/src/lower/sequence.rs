@@ -188,6 +188,18 @@ pub(super) fn lower_empty(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<
     bind_sequence(fold, node, Vec::new())
 }
 
+/// `SequenceLength`: a rank-0 int64 folded to the element count, read by a
+/// [`super::CONSTANT_SLOTS`] slot such as `Loop`'s trip count.
+pub(super) fn lower_length(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<(), LowerError> {
+    let count = sequence_input(fold, node, 0)?.len();
+    let output = node
+        .output
+        .first()
+        .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
+    fold_scalar(fold, output, count as u64, DataType::Int64);
+    Ok(())
+}
+
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
 /// negative counts from the end).
 pub(super) fn lower_insert(
