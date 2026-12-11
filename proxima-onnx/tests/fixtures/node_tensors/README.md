@@ -58,3 +58,8 @@ through its function body and compares `output` and `present_state` against them
 The `test_flexattention` and `test_flexattention_score_mod` files (every `input_N` and
 `output_0`) feed `../../onnx_lower_flex_attention.rs`, which lowers FlexAttention through
 its function body, with the score_mod subgraph rebuilt by hand, and compares `Y` against them.
+
+The `test_bitshift_left_uint16` and `test_bitshift_right_uint8` files (`input_0` value,
+`input_1` shift amount, `output_0`) and the `test_bitwise_not_3d` and `test_bitwise_not_4d`
+files (`input_0`, `output_0`) feed `../../onnx_lower_bitwise.rs`, which lowers BitShift and
+BitwiseNot and compares against `output_0`.

@@ -148,6 +148,16 @@ impl BitFrame {
         self.apply(program, ScalarOp::Floor, &[quotient])
     }
 
+    // every bit flipped: (2^width - 1) - x unsigned, -x - 1 in two's complement
+    fn complement(&self, program: &mut Vec<Op>, value: NodeId) -> NodeId {
+        let addend = match self.signed {
+            true => -1.0,
+            false => power_of_two(self.width) - 1.0,
+        };
+        let negated = self.apply(program, ScalarOp::Negate, &[value]);
+        self.with_constant(program, ScalarOp::Add, negated, addend)
+    }
+
     // the product modulo 2^width, so the bits shifted past the top are dropped
     fn shift_left(&self, program: &mut Vec<Op>, value: NodeId, factor: NodeId) -> NodeId {
         let product = self.apply(program, ScalarOp::Multiply, &[value, factor]);
@@ -195,6 +205,24 @@ pub(super) fn lower_bitshift(
         true => frame.shift_left(program, shifted, factor),
         false => frame.shift_right(program, shifted, factor),
     };
+    extra::bind_value(values, node, read.output(id));
+    Ok(())
+}
+
+/// `BitwiseNot(X)`: the complement of every bit of the declared element's width, behind
+/// [`extra::require_exact_integer_operands`].
+pub(super) fn lower_bitwise_not(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let value = lookup(values, node, 0)?.clone();
+    let mut frame = BitFrame::new(program, values, fold, (node, &value))?;
+    let read = physical_read(node, &[&value])?;
+    frame.shape.clone_from(&read.extents);
+    let operand = frame.read(program, &read, (0, &value));
+    let id = frame.complement(program, operand);
     extra::bind_value(values, node, read.output(id));
     Ok(())
 }

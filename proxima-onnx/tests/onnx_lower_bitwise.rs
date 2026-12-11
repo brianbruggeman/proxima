@@ -147,6 +147,38 @@ fn right_shift_of_uint8_matches_the_node_suite_output() {
 }
 
 #[test]
+fn not_of_uint16_matches_the_node_suite_output() {
+    let value = node_values!("test_bitwise_not_3d", "input_0");
+    let expected = node_values!("test_bitwise_not_3d", "output_0");
+
+    let out = run("BitwiseNot", Vec::new(), &[&value]).expect("BitwiseNot lowers");
+
+    assert_eq!(expected.element_type, 4, "uint16");
+    assert_close!(
+        "bitwise not uint16",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
+fn not_of_uint8_matches_the_node_suite_output() {
+    let value = node_values!("test_bitwise_not_4d", "input_0");
+    let expected = node_values!("test_bitwise_not_4d", "output_0");
+
+    let out = run("BitwiseNot", Vec::new(), &[&value]).expect("BitwiseNot lowers");
+
+    assert_eq!(expected.element_type, 2, "uint8");
+    assert_close!(
+        "bitwise not uint8",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
 fn a_shift_direction_outside_left_and_right_is_refused() {
     let value = node_values!("test_bitshift_left_uint16", "input_0");
     let amount = node_values!("test_bitshift_left_uint16", "input_1");
