@@ -1476,6 +1476,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "StringConcat",
     "StringSplit",
     "StringNormalizer",
+    "RegexFullMatch",
     "MelWeightMatrix",
     "Trilu",
     "EyeLike",
@@ -1737,6 +1738,7 @@ fn lower_node(
         "StringConcat" => string_tensor::refuse_unfolded(node),
         "StringSplit" => string_tensor::refuse_unfolded(node),
         "StringNormalizer" => string_tensor::refuse_unfolded(node),
+        "RegexFullMatch" => string_tensor::refuse_unfolded(node),
         "MelWeightMatrix" => {
             mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
         }

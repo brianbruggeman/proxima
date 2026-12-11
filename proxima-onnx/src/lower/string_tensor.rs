@@ -21,6 +21,8 @@ use super::{string_normalizer, string_split};
 use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
 
+mod regex_full_match;
+
 /// A string tensor's dims and its elements in row-major order.
 pub type StringTensor = (Vec<u64>, Vec<String>);
 
@@ -177,13 +179,35 @@ fn fold_string_equal(
     let (dims, hits) = paired(fold, node, |first, second| {
         ConstantLiteral::from(first == second)
     })?;
-    if let Some(name) = node.output.first() {
-        let leaf = bind_folded_leaf(program, fold, name, &dims, hits);
-        values.insert(String::from(*name), Value::leaf(leaf, dims));
-        let boolean = onnx_dtype_to_op_dtype(DataType::Bool as i32);
-        fold.constant_dtypes.insert(String::from(*name), boolean);
-    }
+    bind_numeric_output(
+        program,
+        values,
+        fold,
+        node,
+        dims,
+        hits,
+        DataType::Bool as i32,
+    );
     Ok(())
+}
+
+/// Binds a folded numeric result as the node's first output leaf and records its declared
+/// element type `element_id` in `constant_dtypes`.
+fn bind_numeric_output(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    dims: Vec<u64>,
+    data: Vec<ConstantLiteral>,
+    element_id: i32,
+) {
+    if let Some(name) = node.output.first() {
+        let leaf = bind_folded_leaf(program, fold, name, &dims, data);
+        values.insert(String::from(*name), Value::leaf(leaf, dims));
+        let declared = onnx_dtype_to_op_dtype(element_id);
+        fold.constant_dtypes.insert(String::from(*name), declared);
+    }
 }
 
 /// Folds `node` when it reads a lower-time string tensor; false when it reads none.
@@ -206,6 +230,9 @@ pub(super) fn fold_over_strings(
         "StringNormalizer" => string_normalizer::fold_string_normalizer(fold, node).map(|()| true),
         "StringSplit" => {
             string_split::fold_string_split(program, values, fold, node).map(|()| true)
+        }
+        "RegexFullMatch" => {
+            regex_full_match::fold_regex_full_match(program, values, fold, node).map(|()| true)
         }
         _ => Ok(false),
     }
