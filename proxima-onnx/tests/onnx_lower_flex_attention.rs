@@ -7,7 +7,10 @@
 #![allow(clippy::expect_used)]
 
 use proxima_onnx::lower::lower_graph;
-use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::messages::{
+    AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
+    TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
+};
 use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
@@ -42,6 +45,45 @@ fn float_tensor<'a>(
     }
 }
 
+// declares each input as a graph input typed by the stored tensor, so the element type is the fixture's, never this file's
+fn stored_inputs(graph: GraphProto<'static>) -> GraphProto<'static> {
+    let stored: [&'static [u8]; 3] = [
+        include_bytes!("fixtures/node_tensors/flex_attention_wide_scale.input_0.pb"),
+        include_bytes!("fixtures/node_tensors/flex_attention_wide_scale.input_1.pb"),
+        include_bytes!("fixtures/node_tensors/flex_attention_wide_scale.input_2.pb"),
+    ];
+    let input = ["Q", "K", "V"]
+        .into_iter()
+        .zip(stored)
+        .map(|(name, bytes)| {
+            let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
+            let dim = |size: &i64| Dimension {
+                value: Some(DimensionValue::Value(*size)),
+                denotation: "",
+            };
+            let shape = TensorShapeProto {
+                dim: tensor.dims.iter().map(dim).collect(),
+            };
+            let tensor_type = TypeProtoTensor {
+                elem_type: tensor.data_type,
+                shape: Some(shape),
+            };
+            ValueInfoProto {
+                r#type: Some(TypeProto {
+                    value: Some(TypeValue::Tensor(tensor_type)),
+                    denotation: "",
+                }),
+                ..info(name)
+            }
+        })
+        .collect();
+    GraphProto {
+        initializer: Vec::new(),
+        input,
+        ..graph
+    }
+}
+
 fn info(name: &'static str) -> ValueInfoProto<'static> {
     ValueInfoProto {
         name,
@@ -55,6 +97,11 @@ fn run(prefix: &str, attribute: Vec<AttributeProto<'static>>) -> (Vec<ConstantLi
             node_values!("test_flexattention", "input_0"),
             node_values!("test_flexattention", "input_1"),
             node_values!("test_flexattention", "input_2"),
+        ],
+        "wide_scale" => vec![
+            node_values!("flex_attention_wide_scale", "input_0"),
+            node_values!("flex_attention_wide_scale", "input_1"),
+            node_values!("flex_attention_wide_scale", "input_2"),
         ],
         _ => vec![
             node_values!("test_flexattention_score_mod", "input_0"),
@@ -70,6 +117,8 @@ fn run(prefix: &str, attribute: Vec<AttributeProto<'static>>) -> (Vec<ConstantLi
         attribute,
         ..NodeProto::default()
     };
+    let live: Vec<Vec<ConstantLiteral>> =
+        fixtures.iter().map(|fixture| fixture.1.clone()).collect();
     let graph = GraphProto {
         node: vec![node],
         name: "flex_graph",
@@ -81,16 +130,24 @@ fn run(prefix: &str, attribute: Vec<AttributeProto<'static>>) -> (Vec<ConstantLi
         output: vec![info("Y")],
         ..GraphProto::default()
     };
+    let graph = if prefix == "wide_scale" {
+        stored_inputs(graph)
+    } else {
+        graph
+    };
     let lowered = lower_graph(&graph).expect("the node lowers");
+    let fed = lowered.graph_inputs.iter().zip(&live);
     let named: Vec<(&str, &[ConstantLiteral])> = lowered
         .initializers
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .chain(fed.map(|(name, data)| (name.as_str(), data.as_slice())))
         .collect();
     let id = lowered.graph_outputs[0].1;
     let evaluated = evaluate_named(&lowered.program, &[], &named, &[id])
         .expect("the lowered program evaluates on the cpu backend");
-    let data = evaluated.get(id).expect("the output is present").0.to_vec();
+    let (typed, _) = evaluated.get_typed(id).expect("the output is present");
+    let data = typed.to_words().expect("the output has a word view");
     (data, lowered.graph_output_shapes[0].1.clone())
 }
 
@@ -126,6 +183,26 @@ fn attention_without_modifiers_matches_the_node_suite_output() {
     let expected = node_values!("test_flexattention", "output_0");
     let out = run("plain", Vec::new());
     assert_close!("flex", out, expected.1.clone(), dims(&expected));
+}
+
+#[test]
+fn attention_over_wide_inputs_runs_the_scale_chain() {
+    let expected = node_values!("flex_attention_wide_scale", "output_0");
+    let out = run("wide_scale", Vec::new());
+    assert_close!("wide_scale", out, expected.1.clone(), dims(&expected));
+}
+
+#[test]
+#[should_panic(expected = "wide_scale")]
+fn attention_over_wide_inputs_rejects_an_altered_expectation() {
+    let expected = node_values!("flex_attention_wide_scale", "output_0");
+    let out = run("wide_scale", Vec::new());
+    assert_close!(
+        "wide_scale",
+        out,
+        compare::altered(&expected.1),
+        dims(&expected)
+    );
 }
 
 #[test]

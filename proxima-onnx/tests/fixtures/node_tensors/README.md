@@ -75,3 +75,8 @@ through its twiddle-table body and compares against `output_0`.
 The `test_stft` files (`input_0` signal, `input_1` frame_step, `input_2` frame_length, `output_0`) and the
 `test_stft_with_window` files (`input_0` signal, `input_1` frame_step, `input_2` window, `output_0`) feed
 `../../onnx_lower_stft.rs`, which lowers STFT through its framing and DFT body and compares against `output_0`.
+
+The `flex_attention_wide_scale` files (`input_0` to `input_2` and `output_0`) are the node
+suite's `test_flexattention_double` data set 0, copied byte for byte. They feed the same
+test file, which binds each input with the element type its own tensor carries and checks
+that the default-scale chain over those inputs yields the stored `Y`.
