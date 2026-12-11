@@ -82,6 +82,7 @@ mod generate;
 mod grid_sample;
 mod integer_fold;
 mod loss;
+mod mel_weight_matrix;
 mod ml;
 mod movement;
 mod non_max_suppression;
@@ -931,6 +932,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Unique", &[0]),
     ("NonMaxSuppression", &[0, 1, 2, 3, 4]),
     ("NonZero", &[0]),
+    ("MelWeightMatrix", &[0, 1, 2, 3, 4]),
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
     ("CumProd", &[1]),
@@ -1377,6 +1379,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ArrayFeatureExtractor",
     "TreeEnsemble",
     "NonZero",
+    "MelWeightMatrix",
     "Trilu",
     "EyeLike",
     "Size",
@@ -1620,6 +1623,9 @@ fn lower_node(
         "ArrayFeatureExtractor" => ml::lower_feature_extractor(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
+        "MelWeightMatrix" => {
+            mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
+        }
         "Trilu" => generate::lower_trilu(program, values, fold, node),
         "EyeLike" => generate::lower_eye_like(program, values, fold, node),
         "Size" => generate::lower_size(values, fold, node),

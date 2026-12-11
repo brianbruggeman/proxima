@@ -186,3 +186,8 @@ test file lowers the model's `TreeEnsemble` node and checks the output against `
 The `test_nonzero_example` files (`input_0` is the bool `condition`, `output_0` the int64
 `[rank, count]` coordinates) feed `../../onnx_lower_non_zero.rs`, which folds `NonZero` over the
 constant input and checks the output's element type and values against them.
+
+The `test_melweightmatrix` files (`input_0` to `input_4` are `num_mel_bins`, `dft_length`,
+`sample_rate`, `lower_edge_hertz` and `upper_edge_hertz`; `output_0` is the `[9, 8]` filter bank)
+feed `../../onnx_lower_mel_weight_matrix.rs`, which folds `MelWeightMatrix` over the constant
+scalars and checks the output's element type and values against them.
