@@ -100,7 +100,11 @@ fn check(
     let (values, shape) = evaluate(&graph).expect("the node lowers");
     let dims: Vec<u64> = expected.0.iter().map(|&dim| dim as u64).collect();
     assert_eq!(shape, dims, "{label}: output shape");
-    assert!(within(&values, &expected.1), "{label}: {values:?}");
+    assert!(
+        within(&values, &expected.1),
+        "{label}: {values:?} against {:?}",
+        expected.1
+    );
     let mut altered = expected.1.clone();
     altered[0] += 1.0;
     assert!(

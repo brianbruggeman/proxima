@@ -241,13 +241,78 @@ fn table_steps(scope: &str, spec: &DftSpec<'_>, plan: &Plan) -> Vec<BodyStep> {
             &[&name("Quarter"), &name("AngleScale")],
             &[&name("Omega")],
         ),
-        BodyStep::new("Mul", &[&name("Grid"), &name("Omega")], &[&name("Angle")]),
+        BodyStep::new("Mod", &[&name("Grid"), &name("Length")], &[&name("Turn")]).int("fmod", 1),
+        BodyStep::new("Mul", &[&name("Turn"), &name("Omega")], &[&name("Angle")]),
         BodyStep::new("CastLike", &[&name("Angle"), spec.input], &[&name("Typed")]),
-        BodyStep::new("Cos", &[&name("Typed")], &[&name("CosRaw")]),
-        BodyStep::new("Sin", &[&name("Typed")], &[&name("SinRaw")]),
+        BodyStep::new("Cos", &[&name("Typed")], &[&name("CosBase")]),
+        BodyStep::new("Sin", &[&name("Typed")], &[&name("SinBase")]),
     ]);
+    steps.extend(exact_zero_steps(scope, spec));
     steps.extend(weight_steps(scope, spec, plan));
     steps
+}
+
+// the angle of an exact multiple of pi (or of pi / 2 for cos) is off by a float ulp, which leaves
+// a spurious residue where the transform is exactly zero; the integer grid says where those are
+fn exact_zero_steps(scope: &str, spec: &DftSpec<'_>) -> Vec<BodyStep> {
+    let name = |local: &str| scoped(scope, local);
+    alloc::vec![
+        BodyStep::new("Add", &[&name("Grid"), &name("Grid")], &[&name("Half")]),
+        BodyStep::new(
+            "Mod",
+            &[&name("Half"), &name("Length")],
+            &[&name("HalfTurn")]
+        )
+        .int("fmod", 1),
+        BodyStep::new(
+            "Min",
+            &[&name("HalfTurn"), &name("One")],
+            &[&name("SinKeep")]
+        ),
+        BodyStep::new(
+            "CastLike",
+            &[&name("SinKeep"), spec.input],
+            &[&name("SinMask")]
+        ),
+        BodyStep::new(
+            "Mul",
+            &[&name("SinBase"), &name("SinMask")],
+            &[&name("SinRaw")]
+        ),
+        BodyStep::new("Add", &[&name("Half"), &name("Half")], &[&name("Quarter4")]),
+        BodyStep::new(
+            "Add",
+            &[&name("Length"), &name("Length")],
+            &[&name("Period")]
+        ),
+        BodyStep::new(
+            "Mod",
+            &[&name("Quarter4"), &name("Period")],
+            &[&name("QuarterTurn")]
+        )
+        .int("fmod", 1),
+        BodyStep::new(
+            "Sub",
+            &[&name("QuarterTurn"), &name("Length")],
+            &[&name("QuarterGap")]
+        ),
+        BodyStep::new("Abs", &[&name("QuarterGap")], &[&name("QuarterSize")]),
+        BodyStep::new(
+            "Min",
+            &[&name("QuarterSize"), &name("One")],
+            &[&name("CosKeep")]
+        ),
+        BodyStep::new(
+            "CastLike",
+            &[&name("CosKeep"), spec.input],
+            &[&name("CosMask")]
+        ),
+        BodyStep::new(
+            "Mul",
+            &[&name("CosBase"), &name("CosMask")],
+            &[&name("CosRaw")]
+        ),
+    ]
 }
 
 // scales both tables: the inverse's 1 / length, and for the one-sided inverse the
