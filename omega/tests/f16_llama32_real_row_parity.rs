@@ -300,14 +300,8 @@ fn metal_f16_ffn_gate_with_a_partial_row_group_matches_the_f64_host_oracle() {
 fn a_negated_f16_product_declines_the_row_blocked_body() {
     use omega::msl::PackedRowBlockRejection;
 
-    let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, true);
-    let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
     let quantized = [Some(Codec::Float16), None];
-    let bound =
-        proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    let mut bound = reading_packed_weight(bound, &quantized);
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
-        .expect("packed operands address at their native layout");
+    let (bound, sum) = lowered_row_reduce(true, &quantized);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
@@ -323,14 +317,8 @@ fn a_negated_f16_product_declines_the_row_blocked_body() {
 #[cfg(feature = "instrument")]
 #[test]
 fn a_plain_f16_product_at_reduce_2048_takes_the_row_blocked_body() {
-    let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, false);
-    let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
     let quantized = [Some(Codec::Float16), None];
-    let bound =
-        proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    let mut bound = reading_packed_weight(bound, &quantized);
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
-        .expect("packed operands address at their native layout");
+    let (bound, sum) = lowered_row_reduce(false, &quantized);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
@@ -352,4 +340,28 @@ fn reading_packed_weight(bound: Vec<BoundOp>, quantized: &[Option<Codec>]) -> Ve
             })
         })
         .collect()
+}
+
+/// The 24 x 2048 f16 matvec bound the way production binds it: packed read, layout corrected, then
+/// `omega::lower` against the Metal facts, which is the only writer of `reduce_admits_tree`.
+#[cfg(feature = "instrument")]
+fn lowered_row_reduce(negated: bool, quantized: &[Option<Codec>]) -> (Vec<BoundOp>, NodeId) {
+    let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, negated);
+    let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
+    let policy = NumericPolicy::default();
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], policy).expect("binds");
+    let mut bound = reading_packed_weight(bound, quantized);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
+    omega::lower(&mut bound, policy, &omega::msl::executes());
+    let admits = bound
+        .iter()
+        .find(|op| op.node == sum)
+        .map(|op| op.reduce_admits_tree);
+    assert_eq!(
+        admits,
+        Some(true),
+        "lower writes reduce_admits_tree for the packed row reduce"
+    );
+    (bound, sum)
 }
