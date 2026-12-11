@@ -80,3 +80,8 @@ The `flex_attention_wide_scale` files (`input_0` to `input_2` and `output_0`) ar
 suite's `test_flexattention_double` data set 0, copied byte for byte. They feed the same
 test file, which binds each input with the element type its own tensor carries and checks
 that the default-scale chain over those inputs yields the stored `Y`.
+
+The `test_top_k` (float, largest) and `test_top_k_same_values_2d` (int64, every row tied)
+files (`input_0` data, `input_1` k, `output_0` values, `output_1` indices) feed
+`../../onnx_lower_topk.rs`, which lowers TopK through its pairwise-rank body and compares
+`values` and `indices` against them.

@@ -86,6 +86,7 @@ mod rotary;
 mod scatter;
 mod sequence;
 mod stft;
+mod topk;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -1285,6 +1286,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "RotaryEmbedding",
     "CausalConvWithState",
     "FlexAttention",
+    "TopK",
     "GridSample",
     "ThresholdedRelu",
     "Shrink",
@@ -1500,6 +1502,7 @@ fn lower_node(
             causal_conv::lower_causal_conv_with_state(program, values, fold, node)
         }
         "FlexAttention" => flex_attention::lower_flex_attention(program, values, fold, node),
+        "TopK" => topk::lower_topk(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
