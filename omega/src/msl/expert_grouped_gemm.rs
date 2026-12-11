@@ -1666,15 +1666,13 @@ pub(crate) fn route_prepass(
 #[cfg(all(feature = "metal-grouped-gemm", any(test, all(feature = "metal", target_os = "macos"))))]
 fn grouped_block(resolved: &BoundOp, quantized: &[Option<Codec>], knobs: &EmitKnobs) -> Option<TiledGemmBlock> {
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         output_axes,
         ..
     } = &resolved.kind
     else {
         return None;
     };
-    tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+    tiled_gemm_block(resolved, quantized, output_axes, knobs)
         .filter(|block| is_expert_grouped(block) && grouped_route_compacted(block))
 }
 
@@ -1769,16 +1767,13 @@ pub(super) fn push_grouped_route_prepass_if_compacted(
     knobs: &EmitKnobs,
 ) -> Result<(), EmitError> {
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         output_axes,
         ..
     } = &resolved.kind
     else {
         return Ok(());
     };
-    let (reduce_op, init) = (*reduce_op, *init);
-    let Some(block) = tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+    let Some(block) = tiled_gemm_block(resolved, quantized, output_axes, knobs)
         .filter(|block| is_expert_grouped(block) && grouped_route_compacted(block))
     else {
         return Ok(());

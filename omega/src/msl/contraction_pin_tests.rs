@@ -137,14 +137,14 @@ fn render_row(
     let (policy_label, numeric) = policy;
     let (knob_label, knobs) = knob;
     let codecs = bound.operand_formats().collect::<Vec<_>>();
-    let (reduce_op, init, axes) = reduce_fields(bound);
-    let diagnose_tiled = diagnose_tiled_gemm_block(bound, &codecs, reduce_op, init, &axes);
+    let (_, _, axes) = reduce_fields(bound);
+    let diagnose_tiled = diagnose_tiled_gemm_block(bound, &codecs, &axes);
     let diagnose_dense =
-        diagnose_dense_batched_gemm_block(bound, &codecs, numeric, reduce_op, init, &axes);
+        diagnose_dense_batched_gemm_block(bound, &codecs, numeric, &axes);
     let low = lowered(bound, numeric, knobs);
-    let class_tiled = classify_tiled_gemm(&low, &codecs, reduce_op, init, &axes, knobs).map(drop);
+    let class_tiled = classify_tiled_gemm(&low, &codecs, &axes, knobs).map(drop);
     let class_dense =
-        classify_dense_batched_gemm(&low, &codecs, numeric, reduce_op, init, &axes, knobs)
+        classify_dense_batched_gemm(&low, &codecs, numeric, &axes, knobs)
             .map(drop);
     format!(
         "{cell} codec={codec} policy={policy_label} knobs={knob_label} \

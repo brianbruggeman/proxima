@@ -137,8 +137,6 @@ fn main() {
 
     for op in &bound {
         let BoundOpKind::Reduce {
-            reduce_op,
-            init,
             keep: Keep::Reduce,
             output_axes,
             ..
@@ -205,10 +203,7 @@ fn main() {
             let tiled_reason = match omega::msl::diagnose_tiled_gemm_block(
                 op,
                 &quantized,
-                *reduce_op,
-                *init,
-                output_axes,
-            ) {
+                output_axes,) {
                 Ok(()) => "PASS (tiled-gemm)".to_string(),
                 Err(rejection) => format!("tiled_gemm: {rejection:?}"),
             };
@@ -227,7 +222,7 @@ fn main() {
         }
         #[cfg(not(feature = "instrument"))]
         {
-            let _ = (label, reduce_op, init, output_axes);
+            let _ = (label, output_axes);
         }
     }
 

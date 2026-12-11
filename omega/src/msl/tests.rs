@@ -2951,8 +2951,6 @@ fn dense_batched_gemm_admission_is_switch_gated() {
                 let bound = dense_batched_score_shaped_op(token, feature, batch, reduce_len);
                 let codecs = bound.operand_formats().collect::<Vec<_>>();
                 let BoundOpKind::Reduce {
-                    reduce_op,
-                    init,
                     ref output_axes,
                     ..
                 } = bound.kind
@@ -2963,11 +2961,8 @@ fn dense_batched_gemm_admission_is_switch_gated() {
                     &bound,
                     &codecs,
                     NumericPolicy::llama_relaxed(),
-                    reduce_op,
-                    init,
                     output_axes,
-                    knobs,
-                )
+                    knobs,)
                 .is_ok()
             })
             .count()
@@ -3025,8 +3020,6 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
             let bound = dense_batched_score_shaped_op(token, feature, batch, reduce_len);
             let codecs = bound.operand_formats().collect::<Vec<_>>();
             let BoundOpKind::Reduce {
-                reduce_op,
-                init,
                 ref output_axes,
                 ..
             } = bound.kind
@@ -3037,11 +3030,8 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
-                reduce_op,
-                init,
                 output_axes,
-                &knobs,
-            )
+                &knobs,)
             .unwrap_or_else(|| panic!("{name} must admit to the dense-batched-gemm path"));
             let _ = block;
 
@@ -3103,8 +3093,6 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
 fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -3122,11 +3110,8 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
             &bound,
             &codecs,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .expect("supported float-storage codec pair admits");
         assert_eq!(block.weight_codec, codecs[0]);
         assert_eq!(block.other_codec, codecs[1]);
@@ -3138,8 +3123,6 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
 
     let single_token = dense_batched_score_shaped_op(1, 5, 1, 16);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = single_token.kind
@@ -3151,11 +3134,8 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
             &single_token,
             &[None, Some(Codec::BFloat16)],
             NumericPolicy::llama_relaxed().with_input_rounding(true),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        ),
+            &EmitKnobs::default(),),
         Err(DenseBatchedGemmRejection::LoweredFormRowwise)
     ));
 }
@@ -3207,8 +3187,6 @@ fn programmable_tiled_f16_renderer_uses_existing_float_tiles() {
 fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -3226,11 +3204,8 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
                 &packed,
                 &[Some(codec), None],
                 NumericPolicy::llama_relaxed(),
-                reduce_op,
-                init,
                 output_axes,
-                &EmitKnobs::default(),
-            ),
+                &EmitKnobs::default(),),
             Err(DenseBatchedGemmRejection::LoweredFormRowwise)
         ));
     }
@@ -3238,11 +3213,8 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
         classify_tiled_gemm(
             &bound,
             &[Some(Codec::BFloat16), Some(Codec::Float16)],
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_err()
     );
 }
@@ -3291,8 +3263,6 @@ fn programmable_tiled_ragged_k_and_feature_tail_keep_bounds_masks() {
 fn programmable_tiled_numeric_policy_requires_both_rewrites() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -3312,7 +3282,7 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
     ];
     for (policy, rewrite) in cases {
         assert!(matches!(
-            classify_dense_batched_gemm(&bound, &[None, None], policy, reduce_op, init, output_axes, &EmitKnobs::default()),
+            classify_dense_batched_gemm(&bound, &[None, None], policy, output_axes, &EmitKnobs::default()),
             Err(DenseBatchedGemmRejection::NumericPolicyDenied(denied)) if denied == rewrite
         ));
         let kernel = emit(&bound, policy).expect("policy fallback emits");
@@ -3323,11 +3293,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &bound,
             &[None, None],
             NumericPolicy::llama_relaxed(),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     );
 
@@ -3337,11 +3304,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &bound,
             &packed,
             NumericPolicy::llama_relaxed(),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     );
     assert!(
@@ -3349,11 +3313,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &bound,
             &packed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     );
 
@@ -3363,11 +3324,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &bound,
             &mixed,
             NumericPolicy::llama_relaxed(),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     );
     assert!(
@@ -3375,11 +3333,8 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             &bound,
             &mixed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     );
 }
@@ -3462,8 +3417,6 @@ fn programmable_tiled_classifier_follows_ownership_for_reversed_operand_order() 
             reversed,
         );
         let BoundOpKind::Reduce {
-            reduce_op,
-            init,
             ref output_axes,
             ..
         } = bound.kind
@@ -3481,11 +3434,8 @@ fn programmable_tiled_classifier_follows_ownership_for_reversed_operand_order() 
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed().with_input_rounding(true),
-                reduce_op,
-                init,
                 output_axes,
-                &EmitKnobs::default(),
-            )
+                &EmitKnobs::default(),)
             .expect("supported float-storage codec pair admits in either operand order");
             assert_eq!(block.weight, weight_operand, "reversed={reversed}");
             assert_eq!(block.other, activation_operand, "reversed={reversed}");
@@ -3575,8 +3525,6 @@ fn programmable_tiled_cache_key_role_suffix_separates_operand_order() {
 fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -3589,11 +3537,8 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
-                reduce_op,
-                init,
                 output_axes,
-                &EmitKnobs::default(),
-            )
+                &EmitKnobs::default(),)
             .is_ok()
         );
     }
@@ -3603,11 +3548,8 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
-                reduce_op,
-                init,
                 output_axes,
-                &EmitKnobs::default(),
-            )
+                &EmitKnobs::default(),)
             .is_ok()
         );
     }
@@ -3616,11 +3558,8 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
             &bound,
             &[None, None],
             NumericPolicy::llama_relaxed(),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     );
 }
@@ -3634,8 +3573,6 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
 fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
     let bound = dense_batched_score_shaped_op_with_operand_order(512, 256, 1, 2048, true);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -3652,11 +3589,8 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
             &packed,
             &[None, Some(codec)],
             NumericPolicy::llama_relaxed(),
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .is_ok()
     };
     for codec in [Codec::Float8E4M3Fn, Codec::Float16, Codec::BFloat16] {
@@ -3853,8 +3787,6 @@ fn decode_shape_stays_on_the_row_blocked_path_with_tiled_gemm_compiled_in() {
         tiled_gemm_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
             &EmitKnobs::default()
         )
@@ -4311,8 +4243,6 @@ fn many_token_matmul_takes_the_tiled_gemm_path() {
         tiled_gemm_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
             &EmitKnobs::default()
         )
@@ -4551,8 +4481,6 @@ async fn codec_without_a_tiled_decode_description_never_takes_the_tiled_gemm_pat
         classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
             &EmitKnobs::default()
         )
@@ -5001,8 +4929,6 @@ fn wide_weight_stage_never_applies_to_the_dense_batched_gemm_path() {
     let bound = dense_batched_score_shaped_op(510, 512, 8, 128);
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -5010,7 +4936,7 @@ fn wide_weight_stage_never_applies_to_the_dense_batched_gemm_path() {
         panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
     };
     assert!(
-        !wide_weight_stage_active(&bound, &codecs, reduce_op, init, output_axes, &knobs),
+        !wide_weight_stage_active(&bound, &codecs, output_axes, &knobs),
         "the dense-batched-gemm path has no codec-decode arm; the wide-weight-stage \
          switch must never activate for it"
     );
@@ -5112,8 +5038,6 @@ fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
         tiled_gemm_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
             &knobs
         )
@@ -5144,8 +5068,6 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
         tiled_gemm_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
             &default_knobs
         )
@@ -5194,8 +5116,6 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
         tiled_gemm_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
             &knobs
         )
@@ -5258,11 +5178,8 @@ fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
     let admission = classify_tiled_gemm(
         &bound,
         &codecs,
-        ScalarOp::Add,
-        ReduceInit::Zero,
         &[1, 0],
-        &knobs,
-    );
+        &knobs,);
     assert!(
         matches!(
             admission,
@@ -5336,11 +5253,8 @@ fn classify_tiled_gemm_admits_todays_real_sized_block_k_for_both_codecs() {
     let admission = classify_tiled_gemm(
         &bound,
         &codecs,
-        ScalarOp::Add,
-        ReduceInit::Zero,
         &[1, 0],
-        &knobs,
-    );
+        &knobs,);
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_K"
@@ -5351,11 +5265,8 @@ fn classify_tiled_gemm_admits_todays_real_sized_block_k_for_both_codecs() {
     let admission = classify_tiled_gemm(
         &bound,
         &codecs,
-        ScalarOp::Add,
-        ReduceInit::Zero,
         &[1, 0],
-        &knobs,
-    );
+        &knobs,);
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_0"
@@ -5385,8 +5296,6 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
         "test fixture must actually clear the row-blocked gate for this assertion to mean anything"
     );
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         output_axes,
         ..
     } = &bound.kind
@@ -5397,8 +5306,6 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
         tiled_gemm_block(
             &bound,
             &codecs,
-            *reduce_op,
-            *init,
             output_axes,
             &EmitKnobs::default()
         )
@@ -9796,11 +9703,8 @@ mod expert_grouped_gemm {
         classify_tiled_gemm(
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &OUTPUT_AXES,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
     }
 
     #[test]
@@ -10049,11 +9953,8 @@ mod expert_grouped_gemm {
         let rejection = classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &OUTPUT_AXES,
-            &knobs,
-        )
+            &knobs,)
         .err()
         .expect("the grouped decode does not widen a scalar slab");
 
@@ -10099,11 +10000,8 @@ mod expert_grouped_gemm {
         classify_tiled_gemm(
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &STACKED_OUTPUT_AXES,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
     }
 
     #[test]
@@ -10736,11 +10634,8 @@ mod tiled_decode_description {
         let block = tiled_gemm_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
-            &default_schedule(),
-        )
+            &default_schedule(),)
         .unwrap_or_else(|| panic!("{codec:?} must take the tiled GEMM at prefill width"));
         assert_eq!(block.codec, codec);
         assert_eq!(block.gathered, None);
@@ -10878,11 +10773,8 @@ mod tiled_decode_description {
         let tiled = classify_tiled_gemm(
             &bound,
             &codecs,
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
-            &EmitKnobs::default(),
-        );
+            &EmitKnobs::default(),);
         let row_blocked = classify_packed_row_block(&bound, &codecs, &EmitKnobs::default());
 
         assert!(
@@ -10909,11 +10801,8 @@ mod tiled_decode_description {
         let rejection = classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .err();
 
         assert_eq!(
@@ -10935,11 +10824,8 @@ mod tiled_decode_description {
             classify_tiled_gemm(
                 packed,
                 &packed.operand_formats().collect::<Vec<_>>(),
-                ScalarOp::Add,
-                ReduceInit::Zero,
                 &[1, 0],
-                &knobs,
-            )
+                &knobs,)
             .err()
         };
 
@@ -10972,11 +10858,8 @@ mod tiled_decode_description {
             classify_tiled_gemm(
                 &bound,
                 &bound.operand_formats().collect::<Vec<_>>(),
-                ScalarOp::Add,
-                ReduceInit::Zero,
                 &[1, 0],
-                &knobs,
-            )
+                &knobs,)
             .err()
         };
         let others = ["q4_0", "q4k", "not_a_codec"];
@@ -11004,11 +10887,8 @@ mod tiled_decode_description {
         classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[1, 0],
-            knobs,
-        )
+            knobs,)
         .err()
     }
 
@@ -11160,8 +11040,6 @@ mod expert_grouped_decode_description {
             let lowered_op = lowered(&bound, NumericPolicy::default(), &knobs);
             let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
             let BoundOpKind::Reduce {
-                reduce_op,
-                init,
                 output_axes,
                 ..
             } = &lowered_op.kind
@@ -11171,11 +11049,8 @@ mod expert_grouped_decode_description {
             if tiled_gemm_block(
                 &lowered_op,
                 &quantized,
-                *reduce_op,
-                *init,
                 output_axes,
-                &knobs,
-            )
+                &knobs,)
             .is_none()
             {
                 continue;
@@ -11403,11 +11278,8 @@ mod expert_grouped_decode_description {
         let block = classify_tiled_gemm(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            ScalarOp::Add,
-            ReduceInit::Zero,
             &[0, 1],
-            &knobs,
-        )
+            &knobs,)
         .unwrap_or_else(|rejection| panic!("{codec:?} experts at prefill width: {rejection:?}"));
         let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("grouped kernel emits")
@@ -12565,8 +12437,6 @@ fn moe_topk_selected_score_kernel_reads_unbiased_scores_and_shifts_every_later_s
 fn a_dense_product_whose_tile_grid_cannot_occupy_the_device_stays_on_the_cooperative_kernel() {
     let decode_scores = dense_batched_score_shaped_op(96, 8, 4, 64);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = decode_scores.kind
@@ -12578,11 +12448,8 @@ fn a_dense_product_whose_tile_grid_cannot_occupy_the_device_stays_on_the_coopera
         &decode_scores,
         &[None, None],
         NumericPolicy::llama_relaxed(),
-        reduce_op,
-        init,
         output_axes,
-        &EmitKnobs::default(),
-    )
+        &EmitKnobs::default(),)
     .err()
     .expect("96 positions pass the token minimum but 4 batches of one tile do not fill the grid");
 
@@ -13282,8 +13149,6 @@ fn router_shaped_op(tokens: u32, k: u32, features: u32) -> (BoundOp, proxima_ten
 fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma() {
     let (bound, weight_node) = router_shaped_op(512, 2048, 256);
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         ref output_axes,
         ..
     } = bound.kind
@@ -13306,11 +13171,8 @@ fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma
             &bound,
             &codecs,
             serving_policy,
-            reduce_op,
-            init,
             output_axes,
-            &EmitKnobs::default(),
-        )
+            &EmitKnobs::default(),)
         .expect("a bf16 weight with f32 activations admits without the rounding permission");
         assert_eq!(bound.extents[usize::from(block.feature_axes[0])], 256);
         assert_eq!(bound.extents[usize::from(block.token_axes[0])], 512);

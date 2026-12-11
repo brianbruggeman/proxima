@@ -2339,8 +2339,6 @@ pub(super) mod classify_kind_packed_row_marker_tests {
 #[cfg(feature = "instrument")]
 pub(super) fn diagnose_dense_kind(bound: &BoundOp, numeric_policy: NumericPolicy) -> String {
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         output_axes,
         ..
     } = &bound.kind
@@ -2352,10 +2350,7 @@ pub(super) fn diagnose_dense_kind(bound: &BoundOp, numeric_policy: NumericPolicy
         bound,
         &quantized,
         numeric_policy,
-        *reduce_op,
-        *init,
-        output_axes,
-    ) {
+        output_axes,) {
         Ok(()) => "Ok".to_string(),
         Err(rejection) => format!("{rejection:?}"),
     }

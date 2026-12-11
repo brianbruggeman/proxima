@@ -154,8 +154,6 @@ pub(super) fn grid_threads_with_schedule(
         }
         BoundOpKind::Reduce {
             keep: Keep::Reduce,
-            reduce_op,
-            init,
             output_axes,
             ..
         } => {
@@ -166,7 +164,7 @@ pub(super) fn grid_threads_with_schedule(
                     .map(|dim| resolved.extents[*dim as usize]),
             )?;
             if let Some(block) =
-                tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+                tiled_gemm_block(resolved, quantized, output_axes, knobs)
             {
                 // TILED_GEMM_NSG simdgroups per BLOCK_M x BLOCK_N output
                 // tile, tiled over BOTH the feature axis and the token axis
@@ -193,11 +191,8 @@ pub(super) fn grid_threads_with_schedule(
                 resolved,
                 quantized,
                 numeric_policy,
-                *reduce_op,
-                *init,
                 output_axes,
-                knobs,
-            ) {
+                knobs,) {
                 // Same tile-grid shape as the arm above -- the batch axes
                 // dispatch over `GridSpec::depth` (z), never widen this `x`
                 // thread count. Must stay in lock-step with

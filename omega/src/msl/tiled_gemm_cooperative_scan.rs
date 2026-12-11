@@ -2468,24 +2468,19 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     }
     if let BoundOpKind::Reduce {
         keep: Keep::Reduce,
-        reduce_op,
-        init,
         output_axes,
         ..
     } = &resolved.kind
     {
-        if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some() {
+        if tiled_gemm_block(resolved, quantized, output_axes, knobs).is_some() {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
         if dense_batched_gemm_block(
             resolved,
             quantized,
             numeric_policy,
-            *reduce_op,
-            *init,
             output_axes,
-            knobs,
-        )
+            knobs,)
         .is_some()
         {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
@@ -2650,7 +2645,7 @@ pub(super) fn push_cooperative_reduce_body(
     // `output_index` nor `lane` the way the row-blocked path below does, see
     // `kernel_cache_key`'s own comment for why the two are mutually
     // exclusive by construction.
-    if let Some(block) = tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+    if let Some(block) = tiled_gemm_block(resolved, quantized, output_axes, knobs)
     {
         if is_expert_grouped(&block) {
             push_expert_grouped_gemm_body(
@@ -2686,11 +2681,8 @@ pub(super) fn push_cooperative_reduce_body(
         resolved,
         quantized,
         numeric_policy,
-        reduce_op,
-        init,
         output_axes,
-        knobs,
-    ) {
+        knobs,) {
         let operand_types = elementwise_operand_types(resolved, knobs)?;
         let weight_binding =
             operand_binding_type(quantized[block.weight], operand_types[block.weight]);

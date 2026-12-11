@@ -1003,8 +1003,6 @@ mod linear2_binding {
         let mut verdicts = Vec::new();
         for op in &bound {
             let BoundOpKind::Reduce {
-                reduce_op,
-                init,
                 keep: Keep::Reduce,
                 output_axes,
                 ..
@@ -1030,10 +1028,7 @@ mod linear2_binding {
             let verdict = omega::msl::diagnose_tiled_gemm_block(
                 op,
                 &quantized,
-                *reduce_op,
-                *init,
-                output_axes,
-            );
+                output_axes,);
             verdicts.push((name, verdict));
         }
         Ok(verdicts)

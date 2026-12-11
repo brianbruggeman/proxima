@@ -20,23 +20,18 @@ pub(super) fn index_family(
 ) -> Result<Option<IndexFamily>, EmitError> {
     Ok(match &resolved.kind {
         BoundOpKind::Reduce {
-            reduce_op,
-            init,
             output_axes,
             epilogue_operands,
             ..
         } => {
-            if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+            if tiled_gemm_block(resolved, quantized, output_axes, knobs)
                 .is_some()
                 || dense_batched_gemm_block(
                     resolved,
                     quantized,
                     numeric_policy,
-                    *reduce_op,
-                    *init,
                     output_axes,
-                    knobs,
-                )
+                    knobs,)
                 .is_some()
             {
                 return Ok(Some(IndexFamily::TiledGemm));

@@ -170,7 +170,7 @@ pub(super) fn render_reduce(
                 expert_source_mode,
                 knobs,
             )
-            || tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+            || tiled_gemm_block(resolved, quantized, output_axes, knobs)
                 .is_some()
             || packed_row_block(resolved, quantized, knobs).is_some()
         {
@@ -198,7 +198,7 @@ pub(super) fn render_reduce(
     push_scaled_float_decoders(&mut source, quantized);
     push_tiled_decode(
         &mut source,
-        tiled_decode_codec_of(resolved, quantized, *reduce_op, *init, output_axes, knobs),
+        tiled_decode_codec_of(resolved, quantized, output_axes, knobs),
         knobs.grouped_gemm_formats().dequant_out,
     );
 
