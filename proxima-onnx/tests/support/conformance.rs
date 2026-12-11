@@ -936,12 +936,12 @@ mod tests {
 
     #[test]
     fn an_op_lower_graph_lacks_is_unsupported_with_its_op_type() {
-        let dir = write_test_dir(&model_bytes("ImageDecoder", &["x"]), &[left()], &[sum()]);
+        let dir = write_test_dir(&model_bytes("StringSplit", &["x"]), &[left()], &[sum()]);
 
         assert_eq!(
             run_node_test(dir.path()),
             Outcome::Unsupported {
-                op_type: "ImageDecoder".to_owned()
+                op_type: "StringSplit".to_owned()
             }
         );
     }
@@ -970,7 +970,7 @@ mod tests {
             &[sum()],
         );
         fs::rename(passing.path(), suite.path().join("test_add")).expect("move test dir");
-        let unsupported = write_test_dir(&model_bytes("ImageDecoder", &["x"]), &[left()], &[sum()]);
+        let unsupported = write_test_dir(&model_bytes("StringSplit", &["x"]), &[left()], &[sum()]);
         fs::rename(unsupported.path(), suite.path().join("test_sin")).expect("move test dir");
 
         let results = run_suite(suite.path()).expect("suite");

@@ -63,6 +63,7 @@ pub mod census;
 pub mod config;
 pub mod decode;
 pub mod error;
+pub mod image;
 pub mod lift;
 pub mod lower;
 pub mod messages;

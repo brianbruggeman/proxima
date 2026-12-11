@@ -80,6 +80,7 @@ mod flex_attention;
 mod function;
 mod generate;
 mod grid_sample;
+mod image_decoder;
 mod integer_fold;
 mod loss;
 mod mel_weight_matrix;
@@ -948,6 +949,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Unique", &[0]),
     ("NonMaxSuppression", &[0, 1, 2, 3, 4]),
     ("NonZero", &[0]),
+    ("ImageDecoder", &[0]),
     ("MelWeightMatrix", &[0, 1, 2, 3, 4]),
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
@@ -1412,6 +1414,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ArrayFeatureExtractor",
     "TreeEnsemble",
     "NonZero",
+    "ImageDecoder",
     "MelWeightMatrix",
     "Trilu",
     "EyeLike",
@@ -1666,6 +1669,7 @@ fn lower_node(
         "ArrayFeatureExtractor" => ml::lower_feature_extractor(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
+        "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
         "MelWeightMatrix" => {
             mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
         }
@@ -10852,7 +10856,7 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "ImageDecoder",
+            op_type: "StringSplit",
             name: "deform",
             ..NodeProto::default()
         };
@@ -10867,7 +10871,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("ImageDecoder has no lowering");
+        let error = lower_graph(&graph).expect_err("StringSplit has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"

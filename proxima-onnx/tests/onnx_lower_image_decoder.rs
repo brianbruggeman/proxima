@@ -1,0 +1,183 @@
+//! `ImageDecoder` folds at lower time when the encoded bytes are constant: the decoded
+//! `[height, width, channels]` image is checked against the ONNX node-test tensor for element type
+//! and values, with an altered expectation that must not match. A container, field or pixel format
+//! the decoder does not implement is refused by name.
+
+// the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
+#![allow(clippy::expect_used)]
+
+use proxima_onnx::lower::{element_format, lower_graph};
+use proxima_onnx::messages::{
+    AttributeProto, GraphProto, NodeProto, TensorProto, TypeProto, TypeProtoTensor, TypeValue,
+    ValueInfoProto,
+};
+use proxima_onnx::{LowerError, decode_numeric_tensor, decode_tensor};
+use proxima_tensor::cpu::{TypedBuffer, evaluate_named};
+use proxima_tensor::op::ConstantLiteral;
+
+macro_rules! node_tensor {
+    ($name:literal, $file:literal) => {{
+        let bytes: &[u8] =
+            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
+        decode_tensor(bytes).expect("fixture is a TensorProto")
+    }};
+}
+
+fn image_decoder_graph<'a>(
+    encoded: &TensorProto<'a>,
+    pixel_format: Option<&'a [u8]>,
+    declared: i32,
+) -> GraphProto<'a> {
+    let attribute = pixel_format.map(|format| AttributeProto {
+        name: "pixel_format",
+        s: format,
+        ..AttributeProto::default()
+    });
+    GraphProto {
+        node: vec![NodeProto {
+            input: vec!["data"],
+            output: vec!["output"],
+            op_type: "ImageDecoder",
+            name: "image_decoder",
+            attribute: attribute.into_iter().collect(),
+            ..NodeProto::default()
+        }],
+        name: "image_decoder_graph",
+        initializer: vec![TensorProto {
+            name: "data",
+            ..encoded.clone()
+        }],
+        output: vec![ValueInfoProto {
+            name: "output",
+            r#type: Some(TypeProto {
+                value: Some(TypeValue::Tensor(TypeProtoTensor {
+                    elem_type: declared,
+                    shape: None,
+                })),
+                ..TypeProto::default()
+            }),
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    }
+}
+
+fn run_image_decoder(
+    encoded: &TensorProto<'_>,
+    pixel_format: Option<&[u8]>,
+    declared: i32,
+) -> (TypedBuffer, Vec<ConstantLiteral>) {
+    let graph = image_decoder_graph(encoded, pixel_format, declared);
+    let lowered = lower_graph(&graph).expect("ImageDecoder lowers over constant bytes");
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let evaluated =
+        evaluate_named(&lowered.program, &[], &named, &ids).expect("the program evaluates");
+    let (typed, _) = evaluated.get_typed(ids[0]).expect("the output is present");
+    let words = typed.to_words().expect("the output has a word view");
+    (typed.clone(), words)
+}
+
+fn assert_decodes_to_node_test_output(encoded: &TensorProto<'_>, want: &TensorProto<'_>) {
+    let (typed, words) = run_image_decoder(encoded, None, want.data_type);
+    let declared = element_format(want.data_type)
+        .expect("the fixture's element type is known")
+        .to_dtype()
+        .expect("the fixture's element type has a dtype");
+    assert_eq!(typed.dtype(), declared, "element type");
+    let expected = decode_numeric_tensor(want).expect("fixture decodes");
+    assert_eq!(words, expected, "values");
+    let mut altered = expected;
+    altered[0] += 1.0;
+    assert_ne!(words, altered, "an altered expectation must not match");
+}
+
+fn with_bytes<'a>(template: &TensorProto<'a>, bytes: &'a [u8]) -> TensorProto<'a> {
+    TensorProto {
+        dims: vec![bytes.len() as i64],
+        raw_data: Some(bytes),
+        ..template.clone()
+    }
+}
+
+fn refusal_reason(graph: &GraphProto<'_>) -> String {
+    let error = lower_graph(graph).expect_err("the decoder refuses this input");
+    let LowerError::UnsupportedShape {
+        op_type, reason, ..
+    } = error
+    else {
+        panic!("expected a named refusal, got {error:?}");
+    };
+    assert_eq!(op_type, "ImageDecoder");
+    reason
+}
+
+#[test]
+fn pnm_p6_rgb_decodes_to_the_node_test_image() {
+    let encoded = node_tensor!("test_image_decoder_decode_pnm_rgb", "input_0");
+    let want = node_tensor!("test_image_decoder_decode_pnm_rgb", "output_0");
+    assert_decodes_to_node_test_output(&encoded, &want);
+}
+
+#[test]
+fn bgr_is_the_rgb_image_with_its_channel_axis_reversed() {
+    let encoded = node_tensor!("test_image_decoder_decode_pnm_rgb", "input_0");
+    let want = node_tensor!("test_image_decoder_decode_pnm_rgb", "output_0");
+    let (_, bgr) = run_image_decoder(&encoded, Some(b"BGR"), want.data_type);
+    let rgb = decode_numeric_tensor(&want).expect("fixture decodes");
+    let reversed: Vec<ConstantLiteral> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|pixel| pixel.iter().rev().copied())
+        .collect();
+    assert_eq!(bgr, reversed, "BGR values");
+}
+
+#[test]
+fn grayscale_has_one_channel_per_pixel() {
+    let encoded = node_tensor!("test_image_decoder_decode_pnm_rgb", "input_0");
+    let want = node_tensor!("test_image_decoder_decode_pnm_rgb", "output_0");
+    let (_, gray) = run_image_decoder(&encoded, Some(b"Grayscale"), want.data_type);
+    let rgb = decode_numeric_tensor(&want).expect("fixture decodes");
+    assert_eq!(gray.len() * 3, rgb.len(), "one luma sample per pixel");
+}
+
+#[test]
+fn an_unknown_pixel_format_is_refused_by_name() {
+    let encoded = node_tensor!("test_image_decoder_decode_pnm_rgb", "input_0");
+    let graph = image_decoder_graph(&encoded, Some(b"YUV"), encoded.data_type);
+    let reason = refusal_reason(&graph);
+    assert!(
+        reason.contains("\"YUV\""),
+        "refusal names the format: {reason}"
+    );
+}
+
+#[test]
+fn a_pnm_with_a_sixteen_bit_maxval_is_refused_by_name() {
+    let template = node_tensor!("test_image_decoder_decode_pnm_rgb", "input_0");
+    let mut header = b"P6\n1 1\n65535\n".to_vec();
+    header.extend_from_slice(&[0; 6]);
+    let encoded = with_bytes(&template, &header);
+    let reason = refusal_reason(&image_decoder_graph(&encoded, None, template.data_type));
+    assert!(
+        reason.contains("maxval 65535"),
+        "refusal names the field and value: {reason}"
+    );
+}
+
+#[test]
+fn bytes_that_are_no_known_container_are_refused() {
+    let template = node_tensor!("test_image_decoder_decode_pnm_rgb", "input_0");
+    let encoded = with_bytes(&template, b"GIF89a");
+    let reason = refusal_reason(&image_decoder_graph(&encoded, None, template.data_type));
+    assert!(
+        reason.contains("no container"),
+        "refusal says why: {reason}"
+    );
+}
