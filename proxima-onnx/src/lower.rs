@@ -77,8 +77,10 @@ mod conv_integer;
 mod deform_conv;
 mod det;
 mod dft;
-#[cfg(test)]
+mod dft_pass;
 mod dft_plan;
+mod dft_radix;
+mod dft_twiddle;
 mod einsum;
 mod extra;
 mod flex_attention;
@@ -1970,6 +1972,20 @@ fn bind_folded_leaf(
     shape: &[u64],
     data: Vec<ConstantLiteral>,
 ) -> NodeId {
+    let bytes = data.iter().flat_map(|value| value.to_le_bytes()).collect();
+    bind_leaf(program, fold, name, (DType::FLOAT32, shape), (data, bytes))
+}
+
+/// The one binder of a named `Op::Input` leaf and its `initializers` pair: `bytes` are `data`
+/// already encoded as `dtype`, so a table built through a codec binds the same way a folded
+/// literal does.
+fn bind_leaf(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    name: &str,
+    (dtype, shape): (DType, &[u64]),
+    (data, bytes): (Vec<ConstantLiteral>, Vec<u8>),
+) -> NodeId {
     let extents = shape
         .iter()
         .map(|&extent| Extent::Static(extent as u32))
@@ -1986,11 +2002,10 @@ fn bind_folded_leaf(
         format!("{name}#{taken}")
     };
     let leaf = Op::Input {
-        dtype: DType::FLOAT32,
+        dtype,
         shape: extents,
         name: Some(leaf_name.clone()),
     };
-    let bytes = data.iter().flat_map(|value| value.to_le_bytes()).collect();
     fold.initializer_bytes
         .push((leaf_name.clone(), leaf.dtype(), bytes));
     fold.initializers.push((leaf_name, data));

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
+use super::dft_pass::lower_complex;
 use super::extra::reject;
 use super::function::{BodyStep, lower_body};
 use super::{FoldState, LowerError, Value, attr_int, folded_array, lookup, optional_input};
@@ -60,6 +61,9 @@ pub(super) fn lower_dft(
         onesided,
         inverse,
     };
+    if lower_complex(program, values, fold, node, &spec)? {
+        return Ok(());
+    }
     let body = dft_steps(node, &spec)?;
     lower_body(program, values, fold, &body)
 }

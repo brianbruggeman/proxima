@@ -186,3 +186,48 @@ fn onesided_forward_over_complex_input_is_refused_by_name() {
     let error = evaluate(&graph).expect_err("the schema forbids it");
     assert!(format!("{error}").contains("onesided forward"), "{error}");
 }
+
+const INVERSE_INDEX_101_WORD: u32 = 0x344c_cccd;
+
+fn inverse_words() -> (Vec<u32>, Vec<u32>) {
+    let signal = node_values!("test_dft_inverse_opset19", "input_0");
+    let expected = node_values!("test_dft_inverse_opset19", "output_0");
+    let attribute = vec![flag("axis", 1), flag("inverse", 1)];
+    let graph = graph_for(&signal, vec!["x"], attribute, Vec::new());
+    let (values, _) = evaluate(&graph).expect("the node lowers");
+    let words = |data: &[ConstantLiteral]| data.iter().map(|value| value.to_bits()).collect();
+    (words(&values), words(&expected.1))
+}
+
+#[test]
+fn inverse_index_101_is_the_word_numpy_produces() {
+    let (got, want) = inverse_words();
+    assert_eq!(want[101], INVERSE_INDEX_101_WORD, "the fixture word");
+    assert_eq!(
+        got[101], INVERSE_INDEX_101_WORD,
+        "pocketfft's float32 residue"
+    );
+}
+
+#[test]
+fn inverse_index_101_altered_control_fails() {
+    let (got, _) = inverse_words();
+    assert_ne!(got[101], 0, "an exact zero is not the reference residue");
+}
+
+#[test]
+fn inverse_reproduces_every_reference_word_bit_for_bit() {
+    let (got, want) = inverse_words();
+    let mismatches: Vec<(usize, u32, u32)> = got
+        .iter()
+        .zip(&want)
+        .enumerate()
+        .filter(|(_, (left, right))| left != right)
+        .map(|(index, (left, right))| (index, *left, *right))
+        .collect();
+    assert_eq!(got.len(), 200, "the output has 200 words");
+    assert!(
+        mismatches.is_empty(),
+        "(index, got, want) mismatches: {mismatches:x?}"
+    );
+}
