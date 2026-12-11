@@ -5,9 +5,10 @@
 // the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
 #![allow(clippy::expect_used)]
 
-use proxima_onnx::lower::{LowerError, lower_graph};
+use proxima_onnx::lower::{LowerError, Lowered, lower_graph};
 use proxima_onnx::messages::{GraphProto, NodeProto, TensorProto, ValueInfoProto};
 use proxima_onnx::{decode_numeric_tensor, decode_tensor};
+use proxima_tensor::Op;
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -44,10 +45,10 @@ fn scalar_tensor<'a>(name: &'a str, fixture: &Fixture) -> TensorProto<'a> {
     }
 }
 
-fn evaluate(
+fn lowered(
     inputs: Vec<&'static str>,
     initializer: Vec<TensorProto<'_>>,
-) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+) -> Result<Lowered, LowerError> {
     let node = NodeProto {
         input: inputs,
         output: vec!["output"],
@@ -65,7 +66,14 @@ fn evaluate(
         }],
         ..GraphProto::default()
     };
-    let lowered = lower_graph(&graph)?;
+    lower_graph(&graph)
+}
+
+fn evaluate(
+    inputs: Vec<&'static str>,
+    initializer: Vec<TensorProto<'_>>,
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    let lowered = lowered(inputs, initializer)?;
     let named: Vec<(&str, &[ConstantLiteral])> = lowered
         .initializers
         .iter()
@@ -135,6 +143,29 @@ fn window_weights_each_frame_before_the_transform() {
     let got =
         evaluate(vec!["signal", "frame_step", "window"], initializer).expect("the node lowers");
     assert_matches("stft window", got, &expected);
+}
+
+fn contractions(program: &Lowered) -> usize {
+    program
+        .program
+        .iter()
+        .filter(|lowered_op| matches!(lowered_op, Op::Reduce(_)))
+        .count()
+}
+
+#[test]
+fn the_stft_node_test_lowers_without_a_matrix_contraction() {
+    let signal = node_values!("test_stft", "input_0");
+    let step = node_values!("test_stft", "input_1");
+    let length = node_values!("test_stft", "input_2");
+    let initializer = vec![
+        float_tensor("signal", &signal),
+        scalar_tensor("frame_step", &step),
+        scalar_tensor("frame_length", &length),
+    ];
+    let inputs = vec!["signal", "frame_step", "", "frame_length"];
+    let program = lowered(inputs, initializer).expect("the node lowers");
+    assert_eq!(contractions(&program), 0);
 }
 
 #[test]

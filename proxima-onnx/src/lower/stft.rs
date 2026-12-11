@@ -1,6 +1,6 @@
 //! `STFT` (opset 17): frames cut from the signal by `Slice` every `frame_step`,
 //! joined with `Concat`, weighted by the optional `window` with `Mul`, then the
-//! DFT body of [`super::dft`] along the frame axis.
+//! DFT plans of [`super::dft_frame`] along the frame axis.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use proxima_tensor::Op;
 
 use super::dft::{DftSpec, constant_scalar};
-use super::dft_matrix::dft_steps;
+use super::dft_frame::lower_planned;
 use super::extra::reject;
 use super::function::{BodyStep, lower_body};
 use super::{FoldState, LowerError, Value, attr_int, lookup, optional_input};
@@ -46,9 +46,9 @@ pub(super) fn lower_stft(
         onesided: attr_int(node, "onesided").unwrap_or(1) != 0,
         inverse: false,
     };
-    let mut body = frame_steps(node, output, &framing, window.is_some());
-    body.extend(dft_steps(node, &spec)?);
-    lower_body(program, values, fold, &body)
+    let body = frame_steps(node, output, &framing, window.is_some());
+    lower_body(program, values, fold, &body)?;
+    lower_planned(program, values, fold, node, &spec)
 }
 
 fn framing(
