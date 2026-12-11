@@ -57,7 +57,7 @@ pub(super) fn root(
 }
 
 impl Stage<'_, '_> {
-    fn bind_words(
+    pub(super) fn bind_words(
         &mut self,
         name: &str,
         shape: &[u64],

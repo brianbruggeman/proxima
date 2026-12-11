@@ -8,8 +8,7 @@
 //! steps in the header's expression order, which the cpu evaluator runs unfused; a
 //! `Reduce(Add)` over a product would fuse into `mul_add`, so none is used.
 
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::iter::{once, repeat_n};
 
@@ -17,15 +16,12 @@ use proxima_numeric::{DType, FormatCodec};
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, NodeId, Op, ScalarOp};
 
-use super::dft::DftSpec;
-use super::dft_plan::{self, Engine};
 use super::dft_radix;
-use super::dft_twiddle::{StageTwiddles, table_codec};
+use super::dft_twiddle::StageTwiddles;
 use super::extra::reject;
 use super::{
-    FoldState, LowerError, Value, bind_output, build_elementwise, concat_pair, constant_scalar_of,
-    dtype_or_error, identity_pattern, lookup_materialized, materialize_merged, plain_value,
-    scalar_broadcast_pattern,
+    FoldState, LowerError, Value, build_elementwise, concat_pair, constant_scalar_of,
+    identity_pattern, materialize_merged, plain_value, scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 
@@ -357,45 +353,4 @@ impl Stage<'_, '_> {
         let scaled = self.scale(current);
         self.merge_digits(scaled, input.shape.clone())
     }
-}
-
-/// The complex, non-onesided DFT through pocketfft's packed plan when every radix factor has a
-/// pass built; `false` leaves the node to the matrix lowering.
-pub(super) fn lower_complex(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    fold: &mut FoldState,
-    node: &NodeProto<'_>,
-    spec: &DftSpec<'_>,
-) -> Result<bool, LowerError> {
-    let length = spec.length as usize;
-    let factors = dft_plan::factorize(length);
-    let complex = spec.shape.last() == Some(&2);
-    let whole = !spec.onesided && spec.length == spec.shape[spec.axis];
-    let planned = factors.iter().all(|&factor| dft_radix::has_pass(factor));
-    if !(complex && whole && planned && dft_plan::engine(length) == Engine::Packed) {
-        return Ok(false);
-    }
-    let input = lookup_materialized(program, values, node, 0)?;
-    let dtype = dtype_or_error(program, input.node, node)?;
-    let codec = table_codec(node, dtype)?;
-    let (pre, post) = (
-        &spec.shape[..spec.axis],
-        &spec.shape[spec.axis + 1..spec.shape.len() - 1],
-    );
-    let mut stage = Stage {
-        program,
-        fold,
-        node,
-        codec,
-        dtype,
-        forward: !spec.inverse,
-        scope: spec.output.to_string(),
-        pre: pre.to_vec(),
-        post: post.to_vec(),
-        factors,
-    };
-    let output = stage.transform(&input)?;
-    bind_output(values, node, 0, output.node, output.shape);
-    Ok(true)
 }

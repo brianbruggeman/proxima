@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
-use super::dft_pass::lower_complex;
+use super::dft_frame::lower_complex;
 use super::extra::reject;
 use super::function::{BodyStep, lower_body};
 use super::{FoldState, LowerError, Value, attr_int, folded_array, lookup, optional_input};
