@@ -3,6 +3,8 @@
 //! `real_openchat_file`) -- kept as ONE definition here rather than a
 //! private copy per module, per guiding-principle 1 (reuse first).
 
+use std::env;
+
 use arrayvec::ArrayVec;
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
@@ -136,6 +138,12 @@ pub(crate) fn qwen3moe_30b_gguf_path() -> String {
 pub(crate) fn qwen35moe_gguf_path() -> String {
     std::env::var("PROXIMA_QWEN35MOE_GGUF").unwrap_or_else(|_| {
         panic!("PROXIMA_QWEN35MOE_GGUF is not set: export it as the checkpoint gguf path")
+    })
+}
+
+pub(crate) fn hyper_connection_gguf_path() -> String {
+    env::var("PROXIMA_HYPER_CONNECTION_GGUF").unwrap_or_else(|_| {
+        panic!("PROXIMA_HYPER_CONNECTION_GGUF is not set: export it as the checkpoint gguf path")
     })
 }
 

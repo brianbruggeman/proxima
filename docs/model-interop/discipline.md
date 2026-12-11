@@ -26,6 +26,7 @@ shell before a manual `cargo val`. Do not commit the config file.
 | `PROXIMA_QWEN3_8B_GGUF` | the qwen3:8b Q4_K_M ollama blob (`proxima-gguf` quant `qwen3_path`, `q2_k` round trip) |
 | `PROXIMA_QWEN3_0_6B_Q8_GGUF` | qwen3-0.6b q8_0 gguf |
 | `PROXIMA_QWEN35MOE_GGUF` | the qwen3.5 MoE gguf |
+| `PROXIMA_HYPER_CONNECTION_GGUF` | the gguf with `general.architecture` = `qwen4exp`: 41 layers (`blk.0` to `blk.40`), 912 tensors, whose layers carry hyper-connection residual streams (`families::checkpoint_census_tests`) |
 | `PROXIMA_ARCH_GRANITE_MOE_GGUF` | the granite MoE gguf |
 | `PROXIMA_HOBBIT_GGUF` | granite-4.0-350m gguf (hobbit gate) |
 | `PROXIMA_ARCH_LFM2_GGUF` | the LFM2.5 gguf |

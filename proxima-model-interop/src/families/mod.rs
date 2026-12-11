@@ -32,5 +32,7 @@ pub use template::{Dim, FamilyTemplate, Knob, Probe, Stack, TemplateError, Value
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "std"))]
+mod checkpoint_census_tests;
 #[cfg(all(test, feature = "std", feature = "toml"))]
 mod decoder_tests;

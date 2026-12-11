@@ -18,6 +18,9 @@ claims = [
     "per_layer_token_embd.weight",
     "per_layer_model_proj.weight",
     "per_layer_proj_norm.weight",
+    "output_hc_up.weight",
+    "output_hc_norm.weight",
+    "output_hc_down.weight",
 ]
 # a vision tower, a projector and a multi-token-prediction head are other
 # families' weights in the same file; counted as companion_tensors, not read
@@ -42,6 +45,12 @@ shexp_up = "ffn_up_shexp.weight"
 shexp_down = "ffn_down_shexp.weight"
 shexp_router = "ffn_gate_inp_shexp.weight"
 ssm_state = "ssm_a"
+hc_attn_up = "hc_attn_up.weight"
+hc_attn_norm = "hc_attn_norm.weight"
+hc_attn_down_inject = "hc_attn_down_inject.weight"
+hc_ffn_up = "hc_ffn_up.weight"
+hc_ffn_norm = "hc_ffn_norm.weight"
+hc_ffn_down_inject = "hc_ffn_down_inject.weight"
 
 # the per-layer tensor names the Bounded program declares, as suffixes of `layer`
 [dialects.gguf.leaves]
