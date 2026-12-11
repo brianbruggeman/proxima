@@ -6,11 +6,11 @@
 use alloc::vec::Vec;
 
 use super::LowerError;
+use super::dft_generic::generic;
 use super::dft_octal::pass8;
 use super::dft_pass::{Complex, Pass, Stage};
 use super::dft_star::star;
 use super::dft_twiddle::root;
-use super::extra::reject;
 
 const RADIX_TWO: usize = 2;
 const RADIX_THREE: usize = 3;
@@ -18,7 +18,7 @@ const RADIX_FOUR: usize = 4;
 const RADIX_EIGHT: usize = 8;
 
 pub(super) fn has_pass(factor: usize) -> bool {
-    matches!(factor, 2 | 3 | 4 | 5 | 7 | 8 | 11)
+    factor >= RADIX_TWO
 }
 
 /// The output legs `CH(i, k, 0..radix)` of the pass, twiddled where the header twiddles.
@@ -29,10 +29,7 @@ pub(super) fn legs(stage: &mut Stage<'_, '_>, pass: &Pass) -> Result<Vec<Complex
         RADIX_FOUR => Ok(pass4(stage, pass)),
         RADIX_EIGHT => pass8(stage, pass),
         radix @ (5 | 7 | 11) => star(stage, pass, radix),
-        other => Err(reject(
-            stage.node,
-            alloc::format!("DFT radix {other} has no pass yet"),
-        )),
+        radix => generic(stage, pass, radix),
     }
 }
 

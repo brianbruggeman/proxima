@@ -78,6 +78,7 @@ mod deform_conv;
 mod det;
 mod dft;
 mod dft_frame;
+mod dft_generic;
 mod dft_matrix;
 mod dft_octal;
 mod dft_pass;

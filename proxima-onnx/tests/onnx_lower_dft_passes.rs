@@ -147,6 +147,8 @@ pass_case!(radix_five, 5, (0x3e9e_377a, 0xbf73_7871));
 pass_case!(radix_seven, 7, (0x3f1f_9d07, 0xbf48_261c));
 pass_case!(radix_eight, 8, (0x3f35_04f3, 0xbf35_04f3));
 pass_case!(radix_eleven, 11, (0x3f57_5c64, 0xbf0a_6770));
+pass_case!(generic_thirteen, 13, (0x3f62_ad3f, 0xbeed_f032));
+pass_case!(generic_seventeen, 17, (0x3f6e_b680, 0xbeb8_f4ab));
 
 #[test]
 fn radix_two_impulse_at_one_is_minus_one() {
@@ -184,7 +186,7 @@ fn radix_four_matches_the_exact_transform_both_ways() {
 
 #[test]
 fn mixed_radix_lengths_match_the_exact_transform() {
-    for length in [6, 10, 12, 15, 16, 24, 30, 40, 56, 77] {
+    for length in [6, 10, 12, 15, 16, 24, 26, 30, 39, 40, 56, 77, 85] {
         let samples = signal(length);
         let got = transform(&samples, false);
         assert!(
