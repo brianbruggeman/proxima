@@ -1,9 +1,14 @@
-//! Lower-time folds of integer elementwise ops (`Sub`, `Div`, ...) over operands
-//! that exist only in the fold state ([`FoldState`]): the `Shape`-derived
-//! arithmetic ONNX function bodies (`CenterCropPad`, ...) use to compute a
-//! `Pad`'s pads or a `Slice`'s bounds. Such a node is a constant fold, never a
-//! live [`proxima_tensor::Op`], so its result stays readable as a lower-time
-//! constant by `Pad`, `Slice`, `Reshape` and the rest.
+//! Lower-time folds of elementwise ops (`Sub`, `Div`, `Ceil`, `Cast`, ...) over
+//! operands that exist only in the fold state ([`FoldState`]): the
+//! `Shape`-derived arithmetic ONNX function bodies (`CenterCropPad`, ...) use to
+//! compute a `Pad`'s pads or a `Slice`'s bounds, and the float arithmetic the
+//! `Range` body uses to compute its trip count. Such a node is a constant fold,
+//! never a live [`proxima_tensor::Op`], so its result stays readable as a
+//! lower-time constant by `Pad`, `Slice`, `Reshape`, `Loop` and the rest.
+//!
+//! A float fold computes in the fold store's literal, then rounds to the
+//! operand's declared element through proxima-numeric's codec
+//! ([`round_to_element`]), the way the reference rounds a float16 result.
 //!
 //! Composes the fold-state readers [`folded_array`] and the dtype record
 //! [`FoldState::constant_dtypes`]; no new `Op`.
@@ -11,11 +16,14 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use proxima_numeric::DType;
+use proxima_numeric::{DType, NumericFormat, decode_blocks, encode_blocks};
 use proxima_tensor::op::ConstantLiteral;
 
 use super::extra::reject;
-use super::{FoldState, LowerError, attr_int, decode_numeric_tensor, find_attr, folded_array};
+use super::{
+    FoldState, LowerError, attr_int, decode_numeric_tensor, element_format, exact_integer_limit,
+    find_attr, folded_array,
+};
 use crate::messages::NodeProto;
 
 type Elements = Vec<ConstantLiteral>;
@@ -67,6 +75,116 @@ pub(super) fn folds(op_type: &str) -> bool {
         || op_type == "Cast"
         || op_type == "Identity"
         || op_type == "Neg"
+        || float_unary_for(op_type).is_some()
+}
+
+// a float op over one literal; the element is read for the ops whose rounding depends on it
+type FloatUnary = fn(ConstantLiteral, DType) -> ConstantLiteral;
+
+type FloatCombine = fn(ConstantLiteral, ConstantLiteral) -> ConstantLiteral;
+
+fn float_combine_for(op_type: &str) -> Option<FloatCombine> {
+    match op_type {
+        "Add" => Some(|lhs, rhs| lhs + rhs),
+        "Sub" => Some(|lhs, rhs| lhs - rhs),
+        "Div" => Some(|lhs, rhs| lhs / rhs),
+        "Max" => Some(|lhs, rhs| {
+            if lhs.is_nan() || rhs.is_nan() {
+                ConstantLiteral::NAN
+            } else {
+                lhs.max(rhs)
+            }
+        }),
+        _ => None,
+    }
+}
+
+fn float_unary_for(op_type: &str) -> Option<FloatUnary> {
+    match op_type {
+        "Ceil" => Some(ceiling),
+        "Relu" => Some(|value, _| {
+            if value.is_nan() {
+                value
+            } else {
+                value.max(0.0)
+            }
+        }),
+        _ => None,
+    }
+}
+
+// no float intrinsics in core: truncate through i64, which every literal below
+// the element's exact-integer limit fits; at or past it a float is already whole
+fn ceiling(value: ConstantLiteral, dtype: DType) -> ConstantLiteral {
+    let whole_already =
+        exact_integer_limit(dtype).is_none_or(|limit| value.abs() >= limit as ConstantLiteral);
+    if !value.is_finite() || whole_already {
+        return value;
+    }
+    let truncated = value as i64 as ConstantLiteral;
+    if truncated < value {
+        truncated + 1.0
+    } else {
+        truncated
+    }
+}
+
+/// `value` as `dtype` stores it: encoded into the element and read back, so a
+/// float16 or bfloat16 result carries the rounding the declared element gives.
+/// `None` for an element with no scalar layout or a value the codec refuses.
+fn round_to_element(dtype: DType, value: ConstantLiteral) -> Option<ConstantLiteral> {
+    let DType::Layout(layout) = dtype else {
+        return None;
+    };
+    let format = NumericFormat::Scalar(layout);
+    let mut bytes = alloc::vec![0u8; usize::from(format.bytes_per_block())];
+    encode_blocks(&format, &[value], &mut bytes).ok()?;
+    let mut decoded = [ConstantLiteral::default()];
+    decode_blocks(&format, &bytes, &mut decoded).ok()?;
+    Some(decoded[0])
+}
+
+// a float op over folded operands of one float element: Add, Sub, Div, Max, Ceil, Relu
+fn fold_float_elementwise(fold: &mut FoldState, node: &NodeProto<'_>) -> bool {
+    let unary = float_unary_for(node.op_type);
+    let combine = float_combine_for(node.op_type);
+    let arity = if unary.is_some() { 1 } else { 2 };
+    if (unary.is_none() && combine.is_none()) || node.input.len() != arity {
+        return false;
+    }
+    let Some((dtype, arrays)) = typed_operands(fold, node, DType::is_float) else {
+        return false;
+    };
+    let element = |values: &[ConstantLiteral]| match (unary, combine) {
+        (Some(apply), _) => apply(values[0], dtype),
+        (_, Some(apply)) => apply(values[0], values[1]),
+        _ => values[0],
+    };
+    let Some(folded) = float_positions(&arrays, dtype, element) else {
+        return false;
+    };
+    store_fold(fold, node, folded, dtype)
+}
+
+// operands of equal length, or a single element broadcast against the rest
+fn float_positions<F>(arrays: &[Elements], dtype: DType, element: F) -> Option<Elements>
+where
+    F: Fn(&[ConstantLiteral]) -> ConstantLiteral,
+{
+    let length = arrays.iter().map(Vec::len).max().unwrap_or(0);
+    let fits = |array: &Elements| array.len() == length || array.len() == 1;
+    if length == 0 || !arrays.iter().all(fits) {
+        return None;
+    }
+    (0..length)
+        .map(|index| {
+            let values: Vec<ConstantLiteral> = arrays
+                .iter()
+                .map(|array| array[index % array.len()])
+                .collect();
+            round_to_element(dtype, element(&values))
+        })
+        .collect()
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -88,6 +206,9 @@ pub(super) fn fold_integer_elementwise(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<bool, LowerError> {
+    if fold_float_elementwise(fold, node) {
+        return Ok(true);
+    }
     if let Some(combine) = combine_for(node.op_type) {
         // fmod=1 keeps the dividend's sign, the default carries the divisor's
         let combine = match (node.op_type, attr_int(node, "fmod")) {
@@ -279,9 +400,9 @@ fn write_fold<F>(
 where
     F: Fn(&[i64]) -> Result<i64, Unfoldable>,
 {
-    let Some(output) = node.output.first() else {
+    if node.output.is_empty() {
         return Ok(false);
-    };
+    }
     let folded = match fold_positions(arrays, fold_at) {
         Ok(folded) => folded,
         Err(Unfoldable::Inexact) => return Ok(false),
@@ -293,6 +414,14 @@ where
             return Err(reject(node, reason));
         }
     };
+    Ok(store_fold(fold, node, folded, dtype))
+}
+
+// the folded elements, their element type and the declared dims of the operand that sets the length
+fn store_fold(fold: &mut FoldState, node: &NodeProto<'_>, folded: Elements, dtype: DType) -> bool {
+    let Some(output) = node.output.first() else {
+        return false;
+    };
     let shape = broadcast_shape(fold, node, folded.len());
     fold.constant_arrays.insert(output.to_string(), folded);
     fold.constant_dtypes.insert(output.to_string(), dtype);
@@ -300,7 +429,7 @@ where
         fold.constant_tensor_shapes
             .insert(output.to_string(), shape);
     }
-    Ok(true)
+    true
 }
 
 // negation folds wrapping-exact like Sub: the one element it overflows (the
@@ -323,28 +452,94 @@ fn fold_negate(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, Lower
     })
 }
 
-// a cast folds when the identity read is exact: to an integer, or to FLOAT
-// (id 1) whose literals are the fold store's own; any other float target needs
-// a real conversion the f32 store cannot do, so it stays live. key on `to`,
-// not the mapped dtype, since an unknown id falls back to a float.
+// key on `to`, not the mapped dtype, since an unknown id falls back to a float
 fn fold_cast(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {
     let Some(to) = attr_int(node, "to").and_then(|value| i32::try_from(value).ok()) else {
         return Ok(false);
     };
-    let to_dtype = super::onnx_dtype_to_op_dtype(to);
-    if node.input.len() != 1 || (!to_dtype.is_integer() && to != 1) {
+    if node.input.len() != 1 || element_format(to).is_err() {
         return Ok(false);
     }
-    let Some(from_dtype) = fold.constant_dtypes.get(node.input[0]).copied() else {
+    fold_cast_to(fold, node, super::onnx_dtype_to_op_dtype(to))
+}
+
+/// Folds the cast of `node`'s first input, a lower-time integer or float, to
+/// `target`: an integer target truncates toward zero, a bool is non-zero, a
+/// float target rounds to its element ([`round_to_element`]). Returns whether
+/// it folded; a float8 target, which has its own saturation rules, stays live.
+pub(super) fn fold_cast_to(
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    target: DType,
+) -> Result<bool, LowerError> {
+    let Some(source) = node.input.first().copied() else {
         return Ok(false);
     };
-    if !from_dtype.is_integer() {
+    let Some(from) = fold.constant_dtypes.get(source).copied() else {
+        return Ok(false);
+    };
+    let narrow_float = target
+        .format()
+        .is_some_and(|format| format.size_bytes() < 2);
+    if !(from.is_integer() || from.is_float()) || (target.is_float() && narrow_float) {
         return Ok(false);
     }
-    let Some(array) = folded_array(fold, node.input[0]) else {
+    let Some(array) = folded_array(fold, source) else {
         return Ok(false);
     };
-    write_fold(fold, node, &[array], to_dtype, |values| Ok(values[0]))
+    let mut folded = Elements::with_capacity(array.len());
+    for value in array {
+        match cast_element(node, value, (from, target))? {
+            Some(cast) => folded.push(cast),
+            None => return Ok(false),
+        }
+    }
+    Ok(store_fold(fold, node, folded, target))
+}
+
+// None leaves the node live: a value the target cannot hold exactly in the fold store
+fn cast_element(
+    node: &NodeProto<'_>,
+    value: ConstantLiteral,
+    (from, target): (DType, DType),
+) -> Result<Option<ConstantLiteral>, LowerError> {
+    if target == DType::Bool {
+        return Ok(Some(ConstantLiteral::from(value != 0.0)));
+    }
+    if !target.is_integer() {
+        return Ok(round_to_element(target, value));
+    }
+    let whole = if from.is_integer() {
+        exact_integer(value)
+            .ok()
+            .map(|whole| whole as ConstantLiteral)
+    } else {
+        truncate_float(node, value, target)?
+    };
+    // a value the integer element cannot hold wraps in the live cast, so it stays live
+    Ok(whole.filter(|&kept| round_to_element(target, kept) == Some(kept)))
+}
+
+// a float read as an integer drops its fraction; past the literal's exact range
+// the integer would round, so the fold refuses rather than store a neighbour
+fn truncate_float(
+    node: &NodeProto<'_>,
+    value: ConstantLiteral,
+    target: DType,
+) -> Result<Option<ConstantLiteral>, LowerError> {
+    if !value.is_finite() {
+        return Ok(None);
+    }
+    let limit = 2u64.pow(ConstantLiteral::MANTISSA_DIGITS);
+    let whole = value as i64;
+    if whole.unsigned_abs() > limit {
+        let reason = alloc::format!(
+            "{} cannot store a value past {limit} in {target:?}: the compute word holds integers exactly only below {limit}",
+            node.op_type
+        );
+        return Err(reject(node, reason));
+    }
+    Ok(Some(whole as ConstantLiteral))
 }
 
 // every operand folded, none live, all one integer type
@@ -352,9 +547,18 @@ fn integer_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, Ve
     if node.input.len() < 2 {
         return None;
     }
-    let dtype = *fold.constant_dtypes.get(node.input[0])?;
+    typed_operands(fold, node, DType::is_integer)
+}
+
+// every operand folded, none live, all one element type that `accepts`
+fn typed_operands(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    accepts: fn(DType) -> bool,
+) -> Option<(DType, Vec<Elements>)> {
+    let dtype = *fold.constant_dtypes.get(*node.input.first()?)?;
     let same_type = |name: &&str| fold.constant_dtypes.get(*name) == Some(&dtype);
-    if !dtype.is_integer() || !node.input.iter().all(same_type) {
+    if !accepts(dtype) || !node.input.iter().all(same_type) {
         return None;
     }
     let arrays: Option<Vec<Elements>> = node

@@ -159,8 +159,8 @@ fn unique_over_a_computed_input_is_refused_by_name() {
             NodeProto {
                 input: vec!["w"],
                 output: vec!["x"],
-                op_type: "Relu",
-                name: "relu",
+                op_type: "Sigmoid",
+                name: "sigmoid",
                 ..NodeProto::default()
             },
             unique_node(Vec::new()),

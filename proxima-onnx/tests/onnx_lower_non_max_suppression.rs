@@ -164,8 +164,8 @@ fn nms_over_computed_scores_is_refused_by_name() {
             NodeProto {
                 input: vec!["raw_scores"],
                 output: vec!["scores"],
-                op_type: "Relu",
-                name: "relu",
+                op_type: "Sigmoid",
+                name: "sigmoid",
                 ..NodeProto::default()
             },
             suppression_node(),

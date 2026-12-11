@@ -435,11 +435,11 @@ fn cast_folds_an_integer_constant_to_another_integer_type() -> TestResult {
 
 #[test]
 fn a_cast_folds_only_where_its_identity_read_is_exact() {
-    let live = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(10)]);
+    let live = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(17)]);
 
     assert!(
         live.is_err(),
-        "a cast whose target cannot hold the fold store's values exactly does not fold"
+        "a cast to an element with its own saturation rules does not fold"
     );
     let folded = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(7)]);
     assert!(folded.is_ok(), "control: an integer target folds");
