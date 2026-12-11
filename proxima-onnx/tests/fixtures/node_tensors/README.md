@@ -163,3 +163,9 @@ The `test_basic_deform_conv_with_padding`, `test_deform_conv_with_multiple_offse
 `test_deform_conv_with_mask_bias` files (`input_0` X, `input_1` W, `input_2` offset, with
 `input_3` B and `input_4` mask for the last, and `output_0`) feed `../../onnx_lower_deform_conv.rs`,
 which lowers DeformConv through GridSample and compares against `output_0`.
+
+The `test_nonmaxsuppression_two_classes` and `test_nonmaxsuppression_iou_threshold_boundary`
+files (`input_0` to `input_4` are `boxes`, `scores`, `max_output_boxes_per_class`,
+`iou_threshold` and `score_threshold`; `output_0` is `selected_indices`) feed
+`../../onnx_lower_non_max_suppression.rs`, which folds `NonMaxSuppression` over the constant
+inputs and checks the int64 output's element type and values against them.

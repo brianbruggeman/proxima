@@ -14,7 +14,7 @@ Incumbent: burn 0.19.1, a local checkout (workspace version at `burn@993e212d/Ca
 | model definition | `Vec<Op>` with `Op::Input` leaves; no `Module` | `#[derive(Module)]` structs generic over `B: Backend`, `burn@993e212d/examples/mnist/src/model.rs:13-14` |
 | optimizer | no trait; Adam as nine graph nodes, `proxima-autograd/src/optimizer.rs:1-8`, `:364` | `AdamWConfig` with `with_cautious_weight_decay`, used at `burn@993e212d/examples/mnist/src/training.rs:63-65` |
 | train loop | `train_step` `proxima-autograd/src/train.rs:69`, `fit` `:171` | `LearnerBuilder` from `burn-train`, `burn@993e212d/examples/mnist/src/training.rs:97` |
-| ONNX in | `proxima_onnx::lower::lower_graph` to `Op`, `proxima-onnx/src/lower.rs:282-291`; "48 ops" is `TODO.md:271`, a plan file, not re-counted here | `burn-import` code-generates a Rust model from `.onnx` at build time, `scripts/burn_reference/build.rs:7-14` |
+| ONNX in | `proxima_onnx::lower::lower_graph` to `Op`, `proxima-onnx/src/lower.rs:285-294`; "48 ops" is `TODO.md:271`, a plan file, not re-counted here | `burn-import` code-generates a Rust model from `.onnx` at build time, `scripts/burn_reference/build.rs:7-14` |
 | fusion | a pass over the algebra, not a recognizer (owner goal, `TODO.md:290`) | `fusion` feature, `burn@993e212d/crates/burn/Cargo.toml:107`; nothing further verified |
 
 ## Use it

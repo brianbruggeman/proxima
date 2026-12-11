@@ -83,6 +83,7 @@ mod grid_sample;
 mod integer_fold;
 mod loss;
 mod movement;
+mod non_max_suppression;
 mod optimizer;
 mod pow;
 mod quantize;
@@ -925,6 +926,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Range", &[0, 1, 2]),
     ("Loop", &[0, 1]),
     ("Unique", &[0]),
+    ("NonMaxSuppression", &[0, 1, 2, 3, 4]),
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
     ("CumProd", &[1]),
@@ -1366,6 +1368,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ConstantOfShape",
     "Range",
     "Unique",
+    "NonMaxSuppression",
     "Trilu",
     "EyeLike",
     "Size",
@@ -1602,6 +1605,9 @@ fn lower_node(
         "ConstantOfShape" => generate::lower_constant_of_shape(program, values, fold, node),
         "Range" => generate::lower_range(program, values, fold, node),
         "Unique" => unique::lower_unique(program, values, fold, node),
+        "NonMaxSuppression" => {
+            non_max_suppression::lower_non_max_suppression(program, values, fold, node)
+        }
         "Trilu" => generate::lower_trilu(program, values, fold, node),
         "EyeLike" => generate::lower_eye_like(program, values, fold, node),
         "Size" => generate::lower_size(values, fold, node),
