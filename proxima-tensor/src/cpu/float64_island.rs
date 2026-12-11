@@ -82,6 +82,47 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
     narrow_through_map(computed, wide, typed_pool, narrow_pool).map(IslandStep::Narrowed)
 }
 
+/// Whether `computed` is a plain convert that reads its single operand of `source_len` elements
+/// at offset zero in row-major order, so each output is the operand's element at the same index.
+fn copies_row_major(computed: &BoundOp, layout: &Layout, source_len: usize) -> bool {
+    is_plain_convert(computed.element_body())
+        && source_len == computed.output_len()
+        && layout.base == 0
+        && layout.strides.len() == computed.extents.len()
+        && layout
+            .strides
+            .iter()
+            .zip(&computed.extents)
+            .rev()
+            .try_fold(1_i64, |expected, (&stride, &extent)| {
+                (stride == expected).then_some(expected * extent as i64)
+            })
+            .is_some()
+}
+
+/// [`narrow_through_map`] for a row-major plain convert: narrows each wide element straight into
+/// the word buffer, with none of [`run_elementwise_typed`]'s per-call scratch.
+fn narrow_row_major<E: Element>(
+    computed: &BoundOp,
+    wide: &[Option<Cow<'static, [E]>>],
+    narrow_pool: &mut Vec<Vec<ConstantLiteral>>,
+) -> Option<Vec<ConstantLiteral>> {
+    let BoundOpKind::Elementwise { operands, .. } = &computed.kind else {
+        return None;
+    };
+    let [(source, layout, _, _)] = operands.as_slice() else {
+        return None;
+    };
+    let held = wide.get(source.0 as usize).and_then(Option::as_deref)?;
+    copies_row_major(computed, layout, held.len()).then(|| {
+        let mut narrowed = take_or_allocate(narrow_pool, held.len());
+        for (slot, &value) in narrowed.iter_mut().zip(held) {
+            *slot = value.to_word();
+        }
+        narrowed
+    })
+}
+
 /// Runs the node's own read map and body over the wide table, then narrows
 /// the result to the word table's element: the addressing is
 /// [`run_elementwise_typed`]'s, the same routine [`convert_through_map`] uses.
@@ -91,6 +132,9 @@ fn narrow_through_map<E: Element>(
     typed_pool: &mut Vec<TypedBuffer>,
     narrow_pool: &mut Vec<Vec<ConstantLiteral>>,
 ) -> Result<Vec<ConstantLiteral>, TensorError> {
+    if let Some(narrowed) = narrow_row_major(computed, wide, narrow_pool) {
+        return Ok(narrowed);
+    }
     let mut read = take_or_allocate_element::<E>(typed_pool, computed.output_len());
     let ran = run_elementwise_typed::<E>(computed, wide, &[], &mut read);
     let mut narrowed = take_or_allocate(narrow_pool, read.len());
@@ -225,16 +269,7 @@ fn run_wide<B: Deref<Target = [f32]>>(
                     .ok_or(not_lowerable(
                         "a widening convert's f32 operand has no buffer",
                     ))?;
-                let one_to_one = is_plain_convert(computed.element_body())
-                    && narrow.len() == output.len()
-                    && layout.base == 0
-                    && layout.strides.len() == computed.extents.len()
-                    && layout
-                        .strides
-                        .iter()
-                        .zip(row_major_strides(&computed.extents))
-                        .all(|(&stride, row_major)| stride == row_major as i64);
-                if one_to_one {
+                if copies_row_major(computed, layout, narrow.len()) {
                     for (slot, &value) in output.iter_mut().zip(narrow) {
                         *slot = f64::from(value);
                     }

@@ -124,13 +124,17 @@ mod tests {
 mod allocation_tests {
     use super::*;
     use crate::Extent;
-    use crate::cpu::evaluate;
+    use crate::ScalarOp;
     use crate::cpu::typed_eval::TypedBuffer;
+    use crate::cpu::{
+        build_static_arena, evaluate, run_resolved_nodes_in_arena, take_or_allocate_element,
+    };
     use crate::op::NodeId;
-    use crate::spec::{count_constant, input_leaf, rmsnorm, scalar_constant};
+    use crate::spec::{count_constant, elementwise, input_leaf, rmsnorm, scalar_constant};
     use proxima_numeric::DType::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+    use std::collections::BTreeMap;
 
     thread_local! {
         static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -235,5 +239,47 @@ mod allocation_tests {
             assert_eq!(steady, 0);
             assert_eq!(slot.as_ref().map(TypedBuffer::len), Some(words.len()));
         }
+    }
+
+    /// The island draws its widened accumulation buffer from the typed free
+    /// list (the widest float row, narrowed to the word here); a steady-state
+    /// arena call must not allocate one.
+    #[test]
+    fn an_island_arena_call_allocates_zero_in_steady_state() {
+        let mut program = Vec::new();
+        let count = count_constant(&mut program, 4);
+        let narrowed = elementwise(&mut program, WORD, ScalarOp::Identity, &[(count, "->")])
+            .expect("the scalar narrow builds");
+        let mut arena = build_static_arena(&program, &[], &[narrowed]).expect("arena builds");
+        let mut run = || run_resolved_nodes_in_arena(&mut arena, &BTreeMap::new()).expect("runs");
+        run();
+        let before = allocations();
+        for _ in 0..100_000 {
+            run();
+        }
+        let after = allocations();
+        assert_eq!(
+            after, before,
+            "a steady-state island call must reuse the typed pool, not allocate"
+        );
+    }
+
+    /// The exact table's Int32 index node draws from and returns to the same
+    /// typed free list; this measures the draw itself (the `data.to_vec()` this
+    /// card replaces with a pooled draw in `bind_step_blocks`).
+    #[test]
+    fn an_exact_int32_index_buffer_draw_allocates_zero_in_steady_state() {
+        let mut pool: Vec<TypedBuffer> = Vec::new();
+        pool.push(Element::wrap(vec![0i32; 4]));
+        let before = allocations();
+        for _ in 0..100_000 {
+            let buffer = take_or_allocate_element::<i32>(&mut pool, 4);
+            pool.push(Element::wrap(buffer));
+        }
+        let after = allocations();
+        assert_eq!(
+            after, before,
+            "a warm typed pool's i32 draw must reuse its buffer, not allocate"
+        );
     }
 }
