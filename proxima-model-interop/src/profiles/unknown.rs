@@ -85,13 +85,17 @@ impl ArchConfigSettings {
 /// lacks (all three when the file is absent); [`InteropError::InvalidFamilyProfile`]
 /// when the settings, the directory or the file cannot be read.
 pub(crate) fn unknown_family_profile(family: &str) -> Result<FamilyProfile, InteropError> {
+    let config = ArchConfig::load_from(&arch_search_path(family)?, family)?;
+    Ok(profile_from_arch_config(family, &config))
+}
+
+pub(crate) fn arch_search_path(family: &str) -> Result<Vec<PathBuf>, InteropError> {
     let settings =
         ArchConfigSettings::from_env().map_err(|error| InteropError::InvalidFamilyProfile {
             family: family.into(),
             message: error.to_string(),
         })?;
-    let config = ArchConfig::load_from(&settings.search_path(), family)?;
-    Ok(profile_from_arch_config(family, &config))
+    Ok(settings.search_path())
 }
 
 /// The dense-default profile over `config`'s required fields and overrides.

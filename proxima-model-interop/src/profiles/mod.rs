@@ -16,13 +16,14 @@
 
 use proxima_tensor::spec::FamilyProfile;
 
+use crate::arch_config::ArchConfig;
 use crate::error::InteropError;
 
 mod binding;
 mod unknown;
 
 pub use unknown::ArchConfigSettings;
-use unknown::unknown_family_profile;
+use unknown::{arch_search_path, unknown_family_profile};
 
 #[cfg(test)]
 mod scan;
@@ -66,6 +67,13 @@ pub fn family_profile(family: &str) -> Result<FamilyProfile, InteropError> {
         family: family.into(),
         message: error.to_string(),
     })
+}
+
+pub(crate) fn has_row(family: &str) -> Result<bool, InteropError> {
+    if FAMILY_PROFILES.iter().any(|(name, _)| *name == family) {
+        return Ok(true);
+    }
+    Ok(ArchConfig::locate(&arch_search_path(family)?, family)?.is_some())
 }
 
 #[cfg(test)]

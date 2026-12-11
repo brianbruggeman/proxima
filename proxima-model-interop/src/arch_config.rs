@@ -296,17 +296,10 @@ impl ArchConfig {
             family: architecture.into(),
             message,
         };
-        let plain = !architecture.is_empty()
-            && !architecture.contains(['/', '\\'])
-            && architecture != "."
-            && architecture != "..";
-        if !plain {
-            return Err(invalid("architecture is not a plain file stem".into()));
-        }
-        let file_name = format!("{architecture}.toml");
-        let Some(dir) = dirs.iter().find(|dir| dir.join(&file_name).is_file()) else {
+        let Some(dir) = Self::locate(dirs, architecture)? else {
             return Err(Self::missing(architecture, &REQUIRED_FIELDS, dirs));
         };
+        let file_name = format!("{architecture}.toml");
         debug!(
             family = ?architecture,
             dir = ?dir,
@@ -334,6 +327,25 @@ impl ArchConfig {
             }),
             _ => Err(Self::missing(architecture, &missing, slice::from_ref(dir))),
         }
+    }
+
+    pub(crate) fn locate<'a>(
+        dirs: &'a [PathBuf],
+        architecture: &str,
+    ) -> Result<Option<&'a PathBuf>, InteropError> {
+        let invalid = |message: String| InteropError::InvalidFamilyProfile {
+            family: architecture.into(),
+            message,
+        };
+        let plain = !architecture.is_empty()
+            && !architecture.contains(['/', '\\'])
+            && architecture != "."
+            && architecture != "..";
+        if !plain {
+            return Err(invalid("architecture is not a plain file stem".into()));
+        }
+        let file_name = format!("{architecture}.toml");
+        Ok(dirs.iter().find(|dir| dir.join(&file_name).is_file()))
     }
 
     fn missing(architecture: &str, fields: &[&str], searched: &[PathBuf]) -> InteropError {

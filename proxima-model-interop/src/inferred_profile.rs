@@ -8,7 +8,8 @@
 //! ways the other settings are: fluent, TOML and `PROXIMA_FAMILY_PROFILE_*` env.
 //! The old row path stays compiled ([`crate::profiles::family_profile`]) as the
 //! differential's incumbent and as the fallback for a checkpoint no template
-//! matches or an architecture with no facts section.
+//! matches, for a GGUF load whose facts refuse while its family has a row, and
+//! for an HF load whose facts refuse or have no section.
 
 use std::fs;
 
@@ -20,11 +21,11 @@ use proxima_telemetry::warn;
 use serde::{Deserialize, Serialize};
 
 use crate::error::InteropError;
-use crate::profiles::family_profile;
 use crate::families::{
     ArchFacts, CheckpointSha, DecoderFamily, FactsTable, TensorShape, gguf_config, infer,
     infer_profile,
 };
+use crate::profiles::{family_profile, has_row};
 
 const UNHASHED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -113,14 +114,19 @@ pub fn inferred_profile(
 
 /// The one place a GGUF load's family profile is resolved: the inferred
 /// profile of [`inferred_profile`], or, transitionally and only here, the
-/// per-family row when the facts refuse or have no section (PROXNUM-624 and
-/// PROXNUM-625 delete that arm). Every GGUF header reader takes the result;
-/// none looks a row up itself.
+/// per-family row when the facts refuse or have no section and the family has
+/// a row (PROXNUM-624 and PROXNUM-625 delete that arm). Every GGUF header
+/// reader takes the result; none looks a row up itself.
 ///
 /// # Errors
 ///
-/// The settings or family cannot be read, a fact contradicts the file, or the
-/// fallback row is absent.
+/// [`InteropError::FamilyFacts`] when the facts file does not parse, or the
+/// facts contradict the file or leave a field open, and the family has no
+/// row; [`InteropError::InvalidFamilyProfile`] when the settings, the family
+/// templates, the facts file or a row cannot be read, when the gating code
+/// names no routing function, or when the family is not a plain file stem;
+/// [`InteropError::MissingArchField`] when the family's arch-config file is
+/// absent or lacks a field on the row path.
 pub(crate) fn resolved_profile(parsed: &ParsedGguf, family: &str) -> Result<FamilyProfile, InteropError> {
     let settings = ProfileSourceSettings::from_env().map_err(|error| InteropError::InvalidFamilyProfile {
         family: family.into(),
@@ -131,6 +137,9 @@ pub(crate) fn resolved_profile(parsed: &ParsedGguf, family: &str) -> Result<Fami
             Ok(Some(profile)) => return Ok(profile),
             Ok(None) => {}
             Err(InteropError::FamilyFacts(refusal)) => {
+                if !has_row(family)? {
+                    return Err(InteropError::FamilyFacts(refusal));
+                }
                 warn!(family = ?family, refusal = ?refusal, "architecture facts refused; serving from the family row");
             }
             Err(other) => return Err(other),
@@ -172,11 +181,17 @@ pub(crate) fn inferred_profile_from_hf(
 
 /// The HF twin of [`resolved_profile`]: the profile a `config.json` and its
 /// safetensors tensor names describe plus the `facts.toml` section for
-/// `family`, with the same transitional row fallback living only here.
+/// `family`, with the transitional row fallback living only here.
 ///
 /// # Errors
 ///
-/// As [`resolved_profile`].
+/// [`InteropError::InvalidFamilyProfile`] when the settings, the family
+/// templates, the facts file or a row cannot be read, when the gating code
+/// names no routing function, or when the family is not a plain file stem;
+/// [`InteropError::MissingArchField`] when the family's arch-config file is
+/// absent or lacks a field. A FamilyFacts error (a facts file that does not
+/// parse, a contradiction or an open field) is never returned: the row serves
+/// instead.
 pub(crate) fn resolved_profile_from_hf(
     config: &serde_json::Value,
     family: &str,
