@@ -21,13 +21,14 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use proxima_numeric::NumericPolicy;
 use proxima_tensor::instrument::{path_totals, reset_path};
-use proxima_tensor::{BoundOpKind, bind, infer};
-use proxima_numeric::{NumericPolicy};
+use proxima_tensor::{BoundOpKind, NodeId, Op, QuantizedBlock, bind, infer};
 
 mod support;
 use support::{
-    as_named_blocks, evaluate_gpu_oracle, production_numeric_policy, qwen3_gqa_qk_norm_forward_fixture,
+    as_named_blocks, evaluate_gpu_oracle, production_numeric_policy,
+    qwen3_gqa_qk_norm_forward_fixture,
 };
 
 /// One `(cached_len, new_count, policy)` cell: binds the qwen3 GQA+QK-norm
@@ -52,6 +53,33 @@ fn parity_cell(cached_len: u64, new_count: u64, policy: NumericPolicy) -> f32 {
         "cached_len={cached_len} new_count={new_count}: fixture must fuse into \
          BoundOpKind::CachedAttention or this parity check exercises the wrong kernel"
     );
+
+    let mut lowered = resolved;
+    omega::lower(&mut lowered, policy, &omega::msl::executes());
+    let form = lowered
+        .iter()
+        .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
+        .and_then(|bound| bound.attention_form);
+    eprintln!(
+        "qwen3_gqa_qk_norm_two_range_parity cached_len={cached_len} new_count={new_count} attention_form={form:?}"
+    );
+    let no_form_admits = cached_len == 0 && new_count == 4;
+    assert_eq!(
+        form.is_none(),
+        no_form_admits,
+        "cached_len={cached_len} new_count={new_count}: only the cell with no cache and four new rows has no mma form, got {form:?}"
+    );
+    if no_form_admits {
+        assert_refused_for_want_of_a_form(
+            &program,
+            &symbols,
+            &named,
+            &output_roots,
+            policy,
+            (cached_len, new_count),
+        );
+        return 0.0;
+    }
 
     let cpu = evaluate_gpu_oracle(&program, &symbols, &named, &output_roots);
 
@@ -78,12 +106,39 @@ fn parity_cell(cached_len: u64, new_count: u64, policy: NumericPolicy) -> f32 {
     max_diff
 }
 
+/// Commit 3be8f34fb82 ("refuse multi-row attention no mma form admits") made `lower` leave
+/// `attention_form` unset for a multi-row cell no MMA form admits, and the Metal reader refuses
+/// it with `AttentionFormNotLowered` instead of rendering a scalar kernel. The refusal reaches the
+/// caller from planning or from execution.
+fn assert_refused_for_want_of_a_form(
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, QuantizedBlock<'_>)],
+    roots: &[NodeId],
+    policy: NumericPolicy,
+    (cached_len, new_count): (u64, u64),
+) {
+    let refusal = match omega::plan_named(program, symbols, named, roots, policy) {
+        Err(error) => format!("{error:?}"),
+        Ok(plan) => match omega::execute_plan_named(&plan, named) {
+            Err(error) => format!("{error:?}"),
+            Ok(_) => panic!(
+                "cached_len={cached_len} new_count={new_count}: metal ran a multi-row op no MMA form admits"
+            ),
+        },
+    };
+    assert!(
+        refusal.contains("AttentionFormNotLowered"),
+        "cached_len={cached_len} new_count={new_count}: {refusal}"
+    );
+}
+
 #[test]
 fn the_two_range_cached_attention_kernel_holds_parity_on_the_qwen3_gqa_qk_norm_shape() {
     let mut worst: Option<(u64, u64, f32)> = None;
     for cached_len in [0u64, 5, 33] {
         for new_count in [1u64, 4] {
-            let max_diff = parity_cell(cached_len, new_count, NumericPolicy::default());
+            let max_diff = parity_cell(cached_len, new_count, production_numeric_policy());
             if worst.is_none_or(|(_, _, previous)| max_diff > previous) {
                 worst = Some((cached_len, new_count, max_diff));
             }
