@@ -5,9 +5,9 @@ use half::{bf16, f16};
 use omega::backend::{execute_plan_named, plan_named_with_config};
 use omega::config::RuntimeConfig;
 use proxima_numeric::codec::Codec;
+use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::spec::{elementwise, input_leaf, reduce};
 use proxima_tensor::{Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp};
-use proxima_numeric::{DType, NumericPolicy};
 
 // one feature tile wide, so this many rows fill exactly the dense gate's minimum grid
 const DENSE_ROWS: u32 =
@@ -166,8 +166,19 @@ fn execute_literal(
             records[0].kernel_identities,
         );
     }
-    let evaluated = execute_plan_named(&mut plan, &bindings)
-        .expect("configured backend must execute literal matrix fixture");
+    // the dispatch census fills only when the node filter matches and live capture is on
+    let output_node = output.0.to_string();
+    let evaluated = temp_env::with_vars(
+        [
+            ("PROXIMA_CAPTURE_NODES", Some(output_node.as_str())),
+            ("PROXIMA_CAPTURE_STEPS", None),
+            ("PROXIMA_CAPTURE_LIVE", Some("1")),
+        ],
+        || {
+            execute_plan_named(&mut plan, &bindings)
+                .expect("configured backend must execute literal matrix fixture")
+        },
+    );
     #[cfg(feature = "instrument")]
     if backend == "metal" {
         let captured = omega::metal::take_captured_dispatches();
