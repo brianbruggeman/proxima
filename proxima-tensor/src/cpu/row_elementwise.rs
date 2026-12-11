@@ -1,4 +1,6 @@
-use super::typed_eval::{Element, TypedBuffer, exact_integer_word, run_elementwise_typed};
+use super::typed_eval::{
+    Element, TypedBuffer, exact_integer_word, run_elementwise_typed, run_reduce_typed,
+};
 use super::*;
 use crate::op::ConstantLiteral;
 
@@ -16,7 +18,7 @@ pub(super) enum RowRun {
 /// Each operand source of a node with its word buffer, when the word table holds one.
 pub(super) type WordOperands<'a> = [(NodeId, Option<&'a [ConstantLiteral]>)];
 
-/// Runs an elementwise node through `T`'s own program and stores the result in its exact slot,
+/// Runs an elementwise node, or a reduce accumulating in `T`, through `T`'s own program and stores the result in its exact slot,
 /// the integer counterpart of the f64 island's wide run: the body is [`run_elementwise_typed`],
 /// so every value is a `T`, never a word that rounded. An operand reads from the exact table
 /// when it holds a `T` there, from its word otherwise; a word the row cannot hold exactly
@@ -37,7 +39,10 @@ pub(super) fn run_row_elementwise<T: Element>(
         typed_pool.push(T::wrap(output));
         return Ok(RowRun::Declined);
     };
-    run_elementwise_typed::<T>(computed, &table, &[], &mut output)?;
+    match &computed.kind {
+        BoundOpKind::Reduce { .. } => run_reduce_typed::<T>(computed, &table, &[], &mut output)?,
+        _ => run_elementwise_typed::<T>(computed, &table, &[], &mut output)?,
+    }
     drop(table);
     let fits = exact_words::<T>(node, &output, narrowed);
     let slot = exact

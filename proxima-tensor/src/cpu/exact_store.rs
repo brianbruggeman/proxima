@@ -5,24 +5,51 @@ use super::*;
 use crate::op::ConstantLiteral;
 
 /// Whether `computed` runs through its integer row's own program ([`run_in_row`]) instead of the
-/// word path then [`step`]'s store: an elementwise node over plain operands whose body steps are
-/// all closed over the row's integers ([`row_defines`]), so each step is the row's own exact
-/// arithmetic and a value past the word's exact range is stored as is. A body with a step the row
-/// does not define (divide, floor, the transcendentals, a negation of an unsigned row) keeps the
-/// word path and its exactness checks.
+/// word path then [`step`]'s store: an elementwise node, or a reduce that accumulates in the row's
+/// own element, over plain operands whose body steps are all closed over the row's integers
+/// ([`row_defines`]), so each step is the row's own exact arithmetic and a value past the word's
+/// exact range is stored as is. A reduce folds in the row, so a sum past the word's significand
+/// is the integer sum, never a rounded word. A body with a step the row does not define (divide,
+/// floor, the transcendentals, a negation of an unsigned row) keeps the word path and its
+/// exactness checks.
 pub(super) fn runs_in_row(computed: &BoundOp, element: ComputeElement) -> bool {
     let ComputeElement::Exact(row) = element else {
         return false;
     };
-    let BoundOpKind::Elementwise { operands, body } = &computed.kind else {
-        return false;
-    };
     let dtype = ELEMENT_ROWS[usize::from(row)].dtype;
-    dtype.is_integer()
-        && operands
-            .iter()
-            .all(|(_, _, gather, packed)| gather.is_none() && packed.is_none())
-        && body.steps.iter().all(|step| row_defines(dtype, step.op))
+    let plain = computed
+        .operands()
+        .iter()
+        .all(|(_, _, gather, packed)| gather.is_none() && packed.is_none());
+    dtype.is_integer() && plain && row_closes_body(computed, dtype)
+}
+
+// the body steps of the node, and for a reduce its fold op, are all steps the row defines
+fn row_closes_body(computed: &BoundOp, dtype: DType) -> bool {
+    match &computed.kind {
+        BoundOpKind::Elementwise { body, .. } => {
+            body.steps.iter().all(|step| row_defines(dtype, step.op))
+        }
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce,
+            accumulator,
+            reduce_op,
+            out_scatter: None,
+            epilogue_body,
+            epilogue_operands,
+            ..
+        } => {
+            *accumulator == dtype
+                && row_defines(dtype, *reduce_op)
+                && reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
+                && computed
+                    .element_body()
+                    .steps
+                    .iter()
+                    .all(|step| row_defines(dtype, step.op))
+        }
+        _ => false,
+    }
 }
 
 /// Whether integer row `dtype` computes `op` on its own values with the result the word path

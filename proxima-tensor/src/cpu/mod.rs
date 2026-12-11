@@ -314,6 +314,10 @@ mod fused_schedule_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+mod row_reduce_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod twin_elementwise_tests;
 
 #[cfg(test)]
