@@ -218,6 +218,21 @@ pub(super) fn lower_at(
     Ok(())
 }
 
+/// `SequenceErase`: drops the element at `position` (default the last;
+/// negative counts from the end).
+pub(super) fn lower_erase(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<(), LowerError> {
+    let mut elements = sequence_input(fold, node, 0)?;
+    if elements.is_empty() {
+        return Err(reject(
+            node,
+            "cannot erase from an empty sequence".to_string(),
+        ));
+    }
+    let at = position_input(fold, node, 1, (elements.len(), 0))?.unwrap_or(elements.len() - 1);
+    elements.remove(at);
+    bind_sequence(fold, node, elements)
+}
+
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
 /// negative counts from the end).
 pub(super) fn lower_insert(

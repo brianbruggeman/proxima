@@ -546,6 +546,43 @@ fn sequence_at_picks_the_element_and_wraps_a_negative_position() {
     assert_ne!(wrapped, vec![vec![7]]);
 }
 
+fn sequence_erase_shapes(position: Option<i64>) -> Result<Vec<Vec<u64>>, LowerError> {
+    let inputs = if position.is_some() {
+        vec!["s", "position"]
+    } else {
+        vec!["s"]
+    };
+    let mut model = graph(
+        node("SequenceErase", &inputs, "r"),
+        vec![sequence_info("s")],
+        sequence_info("r"),
+    );
+    if let Some(value) = position {
+        model = with_position(model, value);
+    }
+    let structures = sequence_of(&[&[2], &[5], &[7]]);
+    lower(&model, &structures).map(|lowered| output_shapes(&lowered))
+}
+
+#[test]
+fn sequence_erase_drops_the_position_and_defaults_to_the_end() {
+    let middle = sequence_erase_shapes(Some(1)).expect("position lowers");
+    let last = sequence_erase_shapes(None).expect("default lowers");
+    let wrapped = sequence_erase_shapes(Some(-3)).expect("negative lowers");
+
+    assert_eq!(middle, vec![vec![2], vec![7]]);
+    assert_eq!(last, vec![vec![2], vec![5]]);
+    assert_eq!(wrapped, vec![vec![5], vec![7]]);
+    assert_ne!(middle, last);
+}
+
+#[test]
+fn sequence_erase_past_the_end_is_refused_with_the_length() {
+    let refusal = sequence_erase_shapes(Some(3)).expect_err("3 is out of range");
+
+    assert!(refusal.to_string().contains("3 elements"), "{refusal}");
+}
+
 #[test]
 fn sequence_at_past_the_end_is_refused_with_the_length() {
     let refusal = sequence_at_shapes(3).expect_err("3 is out of range");
