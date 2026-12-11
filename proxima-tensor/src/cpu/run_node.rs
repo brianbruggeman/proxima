@@ -1883,7 +1883,12 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             let mut buffers = self.buffers.borrow_mut();
             let element = super::compute_element::ComputeElement::of(resolved.dtype);
             let mut exact = self.exact.borrow_mut();
-            super::exact_store::step(resolved, element, &mut output, (&mut exact, &mut Vec::new()))?;
+            super::exact_store::step(
+                resolved,
+                element,
+                &mut output,
+                (&mut exact, &mut Vec::new()),
+            )?;
             (*buffers)[resolved.node.0 as usize] = Some(B::from(output));
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &resolved.kind {
                 (*buffers)[state_out.0 as usize] = Some(B::from(gdn_state));
@@ -1924,7 +1929,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             resolved,
             super::compute_element::ComputeElement::of(resolved.dtype),
             &mut buffers,
-            &self.exact.borrow(),
+            &mut self.exact.borrow_mut(),
             &mut self.wide.borrow_mut(),
             &mut Vec::new(),
             &mut Vec::new(),

@@ -11,8 +11,9 @@ use proxima_onnx::messages::{
     TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 use proxima_onnx::{decode_numeric_tensor, decode_tensor};
-use proxima_tensor::cpu::evaluate_named;
-use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::TensorError;
+use proxima_tensor::cpu::{Evaluated, evaluate_named};
+use proxima_tensor::op::{ConstantLiteral, NodeId};
 
 #[macro_use]
 #[path = "support/compare.rs"]
@@ -229,7 +230,10 @@ fn xor_of_int16_matches_the_node_suite_output() {
     );
 }
 
-fn evaluate_refusal(op_type: &'static str, operands: &[&Fixture]) -> String {
+fn evaluate_declared(
+    op_type: &'static str,
+    operands: &[&Fixture],
+) -> (Result<Evaluated, TensorError>, NodeId) {
     let names = ["x", "y"];
     let node = NodeProto {
         input: names[..operands.len()].to_vec(),
@@ -256,11 +260,41 @@ fn evaluate_refusal(op_type: &'static str, operands: &[&Fixture]) -> String {
         .map(|(fixture, name)| (name, fixture.values.as_slice()))
         .collect();
     let output = lowered.graph_outputs[0].1;
-    let refused = evaluate_named(&lowered.program, &[], &named, &[output]);
-    refused
+    (
+        evaluate_named(&lowered.program, &[], &named, &[output]),
+        output,
+    )
+}
+
+fn evaluate_refusal(op_type: &'static str, operands: &[&Fixture]) -> String {
+    let (outcome, _) = evaluate_declared(op_type, operands);
+    outcome
         .err()
         .map(|error| error.to_string())
         .unwrap_or_default()
+}
+
+fn evaluate_stored(op_type: &'static str, operands: &[&Fixture]) -> Vec<ConstantLiteral> {
+    let (outcome, output) = evaluate_declared(op_type, operands);
+    let evaluated = outcome.expect("the declared integer output is stored in its own row");
+    let (typed, _) = evaluated
+        .get_typed(output)
+        .expect("the typed output is held");
+    typed.to_words().expect("an integer output has a word view")
+}
+
+#[test]
+fn not_of_full_range_int32_is_stored_in_its_own_row_and_matches_the_node_suite_output() {
+    let value = node_values!("test_bitwise_not_2d", "input_0");
+    let expected = node_values!("test_bitwise_not_2d", "output_0");
+
+    let stored = evaluate_stored("BitwiseNot", &[&value]);
+
+    assert_eq!(expected.element_type, 6, "int32");
+    assert_eq!(stored, expected.values);
+    let mut altered = expected.values.clone();
+    altered[0] += 65_536.0;
+    assert_ne!(stored, altered, "an altered expectation must not match");
 }
 
 #[test]

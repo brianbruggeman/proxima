@@ -1,7 +1,80 @@
 use super::compute_element::ComputeElement;
+use super::row_elementwise::RowRun;
 use super::typed_eval::{ELEMENT_ROWS, layout_row_check, store_layout_words};
 use super::*;
 use crate::op::ConstantLiteral;
+
+/// Whether `computed` runs through its integer row's own program ([`run_in_row`]) instead of the
+/// word path then [`step`]'s store: an elementwise node over plain operands whose body steps are
+/// all closed over the row's integers ([`row_defines`]), so each step is the row's own exact
+/// arithmetic and a value past the word's exact range is stored as is. A body with a step the row
+/// does not define (divide, floor, the transcendentals, a negation of an unsigned row) keeps the
+/// word path and its exactness checks.
+pub(super) fn runs_in_row(computed: &BoundOp, element: ComputeElement) -> bool {
+    let ComputeElement::Exact(row) = element else {
+        return false;
+    };
+    let BoundOpKind::Elementwise { operands, body } = &computed.kind else {
+        return false;
+    };
+    let dtype = ELEMENT_ROWS[usize::from(row)].dtype;
+    dtype.is_integer()
+        && operands
+            .iter()
+            .all(|(_, _, gather, packed)| gather.is_none() && packed.is_none())
+        && body.steps.iter().all(|step| row_defines(dtype, step.op))
+}
+
+/// Whether integer row `dtype` computes `op` on its own values with the result the word path
+/// would reach: a difference or negation leaves an unsigned row's range, so only a signed row
+/// takes it.
+fn row_defines(dtype: DType, body: ScalarOp) -> bool {
+    match body {
+        ScalarOp::Subtract | ScalarOp::Negate => dtype.is_signed_integer(),
+        ScalarOp::Identity
+        | ScalarOp::Add
+        | ScalarOp::Multiply
+        | ScalarOp::Maximum
+        | ScalarOp::Minimum
+        | ScalarOp::Greater
+        | ScalarOp::Equal
+        | ScalarOp::Select => true,
+        _ => false,
+    }
+}
+
+/// Runs a [`runs_in_row`] node into its row's slot of `exact`, reading an operand from `exact`
+/// when it holds the row's own element and from its word otherwise. `Held` leaves each value's
+/// exact word in `narrowed`; `PastWord` clears the node's word slot, so a word reader is refused
+/// by [`slot_words`] naming the node; `Declined` stored nothing, because an operand word is not
+/// an integer the row holds, and the word path runs with its own refusal.
+pub(super) fn run_in_row<B: Deref<Target = [ConstantLiteral]>>(
+    computed: &BoundOp,
+    element: ComputeElement,
+    buffers: &mut [Option<B>],
+    exact: &mut [Option<TypedBuffer>],
+    (typed_pool, narrowed): (&mut Vec<TypedBuffer>, &mut Vec<ConstantLiteral>),
+) -> Result<RowRun, TensorError> {
+    let ComputeElement::Exact(row) = element else {
+        return Ok(RowRun::Declined);
+    };
+    let views: Vec<_> = computed
+        .operands()
+        .iter()
+        .map(|(source, ..)| {
+            let words = buffers.get(source.0 as usize).and_then(Option::as_deref);
+            (*source, words)
+        })
+        .collect();
+    let ran = (ELEMENT_ROWS[usize::from(row)].own)(computed, &views, exact, typed_pool, narrowed)?;
+    drop(views);
+    if matches!(ran, RowRun::PastWord) {
+        buffers
+            .get_mut(computed.node.0 as usize)
+            .and_then(Option::take);
+    }
+    Ok(ran)
+}
 
 /// A sibling of [`float64_island::step`] for a node whose element has an `ELEMENT_ROWS` row
 /// other than the wide float. The node's word path has already run into `words`; each word is
@@ -335,7 +408,10 @@ mod tests {
         assert!(checked > 0);
     }
 
-    fn sum_stored_to(dtype: DType, left: ConstantLiteral) -> (Result<(), TensorError>, NodeId) {
+    fn sum_stored_to(
+        dtype: DType,
+        left: ConstantLiteral,
+    ) -> (Result<TypedBuffer, TensorError>, NodeId) {
         let mut program = Vec::new();
         let first = input_leaf(&mut program, WORD, vec![Extent::Static(1)], "x");
         let second = input_leaf(&mut program, WORD, vec![Extent::Static(1)], "y");
@@ -347,23 +423,33 @@ mod tests {
         )
         .expect("sum builds");
         let named: [(&str, &[ConstantLiteral]); 2] = [("x", &[left]), ("y", &[2.0])];
-        let outcome = evaluate_named(&program, &[], &named, &[node]).map(|_| ());
+        let outcome = evaluate_named(&program, &[], &named, &[node]).and_then(|evaluated| {
+            evaluated
+                .get_typed(node)
+                .map(|(held, _)| held.clone())
+                .ok_or(TensorError::SlotMissing { node })
+        });
         (outcome, node)
     }
 
     #[test]
-    fn an_integer_sum_past_the_word_exact_range_is_refused_naming_the_node() {
+    fn an_integer_sum_past_the_word_exact_range_is_stored_exactly_in_its_own_row() {
         let mut checked = 0;
         for dtype in ELEMENT_ROWS
             .iter()
             .map(|row| row.dtype)
             .filter(|dtype| dtype.is_integer() && dtype.bits() >= WORD.bits())
         {
-            let (refused, node) = sum_stored_to(dtype, 16_777_215.0);
+            let (at_limit, _) = sum_stored_to(dtype, 16_777_214.0);
+            let (past_limit, _) = sum_stored_to(dtype, 16_777_215.0);
 
-            assert!(
-                matches!(refused, Err(TensorError::PastExactLimit { node: named, limit: 16_777_216, .. }) if named == node),
-                "2^24 + 1 stored to {dtype:?} must be refused naming the node: {refused:?}"
+            let (at_limit, past_limit) = (
+                at_limit.expect("2^24 stores"),
+                past_limit.expect("2^24 + 1 stores"),
+            );
+            assert_ne!(
+                past_limit, at_limit,
+                "{dtype:?}: 2^24 + 1 must not round to 2^24"
             );
             checked += 1;
         }

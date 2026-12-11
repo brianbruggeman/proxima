@@ -254,6 +254,7 @@ mod typed_eval;
 mod compute_element;
 mod exact_store;
 mod float64_island;
+mod row_elementwise;
 use crate::bind::coalesce_dims;
 pub use arena::*;
 use elementwise_matmul::*;

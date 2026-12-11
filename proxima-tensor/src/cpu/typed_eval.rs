@@ -1,3 +1,4 @@
+use super::row_elementwise::{RowRun, WordOperands, run_row_elementwise};
 use super::*;
 use crate::op::ConstantLiteral;
 use crate::{BFloat8, ConstantValue};
@@ -964,7 +965,16 @@ pub(super) struct ElementRow {
     program: ProgramRunner,
     pub(super) store: WordStore,
     words: WordsReader,
+    pub(super) own: RowRunner,
 }
+
+pub(super) type RowRunner = fn(
+    &BoundOp,
+    &WordOperands<'_>,
+    &mut [Option<TypedBuffer>],
+    &mut Vec<TypedBuffer>,
+    &mut Vec<ConstantLiteral>,
+) -> Result<RowRun, TensorError>;
 
 type WordsReader = fn(&TypedBuffer) -> Option<Vec<ConstantLiteral>>;
 
@@ -978,7 +988,7 @@ pub(super) type WordStore =
 /// A non-float row takes a word only while the word can still name its integer: past the word
 /// layout's significand width a sum has already rounded to a neighbouring integer, so the row
 /// refuses at `node` instead of storing the rounded value.
-fn exact_integer_word<T: Element>(
+pub(super) fn exact_integer_word<T: Element>(
     node: NodeId,
     word: ConstantLiteral,
 ) -> Result<ConstantLiteral, TensorError> {
@@ -1095,6 +1105,7 @@ const fn row<T: Element>() -> ElementRow {
         program: run_wrapped_program::<T>,
         store: store_words::<T>,
         words: buffer_words::<T>,
+        own: run_row_elementwise::<T>,
     }
 }
 

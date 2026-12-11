@@ -1157,7 +1157,7 @@ pub(super) fn run_prepared_step(
                 computed,
                 elements[position],
                 &mut buffers,
-                &exact,
+                &mut exact,
                 &mut wide,
                 typed_pool,
                 free_buffers,
@@ -2164,7 +2164,7 @@ pub(super) fn evaluate_pooled(
             computed,
             element,
             &mut buffers,
-            &exact,
+            &mut exact,
             &mut wide,
             typed_pool,
             free_buffers,
@@ -2474,7 +2474,7 @@ pub fn evaluate_parallel(
             computed,
             element,
             &mut buffers,
-            &exact,
+            &mut exact,
             &mut wide,
             &mut typed_pool,
             &mut narrow_pool,
@@ -2504,7 +2504,12 @@ pub fn evaluate_parallel(
         #[cfg(feature = "instrument")]
         let bookkeeping_start = instrument::read_ticks();
         let mut primary = node_output.primary;
-        exact_store::step(computed, element, &mut primary, (&mut exact, &mut typed_pool))?;
+        exact_store::step(
+            computed,
+            element,
+            &mut primary,
+            (&mut exact, &mut typed_pool),
+        )?;
         buffers[computed.node.0 as usize] = Some(Cow::Owned(primary));
         if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
             buffers[state_out.0 as usize] = Some(Cow::Owned(node_output.gdn_state));

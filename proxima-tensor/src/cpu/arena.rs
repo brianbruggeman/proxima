@@ -1424,7 +1424,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 computed,
                 arena.elements[position],
                 &mut arena.buffers,
-                &arena.exact,
+                &mut arena.exact,
                 &mut arena.wide,
                 &mut arena.typed_pool,
                 &mut arena.free_buffers,

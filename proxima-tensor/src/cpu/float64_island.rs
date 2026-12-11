@@ -1,4 +1,5 @@
 use super::compute_element::ComputeElement;
+use super::row_elementwise::RowRun;
 use super::*;
 use crate::op::ConstantLiteral;
 use crate::{BodyStep, Layout};
@@ -46,12 +47,24 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
     computed: &BoundOp,
     element: ComputeElement,
     buffers: &mut [Option<B>],
-    exact: &[Option<TypedBuffer>],
+    exact: &mut [Option<TypedBuffer>],
     wide: &mut Vec<Option<Cow<'static, [f64]>>>,
     typed_pool: &mut Vec<TypedBuffer>,
     narrow_pool: &mut Vec<Vec<f32>>,
     program_len: usize,
 ) -> Result<IslandStep, TensorError> {
+    if exact_store::runs_in_row(computed, element) {
+        let mut words = take_or_allocate(narrow_pool, computed.output_len());
+        let pools = (&mut *typed_pool, &mut words);
+        match exact_store::run_in_row(computed, element, buffers, exact, pools)? {
+            RowRun::Held => return Ok(IslandStep::Narrowed(words)),
+            RowRun::PastWord => {
+                narrow_pool.push(words);
+                return Ok(IslandStep::Wide);
+            }
+            RowRun::Declined => narrow_pool.push(words),
+        }
+    }
     if element.is_wide() {
         if wide.is_empty() {
             wide.resize(program_len, None);
