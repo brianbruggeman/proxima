@@ -968,11 +968,26 @@ fn takes_constant_operand(
     is_scalar_constant: &impl Fn(&str) -> bool,
 ) -> bool {
     in_slots(CONSTANT_SLOTS, node, index)
+        || selects_structure(node, index)
         || (in_slots(FOLDED_SLOTS, node, index)
             && node
                 .input
                 .get(index)
                 .is_some_and(|name| is_scalar_constant(name)))
+}
+
+/// Whether `node` is an `If` whose condition picks between sequences or
+/// optionals: those are lower-time structure with no dataflow join, so the
+/// condition is a lower-time constant. A tensor-only `If` keeps its `Select`.
+fn selects_structure(node: &NodeProto<'_>, index: usize) -> bool {
+    let branch_structured = |name: &str| {
+        find_attr(node, name)
+            .and_then(|attribute| attribute.g.as_ref())
+            .is_some_and(|branch| branch.output.iter().any(is_structured_type))
+    };
+    node.op_type == "If"
+        && index == 0
+        && (branch_structured("then_branch") || branch_structured("else_branch"))
 }
 
 fn scalar_initializer(graph: &GraphProto<'_>, name: &str) -> bool {

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use proxima_onnx::lower::{
     InputStructure, LowerError, Lowered, NamedStructures, NamedTensors, decode_initializers,
-    lower_graph_pinned_structured,
+    lower_graph_pinned_structured, lower_time_inputs,
 };
 use proxima_onnx::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
@@ -719,6 +719,41 @@ fn loop_carries_an_absent_optional_and_yields_no_output_entry() {
 
     assert_eq!(absent, 0);
     assert_ne!(absent, 1);
+}
+
+fn if_graph_over_input_cond(structured: bool) -> GraphProto<'static> {
+    let branch = |name: &'static str, output: ValueInfoProto<'static>| AttributeProto {
+        name,
+        g: Some(GraphProto {
+            node: vec![node("Identity", &["t"], output.name)],
+            output: vec![output],
+            ..GraphProto::default()
+        }),
+        ..AttributeProto::default()
+    };
+    let result = |name: &'static str| match structured {
+        true => sequence_info(name),
+        false => tensor_info(name, &[3]),
+    };
+    let mut chooser = node("If", &["cond"], "chosen");
+    chooser.attribute = vec![
+        branch("then_branch", result("then_out")),
+        branch("else_branch", result("else_out")),
+    ];
+    graph(
+        chooser,
+        vec![bool_scalar_info("cond"), tensor_info("t", &[3])],
+        result("chosen"),
+    )
+}
+
+#[test]
+fn an_if_choosing_sequences_reads_its_condition_at_lower_time() {
+    let structured = lower_time_inputs(&if_graph_over_input_cond(true));
+    let tensors = lower_time_inputs(&if_graph_over_input_cond(false));
+
+    assert!(structured.contains("cond"), "{structured:?}");
+    assert!(!tensors.contains("cond"), "{tensors:?}");
 }
 
 fn sequence_at_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
