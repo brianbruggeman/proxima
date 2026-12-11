@@ -595,6 +595,16 @@ pub fn encode(value: f32, layout: FloatLayout) -> u32 {
     encode_counting(value, layout, &mut ignored_nan_count)
 }
 
+/// Whether `layout` is a float whose every step is a power of two: the code after the smallest
+/// normal's decodes to exactly twice it, which a layout with any mantissa step cannot do (`E8M0`
+/// holds, an `E4M3FN` or `E2M1` step lands short of the double, an integer layout is no float).
+/// A layout [`layout_supported`] refuses is not asked.
+#[must_use]
+pub fn steps_by_powers_of_two(layout: FloatLayout) -> bool {
+    let doubles = |smallest| decode(encode(smallest, layout) + 1, layout) == 2.0 * smallest;
+    layout.is_float() && layout_supported(&layout).is_ok() && doubles(layout.min_normal())
+}
+
 #[inline(always)]
 const fn f32_bits_from_scaled(significand: u32, scale: i32) -> u32 {
     if significand == 0 {
@@ -1064,6 +1074,41 @@ mod tests {
 
     use super::*;
     use crate::float_layout::{NAMED_LAYOUTS, NanNarrow, NanPolicy, NanWiden};
+
+    fn named(name: &str) -> FloatLayout {
+        FloatLayout::from_name(name).expect("the spelling names a layout")
+    }
+
+    #[test]
+    fn only_the_layout_with_no_mantissa_steps_by_powers_of_two() {
+        let no_mantissa = named("float8_e8m0");
+        let stepping: Vec<_> = NAMED_LAYOUTS
+            .iter()
+            .filter(|(layout, _)| steps_by_powers_of_two(*layout))
+            .map(|(layout, _)| *layout)
+            .collect();
+        assert!(
+            !stepping.is_empty(),
+            "the named set holds the no-mantissa layout"
+        );
+        assert!(stepping.iter().all(|layout| *layout == no_mantissa));
+    }
+
+    #[test]
+    fn an_integer_layout_does_not_step_by_powers_of_two() {
+        assert!(!steps_by_powers_of_two(named("int4")));
+        assert!(!steps_by_powers_of_two(named("uint8")));
+    }
+
+    #[test]
+    fn the_control_names_the_stepping_layout_wrongly() {
+        let narrow = named("e2m1");
+        assert!(steps_by_powers_of_two(named("float8_e8m0")));
+        assert_ne!(
+            steps_by_powers_of_two(narrow),
+            steps_by_powers_of_two(named("float8_e8m0"))
+        );
+    }
 
     fn bit_patterns(count: usize) -> Vec<f32> {
         let mut state = 0x9e37_79b9_u32;
