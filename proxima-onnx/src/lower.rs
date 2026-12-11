@@ -898,6 +898,7 @@ pub fn lower_graph_pinned_cached<'cache>(
 /// decides); every reader above reads both through that one function.
 const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("SequenceInsert", &[2]),
+    ("SequenceAt", &[1]),
     ("SplitToSequence", &[1]),
     ("Reshape", &[1]),
     ("Squeeze", &[1]),
@@ -1399,6 +1400,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "SequenceConstruct",
     "SequenceInsert",
     "SequenceLength",
+    "SequenceAt",
     "OptionalHasElement",
     "OptionalGetElement",
     "Optional",
@@ -1652,6 +1654,7 @@ fn lower_node(
         "SequenceConstruct" => sequence::lower_construct(values, fold, node),
         "SequenceInsert" => sequence::lower_insert(values, fold, node),
         "SequenceLength" => sequence::lower_length(fold, node),
+        "SequenceAt" => sequence::lower_at(values, fold, node),
         "OptionalHasElement" => sequence::lower_has_element(values, fold, node),
         "OptionalGetElement" => sequence::lower_get_element(values, fold, node),
         "Optional" => sequence::lower_optional(values, fold, node),

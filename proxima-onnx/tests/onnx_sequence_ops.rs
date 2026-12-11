@@ -522,3 +522,33 @@ fn sequence_length_folds_to_the_element_count() {
     assert_eq!(counted, Some(3.0));
     assert_ne!(counted, sequence_length(&[&[2], &[5]]));
 }
+
+fn sequence_at_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
+    let model = with_position(
+        graph(
+            node("SequenceAt", &["s", "position"], "r"),
+            vec![sequence_info("s")],
+            tensor_info("r", &[]),
+        ),
+        position,
+    );
+    let structures = sequence_of(&[&[2], &[5], &[7]]);
+    lower(&model, &structures).map(|lowered| output_shapes(&lowered))
+}
+
+#[test]
+fn sequence_at_picks_the_element_and_wraps_a_negative_position() {
+    let front = sequence_at_shapes(0).expect("front lowers");
+    let wrapped = sequence_at_shapes(-2).expect("negative lowers");
+
+    assert_eq!(front, vec![vec![2]]);
+    assert_eq!(wrapped, vec![vec![5]]);
+    assert_ne!(wrapped, vec![vec![7]]);
+}
+
+#[test]
+fn sequence_at_past_the_end_is_refused_with_the_length() {
+    let refusal = sequence_at_shapes(3).expect_err("3 is out of range");
+
+    assert!(refusal.to_string().contains("3 elements"), "{refusal}");
+}

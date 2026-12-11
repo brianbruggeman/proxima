@@ -200,6 +200,24 @@ pub(super) fn lower_length(fold: &mut FoldState, node: &NodeProto<'_>) -> Result
     Ok(())
 }
 
+/// `SequenceAt`: the element at a lower-time `position`, negative counting
+/// from the end, rebound under the output name.
+pub(super) fn lower_at(
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let elements = sequence_input(fold, node, 0)?;
+    let at = position_input(fold, node, 1, (elements.len(), 0))?
+        .ok_or_else(|| reject(node, "the position input is omitted".to_string()))?;
+    let output = node
+        .output
+        .first()
+        .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
+    values.insert((*output).to_string(), elements[at].clone());
+    Ok(())
+}
+
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
 /// negative counts from the end).
 pub(super) fn lower_insert(
