@@ -82,10 +82,14 @@ impl FromStr for RngKind {
     fn from_str(text: &str) -> Result<Self, RngError> {
         match text {
             "philox" | "philox4x32_10_box_muller" => Ok(Self::Philox),
-            "std_default" => Err(RngError::Unimplemented { name: "std_default" }),
+            "std_default" => Err(RngError::Unimplemented {
+                name: "std_default",
+            }),
             "cpu" => Err(RngError::Unimplemented { name: "cpu" }),
             #[cfg(feature = "alloc")]
-            other => Err(RngError::Unknown { given: other.into() }),
+            other => Err(RngError::Unknown {
+                given: other.into(),
+            }),
             #[cfg(not(feature = "alloc"))]
             _ => Err(RngError::Unknown { given: "" }),
         }
@@ -173,7 +177,10 @@ mod tests {
     fn philox_is_the_default_and_both_spellings_select_it() {
         assert_eq!(RngKind::default(), RngKind::Philox);
         assert_eq!("philox".parse::<RngKind>(), Ok(RngKind::Philox));
-        assert_eq!("philox4x32_10_box_muller".parse::<RngKind>(), Ok(RngKind::Philox));
+        assert_eq!(
+            "philox4x32_10_box_muller".parse::<RngKind>(),
+            Ok(RngKind::Philox)
+        );
     }
 
     #[test]
@@ -186,7 +193,10 @@ mod tests {
 
     #[test]
     fn an_unknown_generator_is_refused_with_what_was_given() {
-        let message = "mersenne".parse::<RngKind>().expect_err("refused").to_string();
+        let message = "mersenne"
+            .parse::<RngKind>()
+            .expect_err("refused")
+            .to_string();
         assert!(message.contains("mersenne"), "{message}");
     }
 

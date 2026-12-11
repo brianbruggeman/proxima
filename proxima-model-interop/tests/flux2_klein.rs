@@ -15,7 +15,9 @@ fn shape_only_window() -> u32 {
 macro_rules! decoded {
     ($rows:expr) => {{
         let mut values = Vec::new();
-        $rows.decode_all(&mut values).map_err(|why| why.to_string())?;
+        $rows
+            .decode_all(&mut values)
+            .map_err(|why| why.to_string())?;
         values
     }};
 }
@@ -56,7 +58,11 @@ macro_rules! fidelity {
     ($actual:expr, $reference:expr) => {{
         let (actual, reference) = (host_rows!($actual), host_rows!($reference));
         let full_scale = host_rows!(&[1.0]);
-        let signal = measured!(::proxima_numeric::compare::psnr(&actual, &reference, &full_scale));
+        let signal = measured!(::proxima_numeric::compare::psnr(
+            &actual,
+            &reference,
+            &full_scale
+        ));
         let cosine = measured!(::proxima_numeric::compare::cosine(&actual, &reference));
         (signal[0], cosine[0])
     }};
@@ -67,8 +73,16 @@ macro_rules! fidelity {
 macro_rules! summary {
     ($values:expr) => {{
         let values = $values;
-        let low = values.iter().copied().reduce(|low, value| low.min(value)).ok_or("no values")?;
-        let high = values.iter().copied().reduce(|high, value| high.max(value)).ok_or("no values")?;
+        let low = values
+            .iter()
+            .copied()
+            .reduce(|low, value| low.min(value))
+            .ok_or("no values")?;
+        let high = values
+            .iter()
+            .copied()
+            .reduce(|high, value| high.max(value))
+            .ok_or("no values")?;
         let moments = measured!(::proxima_numeric::compare::mean_std(&host_rows!(values)));
         (low, high, moments[0])
     }};
@@ -120,7 +134,9 @@ mod oracle {
     const FALLBACK: &str = "*";
 
     fn table() -> Result<toml::Table, String> {
-        ORACLE.parse().map_err(|why: toml::de::Error| why.to_string())
+        ORACLE
+            .parse()
+            .map_err(|why: toml::de::Error| why.to_string())
     }
 
     /// Whether `measured` is within the `[tolerances]` entry `key`, read in `measured`'s type.
@@ -140,7 +156,10 @@ mod oracle {
             .get(section)
             .and_then(toml::Value::as_table)
             .ok_or_else(|| format!("flux2_oracle.toml has no [{section}] section"))?;
-        let direct = entries.get(key).and_then(toml::Value::as_str).map(str::to_owned);
+        let direct = entries
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
         let pattern = entries
             .get(FALLBACK)
             .and_then(toml::Value::as_str)
@@ -156,8 +175,7 @@ mod oracle {
             .map_err(|why| why.to_string())?
             .reference_format;
         let bytes = fs::read(path).map_err(|why| format!("{}: {why}", path.display()))?;
-        PackedRows::from_bytes(&format, bytes)
-            .map_err(|why| format!("{}: {why}", path.display()))
+        PackedRows::from_bytes(&format, bytes).map_err(|why| format!("{}: {why}", path.display()))
     }
 
     pub fn host_layout() -> Result<FloatLayout, String> {
@@ -228,7 +246,10 @@ mod philox {
         let generated = ours(reference.format())?;
         let gap = compare::max_abs_diff(&head(&generated)?, &head(&reference)?);
         let worst = measured!(gap)[0];
-        assert!(crate::oracle::within(worst, "philox")?, "max abs diff {worst}");
+        assert!(
+            crate::oracle::within(worst, "philox")?,
+            "max abs diff {worst}"
+        );
         Ok(())
     }
 
@@ -245,7 +266,10 @@ mod philox {
             &ours_values[..4],
             &reference_values[..4]
         );
-        assert!(crate::oracle::within(worst, "philox")?, "max abs diff {worst}");
+        assert!(
+            crate::oracle::within(worst, "philox")?,
+            "max abs diff {worst}"
+        );
         Ok(())
     }
 
@@ -290,8 +314,14 @@ mod scheduler {
         let path = reference_dir()?.join("sigmas.txt");
         let text = fs::read_to_string(&path)
             .map_err(|why| format!("fixture {}: {why}", path.display()))?;
-        let parse = |word: &str| word.parse().map_err(|why: ParseFloatError| format!("{word}: {why}"));
-        let values = text.split_whitespace().map(parse).collect::<Result<Vec<_>, String>>()?;
+        let parse = |word: &str| {
+            word.parse()
+                .map_err(|why: ParseFloatError| format!("{word}: {why}"))
+        };
+        let values = text
+            .split_whitespace()
+            .map(parse)
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(host_rows!(&values))
     }
 
@@ -324,8 +354,15 @@ mod scheduler {
         euler_step(&mut latent, &velocity, sigma, sigma_next, layout)
             .expect("the host element steps");
         let mut through_rule = start;
-        step(StepRule::Euler, &mut through_rule, &velocity, sigma, sigma_next, layout)
-            .expect("the host element steps");
+        step(
+            StepRule::Euler,
+            &mut through_rule,
+            &velocity,
+            sigma,
+            sigma_next,
+            layout,
+        )
+        .expect("the host element steps");
         assert_eq!(latent, through_rule);
         for index in 0..start.len() {
             let expected = start[index] + (sigma_next - sigma) * velocity[index];
@@ -437,7 +474,11 @@ mod dit {
         let started = Instant::now();
         let activation_dtype = super::activation::dit()?;
         let mut graph = Graph::new(activation_dtype).expect("diffusion settings validate");
-        let latent = graph.host("latent", &[IMAGE_TOKENS as u32, HIDDEN as u32], graph.unbound());
+        let latent = graph.host(
+            "latent",
+            &[IMAGE_TOKENS as u32, HIDDEN as u32],
+            graph.unbound(),
+        );
         let text = graph.host("text", &[TEXT_TOKENS as u32, 7680], graph.unbound());
         let timestep = graph.host("timestep", &[256], graph.unbound());
         let (cos_bytes, sin_bytes) = multi_axis_rope_tables(
@@ -466,7 +507,8 @@ mod dit {
             image_tokens: IMAGE_TOKENS as u32,
             text_tokens: TEXT_TOKENS as u32,
         };
-        let output = build_dit(&mut graph, &dit_config(), &inputs).map_err(|why| why.to_string())?;
+        let output =
+            build_dit(&mut graph, &dit_config(), &inputs).map_err(|why| why.to_string())?;
         let velocity = output.velocity;
         let mut traced: Vec<(&str, NodeId)> = output
             .trace
@@ -505,7 +547,11 @@ mod dit {
             .map_err(|why| why.to_string())?;
 
         let mut call_graph = Graph::new(activation).expect("diffusion settings validate");
-        call_graph.host("latent", &[IMAGE_TOKENS as u32, HIDDEN as u32], call_graph.unbound());
+        call_graph.host(
+            "latent",
+            &[IMAGE_TOKENS as u32, HIDDEN as u32],
+            call_graph.unbound(),
+        );
         call_graph.host("text", &[TEXT_TOKENS as u32, 7680], call_graph.unbound());
         call_graph.host("timestep", &[256], call_graph.unbound());
 
@@ -518,8 +564,9 @@ mod dit {
                 .map_err(|why| why.to_string())
                 .and_then(|sigma| settings.timestep_embedding(&sigma, 256, &format))
                 .expect("the timestep embeds");
-            let latent_rows = PackedRows::from_values(call_graph.activation_format(), &latent_values)
-                .map_err(|why| why.to_string())?;
+            let latent_rows =
+                PackedRows::from_values(call_graph.activation_format(), &latent_values)
+                    .map_err(|why| why.to_string())?;
             let text_rows = PackedRows::from_values(call_graph.activation_format(), &text_values)
                 .map_err(|why| why.to_string())?;
             let ran = Instant::now();
@@ -530,33 +577,37 @@ mod dit {
             ])?;
             let named = named.as_slice();
             let evaluated = {
-            #[cfg(feature = "instrument")]
-            let profiled = if env::var_os("PROXIMA_FLUX2_KLEIN_PROFILE").is_some() {
-                let (evaluated, timings) = denoiser
-                    .evaluate_op_timed(named)
-                    .map_err(|why| format!("step {}: {why}", step + 1))?;
-                let mut rows: Vec<(&str, u64, Vec<u64>)> = timings
-                    .iter()
-                    .map(|timing| (timing.kind, timing.gpu_ns, timing.extents.clone()))
-                    .collect();
-                rows.sort_by_key(|row| core::cmp::Reverse(row.1));
-                for (kind, nanos, extents) in rows.iter().take(14) {
-                    eprintln!("op {kind} {:?} {:?}", extents, Duration::from_nanos(*nanos));
+                #[cfg(feature = "instrument")]
+                let profiled = if env::var_os("PROXIMA_FLUX2_KLEIN_PROFILE").is_some() {
+                    let (evaluated, timings) = denoiser
+                        .evaluate_op_timed(named)
+                        .map_err(|why| format!("step {}: {why}", step + 1))?;
+                    let mut rows: Vec<(&str, u64, Vec<u64>)> = timings
+                        .iter()
+                        .map(|timing| (timing.kind, timing.gpu_ns, timing.extents.clone()))
+                        .collect();
+                    rows.sort_by_key(|row| core::cmp::Reverse(row.1));
+                    for (kind, nanos, extents) in rows.iter().take(14) {
+                        eprintln!("op {kind} {:?} {:?}", extents, Duration::from_nanos(*nanos));
+                    }
+                    let total: u64 = rows.iter().map(|row| row.1).sum();
+                    eprintln!(
+                        "op gpu total {:?} over {} ops",
+                        Duration::from_nanos(total),
+                        rows.len()
+                    );
+                    Some(evaluated)
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "instrument"))]
+                let profiled = None::<_>;
+                match profiled {
+                    Some(evaluated) => evaluated,
+                    None => denoiser
+                        .evaluate(named, &extra)
+                        .map_err(|why| format!("step {}: {why}", step + 1))?,
                 }
-                let total: u64 = rows.iter().map(|row| row.1).sum();
-                eprintln!("op gpu total {:?} over {} ops", Duration::from_nanos(total), rows.len());
-                Some(evaluated)
-            } else {
-                None
-            };
-            #[cfg(not(feature = "instrument"))]
-            let profiled = None::<_>;
-            match profiled {
-                Some(evaluated) => evaluated,
-                None => denoiser
-                    .evaluate(named, &extra)
-                    .map_err(|why| format!("step {}: {why}", step + 1))?,
-            }
             };
             let elapsed = ran.elapsed();
             let velocity_values = evaluated
@@ -586,7 +637,10 @@ mod dit {
                             .0;
                         let (rms, cosine) = if *name == "vec" {
                             stats!(actual, &reference)
-                        } else if name.starts_with("b_imgq") || name.starts_with("b_imgk") || name.starts_with("b_imgv") {
+                        } else if name.starts_with("b_imgq")
+                            || name.starts_with("b_imgk")
+                            || name.starts_with("b_imgv")
+                        {
                             let mut token_major = vec![0.0; reference.len()];
                             for token in 0..4096 {
                                 for head in 0..24 {
@@ -619,11 +673,16 @@ mod dit {
                 layout,
             )
             .map_err(|why| why.to_string())?;
-            let reference =
-                token_major(&named_values!(fixtures.reference, &format!("step{}", step + 1)));
+            let reference = token_major(&named_values!(
+                fixtures.reference,
+                &format!("step{}", step + 1)
+            ));
             let (rms, cosine) = stats!(&latent_values, &reference);
             let bar = [0.003, 0.007, 0.016, 0.078][step];
-            eprintln!("step{}: rms_rel={rms:.6} cosine={cosine:.8} bar={bar} in {elapsed:?}", step + 1);
+            eprintln!(
+                "step{}: rms_rel={rms:.6} cosine={cosine:.8} bar={bar} in {elapsed:?}",
+                step + 1
+            );
             assert!(rms <= bar, "step {} rms_rel {rms} above {bar}", step + 1);
             assert!(cosine >= 0.999, "step {} cosine {cosine}", step + 1);
             verdicts += 1;
@@ -664,7 +723,8 @@ mod dit_shape {
 
     #[test]
     fn the_whole_backbone_program_shapes_without_any_weights() {
-        let activation = super::activation::dit().expect("the backbone's activation dtype resolves");
+        let activation =
+            super::activation::dit().expect("the backbone's activation dtype resolves");
         let mut graph = Graph::new(activation).expect("diffusion settings validate");
         let latent = graph.host("latent", &[IMAGE_TOKENS as u32, 128], graph.unbound());
         let text = graph.host("text", &[TEXT_TOKENS as u32, 7680], graph.unbound());
@@ -699,7 +759,13 @@ mod dit_shape {
                     .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
                     .and_then(|digits| digits.parse::<usize>().ok())
                     .unwrap_or(0);
-                for (index, node) in graph.program.iter().enumerate().take(at + 2).skip(at.saturating_sub(14)) {
+                for (index, node) in graph
+                    .program
+                    .iter()
+                    .enumerate()
+                    .take(at + 2)
+                    .skip(at.saturating_sub(14))
+                {
                     eprintln!("node {index}: {node:?}");
                 }
                 panic!("{why}");
@@ -803,9 +869,13 @@ mod vae {
         let (_, mean_rows) = checkpoint.values("bn.running_mean", None, None, false)?;
         let (_, variance_rows) = checkpoint.values("bn.running_var", None, None, false)?;
         let mut mean = Vec::new();
-        mean_rows.decode_all(&mut mean).map_err(|why| why.to_string())?;
+        mean_rows
+            .decode_all(&mut mean)
+            .map_err(|why| why.to_string())?;
         let mut variance = Vec::new();
-        variance_rows.decode_all(&mut variance).map_err(|why| why.to_string())?;
+        variance_rows
+            .decode_all(&mut variance)
+            .map_err(|why| why.to_string())?;
         let deviation: Vec<_> = variance.iter().map(|value| value.sqrt()).collect();
         let raw = named_values!(reference, "step4");
         let latent = decoder_input(&raw, &mean, &deviation)?;
@@ -843,7 +913,11 @@ mod vae {
         eprintln!("vae weights loaded in {:?}", loading.elapsed());
 
         let mut call_graph = Graph::new(activation).expect("diffusion settings validate");
-        call_graph.host("latent", &[TOKENS as u32, CHANNELS as u32, 1], call_graph.unbound());
+        call_graph.host(
+            "latent",
+            &[TOKENS as u32, CHANNELS as u32, 1],
+            call_graph.unbound(),
+        );
         let latent_rows = PackedRows::from_values(call_graph.activation_format(), &latent)
             .map_err(|why| why.to_string())?;
         let ran = Instant::now();
@@ -878,7 +952,8 @@ mod vae {
                         let source_column = (column + shift_x).clamp(0, 1023);
                         for channel in 0..3 {
                             let target = ((row * 1024 + column) * 3 + channel) as usize;
-                            let source = ((source_row * 1024 + source_column) * 3 + channel) as usize;
+                            let source =
+                                ((source_row * 1024 + source_column) * 3 + channel) as usize;
                             shifted[target] = decoded[source];
                         }
                     }
@@ -891,8 +966,12 @@ mod vae {
         }
         let (signal, cosine) = fidelity!(decoded, &token_major);
         for channel in 0..3usize {
-            let ours: Vec<_> = (0..token_major.len() / 3).map(|token| decoded[token * 3 + channel]).collect();
-            let theirs: Vec<_> = (0..token_major.len() / 3).map(|token| token_major[token * 3 + channel]).collect();
+            let ours: Vec<_> = (0..token_major.len() / 3)
+                .map(|token| decoded[token * 3 + channel])
+                .collect();
+            let theirs: Vec<_> = (0..token_major.len() / 3)
+                .map(|token| token_major[token * 3 + channel])
+                .collect();
             let (value, channel_cos) = fidelity!(&ours, &theirs);
             eprintln!("channel {channel}: psnr={value:.2} cos={channel_cos:.6}");
         }
@@ -938,7 +1017,13 @@ mod vae_shape {
                     .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
                     .and_then(|digits| digits.parse::<usize>().ok())
                     .unwrap_or(0);
-                for (index, node) in graph.program.iter().enumerate().take(at + 2).skip(at.saturating_sub(6)) {
+                for (index, node) in graph
+                    .program
+                    .iter()
+                    .enumerate()
+                    .take(at + 2)
+                    .skip(at.saturating_sub(6))
+                {
                     eprintln!("node {index}: {node:?}");
                 }
                 panic!("{why}");
@@ -981,7 +1066,13 @@ mod vae_bind {
                     .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
                     .and_then(|digits| digits.parse::<usize>().ok())
                     .unwrap_or(0);
-                for (index, node) in graph.program.iter().enumerate().take(at + 2).skip(at.saturating_sub(6)) {
+                for (index, node) in graph
+                    .program
+                    .iter()
+                    .enumerate()
+                    .take(at + 2)
+                    .skip(at.saturating_sub(6))
+                {
                     eprintln!("node {index}: {node:?}");
                 }
                 panic!("{why}");
@@ -1018,7 +1109,9 @@ mod vae_conv_probe {
         let home = std::env::var_os("HOME").ok_or("HOME")?;
         let path = std::env::var_os("PROXIMA_FLUX2_KLEIN_DIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(&home).join("models/image_gen/flux2-klein-4b"))
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(&home).join("models/image_gen/flux2-klein-4b")
+            })
             .join("comfy/flux2-vae.safetensors");
         let checkpoint = Checkpoint::open(&path)?;
         let mut graph = Graph::new(super::activation::vae()?).expect("diffusion settings validate");
@@ -1067,11 +1160,7 @@ mod vae_conv_probe {
             3,
         )
         .map_err(|why| why.to_string())?;
-        let bias = graph.weight(
-            "decoder.conv_in.bias",
-            &[GROUPS, WIDTH],
-            None,
-        );
+        let bias = graph.weight("decoder.conv_in.bias", &[GROUPS, WIDTH], None);
         let image = proxima_tensor::spec::elementwise_like(
             &mut graph.program,
             convolved,
@@ -1209,7 +1298,8 @@ mod reduce_split_axis {
                         for y in 0..3usize {
                             for x in 0..3usize {
                                 let (sr, sc) = (row + y, column + x);
-                                if sr == 0 || sc == 0 || sr > HEIGHT as usize || sc > WIDTH as usize {
+                                if sr == 0 || sc == 0 || sr > HEIGHT as usize || sc > WIDTH as usize
+                                {
                                     continue;
                                 }
                                 let source = (sr - 1) * WIDTH as usize + (sc - 1);
@@ -1226,7 +1316,8 @@ mod reduce_split_axis {
                                 }
                             }
                         }
-                        want[((row * WIDTH as usize + column) * OUT_G as usize + og) * OUT_C as usize
+                        want[((row * WIDTH as usize + column) * OUT_G as usize + og)
+                            * OUT_C as usize
                             + oc] = sum;
                     }
                 }
@@ -1241,8 +1332,14 @@ mod reduce_split_axis {
             ("kernel", weights_host),
             ("pad.mask", table_rows!(window_pad_mask(HEIGHT, WIDTH, 3))),
             ("pad.index", table_rows!(window_pad_index(HEIGHT, WIDTH, 3))),
-            ("crop.index", table_rows!(window_crop_index(HEIGHT, WIDTH, 3))),
-            ("columns.index", table_rows!(window_taps_index(HEIGHT, WIDTH, 3))),
+            (
+                "crop.index",
+                table_rows!(window_crop_index(HEIGHT, WIDTH, 3)),
+            ),
+            (
+                "columns.index",
+                table_rows!(window_taps_index(HEIGHT, WIDTH, 3)),
+            ),
         ];
         Ok(Case {
             program: graph.program,
@@ -1339,7 +1436,11 @@ mod reduce_split_axis {
             // one is what the served graph actually uses.
             let packed = PackedRows::from_values(
                 &codec,
-                &blocks.iter().find(|(name, _)| *name == "kernel").expect("kernel").1,
+                &blocks
+                    .iter()
+                    .find(|(name, _)| *name == "kernel")
+                    .expect("kernel")
+                    .1,
             )
             .expect("the kernel encodes in the bound weight format");
             let mut bound: Vec<(&'static str, QuantizedBlock<'_>)> = Vec::new();
@@ -1367,14 +1468,11 @@ mod reduce_split_axis {
                 .with_exact_activations(serving.exact_activations)
                 .build()
                 .expect("metal runtime");
-            let outcome = omega::backend::plan_named_with_config(
-                &runtime,
-                &program,
-                &[],
-                &bound,
-                &[root],
-            )
-            .and_then(|(mut plan, _)| omega::backend::execute_plan_named(&mut plan, &bound));
+            let outcome =
+                omega::backend::plan_named_with_config(&runtime, &program, &[], &bound, &[root])
+                    .and_then(|(mut plan, _)| {
+                        omega::backend::execute_plan_named(&mut plan, &bound)
+                    });
             let _ = sender.send(match outcome {
                 Ok(evaluated) => Ok(evaluated.get(root).map(|value| value.0.to_vec())),
                 Err(why) => Err(format!("{why}")),
@@ -1394,10 +1492,8 @@ mod reduce_split_axis {
         // whole VAE budget in. `macs` is the contraction's true work, so a rate
         // far below the machine's GEMM rate is the finding.
         let nanos = metal_started.elapsed().as_nanos().max(1);
-        let macs = u128::from(HEIGHT * WIDTH)
-            * u128::from(OUT_G * OUT_C)
-            * 9
-            * u128::from(IN_G * IN_C);
+        let macs =
+            u128::from(HEIGHT * WIDTH) * u128::from(OUT_G * OUT_C) * 9 * u128::from(IN_G * IN_C);
         eprintln!(
             "split_reduce metal {nanos} ns for {macs} MACs = {} MACs per microsecond",
             macs * 1000 / nanos
@@ -1457,7 +1553,8 @@ mod vae_prefix {
         };
         let mut graph = Graph::new(super::activation::vae()?).expect("diffusion settings validate");
         let latent = graph.host("latent", &[SIDE * SIDE, 32, 1], graph.unbound());
-        let output = build_vae_decode(&mut graph, &config, latent).map_err(|why| why.to_string())?;
+        let output =
+            build_vae_decode(&mut graph, &config, latent).map_err(|why| why.to_string())?;
         let latent_values = vec![0.1; TOKENS * 32];
         let mut call_graph = Graph::new(graph.activation()).expect("diffusion settings validate");
         call_graph.host("latent", &[SIDE * SIDE, 32, 1], call_graph.unbound());
@@ -1538,7 +1635,9 @@ mod vae_gathers {
             };
             for (source, map) in operands {
                 let IndexMap::Computed {
-                    indices, gathered_dim, ..
+                    indices,
+                    gathered_dim,
+                    ..
                 } = map
                 else {
                     continue;
