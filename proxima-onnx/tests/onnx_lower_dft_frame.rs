@@ -80,10 +80,10 @@ fn transform(case: &Case, samples: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let id = lowered.graph_outputs[0].1;
-    let evaluated = evaluate_named(&lowered.program, &[], &named, &[id])
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
         .expect("the lowered program evaluates on the cpu backend");
-    evaluated.get(id).expect("the output is present").0.to_vec()
+    evaluated.get(output).expect("the output is present").0.to_vec()
 }
 
 fn as_complex(case: &Case, samples: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
