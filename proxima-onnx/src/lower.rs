@@ -5693,13 +5693,14 @@ fn lower_loop(
     let scan_start = num_state + 1;
     let mut scans: Vec<Vec<Value>> = alloc::vec![Vec::new(); body.output.len() - scan_start];
 
-    let mut state: Vec<Value> = (0..num_state)
-        .map(|index| lookup(values, node, index + 2).cloned())
+    let mut state: Vec<Carried> = (0..num_state)
+        .map(|index| Carried::from_input(values, fold, node, index + 2))
         .collect::<Result<_, _>>()?;
 
     let counter_dtype = optional_input(node, 0).and_then(|name| fold.constant_dtypes.get(name));
     let counter_dtype = counter_dtype.copied();
     for iteration in 0..trip_count {
+        begin_body_iteration(values, fold, body);
         let iteration_value = iteration as f32;
         record_iteration(fold, body.input[0].name, counter_dtype, iteration_value);
         if reads_as_data(body, body.input[0].name) {
@@ -5729,16 +5730,11 @@ fn lower_loop(
             );
         }
         for (state_index, state_value) in state.iter().enumerate() {
-            values.insert(
-                body.input[state_index + 2].name.to_string(),
-                state_value.clone(),
-            );
+            state_value.bind(values, fold, body.input[state_index + 2].name);
         }
         lower_subgraph_nodes(program, values, fold, body)?;
         state = (0..num_state)
-            .map(|index| {
-                lookup_by_name(values, body.output[index + 1].name, "Loop", node.name).cloned()
-            })
+            .map(|index| Carried::from_body_output(values, fold, node, body.output[index + 1].name))
             .collect::<Result<_, _>>()?;
         for (index, pieces) in scans.iter_mut().enumerate() {
             let output = body.output[scan_start + index].name;
@@ -5757,19 +5753,83 @@ fn lower_loop(
     }
 
     for (index, state_value) in state.iter().enumerate() {
-        bind_output(
-            values,
-            node,
-            index,
-            state_value.node,
-            state_value.shape.clone(),
-        );
+        state_value.publish(values, fold, node, index);
     }
     for (index, pieces) in scans.iter().enumerate() {
         let stacked = stack_pieces(program, node, pieces, 0)?;
         bind_output(values, node, num_state + index, stacked.node, stacked.shape);
     }
     Ok(())
+}
+
+/// A `Loop` carried value: a tensor, or a sequence held in the fold state
+/// (its elements are the lower-time structure, so the per-iteration rebind
+/// moves the element list, not a node).
+enum Carried {
+    Tensor(Value),
+    Sequence(Vec<Value>),
+}
+
+impl Carried {
+    fn from_input(
+        values: &BTreeMap<String, Value>,
+        fold: &FoldState,
+        node: &NodeProto<'_>,
+        index: usize,
+    ) -> Result<Self, LowerError> {
+        match node
+            .input
+            .get(index)
+            .and_then(|name| fold.sequences.get(*name))
+        {
+            Some(elements) => Ok(Self::Sequence(elements.clone())),
+            None => lookup(values, node, index).cloned().map(Self::Tensor),
+        }
+    }
+
+    fn from_body_output(
+        values: &BTreeMap<String, Value>,
+        fold: &FoldState,
+        node: &NodeProto<'_>,
+        name: &str,
+    ) -> Result<Self, LowerError> {
+        match fold.sequences.get(name) {
+            Some(elements) => Ok(Self::Sequence(elements.clone())),
+            None => lookup_by_name(values, name, "Loop", node.name)
+                .cloned()
+                .map(Self::Tensor),
+        }
+    }
+
+    fn bind(&self, values: &mut BTreeMap<String, Value>, fold: &mut FoldState, name: &str) {
+        match self {
+            Self::Tensor(value) => {
+                values.insert(name.to_string(), value.clone());
+            }
+            Self::Sequence(elements) => {
+                fold.sequences.insert(name.to_string(), elements.clone());
+            }
+        }
+    }
+
+    fn publish(
+        &self,
+        values: &mut BTreeMap<String, Value>,
+        fold: &mut FoldState,
+        node: &NodeProto<'_>,
+        index: usize,
+    ) {
+        match self {
+            Self::Tensor(value) => {
+                bind_output(values, node, index, value.node, value.shape.clone());
+            }
+            Self::Sequence(elements) => {
+                if let Some(name) = node.output.get(index) {
+                    fold.sequences.insert((*name).to_string(), elements.clone());
+                }
+            }
+        }
+    }
 }
 
 const COMPUTED_CONDITION: &str = "the Loop's condition is only known from computed data, so iterations may terminate early at runtime";

@@ -556,6 +556,49 @@ fn sequence_length_sets_the_trip_count_of_a_loop() {
     assert_ne!(counted, vec![vec![2]]);
 }
 
+fn grown_loop_length(initial: &[&[u64]], trips: i64) -> Result<usize, LowerError> {
+    let body = GraphProto {
+        node: vec![
+            node("Identity", &["cond"], "cond_out"),
+            node("SequenceInsert", &["carried", "t"], "grown"),
+        ],
+        input: vec![
+            tensor_info("iter", &[]),
+            tensor_info("cond", &[]),
+            sequence_info("carried"),
+        ],
+        output: vec![tensor_info("cond_out", &[]), sequence_info("grown")],
+        ..GraphProto::default()
+    };
+    let mut looper = node("Loop", &["trips", "", "s"], "final");
+    looper.attribute = vec![AttributeProto {
+        name: "body",
+        g: Some(body),
+        ..AttributeProto::default()
+    }];
+    let mut model = graph(
+        looper,
+        vec![sequence_info("s"), tensor_info("t", &[3])],
+        sequence_info("final"),
+    );
+    model.initializer.push(TensorProto {
+        data_type: INDEX_ID,
+        int64_data: vec![trips],
+        name: "trips",
+        ..TensorProto::default()
+    });
+    let lowered = lower(&model, &sequence_of(initial))?;
+    Ok(lowered.graph_outputs.len())
+}
+
+#[test]
+fn loop_carries_a_sequence_through_every_iteration() {
+    let grown = grown_loop_length(&[&[2], &[5]], 3).expect("loop lowers");
+
+    assert_eq!(grown, 5);
+    assert_ne!(grown, 2);
+}
+
 fn sequence_at_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(
         graph(
