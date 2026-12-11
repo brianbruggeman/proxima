@@ -41,9 +41,9 @@ use core::cell::RefCell;
 
 use crate::live;
 use crate::map::IndexMap;
-use proxima_numeric::NumericPolicy;
 use crate::op::{NodeId, Op, ScalarOp};
 use crate::shape::Shapes;
+use proxima_numeric::NumericPolicy;
 
 use super::builder_compose_window::{
     Constants, build_reduce_op, compose, compose_fused_operands, is_identity_projection,
@@ -153,9 +153,7 @@ fn is_masked(mask: u64, changed_symbols: u64) -> bool {
     mask & changed_symbols != 0
 }
 
-fn operand_ids(
-    operands: &[super::types_layout_boundop::BoundOperand],
-) -> Vec<NodeId> {
+fn operand_ids(operands: &[super::types_layout_boundop::BoundOperand]) -> Vec<NodeId> {
     operands.iter().map(|(node, _, _, _)| *node).collect()
 }
 
@@ -310,10 +308,12 @@ fn refresh_one(
     new_shapes: &Shapes,
 ) -> Result<BoundOp, RefreshRefusal> {
     match &bound_op.kind {
-        BoundOpKind::Iota | BoundOpKind::Constant { .. } | BoundOpKind::BlockQuantize { .. } => Ok(BoundOp {
-            extents: new_shapes.of(bound_op.node).to_vec(),
-            ..bound_op.clone()
-        }),
+        BoundOpKind::Iota | BoundOpKind::Constant { .. } | BoundOpKind::BlockQuantize { .. } => {
+            Ok(BoundOp {
+                extents: new_shapes.of(bound_op.node).to_vec(),
+                ..bound_op.clone()
+            })
+        }
         BoundOpKind::Elementwise { body, .. } => refresh_elementwise(
             position,
             bound_op,
@@ -513,6 +513,12 @@ fn refresh_reduce(
         recomposed_body,
         recomposed_operands,
     )
+    .map(|rebuilt| BoundOp {
+        // the weight's dtype is a fact of the program, not of its shapes, so a refit keeps what
+        // the bind recorded
+        contraction_weight_dtype: bound_op.contraction_weight_dtype,
+        ..rebuilt
+    })
     .map_err(|source| RefreshRefusal::ShapeError {
         position,
         node: bound_op.node,
@@ -524,12 +530,12 @@ fn refresh_reduce(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use proxima_numeric::DType;
+    use crate::bind_with_fusion;
     use crate::map::{self, IndexMap};
     use crate::op::{Extent, Keep, ReduceInit, append};
     use crate::shape;
-    use crate::{bind_with_fusion};
-    use proxima_numeric::{NumericPolicy};
+    use proxima_numeric::DType;
+    use proxima_numeric::NumericPolicy;
 
     fn per_position_masks(program: &[Op], resolved: &[BoundOp]) -> Vec<u64> {
         let node_masks = shape::symbol_dependency_output_masks(program);
