@@ -1300,6 +1300,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Pow",
     "Slice",
     "Dropout",
+    "RandomUniformLike",
     "LayerNormalization",
     "Gelu",
     "Squeeze",
@@ -1534,6 +1535,7 @@ fn lower_node(
         "Pow" => lower_pow(program, values, fold, node),
         "Slice" => lower_slice(program, values, fold, node),
         "Dropout" => lower_dropout(program, values, fold, node),
+        "RandomUniformLike" => seeded::lower_random_uniform_like(program, values, fold, node),
         "LayerNormalization" => extra::lower_layer_normalization(program, values, node),
         "Gelu" => extra::lower_gelu(program, values, node),
         "Squeeze" => extra::lower_squeeze(program, values, fold, node),
@@ -14473,6 +14475,71 @@ mod tests {
             mask,
             Some(altered),
             "an altered expected mask must not match"
+        );
+    }
+
+    fn seeded_node(op_type: &'static str, seed: Option<ConstantLiteral>) -> NodeProto<'static> {
+        let seed = seed.map(|seed| AttributeProto {
+            name: "seed",
+            f: seed,
+            ..AttributeProto::default()
+        });
+        NodeProto {
+            input: alloc::vec!["x"],
+            output: alloc::vec!["y"],
+            op_type,
+            name: "seeded",
+            attribute: seed.into_iter().collect(),
+            ..NodeProto::default()
+        }
+    }
+
+    fn seeded_graph(node: NodeProto<'static>, count: i64) -> GraphProto<'static> {
+        GraphProto {
+            node: alloc::vec![node],
+            name: "seeded_graph",
+            input: alloc::vec![input_value_info("x", &[count])],
+            output: alloc::vec![typed_output("y", 1)],
+            ..GraphProto::default()
+        }
+    }
+
+    fn evaluate_seeded(
+        graph: &GraphProto<'static>,
+        feed: &[ConstantLiteral],
+    ) -> Vec<ConstantLiteral> {
+        let lowered = lower_graph(graph).expect("a seeded draw lowers");
+        let named: Vec<(&str, &[ConstantLiteral])> = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .chain([("x", feed)])
+            .collect();
+        let output = lowered.graph_outputs[0].1;
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+            .expect("evaluate the seeded draw");
+        evaluated.get(output).expect("y present").0.to_vec()
+    }
+
+    /// test_bernoulli_seed_expanded's `RandomUniformLike` arm: seed 0 gives numpy's
+    /// `RandomState(0).rand` rounded once to binary32, the node test's own `input_0` values.
+    #[test]
+    fn a_seeded_random_uniform_like_rounds_the_numpy_samples_once() {
+        let graph = seeded_graph(seeded_node("RandomUniformLike", Some(0.0)), 3);
+        let drawn = evaluate_seeded(&graph, &[0.0; 3]);
+        let expected = [0x3f0c_7f0b_u32, 0x3f37_16a6, 0x3f1a_4eb3].map(ConstantLiteral::from_bits);
+        assert_eq!(drawn, expected);
+        assert_ne!(drawn, [expected[0], expected[1], expected[1]]);
+    }
+
+    /// A uniform draw with no seed attribute is unseeded, refused naming the seed.
+    #[test]
+    fn a_uniform_draw_with_no_seed_is_refused_naming_the_seed() {
+        let error = lower_graph(&seeded_graph(seeded_node("RandomUniformLike", None), 3))
+            .expect_err("an unseeded draw is unsupported");
+        assert!(
+            matches!(&error, LowerError::UnsupportedShape { reason, .. } if reason.contains("seed")),
+            "expected UnsupportedShape naming the seed, got {error:?}"
         );
     }
 
