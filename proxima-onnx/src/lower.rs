@@ -89,6 +89,7 @@ mod rotary;
 mod scatter;
 mod sequence;
 mod stft;
+mod tensor_scatter;
 mod tfidf;
 mod topk;
 mod unpool;
@@ -1303,6 +1304,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Compress",
     "Col2Im",
     "TfIdfVectorizer",
+    "TensorScatter",
     "GridSample",
     "ThresholdedRelu",
     "Shrink",
@@ -1526,6 +1528,7 @@ fn lower_node(
         "Compress" => compress::lower_compress(program, values, fold, node),
         "Col2Im" => col2im::lower_col2im(program, values, fold, node),
         "TfIdfVectorizer" => tfidf::lower_tfidf(program, values, fold, node),
+        "TensorScatter" => tensor_scatter::lower_tensor_scatter(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),

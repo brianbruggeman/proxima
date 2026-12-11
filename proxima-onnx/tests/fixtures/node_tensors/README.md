@@ -64,6 +64,11 @@ The `test_maxunpool_export_without_output_shape` files (`input_0` values, `input
 the int64 `output_shape`) feed `../../onnx_lower_unpool.rs`, which lowers MaxUnpool through its
 flatten-scatter-reshape body and compares against `output_0`.
 
+The `test_tensorscatter`, `test_tensorscatter_3d` and `test_tensorscatter_circular` files
+(`input_0` past_cache, `input_1` update, `input_2` int64 write_indices, `output_0`) feed
+`../../onnx_lower_tensor_scatter.rs`, which lowers TensorScatter as a ScatterElements over
+computed indices and compares against `output_0`.
+
 The `test_bitshift_left_uint16` and `test_bitshift_right_uint8` files (`input_0` value,
 `input_1` shift amount, `output_0`) and the `test_bitwise_not_3d` and `test_bitwise_not_4d`
 files (`input_0`, `output_0`) feed `../../onnx_lower_bitwise.rs`, which lowers BitShift and
