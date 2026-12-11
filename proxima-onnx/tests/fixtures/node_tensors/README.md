@@ -115,3 +115,7 @@ a negative-axis `Concat`.
 The `test_compress_0`, `test_compress_1`, `test_compress_default_axis` and `test_compress_negative_axis` files
 (`input_0` data, `input_1` the bool condition, `output_0`) feed `../../onnx_lower_compress.rs`, which lowers
 Compress to a Gather of the condition's true positions and compares against `output_0`.
+
+The `test_col2im`, `test_col2im_5d`, `test_col2im_dilations`, `test_col2im_pads` and `test_col2im_strides` files
+(`input_0` columns, `input_1` image_shape, `input_2` block_shape, `output_0`) feed `../../onnx_lower_col2im.rs`,
+which lowers Col2Im as a constant scatter and compares against `output_0`.

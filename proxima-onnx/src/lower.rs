@@ -67,6 +67,7 @@ mod affine_grid;
 mod attention;
 mod bitwise;
 mod causal_conv;
+mod col2im;
 mod compress;
 mod det;
 mod dft;
@@ -909,6 +910,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Split", &[1]),
     ("TopK", &[1]),
     ("Compress", &[1]),
+    ("Col2Im", &[1, 2]),
     ("Dropout", &[1, 2]),
     ("CumSum", &[1]),
     ("ConstantOfShape", &[0]),
@@ -1295,6 +1297,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "FlexAttention",
     "TopK",
     "Compress",
+    "Col2Im",
     "GridSample",
     "ThresholdedRelu",
     "Shrink",
@@ -1515,6 +1518,7 @@ fn lower_node(
         "FlexAttention" => flex_attention::lower_flex_attention(program, values, fold, node),
         "TopK" => topk::lower_topk(program, values, fold, node),
         "Compress" => compress::lower_compress(program, values, fold, node),
+        "Col2Im" => col2im::lower_col2im(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
