@@ -14,6 +14,7 @@ use proxima_onnx::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
     TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
+use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
 const ELEMENT_ID: i32 = 1;
@@ -137,6 +138,22 @@ fn sequence_construct_keeps_each_input_as_an_element_in_order() {
     assert_eq!(names, vec!["s[0]", "s[1]"]);
     assert_eq!(output_shapes(&lowered), vec![vec![2], vec![3]]);
     assert_ne!(output_shapes(&lowered), vec![vec![3], vec![2]]);
+}
+
+#[test]
+fn a_live_sequence_input_leaf_is_read_at_the_pipeline_width_and_retagged_on_output() {
+    let model = graph(
+        node("SequenceErase", &["s"], "r"),
+        vec![element_typed_sequence_info("s", INDEX_ID)],
+        element_typed_sequence_info("r", INDEX_ID),
+    );
+
+    let lowered = lower(&model, &sequence_of(&[&[2], &[3]])).expect("erase lowers");
+
+    let (_, output) = lowered.graph_outputs.first().expect("one element");
+    let produced = &lowered.program[output.0 as usize];
+    assert!(matches!(produced, Op::Elementwise { .. }), "{produced:?}");
+    assert!(!matches!(produced, Op::Input { .. }));
 }
 
 #[test]

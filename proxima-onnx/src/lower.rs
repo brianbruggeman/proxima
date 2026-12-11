@@ -545,7 +545,7 @@ fn bind_graph_inputs(
         }
         if is_structured_type(input) {
             let structure = pinned_structure(input, structures)?;
-            let dtype = structured_leaf_dtype(input)?;
+            let dtype = live_leaf_dtype(graph, input, structured_leaf_dtype(input)?);
             let leaves = bind_structured_input(input, structure, dtype, program, values, fold);
             graph_inputs.extend(leaves);
             continue;
@@ -660,13 +660,21 @@ fn bind_live_input(
     values: &mut BTreeMap<String, Value>,
 ) -> Result<(), LowerError> {
     let shape = value_info_shape(input, pins)?;
-    let dtype = if graph_input_feeds_gather_indices(graph, input.name) {
-        value_info_dtype(input)
-    } else {
-        DType::FLOAT32
-    };
+    let dtype = live_leaf_dtype(graph, input, value_info_dtype(input));
     bind_input_leaf(program, values, input.name, dtype, shape);
     Ok(())
+}
+
+/// The element type a live graph-input leaf is bound at: the declared type
+/// when the input feeds `Gather` indices, else the pipeline width, with the
+/// graph output retagging to the declared type. One rule for tensor inputs
+/// and for the elements of a sequence input.
+fn live_leaf_dtype(graph: &GraphProto<'_>, input: &ValueInfoProto<'_>, declared: DType) -> DType {
+    if graph_input_feeds_gather_indices(graph, input.name) {
+        declared
+    } else {
+        DType::FLOAT32
+    }
 }
 
 /// Lowers every node in order; returns the `MatMul` outputs by node id.
