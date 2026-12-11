@@ -11,29 +11,29 @@ use serde_json::Value as Json;
 use super::*;
 use crate::test_support::{hyper_connection_gguf_path, require_fixture};
 
-const UNNAMED_SUFFIXES: [&str; 22] = [
-    "attn_qkv_gate.weight",
-    "indexer.k_norm.weight",
-    "indexer.k_proj.weight",
-    "indexer.q_norm.weight",
-    "indexer.q_proj.weight",
-    "nextn.eh_proj.weight",
-    "nextn.enorm.weight",
-    "nextn.hc_head_down.weight",
-    "nextn.hc_head_norm.weight",
-    "nextn.hc_head_up.weight",
-    "nextn.hnorm.weight",
-    "ple_conv1d.weight",
-    "ple_key.weight",
-    "ple_norm_conv.weight",
-    "ple_norm_key.weight",
-    "ple_norm_query.weight",
-    "ple_value.weight",
-    "ssm_beta_alpha.weight",
-    "ssm_conv1d.weight",
-    "ssm_dt.bias",
-    "ssm_norm.weight",
-    "ssm_out.weight",
+const ROLE_KEYS: [&str; 22] = [
+    "attn_qkv_gate",
+    "ssm_beta_alpha",
+    "ssm_conv1d",
+    "ssm_dt_bias",
+    "ssm_norm",
+    "ssm_out",
+    "indexer_q_proj",
+    "indexer_k_proj",
+    "indexer_q_norm",
+    "indexer_k_norm",
+    "ple_conv1d",
+    "ple_key",
+    "ple_value",
+    "ple_norm_conv",
+    "ple_norm_key",
+    "ple_norm_query",
+    "nextn_eh_proj",
+    "nextn_enorm",
+    "nextn_hnorm",
+    "nextn_hc_head_down",
+    "nextn_hc_head_norm",
+    "nextn_hc_head_up",
 ];
 
 fn directory_of(path: &str) -> (Vec<TensorShape>, Json) {
@@ -67,7 +67,7 @@ fn unnamed<'name>(dialect: &Dialect, tensors: &'name [TensorShape]) -> BTreeSet<
 
 #[test]
 #[ignore = "requires a real, local checkpoint GGUF; set PROXIMA_HYPER_CONNECTION_GGUF"]
-fn hyper_connection_checkpoint_infers_and_unnamed_suffixes_are_pinned() {
+fn hyper_connection_checkpoint_infers_with_every_tensor_named() {
     let path = hyper_connection_gguf_path();
     require_fixture(&path, Some("PROXIMA_HYPER_CONNECTION_GGUF"));
     let (tensors, config) = directory_of(&path);
@@ -78,6 +78,14 @@ fn hyper_connection_checkpoint_infers_and_unnamed_suffixes_are_pinned() {
     let inferred = infer(&tensors, &config, &templates, sha);
 
     assert!(inferred.is_ok(), "infer refused: {inferred:?}");
+    let inferred = inferred.expect("infer is Ok, asserted above");
     let census = unnamed(&family.dialects["gguf"], &tensors);
-    assert_eq!(census, BTreeSet::from(UNNAMED_SUFFIXES));
+    assert_eq!(census, BTreeSet::new());
+    for key in ROLE_KEYS {
+        assert_eq!(
+            inferred.facts.get(key).map(|fact| &fact.value),
+            Some(&Value::Flag(true)),
+            "{key}"
+        );
+    }
 }

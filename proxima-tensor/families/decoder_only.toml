@@ -22,8 +22,10 @@ claims = [
     "output_hc_norm.weight",
     "output_hc_down.weight",
 ]
-# a vision tower, a projector and a multi-token-prediction head are other
-# families' weights in the same file; counted as companion_tensors, not read
+# whole-model names under these prefixes (a vision tower, a projector, a
+# multi-token-prediction head outside the layer stack) are other families'
+# weights in the same file, counted as companion_tensors, not read; a draft
+# layer inside the stack (blk.{L}.nextn.*) is named by roles
 claim_prefixes = ["v.", "mm.", "mtp."]
 
 [dialects.gguf.roles]
@@ -51,6 +53,28 @@ hc_attn_down_inject = "hc_attn_down_inject.weight"
 hc_ffn_up = "hc_ffn_up.weight"
 hc_ffn_norm = "hc_ffn_norm.weight"
 hc_ffn_down_inject = "hc_ffn_down_inject.weight"
+attn_qkv_gate = "attn_qkv_gate.weight"
+ssm_beta_alpha = "ssm_beta_alpha.weight"
+ssm_conv1d = "ssm_conv1d.weight"
+ssm_dt_bias = "ssm_dt.bias"
+ssm_norm = "ssm_norm.weight"
+ssm_out = "ssm_out.weight"
+indexer_q_proj = "indexer.q_proj.weight"
+indexer_k_proj = "indexer.k_proj.weight"
+indexer_q_norm = "indexer.q_norm.weight"
+indexer_k_norm = "indexer.k_norm.weight"
+ple_conv1d = "ple_conv1d.weight"
+ple_key = "ple_key.weight"
+ple_value = "ple_value.weight"
+ple_norm_conv = "ple_norm_conv.weight"
+ple_norm_key = "ple_norm_key.weight"
+ple_norm_query = "ple_norm_query.weight"
+nextn_eh_proj = "nextn.eh_proj.weight"
+nextn_enorm = "nextn.enorm.weight"
+nextn_hnorm = "nextn.hnorm.weight"
+nextn_hc_head_down = "nextn.hc_head_down.weight"
+nextn_hc_head_norm = "nextn.hc_head_norm.weight"
+nextn_hc_head_up = "nextn.hc_head_up.weight"
 
 # the per-layer tensor names the Bounded program declares, as suffixes of `layer`
 [dialects.gguf.leaves]
