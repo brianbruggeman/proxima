@@ -1572,7 +1572,7 @@ fn lower_node(
         "ConstantOfShape" => generate::lower_constant_of_shape(program, values, fold, node),
         "Range" => generate::lower_range(program, values, fold, node),
         "Trilu" => generate::lower_trilu(program, values, fold, node),
-        "EyeLike" => generate::lower_eye_like(program, values, node),
+        "EyeLike" => generate::lower_eye_like(program, values, fold, node),
         "Size" => generate::lower_size(values, fold, node),
         "OneHot" => generate::lower_one_hot(program, values, fold, node),
         "NegativeLogLikelihoodLoss" => loss::lower_nllloss(program, values, node),

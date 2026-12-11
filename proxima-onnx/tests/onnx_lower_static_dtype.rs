@@ -114,3 +114,12 @@ fn range_over_int32_with_negative_delta_stays_int32() {
     assert_declared_type(&want, &outputs[0].0);
     assert_values_and_control(&want, &outputs[0].1);
 }
+
+#[test]
+fn eyelike_without_dtype_takes_the_input_element_type() {
+    let data = node_tensor!("test_eyelike_without_dtype", "input_0");
+    let want = node_tensor!("test_eyelike_without_dtype", "output_0");
+    let outputs = run_output("EyeLike", &[("x", &data)], &["y"]);
+    assert_declared_type(&want, &outputs[0].0);
+    assert_values_and_control(&want, &outputs[0].1);
+}

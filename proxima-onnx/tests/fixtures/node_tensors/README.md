@@ -105,4 +105,5 @@ against `output_0`.
 The `test_dropout_default_mask` (`input_0` data, `output_1` the bool mask) and
 `test_range_int32_type_negative_delta` (`input_0` to `input_2` start, limit, delta, and
 `output_0`) files feed `../../onnx_lower_static_dtype.rs`, which lowers the node, evaluates it
-and checks the output's element type and values against them.
+and checks the output's element type and values against them. So do the
+`test_eyelike_without_dtype` files (`input_0` and `output_0`).

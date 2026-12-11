@@ -29,9 +29,9 @@ use super::extra::{
 };
 use super::{
     FoldState, LowerError, Value, attr_int, bind_output, build_elementwise,
-    build_elementwise_dtype, constant_scalar, decode_numeric_tensor, dtype_or_error, find_attr,
-    folded_array, identity_pattern, lookup, onnx_dtype_to_op_dtype, optional_input, pad_axis,
-    scalar_broadcast_pattern,
+    build_elementwise_dtype, constant_scalar, declared_dtype, decode_numeric_tensor,
+    dtype_or_error, find_attr, folded_array, identity_pattern, lookup, onnx_dtype_to_op_dtype,
+    optional_input, pad_axis, scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -563,12 +563,16 @@ fn eye_like_input(
 /// The output type: the `dtype` attribute when present, else the input's own.
 fn eye_like_dtype(
     program: &[Op],
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
     node: &NodeProto<'_>,
-    input: &Value,
 ) -> Result<DType, LowerError> {
     match attr_int(node, "dtype") {
         Some(data_type) => require_real(node, data_type as i32, "dtype"),
-        None => dtype_or_error(program, input.node, node),
+        None => {
+            let name = node.input.first().copied().unwrap_or_default();
+            declared_dtype(program, values, fold, (node, name))
+        }
     }
 }
 
@@ -579,10 +583,11 @@ fn eye_like_dtype(
 pub(super) fn lower_eye_like(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = eye_like_input(values, node)?;
-    let dtype = eye_like_dtype(program, node, &input)?;
+    let dtype = eye_like_dtype(program, values, fold, node)?;
     let shift = attr_int(node, "k").unwrap_or(0) as ConstantLiteral;
     let row = iota(program, dtype, input.shape[0]);
     let column = iota(program, dtype, input.shape[1]);
@@ -591,7 +596,7 @@ pub(super) fn lower_eye_like(
         (column, IndexMap::Affine(projection(2, &[1]))),
         (shifted, IndexMap::Affine(projection(2, &[0]))),
     ];
-    let diagonal = build_elementwise(program, ScalarOp::Equal, operands);
+    let diagonal = build_elementwise_dtype(program, dtype, ScalarOp::Equal, operands);
     bind_output(values, node, 0, diagonal, input.shape);
     Ok(())
 }
