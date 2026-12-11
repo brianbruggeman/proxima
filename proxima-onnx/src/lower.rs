@@ -5772,6 +5772,7 @@ fn lower_loop(
 enum Carried {
     Tensor(Value),
     Sequence(Vec<Value>),
+    Absent,
 }
 
 impl Carried {
@@ -5781,11 +5782,11 @@ impl Carried {
         node: &NodeProto<'_>,
         index: usize,
     ) -> Result<Self, LowerError> {
-        match node
-            .input
-            .get(index)
-            .and_then(|name| fold.sequences.get(*name))
-        {
+        let name = node.input.get(index).copied().unwrap_or_default();
+        if fold.absent.contains(name) {
+            return Ok(Self::Absent);
+        }
+        match fold.sequences.get(name) {
             Some(elements) => Ok(Self::Sequence(elements.clone())),
             None => lookup(values, node, index).cloned().map(Self::Tensor),
         }
@@ -5797,6 +5798,9 @@ impl Carried {
         node: &NodeProto<'_>,
         name: &str,
     ) -> Result<Self, LowerError> {
+        if fold.absent.contains(name) {
+            return Ok(Self::Absent);
+        }
         match fold.sequences.get(name) {
             Some(elements) => Ok(Self::Sequence(elements.clone())),
             None => lookup_by_name(values, name, "Loop", node.name)
@@ -5812,6 +5816,9 @@ impl Carried {
             }
             Self::Sequence(elements) => {
                 fold.sequences.insert(name.to_string(), elements.clone());
+            }
+            Self::Absent => {
+                fold.absent.insert(name.to_string());
             }
         }
     }
@@ -5830,6 +5837,11 @@ impl Carried {
             Self::Sequence(elements) => {
                 if let Some(name) = node.output.get(index) {
                     fold.sequences.insert((*name).to_string(), elements.clone());
+                }
+            }
+            Self::Absent => {
+                if let Some(name) = node.output.get(index) {
+                    fold.absent.insert((*name).to_string());
                 }
             }
         }

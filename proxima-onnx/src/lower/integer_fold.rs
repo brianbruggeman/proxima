@@ -376,7 +376,7 @@ fn zero_one_operands(
     }
     let dtype = *fold.constant_dtypes.get(node.input[0])?;
     let same_type = |name: &&str| fold.constant_dtypes.get(*name) == Some(&dtype);
-    if !dtype.is_integer() || !node.input.iter().all(same_type) {
+    if dtype.is_float() || !node.input.iter().all(same_type) {
         return None;
     }
     let arrays: Vec<Elements> = node

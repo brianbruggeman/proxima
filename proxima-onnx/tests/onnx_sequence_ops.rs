@@ -650,6 +650,77 @@ fn if_with_a_constant_condition_yields_the_chosen_branch_sequence() {
     assert_ne!(taken, skipped);
 }
 
+fn absence_flag(structure: InputStructure) -> Option<ConstantLiteral> {
+    let model = GraphProto {
+        node: vec![
+            node("OptionalHasElement", &["o"], "h"),
+            node("Not", &["h"], "n"),
+        ],
+        input: vec![optional_info("o")],
+        output: vec![bool_scalar_info("n")],
+        ..GraphProto::default()
+    };
+    let mut structures = NamedStructures::new();
+    structures.insert("o".to_string(), structure);
+    let lowered = lower(&model, &structures).ok()?;
+    let (_, data) = lowered.initializers.iter().find(|(name, _)| name == "n")?;
+    data.first().copied()
+}
+
+#[test]
+fn not_over_a_folded_has_element_folds_to_the_absence_flag() {
+    let absent = absence_flag(InputStructure::Optional(None));
+    let payload = InputStructure::Tensor(vec![2]);
+    let present = absence_flag(InputStructure::Optional(Some(Box::new(payload))));
+
+    assert_eq!(absent, Some(1.0));
+    assert_eq!(present, Some(0.0));
+}
+
+fn absent_loop_outputs(trips: i64) -> Result<usize, LowerError> {
+    let body = GraphProto {
+        node: vec![node("Identity", &["cond"], "cond_out")],
+        input: vec![
+            tensor_info("iter", &[]),
+            tensor_info("cond", &[]),
+            optional_sequence_info("carried"),
+        ],
+        output: vec![
+            tensor_info("cond_out", &[]),
+            optional_sequence_info("carried"),
+        ],
+        ..GraphProto::default()
+    };
+    let mut looper = node("Loop", &["trips", "", "o"], "final");
+    looper.attribute = vec![AttributeProto {
+        name: "body",
+        g: Some(body),
+        ..AttributeProto::default()
+    }];
+    let mut model = graph(
+        looper,
+        vec![optional_sequence_info("o")],
+        optional_sequence_info("final"),
+    );
+    model.initializer.push(TensorProto {
+        data_type: INDEX_ID,
+        int64_data: vec![trips],
+        name: "trips",
+        ..TensorProto::default()
+    });
+    let mut structures = NamedStructures::new();
+    structures.insert("o".to_string(), InputStructure::Optional(None));
+    Ok(lower(&model, &structures)?.graph_outputs.len())
+}
+
+#[test]
+fn loop_carries_an_absent_optional_and_yields_no_output_entry() {
+    let absent = absent_loop_outputs(2).expect("loop lowers");
+
+    assert_eq!(absent, 0);
+    assert_ne!(absent, 1);
+}
+
 fn sequence_at_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(
         graph(
