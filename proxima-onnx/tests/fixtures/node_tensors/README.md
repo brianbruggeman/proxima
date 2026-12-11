@@ -215,6 +215,10 @@ little-endian TIFF with one uncompressed strip, 8-bit RGB samples and chunky pla
 `output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder.rs`, which folds
 `ImageDecoder` over the constant bytes.
 
+The `test_image_decoder_decode_webp_rgb` files (`input_0` is the uint8 encoded image, a 552-byte 32x32
+lossy WebP: a simple RIFF container holding one `VP8 ` key frame; `output_0` the uint8 `[32, 32, 3]` RGB image Pillow reports for it) feed
+`../../onnx_lower_image_decoder.rs`, which folds `ImageDecoder` over the constant bytes.
+
 The `test_image_decoder_decode_bmp_rgb` files (`input_0` is the uint8 encoded image, a 32x32
 24-bit uncompressed bottom-up BMP with a 40-byte info header; `output_0` the uint8 `[32, 32, 3]`
 RGB image) feed the same test file, which folds `ImageDecoder` over the constant bytes.
