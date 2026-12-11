@@ -375,6 +375,30 @@ impl NumericFormat {
         Self::Scalar(SOURCE_LAYOUT)
     }
 
+    /// The format one element of a run in this format holds once decoded: a float scalar is its
+    /// own element, and every block, level-set or integer format decodes into the element the
+    /// slice decoders emit ([`Self::host_element`], which `decode_blocks` writes).
+    #[must_use]
+    pub const fn decoded_element(&self) -> Self {
+        match self {
+            Self::Scalar(layout) if layout.is_float() => *self,
+            _ => Self::host_element(),
+        }
+    }
+
+    /// Whether rounding a value of `self` to `target` is a narrowing: every value of `target` is
+    /// a value of `self` and not the other way round, so the rounding can lose range or
+    /// precision and never invents a value. Scalar layouts only; any other pair is `false`.
+    #[must_use]
+    pub const fn narrows_to(&self, target: &Self) -> bool {
+        match (self, target) {
+            (Self::Scalar(wide), Self::Scalar(narrow)) => {
+                narrow.represents_exactly(wide) && !wide.represents_exactly(narrow)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a run in this format already is the decoded element, bit for bit.
     #[must_use]
     pub const fn is_host_element(&self) -> bool {
@@ -1281,6 +1305,80 @@ mod tests {
             Some(NumericFormat::Float32)
         );
         assert_eq!(NumericFormat::from_name("q9_9"), None);
+    }
+
+    #[test]
+    fn a_float_scalar_decodes_to_itself_and_every_other_format_to_the_host_element() {
+        let (mut scalars, mut packed) = (0, 0);
+        for format in NumericFormat::every() {
+            match format {
+                NumericFormat::Scalar(layout) if layout.is_float() => {
+                    assert_eq!(format.decoded_element(), format, "{format:?}");
+                    scalars += 1;
+                }
+                _ => {
+                    assert!(format.decoded_element().is_host_element(), "{format:?}");
+                    packed += 1;
+                }
+            }
+        }
+        assert!(scalars > 0 && packed > 0, "both arms ran");
+    }
+
+    #[test]
+    fn narrowing_pins_the_shapes_the_weight_stage_depends_on() {
+        let host = NumericFormat::host_element()
+            .element_layout()
+            .expect("the host element is a scalar");
+        let shape = |exponent_bits: u8, mantissa_bits: u8| {
+            NumericFormat::Scalar(FloatLayout {
+                exponent_bits,
+                mantissa_bits,
+                ..host
+            })
+        };
+        let (wide, narrow_range, narrow_precision) = (shape(8, 23), shape(5, 10), shape(8, 7));
+        assert!(
+            wide.narrows_to(&narrow_range),
+            "8/23 to 5/10 rounds, so it narrows"
+        );
+        assert!(
+            wide.narrows_to(&narrow_precision),
+            "8/23 to 8/7 rounds, so it narrows"
+        );
+        assert!(
+            !narrow_precision.narrows_to(&narrow_range),
+            "8/7 to 5/10 loses range, so it is not a narrowing"
+        );
+        assert!(
+            !narrow_range.narrows_to(&narrow_precision),
+            "5/10 to 8/7 loses precision"
+        );
+        assert!(!narrow_range.narrows_to(&wide), "5/10 to 8/23 widens");
+        assert!(
+            !wide.narrows_to(&wide),
+            "a layout does not narrow to itself"
+        );
+    }
+
+    #[test]
+    fn narrowing_is_one_way_between_scalars_and_false_for_every_other_pair() {
+        let (mut narrowing, mut refused) = (0, 0);
+        for wide in NumericFormat::every() {
+            assert!(
+                !wide.narrows_to(&wide),
+                "{wide:?} is not narrower than itself"
+            );
+            for narrow in NumericFormat::every() {
+                assert!(
+                    !(wide.narrows_to(&narrow) && narrow.narrows_to(&wide)),
+                    "{wide:?} {narrow:?}"
+                );
+                narrowing += usize::from(wide.narrows_to(&narrow));
+                refused += usize::from(!wide.narrows_to(&narrow));
+            }
+        }
+        assert!(narrowing > 0 && refused > 0, "both answers occur");
     }
 
     #[cfg(feature = "config")]

@@ -551,6 +551,7 @@ cc = "1.2.34"
 # (`build.rs`'s `emit_sizing_consts`) -- build-dependency only, never links
 # into the compiled artifact.
 proxima-build.workspace = true
+proxima-numeric = { version = "0.1.0", path = "../proxima-numeric" }
 
 [lints]
 workspace = true

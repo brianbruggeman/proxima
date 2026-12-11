@@ -10,6 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use proxima_build::sizing::{SizingSource, require_nonneg, require_nonzero};
+use proxima_numeric::NumericFormat;
 
 fn main() {
     emit_sizing_consts();
@@ -222,6 +223,17 @@ fn resolve_str(source: &SizingSource, section: &str, key: &str) -> String {
     source
         .resolve_str(section, key)
         .unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// A numeric format name the runtime resolves through `NumericFormat::from_name`: a name that
+/// resolves to nothing fails the build, so a misspelled device fact never reaches a grant as `None`.
+fn resolve_format_name(source: &SizingSource, section: &str, key: &str) -> String {
+    let name = resolve_str(source, section, key);
+    assert!(
+        NumericFormat::from_name(&name).is_some(),
+        "{section}.{key} = {name:?} names no numeric format"
+    );
+    name
 }
 
 /// Reads `omega-runtime.toml`, emits `OUT_DIR/omega_sized.rs`. A new
@@ -440,7 +452,7 @@ fn emit_sizing_consts() {
         out.push_str(&format!(
             "pub const CUDA_GROUPED_CONTRACTION_MIN_TOKENS: u64 = {cuda_grouped_min_tokens};\n"
         ));
-        let cuda_mma_operand = resolve_str(&root, "contraction", "cuda_mma_operand");
+        let cuda_mma_operand = resolve_format_name(&root, "contraction", "cuda_mma_operand");
         out.push_str(&format!(
             "pub const CUDA_MMA_OPERAND: &str = {cuda_mma_operand:?};\n"
         ));
@@ -449,7 +461,7 @@ fn emit_sizing_consts() {
     }
 
     if env::var_os("CARGO_FEATURE_METAL_TILED_GEMM").is_some() {
-        let metal_mma_operand = resolve_str(&root, "contraction", "metal_mma_operand");
+        let metal_mma_operand = resolve_format_name(&root, "contraction", "metal_mma_operand");
         out.push_str(&format!(
             "pub const METAL_MMA_OPERAND: &str = {metal_mma_operand:?};\n"
         ));

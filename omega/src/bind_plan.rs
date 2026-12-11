@@ -27,7 +27,7 @@ use proxima_tensor::{QuantizedBlock, infer};
 use crate::block_contract::{BlockContractError, check_block_contract};
 #[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
-use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes};
+use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes, contraction_slot};
 #[cfg(feature = "std")]
 use proxima_telemetry::counter;
 #[cfg(feature = "std")]
@@ -296,11 +296,24 @@ pub fn finish_bound(
         );
     }
     let operand_dtypes = bound_operand_dtypes(program, &resolved);
+    record_weight_dtypes(&mut resolved, &operand_dtypes);
     Ok(Bound {
         resolved,
         operand_dtypes,
         policy,
     })
+}
+
+/// Writes [`BoundOp::contraction_weight_dtype`]: the producer dtype of each contraction's weight
+/// operand when that operand carries no format slot.
+fn record_weight_dtypes(resolved: &mut [BoundOp], dtypes: &OperandDtypes) {
+    for op in resolved {
+        let weight = contraction_slot(op)
+            .and_then(|slot| op.operands().get(slot))
+            .filter(|(_, _, _, format)| format.is_none())
+            .and_then(|(node, _, _, _)| dtypes.get(node).copied());
+        op.contraction_weight_dtype = weight;
+    }
 }
 
 /// The plain activation in a packed routed weight-times-activation contraction.

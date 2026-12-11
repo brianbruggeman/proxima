@@ -340,6 +340,16 @@ pub struct BoundOp {
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
     /// change after `lower` ran.
     pub contraction_form: Option<ContractionForm>,
+    /// The format the contraction's weight stages at, read from the weight operand's own format
+    /// slot, or from `contraction_weight_dtype` for a plain float read: its decoded element, or
+    /// the device's MMA operand under a granted input rounding that narrows it. `None` with no
+    /// weight slot, no dtype to read, or before `lower` ran. Written by `lower`; stale if
+    /// `extents` change after `lower` ran.
+    pub contraction_weight_stage: Option<NumericFormat>,
+    /// The dtype of the contraction's weight operand when it carries no format slot (a plain
+    /// float read): the producer's dtype from the bound program. `None` for a packed weight,
+    /// an op with no weight slot, or a bind that did not record it. Written by `finish_bound`.
+    pub contraction_weight_dtype: Option<DType>,
     /// How a backend executes the per-matrix contraction of this op's two unpacked operands:
     /// the dense-batched reading, whose token total is the extent of its tile token axis.
     /// `None` when the op is not such a product (or `lower` has not run). Written by `lower`;
@@ -984,6 +994,8 @@ impl BoundOp {
             attention_splits: None,
             attention_form: None,
             contraction_form: None,
+            contraction_weight_stage: None,
+            contraction_weight_dtype: None,
             batched_contraction_form: None,
             packed_row_k_split: None,
             packed_row_k_split_rows: None,
@@ -1579,6 +1591,8 @@ impl BoundOp {
             attention_splits: self.attention_splits,
             attention_form: self.attention_form,
             contraction_form: self.contraction_form,
+            contraction_weight_stage: self.contraction_weight_stage,
+            contraction_weight_dtype: self.contraction_weight_dtype,
             batched_contraction_form: self.batched_contraction_form,
             packed_row_k_split: self.packed_row_k_split,
             packed_row_k_split_rows: self.packed_row_k_split_rows,

@@ -8599,6 +8599,8 @@ mod bound_graph_golden {
             .replace(", attention_splits: None", "")
             .replace(", attention_form: None", "")
             .replace(", contraction_form: None", "")
+            .replace(", contraction_weight_stage: None", "")
+            .replace(", contraction_weight_dtype: None", "")
             .replace(", batched_contraction_form: None", "")
             .replace(", packed_row_k_split: None", "")
             .replace(", packed_row_k_split_rows: None", "")

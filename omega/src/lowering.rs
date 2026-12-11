@@ -212,11 +212,13 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
         op.attention_splits = attention_splits(op, policy, executes);
         op.attention_form = attention_form(op, policy, executes);
-        let product =
-            contraction_slot(op).and_then(|slot| unit_batched_product_contraction(op, slot));
+        let slot = contraction_slot(op);
+        let product = slot.and_then(|slot| unit_batched_product_contraction(op, slot));
         op.contraction_form = product
             .as_ref()
             .map(|facts| contraction_form(facts, executes));
+        op.contraction_weight_stage =
+            slot.and_then(|slot| contraction_weight_stage(op, slot, policy, executes));
         debug_rowwise_contraction(op, "contraction_form", product.as_ref(), executes);
         let batched = dense_batched_tile(op);
         op.batched_contraction_form = batched
@@ -853,7 +855,7 @@ fn dense_batched_tile(op: &BoundOp) -> Option<ProductContraction> {
 
 /// The weight slot of a two-operand product reduce: the packed operand, or for two unpacked
 /// operands the slot whose rows are flat. `None` for any other op.
-fn contraction_slot(op: &BoundOp) -> Option<usize> {
+pub(crate) fn contraction_slot(op: &BoundOp) -> Option<usize> {
     let (Keep::Reduce, _, output_axes) = fold_fields(op)? else {
         return None;
     };
@@ -865,6 +867,31 @@ fn contraction_slot(op: &BoundOp) -> Option<usize> {
         Some((slot, _, _)) => Some(slot),
         None if first.is_none() && second.is_none() => plain_weight_slot(op, output_axes),
         None => None,
+    }
+}
+
+/// The format the contraction's weight stages at, read from the bound weight's own format
+/// (`BoundOperand`'s format slot, or `BoundOp::contraction_weight_dtype` for a plain float read):
+/// its decoded element, replaced by the device's MMA operand only when the policy grants input
+/// rounding and rounding the decoded element to that operand is a narrowing
+/// (`NumericFormat::narrows_to`), so a weight the operand cannot hold keeps its own stage. `None`
+/// when the weight has neither a format slot nor a recorded dtype.
+fn contraction_weight_stage(
+    op: &BoundOp,
+    slot: usize,
+    policy: NumericPolicy,
+    executes: &Executes,
+) -> Option<Codec> {
+    let own = match op.operand_formats().nth(slot)? {
+        Some(format) => format,
+        None => op.contraction_weight_dtype?.format()?,
+    };
+    let decoded = own.decoded_element();
+    let rounds = admit(policy, NumericRewrite::InputRounding).is_ok();
+    let operand = executes.contraction.and_then(|limits| limits.mma_operand);
+    match operand {
+        Some(operand) if rounds && decoded.narrows_to(&operand) => Some(operand),
+        _ => Some(decoded),
     }
 }
 
@@ -2141,6 +2168,182 @@ pub(crate) mod tests {
             assert_eq!(form("dense_prefill"), Some(ContractionForm::Tiled));
             assert_eq!(form("gathered_prefill"), Some(ContractionForm::Grouped));
             assert_eq!(form("dense_decode"), Some(ContractionForm::Rowwise));
+        }
+
+        /// One row of the weight-stage truth table: a weight format, a policy, the device's
+        /// MMA-operand fact, and the stage `lower` must write.
+        struct WeightStageCase {
+            name: String,
+            op: BoundOp,
+            policy: NumericPolicy,
+            facts: Executes,
+            expected: Option<Codec>,
+        }
+
+        fn is_float_scalar(codec: &Codec) -> bool {
+            matches!(codec, Codec::Scalar(layout) if layout.is_float())
+        }
+
+        /// Whether rounding `codec` to `operand` narrows it, read from the two layouts' own fields
+        /// (never through `narrows_to`, which `lower` uses): the operand's exponent range and
+        /// mantissa are both no larger, and it is a different layout.
+        fn fields_narrow(codec: &Codec, operand: &Codec) -> bool {
+            match (codec, operand) {
+                (Codec::Scalar(wide), Codec::Scalar(narrow)) => {
+                    wide.is_float()
+                        && narrow.is_float()
+                        && narrow.exponent_bits <= wide.exponent_bits
+                        && narrow.mantissa_bits <= wide.mantissa_bits
+                        && !wide.same_format(narrow)
+                }
+                _ => false,
+            }
+        }
+
+        fn weight_stage_cases() -> Vec<WeightStageCase> {
+            let base = tiled_gemm_op(crate::sized::TILED_GEMM_MIN_TOKENS as u32, 256, 4);
+            let weight = base.operands()[0].0;
+            let granted = NumericPolicy::bit_exact().with_input_rounding(true);
+            let denied = NumericPolicy::bit_exact();
+            let present = with_contraction_grants(Executes::BASE);
+            let limits = present
+                .contraction
+                .expect("metal grants carry contraction limits");
+            let operand = limits.mma_operand.expect("metal states an mma operand");
+            let absent = present.with_contraction(ContractionLimits {
+                mma_operand: None,
+                ..limits
+            });
+            let host = Codec::host_element();
+            let mut cases = vec![WeightStageCase {
+                name: String::from("an unformatted read has no format slot"),
+                op: base.clone(),
+                policy: granted,
+                facts: present,
+                expected: None,
+            }];
+            for codec in Codec::every() {
+                let own = if is_float_scalar(&codec) { codec } else { host };
+                let rounded = if fields_narrow(&own, &operand) {
+                    operand
+                } else {
+                    own
+                };
+                let mut reads = vec![("packed", reading_packed(base.clone(), weight, codec))];
+                if is_float_scalar(&codec) {
+                    reads.push(("plain", plain_read(base.clone(), &codec)));
+                }
+                for (read, op) in reads {
+                    for (label, policy, facts, expected) in [
+                        ("granted with fact", granted, present, rounded),
+                        ("granted without fact", granted, absent, own),
+                        ("denied with fact", denied, present, own),
+                        ("denied without fact", denied, absent, own),
+                    ] {
+                        cases.push(WeightStageCase {
+                            name: format!("{codec:?} {read} {label}"),
+                            op: op.clone(),
+                            policy,
+                            facts,
+                            expected: Some(expected),
+                        });
+                    }
+                }
+            }
+            cases
+        }
+
+        fn plain_read(mut op: BoundOp, codec: &Codec) -> BoundOp {
+            op.contraction_weight_dtype = codec.to_dtype();
+            op
+        }
+
+        fn lowered_stage(op: BoundOp, policy: NumericPolicy, facts: Executes) -> Option<Codec> {
+            let mut ops = [op];
+            lower(&mut ops, policy, &facts);
+            let [op] = ops;
+            op.contraction_weight_stage
+        }
+
+        fn stage_of(codec: Codec, policy: NumericPolicy, facts: Executes) -> Option<Codec> {
+            let base = tiled_gemm_op(crate::sized::TILED_GEMM_MIN_TOKENS as u32, 256, 4);
+            let weight = base.operands()[0].0;
+            lowered_stage(reading_packed(base, weight, codec), policy, facts)
+        }
+
+        #[test]
+        fn lower_writes_the_weight_stage_from_the_bound_weight_format() {
+            let mut checked = 0;
+            for WeightStageCase {
+                name,
+                op,
+                policy,
+                facts,
+                expected,
+            } in weight_stage_cases()
+            {
+                assert_eq!(lowered_stage(op, policy, facts), expected, "{name}");
+                checked += 1;
+            }
+            assert!(checked > Codec::every().count(), "every codec ran");
+        }
+
+        #[test]
+        fn a_float_weight_the_operand_cannot_hold_keeps_its_own_stage_under_a_grant() {
+            let granted = NumericPolicy::bit_exact().with_input_rounding(true);
+            let present = with_contraction_grants(Executes::BASE);
+            let operand = present
+                .contraction
+                .and_then(|limits| limits.mma_operand)
+                .expect("metal states an mma operand");
+            let mut same_width = 0;
+            for codec in Codec::every().filter(|codec| {
+                is_float_scalar(codec) && !fields_narrow(codec, &operand) && *codec != operand
+            }) {
+                assert_eq!(stage_of(codec, granted, present), Some(codec), "{codec:?}");
+                same_width += usize::from(codec.bits() == operand.bits());
+            }
+            assert!(same_width > 0, "a layout as wide as the operand but not it");
+        }
+
+        #[test]
+        fn a_float_weight_wider_than_the_operand_rounds_to_it_only_under_a_grant() {
+            let granted = NumericPolicy::bit_exact().with_input_rounding(true);
+            let denied = NumericPolicy::bit_exact();
+            let present = with_contraction_grants(Executes::BASE);
+            let operand = present
+                .contraction
+                .and_then(|limits| limits.mma_operand)
+                .expect("metal states an mma operand");
+            let mut wider = 0;
+            for codec in Codec::every().filter(|codec| fields_narrow(codec, &operand)) {
+                assert_eq!(
+                    stage_of(codec, granted, present),
+                    Some(operand),
+                    "{codec:?}"
+                );
+                assert_eq!(stage_of(codec, denied, present), Some(codec), "{codec:?}");
+                wider += 1;
+            }
+            assert!(wider > 0, "a layout wider than the operand exists");
+        }
+
+        #[test]
+        fn the_weight_stage_control_differs_under_an_altered_expected() {
+            let mut moved = 0;
+            for WeightStageCase {
+                name,
+                op,
+                policy,
+                facts,
+                expected,
+            } in weight_stage_cases()
+            {
+                let altered = expected.map_or(Some(Codec::host_element()), |_| None);
+                assert_ne!(lowered_stage(op, policy, facts), altered, "{name}");
+                moved += 1;
+            }
+            assert!(moved > 0);
         }
 
         fn dense_program(
