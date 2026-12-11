@@ -101,6 +101,7 @@ mod scatter;
 mod seeded;
 mod sequence;
 mod stft;
+mod string_split;
 mod string_tensor;
 mod tensor_scatter;
 mod tfidf;
@@ -1472,6 +1473,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "NonZero",
     "ImageDecoder",
     "StringConcat",
+    "StringSplit",
     "MelWeightMatrix",
     "Trilu",
     "EyeLike",
@@ -1731,6 +1733,7 @@ fn lower_node(
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
         "StringConcat" => string_tensor::refuse_unfolded(node),
+        "StringSplit" => string_tensor::refuse_unfolded(node),
         "MelWeightMatrix" => {
             mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
         }
@@ -10917,7 +10920,7 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "StringSplit",
+            op_type: "BitCast",
             name: "deform",
             ..NodeProto::default()
         };
@@ -10932,7 +10935,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("StringSplit has no lowering");
+        let error = lower_graph(&graph).expect_err("BitCast has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"

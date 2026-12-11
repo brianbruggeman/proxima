@@ -18,7 +18,7 @@ Elementwise ops whose operands are all lower-time constants (`Add`, `Sub`, `Div`
 
 ## String tensors
 
-A string tensor never enters the `Op` algebra. It is lower-time structure beside sequences: `decode_string_tensor` reads a `TensorProto`'s `string_data`, `InputStructure::Strings` pins it per data set, and `lower_graph_with_strings` returns the strings the graph computes. `StringConcat` folds over two lower-time string tensors with numpy broadcasting, and `Equal` over two of them folds to a `bool` leaf. Covered by `tests/onnx_string_tensors.rs` on the node tests' real input and output files.
+A string tensor never enters the `Op` algebra. It is lower-time structure beside sequences: `decode_string_tensor` reads a `TensorProto`'s `string_data`, `InputStructure::Strings` pins it per data set, and `lower_graph_with_strings` returns the strings the graph computes. `StringConcat` folds over two lower-time string tensors with numpy broadcasting, and `Equal` over two of them folds to a `bool` leaf. `StringSplit` folds with Python's `str.split` semantics (an explicit delimiter splits exactly, none or `""` splits on `str.isspace` runs, `maxsplit` leaves the remainder whole), `Y` padded with `""` in the fold state and the counts `Z` an `int64` leaf (`src/lower/string_split.rs`). Covered by `tests/onnx_string_tensors.rs` on the node tests' real input and output files.
 
 ## Tiers and features
 

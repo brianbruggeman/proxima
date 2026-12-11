@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
+use super::string_split;
 use super::{FoldState, LowerError, Value, bind_folded_leaf, onnx_dtype_to_op_dtype, undecodable};
 use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
@@ -56,7 +57,7 @@ pub fn decode_string_tensor(tensor: &TensorProto<'_>) -> Result<StringTensor, Lo
     Ok((dims, elements))
 }
 
-fn refuse(node: &NodeProto<'_>, reason: String) -> LowerError {
+pub(super) fn refuse(node: &NodeProto<'_>, reason: String) -> LowerError {
     LowerError::UnsupportedShape {
         name: String::from(node.name),
         op_type: String::from(node.op_type),
@@ -64,7 +65,25 @@ fn refuse(node: &NodeProto<'_>, reason: String) -> LowerError {
     }
 }
 
-fn operand<'fold>(
+/// Refuses an attribute of `node` that is not in `allowed`, naming it.
+pub(super) fn refuse_unknown_attributes(
+    node: &NodeProto<'_>,
+    allowed: &[&str],
+) -> Result<(), LowerError> {
+    match node
+        .attribute
+        .iter()
+        .find(|attribute| !allowed.contains(&attribute.name))
+    {
+        Some(attribute) => Err(refuse(
+            node,
+            format!("attribute {:?} is not lowered", attribute.name),
+        )),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn operand<'fold>(
     fold: &'fold FoldState,
     node: &NodeProto<'_>,
     index: usize,
@@ -184,16 +203,17 @@ pub(super) fn fold_over_strings(
     match node.op_type {
         "StringConcat" => fold_string_concat(fold, node).map(|()| true),
         "Equal" => fold_string_equal(program, values, fold, node).map(|()| true),
+        "StringSplit" => {
+            string_split::fold_string_split(program, values, fold, node).map(|()| true)
+        }
         _ => Ok(false),
     }
 }
 
-/// The refusal for a `StringConcat` that reads no lower-time string tensor.
+/// The refusal for a string op that reads no lower-time string tensor.
 pub(super) fn refuse_unfolded(node: &NodeProto<'_>) -> Result<(), LowerError> {
-    Err(refuse(
-        node,
-        String::from("StringConcat inputs are not lower-time string tensors"),
-    ))
+    let reason = format!("{} inputs are not lower-time string tensors", node.op_type);
+    Err(refuse(node, reason))
 }
 
 /// Records `tensor` as the lower-time string tensor `name`.
