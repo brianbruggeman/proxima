@@ -89,6 +89,7 @@ mod rotary;
 mod scatter;
 mod sequence;
 mod stft;
+mod tfidf;
 mod topk;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
@@ -1298,6 +1299,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "TopK",
     "Compress",
     "Col2Im",
+    "TfIdfVectorizer",
     "GridSample",
     "ThresholdedRelu",
     "Shrink",
@@ -1519,6 +1521,7 @@ fn lower_node(
         "TopK" => topk::lower_topk(program, values, fold, node),
         "Compress" => compress::lower_compress(program, values, fold, node),
         "Col2Im" => col2im::lower_col2im(program, values, fold, node),
+        "TfIdfVectorizer" => tfidf::lower_tfidf(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),

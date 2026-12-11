@@ -89,6 +89,11 @@ files (`input_0` data, `input_1` k, `output_0` values, `output_1` indices) feed
 `../../onnx_lower_topk.rs`, which lowers TopK through its pairwise-rank body and compares
 `values` and `indices` against them.
 
+The `test_tfidfvectorizer_tf_batch_onlybigrams_skip5` (a `[2, 6]` batch, bigrams only) and
+`test_tfidfvectorizer_tf_uniandbigrams_skip5` (a rank-1 row, unigrams and bigrams) files
+(`input_0` X, `output_0` Y) feed `../../onnx_lower_tfidf.rs`, which lowers TfIdfVectorizer
+through its shifted-equality body and compares `Y` against `output_0`.
+
 The `test_simple_rnn_defaults` files (`input_0` X, `input_1` W, `input_2` R and `output_0` Y_h)
 feed `../../onnx_lower_rnn.rs`, which lowers RNN by unrolling its steps and compares `Y_h`
 against `output_0`.
