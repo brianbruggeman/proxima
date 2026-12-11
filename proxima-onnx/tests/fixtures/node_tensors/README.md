@@ -207,24 +207,24 @@ The `test_image_decoder_decode_jpeg_rgb`, `test_image_decoder_decode_jpeg_bgr` a
 `test_image_decoder_decode_jpeg_grayscale` files (the three `input_0` are the same 1072-byte
 uint8 baseline JPEG, 32x32, three components with 4:2:0 chroma; `output_0` is the uint8 `[32, 32, 3]`
 RGB image, the same image with the channel axis reversed for BGR, and the `[32, 32, 1]` luma image for
-Grayscale) feed `../../onnx_lower_image_decoder.rs`, which folds `ImageDecoder` over the constant
+Grayscale) feed `../../onnx_lower_image_decoder/jpeg.rs`, which folds `ImageDecoder` over the constant
 bytes with each `pixel_format`.
 
 The `test_image_decoder_decode_tiff_rgb` files (`input_0` is the uint8 encoded image, a 32x32
 little-endian TIFF with one uncompressed strip, 8-bit RGB samples and chunky planar configuration;
-`output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder.rs`, which folds
+`output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder/tiff.rs`, which folds
 `ImageDecoder` over the constant bytes.
 
 The `test_image_decoder_decode_webp_rgb` files (`input_0` is the uint8 encoded image, a 552-byte 32x32
 lossy WebP: a simple RIFF container holding one `VP8 ` key frame; `output_0` the uint8 `[32, 32, 3]` RGB image Pillow reports for it) feed
-`../../onnx_lower_image_decoder.rs`, which folds `ImageDecoder` over the constant bytes.
+`../../onnx_lower_image_decoder/webp.rs`, which folds `ImageDecoder` over the constant bytes.
 
 The `test_image_decoder_decode_bmp_rgb` files (`input_0` is the uint8 encoded image, a 32x32
 24-bit uncompressed bottom-up BMP with a 40-byte info header; `output_0` the uint8 `[32, 32, 3]`
 RGB image) feed the same test file, which folds `ImageDecoder` over the constant bytes.
 
 The `test_image_decoder_decode_pnm_rgb` files (`input_0` is the uint8 encoded P6 image, a 32x32
-`maxval` 255 PNM; `output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder.rs`,
+`maxval` 255 PNM; `output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder/pnm.rs`,
 which folds `ImageDecoder` over the constant bytes and checks the output's element type and values
 against them.
 
