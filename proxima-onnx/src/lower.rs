@@ -65,9 +65,11 @@ use crate::types::DataType;
 
 mod affine_grid;
 mod attention;
+mod causal_conv;
 mod det;
 mod einsum;
 mod extra;
+mod function;
 mod generate;
 mod grid_sample;
 mod integer_fold;
@@ -1270,6 +1272,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Atanh",
     "Attention",
     "RotaryEmbedding",
+    "CausalConvWithState",
     "GridSample",
     "ThresholdedRelu",
     "Shrink",
@@ -1468,6 +1471,9 @@ fn lower_node(
         "Atanh" => extra::lower_atanh(program, values, node),
         "Attention" => attention::lower_attention(program, values, fold, node),
         "RotaryEmbedding" => rotary::lower_rotary_embedding(program, values, fold, node),
+        "CausalConvWithState" => {
+            causal_conv::lower_causal_conv_with_state(program, values, fold, node)
+        }
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),

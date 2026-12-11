@@ -49,3 +49,8 @@ AveragePool over one spatial axis and compares against `output_0`.
 The `test_lppool_1d_default` and `test_lppool_3d_default` files (`input_0`, `output_0`) feed
 `../../onnx_lower_extra.rs`, which lowers LpPool with p = 3 over one and three spatial axes
 and compares against `output_0`.
+
+The `test_causal_conv_with_state_basic`, `test_causal_conv_with_state_silu` and
+`test_causal_conv_with_state_with_bias_and_past_state` files (every `input_N` and
+`output_N`) feed `../../onnx_lower_causal_conv.rs`, which lowers CausalConvWithState
+through its function body and compares `output` and `present_state` against them.
