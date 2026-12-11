@@ -134,6 +134,17 @@ pub(super) trait Element: Copy + Default + 'static {
     }
 }
 
+fn refuse_bitwise(node: NodeId, body: ScalarOp, dtype: DType) -> Result<(), TensorError> {
+    if body.requires_integer() {
+        return Err(TensorError::UnsupportedScalarOp {
+            node,
+            op: body,
+            dtype,
+        });
+    }
+    Ok(())
+}
+
 macro_rules! impl_element_signed_integer {
     ($ty:ty, $dtype:expr, $variant:ident) => {
         impl Element for $ty {
@@ -187,6 +198,18 @@ macro_rules! impl_element_signed_integer {
                             args[2]
                         }
                     }
+                    ScalarOp::And => args[0] & args[1],
+                    ScalarOp::Or => args[0] | args[1],
+                    ScalarOp::Xor => args[0] ^ args[1],
+                    ScalarOp::Not => !args[0],
+                    ScalarOp::ShiftLeft => u32::try_from(args[1])
+                        .ok()
+                        .and_then(|amount| args[0].checked_shl(amount))
+                        .unwrap_or_default(),
+                    ScalarOp::ShiftRight => u32::try_from(args[1])
+                        .ok()
+                        .and_then(|amount| args[0].checked_shr(amount))
+                        .unwrap_or((args[0] >> (<$ty>::BITS - 1)) >> 1),
                     ScalarOp::Reciprocal
                     | ScalarOp::Exponential
                     | ScalarOp::Logarithm
@@ -306,6 +329,18 @@ macro_rules! impl_element_unsigned_integer {
                             args[2]
                         }
                     }
+                    ScalarOp::And => args[0] & args[1],
+                    ScalarOp::Or => args[0] | args[1],
+                    ScalarOp::Xor => args[0] ^ args[1],
+                    ScalarOp::Not => !args[0],
+                    ScalarOp::ShiftLeft => u32::try_from(args[1])
+                        .ok()
+                        .and_then(|amount| args[0].checked_shl(amount))
+                        .unwrap_or_default(),
+                    ScalarOp::ShiftRight => u32::try_from(args[1])
+                        .ok()
+                        .and_then(|amount| args[0].checked_shr(amount))
+                        .unwrap_or((args[0] >> (<$ty>::BITS - 1)) >> 1),
                     ScalarOp::Negate
                     | ScalarOp::Reciprocal
                     | ScalarOp::Exponential
@@ -419,7 +454,8 @@ impl Element for f32 {
 
     impl_buffer_access!(Float32);
 
-    fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
+    fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
+        refuse_bitwise(node, op, Self::DTYPE)?;
         Ok(apply_scalar_op(op, args))
     }
 
@@ -486,7 +522,7 @@ impl Element for f64 {
 
     impl_buffer_access!(Float64);
 
-    fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
+    fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
         Ok(match op {
             ScalarOp::Identity => args[0],
             ScalarOp::Add => args[0] + args[1],
@@ -525,6 +561,18 @@ impl Element for f64 {
                 } else {
                     args[2]
                 }
+            }
+            ScalarOp::And
+            | ScalarOp::Or
+            | ScalarOp::Xor
+            | ScalarOp::Not
+            | ScalarOp::ShiftLeft
+            | ScalarOp::ShiftRight => {
+                return Err(TensorError::UnsupportedScalarOp {
+                    node,
+                    op,
+                    dtype: Self::DTYPE,
+                });
             }
         })
     }
@@ -599,7 +647,8 @@ macro_rules! impl_element_narrow_float {
                 }
             }
 
-            fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
+            fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
+                refuse_bitwise(node, op, Self::DTYPE)?;
                 let mut widened = [0.0f32; 3];
                 for (slot, value) in widened.iter_mut().zip(args) {
                     *slot = value.to_f32();

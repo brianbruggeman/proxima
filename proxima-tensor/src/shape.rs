@@ -31,10 +31,10 @@ use proxima_primitives::pipe::Pipe;
 #[cfg(feature = "instrument")]
 use proxima_telemetry::counter;
 
-use proxima_numeric::DType;
 use crate::error::TensorError;
 use crate::map::{AxisIndex, IndexMap, IndexPattern};
 use crate::op::{Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp};
+use proxima_numeric::DType;
 
 /// The largest integer an f32 can represent exactly — its 24-bit mantissa's
 /// width. Gather indices ride in f32 buffers (see `IndexMap::Computed` and
@@ -175,6 +175,7 @@ impl ShapeTable {
             check_map(here, map)?;
             self.check_indices_dtype(here, map)?;
             self.check_gather_extent(here, *operand_node, map)?;
+            self.check_integer_operand(here, body, *operand_node)?;
         }
         let iter_rank = operands
             .iter()
@@ -392,6 +393,23 @@ impl ShapeTable {
     /// [`DType`].  Float32 is accepted because the existing graph algebra
     /// carries synthesized route indices in exact f32 values; the gather
     /// boundary converts those values to integer offsets.
+    fn check_integer_operand(
+        &self,
+        here: NodeId,
+        body: ScalarOp,
+        operand: NodeId,
+    ) -> Result<(), TensorError> {
+        let dtype = self.dtypes.borrow()[operand.0 as usize];
+        if body.requires_integer() && !dtype.is_integer() {
+            return Err(TensorError::UnsupportedScalarOp {
+                node: here,
+                op: body,
+                dtype,
+            });
+        }
+        Ok(())
+    }
+
     fn check_indices_dtype(&self, here: NodeId, map: &IndexMap) -> Result<(), TensorError> {
         if let IndexMap::Computed { indices, .. } = map {
             let dtype = self.dtypes.borrow()[indices.0 as usize];
@@ -1038,9 +1056,9 @@ pub fn symbol_dependency_masks(program: &[Op]) -> Vec<u64> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use proxima_numeric::DType;
     use crate::map::{self, AxisTerm};
     use crate::op::{Extent, ReduceInit, ScalarOp, append};
+    use proxima_numeric::DType;
     use smallvec::SmallVec;
 
     fn shifted_axis(offset: i32) -> AxisIndex {

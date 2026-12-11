@@ -230,6 +230,12 @@ fn scalar_operation(
     } else {
         Name::step(node.0, "b", 0)
     };
+    if body.requires_integer() {
+        return Err(not_emitted(
+            node,
+            "bitwise body, mil names no integer bitwise operator",
+        ));
+    }
     let operator = single_operator(node, scalar_form(body))?;
     let operation = begin_operation(encoder, operator);
     scalar_inputs(encoder, body, inputs);

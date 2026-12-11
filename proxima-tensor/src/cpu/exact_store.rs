@@ -38,8 +38,30 @@ fn row_defines(dtype: DType, body: ScalarOp) -> bool {
         | ScalarOp::Minimum
         | ScalarOp::Greater
         | ScalarOp::Equal
-        | ScalarOp::Select => true,
+        | ScalarOp::Select
+        | ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => true,
         _ => false,
+    }
+}
+
+/// The refusal for a node whose body holds a bitwise step the row did not run: a word is a float,
+/// so the word path never emulates it, and the node is named with its own dtype.
+pub(super) fn refuse_bitwise_words(computed: &BoundOp) -> Result<(), TensorError> {
+    let BoundOpKind::Elementwise { body, .. } = &computed.kind else {
+        return Ok(());
+    };
+    match body.steps.iter().find(|step| step.op.requires_integer()) {
+        Some(step) => Err(TensorError::UnsupportedScalarOp {
+            node: computed.node,
+            op: step.op,
+            dtype: computed.dtype,
+        }),
+        None => Ok(()),
     }
 }
 

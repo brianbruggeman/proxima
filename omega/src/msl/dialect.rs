@@ -475,6 +475,18 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
+        ScalarOp::And => format!("({} & {})", args[0], args[1]),
+        ScalarOp::Or => format!("({} | {})", args[0], args[1]),
+        ScalarOp::Xor => format!("({} ^ {})", args[0], args[1]),
+        ScalarOp::Not => format!("(~{})", args[0]),
+        ScalarOp::ShiftLeft => format!(
+            "(({1} < sizeof({0}) * 8) ? ({0} << {1}) : 0)",
+            args[0], args[1]
+        ),
+        ScalarOp::ShiftRight => format!(
+            "(({1} < sizeof({0}) * 8) ? ({0} >> {1}) : (({0} >> (sizeof({0}) * 8 - 1)) >> 1))",
+            args[0], args[1]
+        ),
     }
 }
 
@@ -515,7 +527,13 @@ pub(crate) fn simd_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Atanh
         | ScalarOp::Greater
         | ScalarOp::Equal
-        | ScalarOp::Select => None,
+        | ScalarOp::Select
+        | ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => None,
     }
 }
 
@@ -763,5 +781,27 @@ pub(super) fn push_signature_bindings(
             "    device {element_type}* extra_out{index} [[buffer({})]],\n",
             extra_base + index
         ));
+    }
+}
+
+#[cfg(test)]
+mod bitwise_tests {
+    use super::*;
+
+    #[test]
+    fn a_left_shift_past_the_width_is_clamped_to_zero_in_the_text() {
+        let source = scalar_op_expr(ScalarOp::ShiftLeft, &["a", "b"]);
+
+        assert_eq!(source, "((b < sizeof(a) * 8) ? (a << b) : 0)");
+    }
+
+    #[test]
+    fn a_right_shift_past_the_width_is_clamped_to_the_sign_fill_in_the_text() {
+        let source = scalar_op_expr(ScalarOp::ShiftRight, &["a", "b"]);
+
+        assert_eq!(
+            source,
+            "((b < sizeof(a) * 8) ? (a >> b) : ((a >> (sizeof(a) * 8 - 1)) >> 1))"
+        );
     }
 }

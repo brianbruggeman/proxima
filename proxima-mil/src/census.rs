@@ -40,7 +40,9 @@ impl MilForm {
     }
 }
 
-/// Every [`ScalarOp`], in declaration order; [`scalar_form`] is exhaustive over them.
+/// Every [`ScalarOp`] MIL names an operator for, in declaration order; [`scalar_form`] is
+/// exhaustive over the enum and maps the six bitwise bodies, which [`Refusal::IntegerBitwise`]
+/// refuses, to no operators.
 pub const SCALAR_OPS: [ScalarOp; 32] = [
     ScalarOp::Identity,
     ScalarOp::Add,
@@ -116,6 +118,12 @@ pub const fn scalar_form(body: ScalarOp) -> MilForm {
         ScalarOp::Greater => MilForm::Operator("greater"),
         ScalarOp::Equal => MilForm::Operator("equal"),
         ScalarOp::Select => MilForm::Operator("select"),
+        ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => MilForm::Composition(&[]),
     }
 }
 
@@ -168,6 +176,9 @@ pub enum Refusal {
         body: ScalarOp,
         missing: &'static str,
     },
+    /// MIL names no integer bitwise operator, so [`scalar_form`] maps these bodies to no operators.
+    #[error("bitwise body {body:?} has no mil operator")]
+    IntegerBitwise { body: ScalarOp },
     /// The body is not associative, so no prefix scan operator can express it.
     #[error("scan body {body:?} is not associative and has no mil operator")]
     NonAssociativeScan { body: ScalarOp },
@@ -270,6 +281,9 @@ fn classify(
         Op::Input { .. } | Op::Constant { .. } => Ok(Vec::new()),
         Op::Iota { .. } => Ok(alloc::vec!["range_1d"]),
         Op::Elementwise { body, operands, .. } => {
+            if body.requires_integer() {
+                return Err(Refusal::IntegerBitwise { body: *body });
+            }
             let extents = shapes.of(node);
             let mut operators = scalar_form(*body).operators().to_vec();
             for (position, (_, map)) in operands.iter().enumerate() {

@@ -10,12 +10,13 @@
 use std::collections::BTreeSet;
 
 use proxima_mil::MODULES;
-use proxima_mil::census::{SCALAR_OPS, scalar_form};
+use proxima_mil::census::{Refusal, SCALAR_OPS, census, scalar_form};
 use proxima_mil::weights::BlobWriter;
 use proxima_mil::wire::{Encoder, WireError};
 use proxima_mil::writer::{Context, MilRequest, MilWriter, emit_node};
+use proxima_numeric::DType;
+use proxima_numeric::float_layout::NAMED_LAYOUTS;
 use proxima_tensor::{Extent, IndexMap, NodeId, Op, ScalarOp, Shapes, append, infer, projection};
-use proxima_numeric::{DType};
 
 const CARGO_TOML: &str = include_str!("../Cargo.toml");
 const WIRE_SOURCE: &str = include_str!("../src/wire.rs");
@@ -208,6 +209,50 @@ fn tier1_census_table_covers_every_scalar_op() {
     assert_eq!(SCALAR_OPS.len(), 32);
     assert_eq!(distinct.len(), 32);
     assert_eq!(unnamed, 0);
+}
+
+fn bitwise_program_over(dtype: DType) -> (Vec<Op>, NodeId) {
+    let identity = || IndexMap::Affine(projection(1, &[0]));
+    let mut program = vec![Op::Input {
+        dtype,
+        shape: vec![Extent::Static(4)],
+        name: Some("x".into()),
+    }];
+    let node = append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body: ScalarOp::And,
+            operands: vec![(NodeId(0), identity()), (NodeId(0), identity())],
+            name: None,
+        },
+    );
+    (program, node)
+}
+
+#[test]
+fn tier1_a_bitwise_body_is_refused_by_name_over_every_integer_layout() {
+    let mut checked = 0;
+    for (layout, _) in NAMED_LAYOUTS
+        .iter()
+        .filter(|(layout, _)| layout.is_integer())
+    {
+        let (program, node) = bitwise_program_over(DType::Layout(*layout));
+
+        let tally = census(&program, &[]).expect("the program infers");
+
+        assert_eq!(tally.refused.len(), 1, "{layout:?}");
+        assert_eq!(tally.refused[0].node, node);
+        assert_eq!(
+            tally.refused[0].reason,
+            Refusal::IntegerBitwise {
+                body: ScalarOp::And
+            }
+        );
+        assert_ne!(tally.refused[0].reason, Refusal::Scatter);
+        checked += 1;
+    }
+    assert!(checked > 0, "no integer layout was checked: N={checked}");
 }
 
 #[test]

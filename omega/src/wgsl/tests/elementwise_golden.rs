@@ -5,7 +5,12 @@ use proxima_tensor::{
     AxisTerm, BoundOp, Extent, IndexMap, NodeId, Op, ScalarOp, append, bind, infer, map,
 };
 
+use proxima_numeric::DType;
+use proxima_numeric::float_layout::{NAMED_LAYOUTS, SignEncoding};
+
 use super::{elementwise_tanh_op, half_op_over, narrow_caps, reading_q4k};
+use crate::backend::wgpu::dialect::WORD_BITS;
+use crate::error::EmitError;
 use crate::wgsl::{WgslCaps, emit_wgsl};
 
 fn bind_last(program: &[Op]) -> BoundOp {
@@ -342,5 +347,64 @@ fn an_atanh_elementwise_kernel_text_spells_the_dialect_intrinsic() {
     assert!(
         !kernel.source.contains("acosh("),
         "the control token must not appear"
+    );
+}
+
+fn integer_golden_program(body: ScalarOp, dtype: DType) -> BoundOp {
+    let mut program = Vec::new();
+    let operands = (0..body.arity())
+        .map(|_| {
+            let input = append(
+                &mut program,
+                Op::Input {
+                    dtype,
+                    shape: vec![Extent::Static(4)],
+                    name: None,
+                },
+            );
+            (input, IndexMap::Affine(map::projection(1, &[0])))
+        })
+        .collect();
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body,
+            operands,
+            name: None,
+        },
+    );
+    bind_last(&program)
+}
+
+#[test]
+fn a_bitwise_node_is_refused_naming_its_dtype_over_every_integer_layout_the_word_holds() {
+    let mut checked = 0;
+    let mut signs = Vec::new();
+    for (layout, _) in NAMED_LAYOUTS
+        .iter()
+        .filter(|(layout, _)| layout.is_integer() && layout.width() <= WORD_BITS)
+    {
+        let dtype = DType::Layout(*layout);
+        for body in [ScalarOp::And, ScalarOp::ShiftLeft] {
+            let bound = integer_golden_program(body, dtype);
+
+            let refused = emit_wgsl(&bound, WgslCaps::default());
+
+            assert!(
+                matches!(&refused, Err(EmitError::UnsupportedDType { dtype: named, backend: "wgsl", .. }) if *named == dtype),
+                "{layout:?} {body:?}: {refused:?}"
+            );
+            checked += 1;
+        }
+        if !signs.contains(&layout.sign) {
+            signs.push(layout.sign);
+        }
+    }
+    assert!(checked > 0, "no integer layout was checked: N={checked}");
+    assert!(signs.contains(&SignEncoding::TwosComplement));
+    assert!(
+        signs.contains(&SignEncoding::Absent),
+        "the set covers both sign encodings"
     );
 }

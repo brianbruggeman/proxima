@@ -152,7 +152,7 @@ pub struct LiftInput<'a> {
     pub graph_name: &'a str,
 }
 
-/// The 32 [`ScalarOp`] bodies, each mapped to the primitive ONNX op with
+/// The 38 [`ScalarOp`] bodies, each mapped to the primitive ONNX op with
 /// identical semantics. Total -- every arm of the closed `ScalarOp` enum is
 /// covered, so this can never itself be a [`LiftError`] source.
 fn scalar_op_type(body: ScalarOp) -> &'static str {
@@ -189,7 +189,30 @@ fn scalar_op_type(body: ScalarOp) -> &'static str {
         ScalarOp::Greater => "Greater",
         ScalarOp::Equal => "Equal",
         ScalarOp::Select => "Where",
+        ScalarOp::And => "BitwiseAnd",
+        ScalarOp::Or => "BitwiseOr",
+        ScalarOp::Xor => "BitwiseXor",
+        ScalarOp::Not => "BitwiseNot",
+        ScalarOp::ShiftLeft | ScalarOp::ShiftRight => "BitShift",
     }
+}
+
+/// The attributes the ONNX op for `body` carries: `BitShift` names its direction, every other
+/// primitive has none.
+fn scalar_op_attributes(body: ScalarOp) -> Vec<Vec<u8>> {
+    match body {
+        ScalarOp::ShiftLeft => alloc::vec![attr_string("direction", "LEFT")],
+        ScalarOp::ShiftRight => alloc::vec![attr_string("direction", "RIGHT")],
+        _ => Vec::new(),
+    }
+}
+
+fn attr_string(name: &str, value: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_str(1, name, &mut buf);
+    push_i32(20, 3, &mut buf); // AttributeType::String
+    push_len(4, value.as_bytes(), &mut buf);
+    buf
 }
 
 /// The associative bodies ONNX ships a primitive reducer for.
@@ -1100,7 +1123,7 @@ pub fn lift_graph(input: LiftInput<'_>) -> Result<Vec<u8>, LiftError> {
                     &[primary_name.as_str()],
                     &primary_name,
                     scalar_op_type(*body),
-                    &[],
+                    &scalar_op_attributes(*body),
                 );
             }
             Op::Reduce(reduce) if matmul_shapes.contains_key(&node_id.0) => {

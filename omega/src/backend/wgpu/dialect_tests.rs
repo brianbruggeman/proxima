@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 
 use proxima_numeric::float_layout::{NAMED_LAYOUTS, SignEncoding};
 
-use super::dialect::{WORD_BITS, Wgsl};
+use proxima_tensor::ScalarOp;
+
+use super::dialect::{WORD_BITS, Wgsl, scalar_op_expr};
 use crate::render::{self, Dialect, HardwareScalar, Refusal};
 fn wide_row() -> HardwareScalar {
     HardwareScalar::widest(&Wgsl::default()).expect("the wgsl dialect spells one row")
@@ -26,6 +28,23 @@ fn naga_verdict(source: &str) -> Result<(), String> {
     .validate(&module)
     .map(|_| ())
     .map_err(|error| format!("{error:?}"))
+}
+
+#[test]
+fn a_left_shift_past_the_word_is_clamped_to_zero_in_the_text() {
+    let source = scalar_op_expr(ScalarOp::ShiftLeft, &["a", "b"]);
+
+    assert_eq!(source, "select(0, (a << u32(b)), u32(b) < 32u)");
+}
+
+#[test]
+fn a_right_shift_past_the_word_is_clamped_to_the_sign_fill_in_the_text() {
+    let source = scalar_op_expr(ScalarOp::ShiftRight, &["a", "b"]);
+
+    assert_eq!(
+        source,
+        "select((a >> 31u) >> 1u, (a >> u32(b)), u32(b) < 32u)"
+    );
 }
 
 #[test]

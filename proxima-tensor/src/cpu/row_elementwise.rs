@@ -243,4 +243,134 @@ mod tests {
             "2.5 stored to Int32 must be refused naming the node: {refused:?}"
         );
     }
+
+    const OPERAND_NAMES: [&str; 2] = ["left", "right"];
+
+    fn bitwise_program(dtype: DType, body: ScalarOp, arity: usize) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let operands: Vec<(NodeId, &str)> = OPERAND_NAMES[..arity]
+            .iter()
+            .map(|name| {
+                let leaf = input_leaf(&mut program, WORD, vec![Extent::Static(1)], name);
+                let held = elementwise(&mut program, dtype, ScalarOp::Identity, &[(leaf, "s->s")])
+                    .expect("retag builds");
+                (held, "s->s")
+            })
+            .collect();
+        let node = elementwise(&mut program, dtype, body, &operands).expect("bitwise builds");
+        (program, node)
+    }
+
+    fn bitwise(dtype: DType, body: ScalarOp, words: &[ConstantLiteral]) -> TypedBuffer {
+        let (program, node) = bitwise_program(dtype, body, words.len());
+        let named: Vec<(&str, &[ConstantLiteral])> = OPERAND_NAMES
+            .iter()
+            .zip(words.chunks(1))
+            .map(|(name, word)| (*name, word))
+            .collect();
+        let evaluated =
+            evaluate_named(&program, &[], &named, &[node]).expect("a bitwise node runs");
+        evaluated
+            .get_typed(node)
+            .expect("the output is held")
+            .0
+            .clone()
+    }
+
+    #[test]
+    fn int32_and_or_xor_past_two_to_the_24_are_computed_in_the_row() {
+        let wide = <i32 as Element>::DTYPE;
+        let words = [1_073_741_952.0, 1_073_742_080.0];
+
+        let and = bitwise(wide, ScalarOp::And, &words);
+        let either = bitwise(wide, ScalarOp::Or, &words);
+        let xor = bitwise(wide, ScalarOp::Xor, &words);
+
+        assert_eq!(and, TypedBuffer::Int32(vec![1_073_741_824]));
+        assert_eq!(either, TypedBuffer::Int32(vec![1_073_742_208]));
+        assert_eq!(xor, TypedBuffer::Int32(vec![384]));
+        assert_ne!(and, TypedBuffer::Int32(vec![1_073_741_825]));
+    }
+
+    #[test]
+    fn int32_not_of_a_value_past_two_to_the_24_is_its_complement() {
+        let held = bitwise(<i32 as Element>::DTYPE, ScalarOp::Not, &[1_073_741_952.0]);
+
+        assert_eq!(held, TypedBuffer::Int32(vec![-1_073_741_953]));
+        assert_ne!(held, TypedBuffer::Int32(vec![-1_073_741_952]));
+    }
+
+    #[test]
+    fn a_shift_by_the_top_bit_and_by_the_width_follows_the_format() {
+        let wide = <i32 as Element>::DTYPE;
+        let top = bitwise(wide, ScalarOp::ShiftLeft, &[1.0, 31.0]);
+        let sign_filled = bitwise(wide, ScalarOp::ShiftRight, &[-2_147_483_648.0, 31.0]);
+        let past_width = bitwise(wide, ScalarOp::ShiftLeft, &[1.0, 32.0]);
+
+        assert_eq!(top, TypedBuffer::Int32(vec![i32::MIN]));
+        assert_eq!(sign_filled, TypedBuffer::Int32(vec![-1]));
+        assert_eq!(past_width, TypedBuffer::Int32(vec![0]));
+        assert_ne!(top, TypedBuffer::Int32(vec![0]));
+    }
+
+    #[test]
+    fn an_unsigned_right_shift_by_the_width_is_zero_not_the_top_bit() {
+        let held = bitwise(
+            <u32 as Element>::DTYPE,
+            ScalarOp::ShiftRight,
+            &[2_147_483_648.0, 32.0],
+        );
+
+        assert_eq!(held, TypedBuffer::UInt32(vec![0]));
+        assert_ne!(held, TypedBuffer::UInt32(vec![1]));
+    }
+
+    #[test]
+    fn a_negative_signed_right_shift_by_the_width_is_the_sign_fill() {
+        let held = bitwise(
+            <i32 as Element>::DTYPE,
+            ScalarOp::ShiftRight,
+            &[-2_147_483_648.0, 32.0],
+        );
+
+        assert_eq!(held, TypedBuffer::Int32(vec![-1]));
+        assert_ne!(held, TypedBuffer::Int32(vec![0]));
+    }
+
+    #[test]
+    fn a_positive_signed_right_shift_by_the_width_is_zero() {
+        let held = bitwise(
+            <i32 as Element>::DTYPE,
+            ScalarOp::ShiftRight,
+            &[1_073_741_824.0, 32.0],
+        );
+
+        assert_eq!(held, TypedBuffer::Int32(vec![0]));
+        assert_ne!(held, TypedBuffer::Int32(vec![-1]));
+    }
+
+    #[test]
+    fn an_unsigned_shift_right_is_logical() {
+        let held = bitwise(
+            <u32 as Element>::DTYPE,
+            ScalarOp::ShiftRight,
+            &[2_147_483_648.0, 31.0],
+        );
+
+        assert_eq!(held, TypedBuffer::UInt32(vec![1]));
+        assert_ne!(held, TypedBuffer::UInt32(vec![u32::MAX]));
+    }
+
+    #[test]
+    fn a_bitwise_body_over_word_operands_is_refused_naming_the_format() {
+        let (program, node) = bitwise_program(WORD, ScalarOp::And, 2);
+        let named: [(&str, &[ConstantLiteral]); 2] = [("left", &[1.0]), ("right", &[3.0])];
+
+        let refused = evaluate_named(&program, &[], &named, &[node]);
+
+        assert!(
+            matches!(refused, Err(TensorError::UnsupportedScalarOp { op: ScalarOp::And, dtype, .. }) if dtype == WORD),
+            "a word operand must be refused naming its format: {refused:?}"
+        );
+    }
 }

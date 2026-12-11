@@ -65,6 +65,7 @@ pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
             RowRun::Declined => narrow_pool.push(words),
         }
     }
+    exact_store::refuse_bitwise_words(computed)?;
     if element.is_wide() {
         if wide.is_empty() {
             wide.resize(program_len, None);

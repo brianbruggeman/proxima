@@ -844,6 +844,14 @@ fn differentiate_elementwise(
         | ScalarOp::Ceil
         | ScalarOp::RoundEven
         | ScalarOp::Trunc => operands.iter().map(|_| None).collect(),
+        ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => {
+            return Err(AutogradError::UnsupportedElementwiseBody { node, body });
+        }
         ScalarOp::Select => {
             let (condition, condition_map) = operands[0].clone();
             let true_mask = expr::binary(

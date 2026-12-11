@@ -50,6 +50,20 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
         ScalarOp::Equal => format!("select(0.0, 1.0, {} == {})", args[0], args[1]),
         ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
+        ScalarOp::And => format!("({} & {})", args[0], args[1]),
+        ScalarOp::Or => format!("({} | {})", args[0], args[1]),
+        ScalarOp::Xor => format!("({} ^ {})", args[0], args[1]),
+        ScalarOp::Not => format!("(~{})", args[0]),
+        ScalarOp::ShiftLeft => format!(
+            "select(0, ({0} << u32({1})), u32({1}) < {WORD_BITS}u)",
+            args[0], args[1]
+        ),
+        ScalarOp::ShiftRight => format!(
+            "select(({0} >> {top}u) >> 1u, ({0} >> u32({1})), u32({1}) < {WORD_BITS}u)",
+            args[0],
+            args[1],
+            top = WORD_BITS - 1
+        ),
     }
 }
 
@@ -88,7 +102,13 @@ fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Atanh
         | ScalarOp::Greater
         | ScalarOp::Equal
-        | ScalarOp::Select => None,
+        | ScalarOp::Select
+        | ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => None,
     }
 }
 

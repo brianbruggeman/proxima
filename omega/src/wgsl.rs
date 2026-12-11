@@ -396,6 +396,19 @@ fn validate_body(node: NodeId, body: &ComposedBody) -> Result<(), EmitError> {
 
 fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
     validate_body(resolved.node, resolved.element_body())?;
+    if resolved
+        .element_body()
+        .steps
+        .iter()
+        .any(|step| step.op.requires_integer())
+    {
+        // an integer node's type token is the f32 fallback of `type_token`, which no bitwise op may run on
+        return Err(EmitError::UnsupportedDType {
+            node: resolved.node,
+            dtype: resolved.dtype,
+            backend: "wgsl",
+        });
+    }
     if let BoundOpKind::Reduce {
         reduce_op,
         keep,

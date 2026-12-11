@@ -562,9 +562,15 @@ pub(super) fn elementwise_width_fast(
         BodyShape::FusedAdamUpdate(roles, _) => {
             elementwise_width_fused_adam_update(roles, raw, running, out)
         }
-        BodyShape::Generic(body) => {
-            elementwise_width_generic(body, raw, running, strides, out, step_values, approximate_exp)
-        }
+        BodyShape::Generic(body) => elementwise_width_generic(
+            body,
+            raw,
+            running,
+            strides,
+            out,
+            step_values,
+            approximate_exp,
+        ),
     }
 }
 
@@ -873,6 +879,14 @@ pub(super) fn elementwise_width_generic_step(
             spans[2],
             row,
         ),
+        ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => {
+            unreachable!("bind refuses a bitwise body on a non-integer operand")
+        }
     }
 }
 
@@ -1048,6 +1062,14 @@ pub(super) fn elementwise_width_unary(op: ScalarOp, span: OperandSpan, out: &mut
         | ScalarOp::Select => {
             unreachable!("BodyShape::Unary only ever carries an arity-1 ScalarOp")
         }
+        ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => {
+            unreachable!("bind refuses a bitwise body on a non-integer operand")
+        }
     }
 }
 
@@ -1143,8 +1165,16 @@ pub(super) fn elementwise_width_binary(
         | ScalarOp::Asinh
         | ScalarOp::Acosh
         | ScalarOp::Atanh
-        | ScalarOp::Select => {
+        | ScalarOp::Select
+        | ScalarOp::Not => {
             unreachable!("BodyShape::Binary only ever carries an arity-2 ScalarOp")
+        }
+        ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => {
+            unreachable!("bind refuses a bitwise body on a non-integer operand")
         }
     }
 }
@@ -1343,8 +1373,7 @@ pub(super) fn scan_width_unary_monomorphic<F, R>(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-)
-where
+) where
     F: Fn(f32) -> f32,
     R: Fn(f32, f32) -> f32,
 {
@@ -1389,8 +1418,7 @@ pub(super) fn scan_width_unary_monomorphic_strided<F, R>(
     out: &mut [f32],
     start: usize,
     accumulator: f32,
-)
-where
+) where
     F: Fn(f32) -> f32,
     R: Fn(f32, f32) -> f32,
 {
@@ -1498,8 +1526,7 @@ pub(super) fn scan_width_binary_monomorphic<F, R>(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-)
-where
+) where
     F: Fn(f32, f32) -> f32,
     R: Fn(f32, f32) -> f32,
 {
@@ -1567,8 +1594,7 @@ pub(super) fn scan_width_binary_monomorphic_strided<F, R>(
     out: &mut [f32],
     start: usize,
     accumulator: f32,
-)
-where
+) where
     F: Fn(f32, f32) -> f32,
     R: Fn(f32, f32) -> f32,
 {
@@ -1752,6 +1778,14 @@ pub(super) fn apply_scalar_op(op: ScalarOp, operands: &[f32]) -> f32 {
             } else {
                 operands[2]
             }
+        }
+        ScalarOp::And
+        | ScalarOp::Or
+        | ScalarOp::Xor
+        | ScalarOp::Not
+        | ScalarOp::ShiftLeft
+        | ScalarOp::ShiftRight => {
+            unreachable!("bind refuses a bitwise body on a non-integer operand")
         }
     }
 }

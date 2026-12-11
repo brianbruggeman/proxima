@@ -17,11 +17,11 @@
 //! [`bind::bind`](crate::bind::bind) both rely on.
 
 use alloc::string::String;
-use core::hash::Hash;
 use alloc::vec::Vec;
+use core::hash::Hash;
 
-use proxima_numeric::DType;
 use crate::map::IndexMap;
+use proxima_numeric::DType;
 
 /// Index of an [`Op`] in the program slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -133,6 +133,19 @@ pub enum ScalarOp {
     /// Operands `(condition, if_true, if_false)`: yields `if_true` where
     /// `condition` is nonzero, else `if_false`.
     Select,
+    /// Bitwise and of two integer operands; refused on any non-integer format, never emulated.
+    And,
+    /// Bitwise or of two integer operands; refused on any non-integer format, never emulated.
+    Or,
+    /// Bitwise exclusive or of two integer operands; refused on any non-integer format, never emulated.
+    Xor,
+    /// Bitwise complement of an integer operand; refused on any non-integer format, never emulated.
+    Not,
+    /// `lhs` shifted left by `rhs` bits; a shift of the format's width or more yields zero.
+    ShiftLeft,
+    /// `lhs` shifted right by `rhs` bits (arithmetic on a signed format, logical on an unsigned one);
+    /// a shift of the format's width or more yields the sign fill (zero when unsigned).
+    ShiftRight,
 }
 
 impl ScalarOp {
@@ -164,7 +177,8 @@ impl ScalarOp {
             | Self::Cosh
             | Self::Asinh
             | Self::Acosh
-            | Self::Atanh => 1,
+            | Self::Atanh
+            | Self::Not => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply
@@ -172,9 +186,24 @@ impl ScalarOp {
             | Self::Maximum
             | Self::Minimum
             | Self::Greater
-            | Self::Equal => 2,
+            | Self::Equal
+            | Self::And
+            | Self::Or
+            | Self::Xor
+            | Self::ShiftLeft
+            | Self::ShiftRight => 2,
             Self::Select => 3,
         }
+    }
+
+    /// Whether the body is defined only on integer formats: bind refuses it on any other operand
+    /// format and no evaluator emulates it.
+    #[must_use]
+    pub const fn requires_integer(self) -> bool {
+        matches!(
+            self,
+            Self::And | Self::Or | Self::Xor | Self::Not | Self::ShiftLeft | Self::ShiftRight
+        )
     }
 
     /// Whether reducing with this body is order-independent. Only
@@ -424,8 +453,7 @@ impl Op {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Input { name, .. }
-            | Self::Elementwise { name, .. } => name.as_deref(),
+            Self::Input { name, .. } | Self::Elementwise { name, .. } => name.as_deref(),
             Self::Reduce(reduce) => reduce.name.as_deref(),
             Self::Iota { .. } | Self::Constant { .. } => None,
         }
