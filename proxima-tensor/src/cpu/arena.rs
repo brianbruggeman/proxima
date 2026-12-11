@@ -1410,7 +1410,7 @@ pub(super) fn run_resolved_nodes_in_arena(
             match float64_island::step(
                 computed,
                 arena.elements[position],
-                &arena.buffers,
+                &mut arena.buffers,
                 &arena.exact,
                 &mut wide,
                 &mut arena.wide_pool,

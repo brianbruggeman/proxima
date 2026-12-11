@@ -803,6 +803,47 @@ mod tests {
         assert_ne!(words, held, "control: an unmapped read keeps the order");
     }
 
+    fn summed_with_a_wide_operand(feed: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+        let fixture = crate::test_support::widened_sum_of_squares(1, 1);
+        let wide = fixture.program[fixture.widened.0 as usize].dtype();
+        let mut program = Vec::new();
+        let extent = u32::try_from(feed.len()).expect("a small feed");
+        let source = input_leaf(&mut program, WORD, vec![Extent::Static(extent)], "x");
+        let same = || IndexMap::Affine(windowed_pattern(1, 0, extent));
+        let widened = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: wide,
+                body: ScalarOp::Identity,
+                operands: vec![(source, same())],
+                name: None,
+            },
+        );
+        let node = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: WORD,
+                body: ScalarOp::Add,
+                operands: vec![(source, same()), (widened, same())],
+                name: None,
+            },
+        );
+        let named: [(&str, &[ConstantLiteral]); 1] = [("x", feed)];
+        let evaluated = evaluate_named(&program, &[], &named, &[node])
+            .expect("a word node reads a wide operand narrowed beside a word operand");
+        evaluated.get(node).expect("the output is held").0.to_vec()
+    }
+
+    #[test]
+    fn a_word_node_with_two_operands_reads_its_wide_operand_narrowed() {
+        let held = [1.0, 2.0, 3.0];
+
+        let words = summed_with_a_wide_operand(&held);
+
+        assert_eq!(words, [2.0, 4.0, 6.0]);
+        assert_ne!(words, held, "control: the sum is not the lone operand");
+    }
+
     #[test]
     fn a_widening_convert_reads_an_exclusive_scan_as_the_window_of_its_padded_extent() {
         let padded = [0.0, 1.0, 3.0, 6.0, 10.0, 15.0];

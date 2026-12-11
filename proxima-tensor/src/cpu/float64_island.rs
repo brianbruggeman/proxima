@@ -42,10 +42,10 @@ impl IslandStep {
 /// `clippy::too_many_arguments`: `exact` is the word table's sibling, threaded beside `buffers`
 /// so a widened fold's epilogue read refuses an exact node by its format.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn step<B: Deref<Target = [f32]>>(
+pub(super) fn step<B: Deref<Target = [f32]> + From<Vec<ConstantLiteral>>>(
     computed: &BoundOp,
     element: ComputeElement,
-    buffers: &[Option<B>],
+    buffers: &mut [Option<B>],
     exact: &[Option<TypedBuffer>],
     wide: &mut Vec<Option<Cow<'static, [f64]>>>,
     wide_pool: &mut Vec<Vec<f64>>,
@@ -76,6 +76,7 @@ pub(super) fn step<B: Deref<Target = [f32]>>(
         return Ok(IslandStep::NotIsland);
     }
     if !reads_single_wide_operand(computed, wide) {
+        place_narrowed_operands(computed, buffers, wide, narrow_pool);
         return Ok(IslandStep::NotIsland);
     }
     narrow_through_map(computed, wide, wide_pool, narrow_pool).map(IslandStep::Narrowed)
@@ -98,6 +99,34 @@ fn narrow_through_map<E: Element>(
     }
     wide_pool.push(read);
     ran.map(|()| narrowed)
+}
+
+/// Gives each operand of a word-element elementwise node that only the wide
+/// table holds a narrowed copy in the word buffers, where the node's word
+/// read finds it: the mirror of [`widen_narrow_operands`]. The copy lives in
+/// the operand's own slot, so the operand's ordinary retirement frees it.
+fn place_narrowed_operands<E: Element, B: From<Vec<ConstantLiteral>>>(
+    computed: &BoundOp,
+    buffers: &mut [Option<B>],
+    wide: &[Option<Cow<'static, [E]>>],
+    narrow_pool: &mut Vec<Vec<ConstantLiteral>>,
+) {
+    let BoundOpKind::Elementwise { operands, .. } = &computed.kind else {
+        return;
+    };
+    for (source, _, _, _) in operands {
+        let index = source.0 as usize;
+        let Some((Some(held), slot)) = wide.get(index).zip(buffers.get_mut(index)) else {
+            continue;
+        };
+        if slot.is_none() {
+            let mut narrowed = take_or_allocate(narrow_pool, held.len());
+            for (target, &value) in narrowed.iter_mut().zip(held.iter()) {
+                *target = value.to_word();
+            }
+            *slot = Some(B::from(narrowed));
+        }
+    }
 }
 
 /// Places each narrow operand of a fused elementwise wide node into the wide

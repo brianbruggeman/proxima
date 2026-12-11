@@ -1151,7 +1151,7 @@ pub(super) fn run_prepared_step(
             let island = float64_island::step(
                 computed,
                 elements[position],
-                &buffers,
+                &mut buffers,
                 &exact,
                 &mut wide,
                 wide_pool,
@@ -2143,15 +2143,16 @@ pub(super) fn evaluate_pooled(
             &activation_layouts,
         )?;
         let element = ComputeElement::of(computed.dtype);
+        let program_len = buffers.len();
         let island = float64_island::step(
             computed,
             element,
-            &buffers,
+            &mut buffers,
             &exact,
             &mut wide,
             wide_pool,
             free_buffers,
-            buffers.len(),
+            program_len,
         )?;
         let live = island.live_buffers().max(1);
         let output = match island {
@@ -2413,15 +2414,16 @@ pub fn evaluate_parallel(
             &activation_layouts,
         )?;
         let element = ComputeElement::of(computed.dtype);
+        let program_len = buffers.len();
         let island = float64_island::step(
             computed,
             element,
-            &buffers,
+            &mut buffers,
             &exact,
             &mut wide,
             &mut wide_pool,
             &mut narrow_pool,
-            buffers.len(),
+            program_len,
         )?;
         let island_live = island.live_buffers();
         if island_live > 0 {
