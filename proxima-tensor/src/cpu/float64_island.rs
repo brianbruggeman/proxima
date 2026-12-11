@@ -172,6 +172,17 @@ fn reads_single_wide_operand(computed: &BoundOp, wide: &[Option<Cow<'static, [f6
     wide.get(source.0 as usize).is_some_and(Option::is_some)
 }
 
+// a fused chain ending in a widen has a longer body; copying its operand would skip every step
+fn is_plain_convert(body: &ComposedBody) -> bool {
+    matches!(
+        body.steps.as_slice(),
+        [BodyStep {
+            op: ScalarOp::Identity,
+            ..
+        }]
+    )
+}
+
 fn convert_through_map<E: Element, V: Copy>(
     computed: &BoundOp,
     source: usize,
@@ -210,7 +221,8 @@ fn run_wide<B: Deref<Target = [f32]>>(
                     .ok_or(not_lowerable(
                         "a widening convert's f32 operand has no buffer",
                     ))?;
-                let one_to_one = narrow.len() == output.len()
+                let one_to_one = is_plain_convert(computed.element_body())
+                    && narrow.len() == output.len()
                     && layout.base == 0
                     && layout.strides.len() == computed.extents.len()
                     && layout
