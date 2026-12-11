@@ -66,8 +66,10 @@ pub(crate) fn gemma4_e2b_gguf_path() -> String {
     })
 }
 
-const GRANITE_MOE_BLOB: &str = "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
-const GEMMA4_E2B_BLOB: &str = "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const GRANITE_MOE_BLOB: &str =
+    "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
+const GEMMA4_E2B_BLOB: &str =
+    "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
 
 /// `PROXIMA_ARCH_GRANITE_MOE_GGUF` names the granite-3.1-1b-a400m-moe checkpoint
 /// (sha256 cd60b3e8...df80); unset keeps the ollama blob on the author's host.
@@ -84,13 +86,9 @@ pub(crate) fn granite_moe_gguf_path() -> String {
 /// `PROXIMA_GEMMA4_E2B_GGUF` names the gemma4 e2b checkpoint (sha256
 /// 3646b4c1...e6fd); unset keeps the ollama blob on the author's host.
 pub(crate) fn gemma4_e2b_arch_gguf_path() -> String {
-    resolve_checkpoint(
-        "PROXIMA_GEMMA4_E2B_GGUF",
-        GEMMA4_E2B_BLOB,
-        3_349_514_112,
-    )
-    .to_string_lossy()
-    .into_owned()
+    resolve_checkpoint("PROXIMA_GEMMA4_E2B_GGUF", GEMMA4_E2B_BLOB, 3_349_514_112)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(unix)]
@@ -161,9 +159,9 @@ pub(crate) fn require_fixture(path: &str, env_var: Option<&str>) {
         return;
     }
     match env_var {
-        Some(name) => panic!(
-            "no host-local gguf fixture at {path}: set {name} to a valid checkpoint path"
-        ),
+        Some(name) => {
+            panic!("no host-local gguf fixture at {path}: set {name} to a valid checkpoint path")
+        }
         None => panic!(
             "no host-local gguf fixture at {path}: stage one at this hardcoded path (no environment override exists)"
         ),
