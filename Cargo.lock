@@ -4936,6 +4936,7 @@ dependencies = [
  "conflaguration",
  "criterion",
  "hdrhistogram",
+ "miniz_oxide",
  "proxima-build",
  "proxima-core",
  "proxima-gguf",
