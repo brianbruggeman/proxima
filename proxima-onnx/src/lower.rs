@@ -5507,10 +5507,58 @@ fn lower_cast(
         .to_dtype()
         .ok_or(LowerError::UnknownElementType { data_type: id })?;
     refuse_unsaturated(node, dtype)?;
+    let input = power_of_two_cast(program, node, input, dtype)?;
     let input = saturate_float8(program, node, input, dtype)?;
     let input = overflow_to_nan(program, node, input, dtype)?;
     let input = nan_to_sign_code(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
+}
+
+/// A float layout whose every step is a power of two
+/// ([`float_layout_codec::steps_by_powers_of_two`], `E8M0`): ONNX picks the
+/// power by the node's `round_mode` (`up` when absent) where the store would
+/// take the nearer one. The magnitude, with infinity and NaN on NaN
+/// ([`extra::finite_magnitude`]), is narrowed by the layout's own store to a
+/// power of two, and [`extra::power_of_two_rounded`] moves it one power by the
+/// mode. A result past the layout's largest finite power saturates onto it, or
+/// with `saturate=0` becomes NaN, the bound read from the layout's own codec.
+/// A binary32 subnormal under `up` lands on the layout's lowest code, where
+/// ONNX's reference takes the one above; no node test carries one. Any other
+/// target passes through.
+fn power_of_two_cast(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    dtype: DType,
+) -> Result<Value, LowerError> {
+    let DType::Layout(layout) = dtype else {
+        return Ok(input);
+    };
+    let float_input = dtype_or_error(program, input.node, node)?.is_float();
+    if !float_layout_codec::steps_by_powers_of_two(layout) || !float_input {
+        return Ok(input);
+    }
+    let mode = extra::PowerRounding::parse(node, attr_str(node, "round_mode"))?;
+    let read = physical_read(node, &[&input])?;
+    let rank = read.extents.len();
+    let operand = (input.node, read.patterns[0].clone());
+    let magnitude = extra::finite_magnitude(program, operand);
+    let stored = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        alloc::vec![(magnitude, IndexMap::Affine(identity_pattern(rank)))],
+    );
+    let rounded = extra::power_of_two_rounded(program, (magnitude, stored), (rank, mode));
+    let largest = float_layout_codec::encode(layout.max_normal(), layout);
+    let cap = float_layout_codec::decode(largest, layout);
+    let result = (rounded, identity_pattern(rank));
+    let bounded = if attr_int(node, "saturate") == Some(0) {
+        extra::nan_beyond(program, result, cap)
+    } else {
+        extra::clip_to_bounds(program, result, (0.0, cap))
+    };
+    Ok(read.output(bounded))
 }
 
 /// `saturate=1` (the default) to a signed one-byte float layout whose store
@@ -5740,6 +5788,7 @@ fn lower_castlike(
     let dtype = like_dtype(program, values, fold, node)?;
     refuse_unsaturated(node, dtype)?;
     let input = lookup(values, node, 0)?.clone();
+    let input = power_of_two_cast(program, node, input, dtype)?;
     let input = saturate_float8(program, node, input, dtype)?;
     let input = overflow_to_nan(program, node, input, dtype)?;
     let input = nan_to_sign_code(program, node, input, dtype)?;
@@ -10549,6 +10598,7 @@ fn value_info_shape(
 mod tests {
     use alloc::vec;
 
+    use proxima_numeric::FloatLayout;
     use proxima_tensor::cpu::{TypedBuffer, evaluate_named};
 
     use super::*;
@@ -14765,6 +14815,124 @@ mod tests {
         let data = [1000.0, -ConstantLiteral::INFINITY, NOT_A_NUMBER, 1.5];
         let inputs = [("x", &[4][..], &data[..])];
         evaluate_attributed_node("Cast", &inputs, cast_attributes(to, saturate))
+    }
+
+    const NODE_TEST_INPUT: [ConstantLiteral; 8] = [
+        0.0,
+        ConstantLiteral::from_bits(0x3dfd_f3b6),
+        0.25,
+        0.5,
+        ConstantLiteral::from_bits(0x3f8c_cccd),
+        2.0,
+        4.0,
+        8.0,
+    ];
+
+    const POWER_SPELLING: &str = "float8_e8m0";
+
+    fn decoded(codes: &[u32]) -> Vec<ConstantLiteral> {
+        let layout = FloatLayout::from_name(POWER_SPELLING).expect("the spelling names a layout");
+        codes
+            .iter()
+            .map(|code| float_layout_codec::decode(*code, layout))
+            .collect()
+    }
+
+    fn cast_to_power_layout(
+        data: &[ConstantLiteral],
+        round_mode: Option<&'static str>,
+        saturate: Option<i64>,
+    ) -> Vec<ConstantLiteral> {
+        let mode = round_mode.map(|text| AttributeProto {
+            name: "round_mode",
+            s: text.as_bytes(),
+            ..AttributeProto::default()
+        });
+        let attributes = cast_attributes(24, saturate)
+            .into_iter()
+            .chain(mode)
+            .collect();
+        let extent = [i64::try_from(data.len()).expect("a short test input")];
+        let inputs = [("x", &extent[..], data)];
+        evaluate_attributed_node("Cast", &inputs, attributes)
+    }
+
+    #[test]
+    fn cast_to_float8_e8m0_up_matches_the_float_node_test() {
+        let out = cast_to_power_layout(&NODE_TEST_INPUT, Some("up"), Some(1));
+        let want = decoded(&[0, 0x7c, 0x7d, 0x7e, 0x80, 0x80, 0x81, 0x82]);
+        assert_eq!(out, want);
+        let altered = decoded(&[0, 0x7b, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82]);
+        assert_ne!(out, altered, "control: the store's nearer power");
+    }
+
+    #[test]
+    fn cast_to_float8_e8m0_defaults_to_up() {
+        let absent = cast_to_power_layout(&NODE_TEST_INPUT, None, None);
+        let named = cast_to_power_layout(&NODE_TEST_INPUT, Some("up"), None);
+        assert_eq!(absent, named);
+        let down = cast_to_power_layout(&NODE_TEST_INPUT, Some("down"), None);
+        assert_ne!(absent, down, "control");
+    }
+
+    #[test]
+    fn cast_to_float8_e8m0_down_keeps_the_exponent() {
+        let out = cast_to_power_layout(&NODE_TEST_INPUT, Some("down"), Some(1));
+        let want = decoded(&[0, 0x7b, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82]);
+        assert_eq!(out, want);
+        let altered = decoded(&[0, 0x7c, 0x7d, 0x7e, 0x80, 0x80, 0x81, 0x82]);
+        assert_ne!(out, altered, "control: up's powers");
+    }
+
+    #[test]
+    fn cast_to_float8_e8m0_nearest_rounds_a_mantissa_of_one_half_up() {
+        let data = [
+            ConstantLiteral::from_bits(0x3dfd_f3b6),
+            ConstantLiteral::from_bits(0x3f8c_cccd),
+            1.5,
+            ConstantLiteral::from_bits(0x3fbf_ffff),
+            3.0,
+        ];
+        let out = cast_to_power_layout(&data, Some("nearest"), Some(1));
+        assert_eq!(out, decoded(&[0x7c, 0x7f, 0x80, 0x7f, 0x81]));
+        let ties_down = decoded(&[0x7c, 0x7f, 0x7f, 0x7f, 0x80]);
+        assert_ne!(out, ties_down, "control: ties down");
+    }
+
+    #[test]
+    fn cast_to_float8_e8m0_drops_the_sign_and_sends_infinity_and_nan_to_nan() {
+        let infinity = ConstantLiteral::INFINITY;
+        let data = [-3.0, infinity, -infinity, NOT_A_NUMBER];
+        let out = cast_to_power_layout(&data, Some("up"), Some(1));
+        assert_eq!(out[0], decoded(&[0x81])[0]);
+        assert!(out[1..].iter().all(|value| value.is_nan()));
+        assert_ne!(out[0], decoded(&[0x80])[0], "control");
+    }
+
+    #[test]
+    fn cast_to_float8_e8m0_caps_at_the_codecs_largest_finite_power() {
+        let data = [3.0e38, 1.5e38];
+        let largest = ConstantLiteral::powi(2.0, 127);
+        let saturated = cast_to_power_layout(&data, Some("up"), Some(1));
+        assert_eq!(saturated, [largest, largest]);
+        assert_eq!(saturated[0], decoded(&[0xfe])[0]);
+        let unsaturated = cast_to_power_layout(&data, Some("up"), Some(0));
+        assert!(unsaturated[0].is_nan());
+        assert_eq!(unsaturated[1], largest, "1.5e38 rounds up onto the cap");
+        assert_ne!(saturated[0], decoded(&[0xfd])[0], "control");
+    }
+
+    #[test]
+    fn cast_round_mode_refuses_a_mode_it_does_not_know() {
+        let node = NodeProto::default();
+        let refused = extra::PowerRounding::parse(&node, Some(b"sideways".as_slice()));
+        let reason = format!("{:?}", refused.expect_err("sideways is not a mode"));
+        assert!(reason.contains("sideways"), "{reason}");
+        let known = extra::PowerRounding::parse(&node, Some(b"nearest".as_slice()));
+        assert_eq!(
+            known.expect("nearest is a mode"),
+            extra::PowerRounding::Nearest
+        );
     }
 
     #[test]

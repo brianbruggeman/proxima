@@ -1264,6 +1264,133 @@ pub(super) fn nan_replaced(
     build_elementwise(program, ScalarOp::Select, picks)
 }
 
+/// ONNX `Cast`'s `round_mode`, the direction a value takes onto a layout whose
+/// only values are powers of two (onnx 1.23.2 `defs/tensor/defs.cc:41-47`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PowerRounding {
+    Up,
+    Down,
+    Nearest,
+}
+
+impl PowerRounding {
+    /// The attribute's text, `up` when absent; any other text is refused by name.
+    pub(super) fn parse(node: &NodeProto<'_>, text: Option<&[u8]>) -> Result<Self, LowerError> {
+        match text.unwrap_or(b"up") {
+            b"up" => Ok(Self::Up),
+            b"down" => Ok(Self::Down),
+            b"nearest" => Ok(Self::Nearest),
+            other => {
+                let name = String::from_utf8_lossy(other);
+                let reason = alloc::format!("Cast round_mode {name:?} is not up, down or nearest");
+                Err(reject(node, reason))
+            }
+        }
+    }
+}
+
+/// `Select(|source| - |source| == 0, |source|, NaN)` over one already-read
+/// operand: the magnitude a sign-free layout stores, with infinity and NaN
+/// both landing on NaN, the code numpy_helper's `to_float8e8m0` gives them.
+pub(super) fn finite_magnitude(
+    program: &mut Vec<Op>,
+    (source, pattern): (NodeId, IndexPattern),
+) -> NodeId {
+    let rank = pattern.iter_rank as usize;
+    let each = || IndexMap::Affine(identity_pattern(rank));
+    let scalar = || IndexMap::Affine(scalar_broadcast_pattern(rank));
+    let negated = build_elementwise(
+        program,
+        ScalarOp::Negate,
+        alloc::vec![(source, IndexMap::Affine(pattern.clone()))],
+    );
+    let magnitude = build_elementwise(
+        program,
+        ScalarOp::Maximum,
+        alloc::vec![(source, IndexMap::Affine(pattern)), (negated, each())],
+    );
+    let gap = build_elementwise(
+        program,
+        ScalarOp::Subtract,
+        alloc::vec![(magnitude, each()), (magnitude, each())],
+    );
+    let zero = constant_scalar(program, 0.0);
+    let finite = build_elementwise(
+        program,
+        ScalarOp::Equal,
+        alloc::vec![(gap, each()), (zero, scalar())],
+    );
+    let not_a_number = constant_scalar(program, ConstantLiteral::NAN);
+    let picks = alloc::vec![
+        (finite, each()),
+        (magnitude, each()),
+        (not_a_number, scalar())
+    ];
+    build_elementwise(program, ScalarOp::Select, picks)
+}
+
+// `left <= right`, true for a NaN operand so a NaN falls into the first branch of its Select
+fn not_above(program: &mut Vec<Op>, (left, right): (NodeId, NodeId), rank: usize) -> NodeId {
+    let each = || IndexMap::Affine(identity_pattern(rank));
+    let above = build_elementwise(
+        program,
+        ScalarOp::Greater,
+        alloc::vec![(left, each()), (right, each())],
+    );
+    complement(program, above, rank)
+}
+
+/// The power of two `mode` picks for `magnitude`, given `stored`, the power of
+/// two the target layout's own store narrows it to: within a factor of two of
+/// `magnitude`, and exact, so every comparison is exact. `Up` keeps `stored`
+/// when it is not below `magnitude` and doubles it otherwise; `Down` keeps it
+/// when it is not above and halves it otherwise; `Nearest` takes `Down`'s power
+/// and doubles it from `1.5` times that power, a mantissa of one half or more,
+/// ties going up. Built from [`ScalarOp::Greater`], [`ScalarOp::Multiply`] and
+/// [`ScalarOp::Select`], the ops `Greater`, `Mul` and `Where` lower to.
+pub(super) fn power_of_two_rounded(
+    program: &mut Vec<Op>,
+    (magnitude, stored): (NodeId, NodeId),
+    (rank, mode): (usize, PowerRounding),
+) -> NodeId {
+    match mode {
+        PowerRounding::Up => {
+            let doubled = pointwise_constant(program, ScalarOp::Multiply, stored, 2.0, rank);
+            let keep = not_above(program, (magnitude, stored), rank);
+            picked(program, [keep, stored, doubled], rank)
+        }
+        PowerRounding::Down => power_rounded_down(program, (magnitude, stored), rank),
+        PowerRounding::Nearest => {
+            let down = power_rounded_down(program, (magnitude, stored), rank);
+            let doubled = pointwise_constant(program, ScalarOp::Multiply, down, 2.0, rank);
+            let midpoint = pointwise_constant(program, ScalarOp::Multiply, down, 1.5, rank);
+            let rises = not_above(program, (midpoint, magnitude), rank);
+            picked(program, [rises, doubled, down], rank)
+        }
+    }
+}
+
+fn power_rounded_down(
+    program: &mut Vec<Op>,
+    (magnitude, stored): (NodeId, NodeId),
+    rank: usize,
+) -> NodeId {
+    let halved = pointwise_constant(program, ScalarOp::Multiply, stored, 0.5, rank);
+    let keep = not_above(program, (stored, magnitude), rank);
+    picked(program, [keep, stored, halved], rank)
+}
+
+// `Select(condition, taken, otherwise)` over three identity reads
+fn picked(
+    program: &mut Vec<Op>,
+    [condition, taken, otherwise]: [NodeId; 3],
+    rank: usize,
+) -> NodeId {
+    let each = || IndexMap::Affine(identity_pattern(rank));
+    let operands = alloc::vec![(condition, each()), (taken, each()), (otherwise, each())];
+    build_elementwise(program, ScalarOp::Select, operands)
+}
+
 /// The axes a `Reduce*` node reduces, resolved once for the whole family:
 /// `axes` from the second input (opset 18) or the attribute (earlier),
 /// negatives wrapped, an empty set meaning every axis unless
