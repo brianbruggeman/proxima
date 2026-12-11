@@ -143,3 +143,8 @@ output_var) feed `../../onnx_lower_batch_norm.rs`, which lowers `BatchNormalizat
 `../../onnx_loop_trip_count.rs` carries `test_loop11`'s values by hand (trip count 5 from
 `input_0`, the state -2 from `input_2`, the scan `output_1` of -1, 1, 4, 8, 13 and the state
 `output_0` of 13); no tensor file is copied for it.
+
+The `test_unique_sorted_with_axis_3d` and `test_unique_not_sorted_without_axis` files (`input_0`
+is `X`; `output_0` to `output_3` are `Y`, `indices`, `inverse_indices` and `counts`) feed
+`../../onnx_lower_unique.rs`, which folds `Unique` over the constant `X` and checks all four
+outputs' element types and values against them.

@@ -93,6 +93,7 @@ mod stft;
 mod tensor_scatter;
 mod tfidf;
 mod topk;
+mod unique;
 mod unpool;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
@@ -493,9 +494,8 @@ fn bind_initializer(
     fold.initializer_data.insert(name.clone(), data.clone());
     let dtype = onnx_dtype_to_op_dtype(tensor.data_type);
     fold.constant_dtypes.insert(name.clone(), dtype);
-    if tensor.dims.is_empty() {
-        fold.constant_tensor_shapes.insert(name.clone(), Vec::new());
-    }
+    fold.constant_tensor_shapes
+        .insert(name.clone(), tensor_shape(tensor));
     if live {
         bind_input_leaf(program, values, tensor.name, dtype, tensor_shape(tensor));
         let format = element_format(tensor.data_type)?;
@@ -921,6 +921,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("ConstantOfShape", &[0]),
     ("Range", &[0, 1, 2]),
     ("Loop", &[0, 1]),
+    ("Unique", &[0]),
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
     ("CumProd", &[1]),
@@ -1193,9 +1194,8 @@ fn bind_pinned_inputs<'proto>(
         if let Some(input) = graph.input.iter().find(|input| input.name == name) {
             fold.constant_dtypes
                 .insert(name.to_string(), value_info_dtype(input));
-            if declares_scalar(input) {
-                fold.constant_tensor_shapes
-                    .insert(name.to_string(), Vec::new());
+            if let Ok(shape) = value_info_shape(input, &BTreeMap::new()) {
+                fold.constant_tensor_shapes.insert(name.to_string(), shape);
             }
         }
     }
@@ -1359,6 +1359,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "CumSum",
     "ConstantOfShape",
     "Range",
+    "Unique",
     "Trilu",
     "EyeLike",
     "Size",
@@ -1591,6 +1592,7 @@ fn lower_node(
         ),
         "ConstantOfShape" => generate::lower_constant_of_shape(program, values, fold, node),
         "Range" => generate::lower_range(program, values, fold, node),
+        "Unique" => unique::lower_unique(program, values, fold, node),
         "Trilu" => generate::lower_trilu(program, values, fold, node),
         "EyeLike" => generate::lower_eye_like(program, values, fold, node),
         "Size" => generate::lower_size(values, fold, node),
@@ -10382,22 +10384,6 @@ fn value_info_dtype(value_info: &ValueInfoProto<'_>) -> DType {
         return DType::FLOAT32;
     };
     onnx_dtype_to_op_dtype(tensor_type.elem_type)
-}
-
-/// Whether `value_info` declares a rank-0 tensor, which a flat array cannot
-/// tell from a one-element vector.
-fn declares_scalar(value_info: &ValueInfoProto<'_>) -> bool {
-    let tensor =
-        value_info
-            .r#type
-            .as_ref()
-            .and_then(|type_proto| match type_proto.value.as_ref() {
-                Some(TypeValue::Tensor(tensor_type)) => Some(tensor_type),
-                _ => None,
-            });
-    tensor
-        .and_then(|tensor_type| tensor_type.shape.as_ref())
-        .is_some_and(|shape| shape.dim.is_empty())
 }
 
 /// Whether `name` is ever read as a `Gather` node's `indices` operand
