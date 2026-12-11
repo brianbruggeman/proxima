@@ -31,6 +31,35 @@ fn power_of_two(exponent: u32) -> ConstantLiteral {
     (0..exponent).fold(1.0, |product, _| product * 2.0)
 }
 
+/// The per-bit rule a two-operand bitwise op shares one bit loop through, over bits `a` and `b`
+/// that are each 0 or 1: `And` is `ab`, `Or` is `a + b - ab`, `Xor` is `a + b - 2ab`.
+#[derive(Clone, Copy)]
+pub(super) enum BitCombine {
+    And,
+    Or,
+    Xor,
+}
+
+impl BitCombine {
+    fn apply(
+        self,
+        frame: &BitFrame,
+        program: &mut Vec<Op>,
+        (left, right): (NodeId, NodeId),
+    ) -> NodeId {
+        let both = frame.apply(program, ScalarOp::Multiply, &[left, right]);
+        if matches!(self, Self::And) {
+            return both;
+        }
+        let either = frame.apply(program, ScalarOp::Add, &[left, right]);
+        let once = frame.apply(program, ScalarOp::Subtract, &[either, both]);
+        match self {
+            Self::Xor => frame.apply(program, ScalarOp::Subtract, &[once, both]),
+            _ => once,
+        }
+    }
+}
+
 impl BitFrame {
     // the layout of the declared element type, never the compute dtype an integer is stored in
     fn new(
@@ -158,6 +187,55 @@ impl BitFrame {
         self.with_constant(program, ScalarOp::Add, negated, addend)
     }
 
+    // a signed value maps to its two's-complement code, x + 2^width when negative
+    fn code(&self, program: &mut Vec<Op>, value: NodeId) -> NodeId {
+        if !self.signed {
+            return value;
+        }
+        let zero = self.constant(program, 0.0);
+        let below = self.apply(program, ScalarOp::Greater, &[zero, value]);
+        let wrapped = self.with_constant(program, ScalarOp::Add, value, power_of_two(self.width));
+        self.apply(program, ScalarOp::Select, &[below, wrapped, value])
+    }
+
+    // the inverse of `code`: a code at or above 2^(width - 1) is negative
+    fn decode(&self, program: &mut Vec<Op>, code: NodeId) -> NodeId {
+        if !self.signed {
+            return code;
+        }
+        let top = power_of_two(self.width - 1) - 1.0;
+        let high = self.with_constant(program, ScalarOp::Greater, code, top);
+        let wrapped =
+            self.with_constant(program, ScalarOp::Subtract, code, power_of_two(self.width));
+        self.apply(program, ScalarOp::Select, &[high, wrapped, code])
+    }
+
+    // the sum over every bit position of combine(bit_a, bit_b) * 2^position
+    fn combine_bits(
+        &self,
+        program: &mut Vec<Op>,
+        combine: BitCombine,
+        (lhs, rhs): (NodeId, NodeId),
+    ) -> NodeId {
+        let mut sum = None;
+        for position in 0..self.width {
+            let left = self.bit(program, lhs, position);
+            let right = self.bit(program, rhs, position);
+            let combined = combine.apply(self, program, (left, right));
+            let weighted = self.with_constant(
+                program,
+                ScalarOp::Multiply,
+                combined,
+                power_of_two(position),
+            );
+            sum = Some(match sum {
+                Some(total) => self.apply(program, ScalarOp::Add, &[total, weighted]),
+                None => weighted,
+            });
+        }
+        sum.unwrap_or_else(|| self.constant(program, 0.0))
+    }
+
     // the product modulo 2^width, so the bits shifted past the top are dropped
     fn shift_left(&self, program: &mut Vec<Op>, value: NodeId, factor: NodeId) -> NodeId {
         let product = self.apply(program, ScalarOp::Multiply, &[value, factor]);
@@ -223,6 +301,29 @@ pub(super) fn lower_bitwise_not(
     frame.shape.clone_from(&read.extents);
     let operand = frame.read(program, &read, (0, &value));
     let id = frame.complement(program, operand);
+    extra::bind_value(values, node, read.output(id));
+    Ok(())
+}
+
+/// `BitwiseAnd`, `BitwiseOr` and `BitwiseXor`: one bit loop over the declared element's width,
+/// parameterized by [`BitCombine`], with a signed operand mapped to its two's-complement code
+/// before the loop and back after it; behind [`extra::require_exact_integer_operands`].
+pub(super) fn lower_bitwise(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    (node, combine): (&NodeProto<'_>, BitCombine),
+) -> Result<(), LowerError> {
+    let lhs = lookup(values, node, 0)?.clone();
+    let rhs = lookup(values, node, 1)?.clone();
+    let mut frame = BitFrame::new(program, values, fold, (node, &lhs))?;
+    let read = physical_read(node, &[&lhs, &rhs])?;
+    frame.shape.clone_from(&read.extents);
+    let left = frame.read(program, &read, (0, &lhs));
+    let right = frame.read(program, &read, (1, &rhs));
+    let codes = (frame.code(program, left), frame.code(program, right));
+    let summed = frame.combine_bits(program, combine, codes);
+    let id = frame.decode(program, summed);
     extra::bind_value(values, node, read.output(id));
     Ok(())
 }

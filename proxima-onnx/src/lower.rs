@@ -1260,6 +1260,9 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Mod",
     "BitShift",
     "BitwiseNot",
+    "BitwiseAnd",
+    "BitwiseOr",
+    "BitwiseXor",
     "Round",
     "Ceil",
     "Floor",
@@ -1462,6 +1465,15 @@ fn lower_node(
         "Mod" => extra::lower_mod(program, values, fold, node),
         "BitShift" => bitwise::lower_bitshift(program, values, fold, node),
         "BitwiseNot" => bitwise::lower_bitwise_not(program, values, fold, node),
+        "BitwiseAnd" => {
+            bitwise::lower_bitwise(program, values, fold, (node, bitwise::BitCombine::And))
+        }
+        "BitwiseOr" => {
+            bitwise::lower_bitwise(program, values, fold, (node, bitwise::BitCombine::Or))
+        }
+        "BitwiseXor" => {
+            bitwise::lower_bitwise(program, values, fold, (node, bitwise::BitCombine::Xor))
+        }
         "Round" => extra::lower_round(program, values, node),
         "Ceil" => extra::lower_ceil(program, values, node),
         "Floor" => extra::lower_floor(program, values, node),

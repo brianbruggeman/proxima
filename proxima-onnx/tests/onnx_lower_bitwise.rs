@@ -179,6 +179,57 @@ fn not_of_uint8_matches_the_node_suite_output() {
 }
 
 #[test]
+fn and_of_broadcast_uint8_matches_the_node_suite_output() {
+    let lhs = node_values!("test_bitwise_and_ui8_bcast_4v3d", "input_0");
+    let rhs = node_values!("test_bitwise_and_ui8_bcast_4v3d", "input_1");
+    let expected = node_values!("test_bitwise_and_ui8_bcast_4v3d", "output_0");
+
+    let out = run("BitwiseAnd", Vec::new(), &[&lhs, &rhs]).expect("BitwiseAnd lowers");
+
+    assert_eq!(expected.element_type, 2, "uint8");
+    assert_close!(
+        "bitwise and uint8",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
+fn or_of_int8_matches_the_node_suite_output() {
+    let lhs = node_values!("test_bitwise_or_i16_4d", "input_0");
+    let rhs = node_values!("test_bitwise_or_i16_4d", "input_1");
+    let expected = node_values!("test_bitwise_or_i16_4d", "output_0");
+
+    let out = run("BitwiseOr", Vec::new(), &[&lhs, &rhs]).expect("BitwiseOr lowers");
+
+    assert_eq!(expected.element_type, 3, "int8");
+    assert_close!(
+        "bitwise or int8",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
+fn xor_of_int16_matches_the_node_suite_output() {
+    let lhs = node_values!("test_bitwise_xor_i16_3d", "input_0");
+    let rhs = node_values!("test_bitwise_xor_i16_3d", "input_1");
+    let expected = node_values!("test_bitwise_xor_i16_3d", "output_0");
+
+    let out = run("BitwiseXor", Vec::new(), &[&lhs, &rhs]).expect("BitwiseXor lowers");
+
+    assert_eq!(expected.element_type, 5, "int16");
+    assert_close!(
+        "bitwise xor int16",
+        out,
+        expected.values.clone(),
+        dims(&expected)
+    );
+}
+
+#[test]
 fn a_shift_direction_outside_left_and_right_is_refused() {
     let value = node_values!("test_bitshift_left_uint16", "input_0");
     let amount = node_values!("test_bitshift_left_uint16", "input_1");
