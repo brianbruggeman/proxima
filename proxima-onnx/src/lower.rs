@@ -14103,9 +14103,11 @@ mod tests {
             .expect("evaluate training Dropout");
 
         let (data, _) = evaluated.get(nodes[0]).expect("y present");
-        let (mask, _) = evaluated.get(nodes[1]).expect("z present");
+        let mask = evaluated
+            .get_typed(nodes[1])
+            .and_then(|(typed, _)| typed.to_words());
         assert_eq!(data, &feed);
-        assert_eq!(mask, &[1.0; 6]);
+        assert_eq!(mask, Some(alloc::vec![1.0; 6]));
         assert_ne!(data, &[1.0, 2.0, 3.0, 4.0, 5.0, 7.0]);
     }
 
@@ -14147,13 +14149,14 @@ mod tests {
         let mask = lowered.graph_outputs[1].1;
         let evaluated = evaluate_named(&lowered.program, &[], &named, &[mask])
             .expect("evaluate the Dropout mask");
-        let (values, shape) = evaluated.get(mask).expect("z present");
+        let (typed, shape) = evaluated.get_typed(mask).expect("z present");
+        let values = typed.to_words();
 
         assert_eq!(shape, &[3, 2]);
-        assert_eq!(values, &[1.0; 6]);
+        assert_eq!(values, Some(alloc::vec![1.0; 6]));
         assert_ne!(
             values,
-            &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+            Some(alloc::vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0]),
             "an altered expected value must not match"
         );
         let declared = element_dtype(9).expect("bool is a known element type");

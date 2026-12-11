@@ -973,7 +973,9 @@ pub(super) fn build_static_arena_with_packed(
         constant_bound.insert(*node);
     }
 
-    for computed in &resolved {
+    let elements = ComputeElement::plan(&resolved);
+    let mut exact = vec![None; buffers.len()];
+    for (position, computed) in resolved.iter().enumerate() {
         if !static_nodes.contains(&computed.node) {
             continue;
         }
@@ -991,6 +993,7 @@ pub(super) fn build_static_arena_with_packed(
             cpu_executes(false),
             &mut output,
         )?;
+        exact_store::step(computed, elements[position], &mut output, &mut exact)?;
         buffers[node_index] = Some(output);
     }
 
@@ -1000,7 +1003,6 @@ pub(super) fn build_static_arena_with_packed(
     #[cfg(not(target_arch = "aarch64"))]
     let packed_width_panels = BTreeMap::new();
 
-    let elements = ComputeElement::plan(&resolved);
     let mut arena = StaticArena {
         elements,
         resolved,
@@ -1008,7 +1010,7 @@ pub(super) fn build_static_arena_with_packed(
         effective_outputs,
         root,
         input_names,
-        exact: vec![None; buffers.len()],
+        exact,
         buffers,
         constant_bound,
         dead,

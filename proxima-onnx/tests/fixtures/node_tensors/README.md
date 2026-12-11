@@ -101,3 +101,8 @@ The `test_lstm_with_peepholes` files (`input_0` X, `input_1` W, `input_2` R, `in
 `input_4` sequence_lens, `input_5` initial_h, `input_6` initial_c, `input_7` P and `output_0` Y_h)
 feed `../../onnx_lower_lstm.rs`, which lowers LSTM as a recurrence cell and compares `Y_h`
 against `output_0`.
+
+The `test_dropout_default_mask` (`input_0` data, `output_1` the bool mask) and
+`test_range_int32_type_negative_delta` (`input_0` to `input_2` start, limit, delta, and
+`output_0`) files feed `../../onnx_lower_static_dtype.rs`, which lowers the node, evaluates it
+and checks the output's element type and values against them.
