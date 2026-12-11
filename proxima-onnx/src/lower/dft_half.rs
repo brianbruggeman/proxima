@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 use proxima_tensor::{AxisIndex, AxisTerm, Extent, ScalarOp};
 
 use super::dft_pass::{Stage, pattern, plain_axis};
+use super::dft_plan::{self, Engine};
 use super::dft_real::halfcomplex;
+use super::dft_realblue::blue_forward;
 use super::extra::reject;
 use super::{LowerError, Value, build_elementwise, concat_pair, plain_value};
 
@@ -95,7 +97,10 @@ pub(super) fn real_spectrum(
 ) -> Result<Value, LowerError> {
     let length = input.shape[stage.pre.len()] as usize;
     stage.factors = alloc::vec![length];
-    let packed = halfcomplex(stage, input)?;
+    let packed = match dft_plan::real_engine(length) {
+        Engine::Packed => halfcomplex(stage, input)?,
+        Engine::Bluestein => blue_forward(stage, input, length)?,
+    };
     let axis = stage.pre.len();
     let mut rows = half_rows(stage, &packed, length)?;
     if !onesided && let Some(upper) = mirror(stage, &packed, length)? {

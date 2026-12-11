@@ -1,6 +1,5 @@
-//! `DFT` (opset 17 to 20): the operand and attribute resolution, then one of two lowerings. The
-//! complex transform runs through pocketfft's passes ([`super::dft_frame`]); the matrix form
-//! ([`super::dft_matrix`]) covers what the passes do not yet.
+//! `DFT` (opset 17 to 20): the operand and attribute resolution, then pocketfft's plans for the
+//! shape ([`super::dft_frame`]).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -9,10 +8,8 @@ use alloc::vec::Vec;
 
 use proxima_tensor::Op;
 
-use super::dft_frame::lower_complex;
-use super::dft_matrix::dft_steps;
+use super::dft_frame::lower_planned;
 use super::extra::reject;
-use super::function::lower_body;
 use super::{FoldState, LowerError, Value, attr_int, folded_array, lookup, optional_input};
 use crate::messages::NodeProto;
 
@@ -51,11 +48,7 @@ pub(super) fn lower_dft(
         onesided,
         inverse,
     };
-    if lower_complex(program, values, fold, node, &spec)? {
-        return Ok(());
-    }
-    let body = dft_steps(node, &spec)?;
-    lower_body(program, values, fold, &body)
+    lower_planned(program, values, fold, node, &spec)
 }
 
 pub(super) fn constant_scalar(

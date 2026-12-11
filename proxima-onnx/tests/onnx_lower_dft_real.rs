@@ -1,7 +1,8 @@
 //! `DFT` of a real signal through pocketfft's real plan (`rfftp`): each radf radix against an
 //! exact transform, one hand-rounded word per radix from an impulse at index 1, the exact-zero
 //! DC and Nyquist imaginary parts of numpy's `rfft_impl`, and a lowered program without any
-//! matrix contraction.
+//! matrix contraction for every packed length, including the generic radices. A Bluestein length
+//! runs the complex plan, whose digit merge is a scatter `Reduce`, so only its values are checked.
 
 // the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
 #![allow(clippy::expect_used)]
@@ -96,11 +97,14 @@ fn signal(length: usize) -> Vec<ConstantLiteral> {
 }
 
 fn within(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) -> bool {
+    let peak = expected
+        .iter()
+        .fold(0.0, |top: ConstantLiteral, value| top.max(value.abs()));
     actual.len() == expected.len()
         && actual
             .iter()
             .zip(expected)
-            .all(|(left, right)| (left - right).abs() <= RELATIVE * (1.0 + right.abs()))
+            .all(|(left, right)| (left - right).abs() <= RELATIVE * (1.0 + peak))
 }
 
 fn impulse_bin_one(length: usize) -> (u32, u32) {
@@ -113,7 +117,8 @@ fn impulse_bin_one(length: usize) -> (u32, u32) {
 #[test]
 fn every_radf_radix_and_mixed_length_matches_the_exact_transform() {
     for length in [
-        2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 20, 25, 30, 32, 36, 45, 48, 60, 64, 100, 125, 150,
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21, 25, 30, 32, 36, 45, 48, 49, 60,
+        64, 77, 100, 101, 125, 143, 150, 211,
     ] {
         let samples = signal(length);
         for onesided in [false, true] {
@@ -190,24 +195,57 @@ fn the_upper_half_is_the_conjugate_of_the_lower_half() {
     }
 }
 
-#[test]
-fn the_lowered_program_has_no_matrix_contraction() {
-    let program = lowered(&signal(100), false);
-    let reduces = program
+fn reduces(samples: &[ConstantLiteral]) -> usize {
+    lowered(samples, false)
         .program
         .iter()
         .filter(|lowered_op| matches!(lowered_op, Op::Reduce(_)))
-        .count();
-    assert_eq!(reduces, 0);
+        .count()
 }
 
 #[test]
-fn altered_control_the_matrix_form_does_contract() {
-    let program = lowered(&signal(101), false);
-    let reduces = program
+fn the_lowered_program_has_no_matrix_contraction() {
+    assert_eq!(reduces(&signal(100)), 0);
+}
+
+#[test]
+fn generic_radix_lengths_have_no_matrix_contraction() {
+    for length in [7, 11, 13, 14, 101, 143] {
+        assert_eq!(reduces(&signal(length)), 0, "length {length}");
+    }
+}
+
+#[test]
+fn altered_control_the_program_counts_a_contraction_when_one_is_there() {
+    let matmul = NodeProto {
+        input: vec!["x", "x"],
+        output: vec!["y"],
+        op_type: "MatMul",
+        name: "product",
+        ..NodeProto::default()
+    };
+    let square = TensorProto {
+        dims: vec![2, 2],
+        data_type: 1,
+        float_data: vec![1.0, 2.0, 3.0, 4.0],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let product = GraphProto {
+        node: vec![matmul],
+        name: "matmul_graph",
+        initializer: vec![square],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let program = lower_graph(&product).expect("the matmul lowers");
+    let counted = program
         .program
         .iter()
         .filter(|lowered_op| matches!(lowered_op, Op::Reduce(_)))
         .count();
-    assert!(reduces > 0, "length 101 still falls back to the matrix");
+    assert!(counted > 0, "the counter sees a Reduce");
 }

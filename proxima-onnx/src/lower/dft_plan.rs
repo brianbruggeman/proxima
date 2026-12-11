@@ -293,6 +293,27 @@ mod tests {
     }
 
     #[test]
+    fn no_length_ties_between_packed_and_half_packed_costs() {
+        let mut checked = 0;
+        for length in 50..=65536 {
+            let prime = largest_prime_factor(length);
+            if prime * prime <= length {
+                continue;
+            }
+            let padded = 3 * cost_guess_tenths(good_size(2 * length - 1));
+            assert_ne!(2 * padded, cost_guess_tenths(length), "length {length}");
+            checked += 1;
+        }
+        assert!(checked > 10_000, "checked {checked}");
+    }
+
+    #[test]
+    fn the_real_plan_pads_prime_211_where_it_stays_packed_for_101() {
+        assert_eq!(real_engine(211), Engine::Bluestein);
+        assert_eq!(real_engine(101), Engine::Packed);
+    }
+
+    #[test]
     fn prime_101_goes_to_bluestein_where_53_and_97_do_not() {
         assert_eq!(3 * cost_guess_tenths(good_size(2 * 101 - 1)), 111_510);
         assert_eq!(cost_guess_tenths(101), 112_211);

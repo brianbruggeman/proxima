@@ -3,18 +3,13 @@
 //! pairs, every expression in the header's order: `MULPM(a, b, c, d, e, f)` is `a = c*e + d*f`,
 //! `b = c*f - d*e`, and `PM(a, b, c, d)` is `a = c + d`, `b = c - d`.
 
-use alloc::format;
 use alloc::vec::Vec;
 
 use super::LowerError;
 use super::dft_pass::{Complex, Operand, Stage};
+use super::dft_radfg::radfg;
 use super::dft_real::Lanes;
 use super::dft_twiddle::root;
-use super::extra::reject;
-
-pub(super) fn has_radf(factor: usize) -> bool {
-    matches!(factor, 2..=5)
-}
 
 pub(super) fn radf(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
     match lanes.shape.radix {
@@ -22,19 +17,20 @@ pub(super) fn radf(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
         3 => radf3(lanes),
         4 => radf4(lanes),
         5 => radf5(lanes),
-        other => Err(reject(
-            lanes.stage.node,
-            format!("DFT real radix {other} has no pass yet"),
-        )),
+        _ => radfg(lanes),
     }
 }
 
-fn plus_minus(stage: &mut Stage<'_, '_>, lhs: &Operand, rhs: &Operand) -> (Operand, Operand) {
+pub(super) fn plus_minus(
+    stage: &mut Stage<'_, '_>,
+    lhs: &Operand,
+    rhs: &Operand,
+) -> (Operand, Operand) {
     (stage.add(lhs, rhs), stage.sub(lhs, rhs))
 }
 
 /// `(a, b) = conj(w) * (re + i im)` with `w = (wr, wi)`.
-fn mulpm(stage: &mut Stage<'_, '_>, weight: &Complex, value: &Complex) -> Complex {
+pub(super) fn mulpm(stage: &mut Stage<'_, '_>, weight: &Complex, value: &Complex) -> Complex {
     let (weight_real, weight_imag) = weight;
     let (real, imag) = value;
     let (wr_real, wi_imag) = (stage.mul(weight_real, real), stage.mul(weight_imag, imag));
@@ -215,7 +211,7 @@ fn radf4_pairs(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
 }
 
 /// `base + a*x + b*y` left to right.
-fn chain3(
+pub(super) fn chain3(
     stage: &mut Stage<'_, '_>,
     base: &Operand,
     first: (&Operand, &Operand),
@@ -227,14 +223,14 @@ fn chain3(
     stage.add(&partial, &trailing)
 }
 
-struct Weights {
-    tr11: Operand,
-    ti11: Operand,
-    tr12: Operand,
-    ti12: Operand,
+pub(super) struct Weights {
+    pub(super) tr11: Operand,
+    pub(super) ti11: Operand,
+    pub(super) tr12: Operand,
+    pub(super) ti12: Operand,
 }
 
-fn weights(stage: &mut Stage<'_, '_>) -> Result<Weights, LowerError> {
+pub(super) fn weights(stage: &mut Stage<'_, '_>) -> Result<Weights, LowerError> {
     let (tr11, ti11) = root(stage.node, 1, 5)?;
     let (tr12, ti12) = root(stage.node, 2, 5)?;
     Ok(Weights {
@@ -246,7 +242,7 @@ fn weights(stage: &mut Stage<'_, '_>) -> Result<Weights, LowerError> {
 }
 
 /// `a*x + b*y` or `a*x - b*y`.
-fn combine(
+pub(super) fn combine(
     stage: &mut Stage<'_, '_>,
     first: (&Operand, &Operand),
     second: (&Operand, &Operand),

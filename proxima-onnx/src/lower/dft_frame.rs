@@ -1,9 +1,11 @@
-//! The frame around the passes: numpy's `n=` crop or zero-pad of the signal axis. A real forward
-//! signal runs pocketfft's real plan (`rfftp`), not the complex one, because numpy's `fft` of a
-//! real array takes `rfft_impl`; real inverse input, radices above 5 and real Bluestein lengths
-//! stay on the matrix lowering.
+//! The frame around the passes: numpy's `n=` crop or zero-pad of the signal axis, and the route
+//! each shape takes. Complex input runs pocketfft's complex plan (`cfftp`, or `fftblue` when the
+//! length asks for it); real forward input runs the real plan (`rfftp`) through `rfft_impl`; a
+//! one-sided inverse runs the backward real plan through `irfft_loop`; a real inverse that is not
+//! one-sided is numpy's `ifft` of a real array, the complex plan over a zero imaginary part.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -13,75 +15,119 @@ use proxima_tensor::{AxisIndex, AxisTerm, Extent, Op, ScalarOp};
 use super::dft::DftSpec;
 use super::dft_blue::bluestein;
 use super::dft_half::real_spectrum;
+use super::dft_irfft::real_inverse;
 use super::dft_pass::{Stage, pattern, plain_axis};
 use super::dft_plan::{self, Engine};
-use super::dft_radf::has_radf;
 use super::dft_twiddle::table_codec;
+use super::extra::reject;
 use super::{
     FoldState, LowerError, Value, bind_output, build_elementwise, concat_pair, dtype_or_error,
-    lookup_materialized, plain_value,
+    lookup_by_name, materialize_view, plain_value,
 };
 use crate::messages::NodeProto;
 
-/// The complex transform through pocketfft's packed plan when the node's shape is covered;
-/// `false` leaves the node to the matrix lowering.
-pub(super) fn lower_complex(
+/// Which plan a `(last dimension, inverse, onesided)` shape runs.
+#[derive(Clone, Copy)]
+enum Route {
+    Complex,
+    RealForward,
+    RealInverse,
+    WidenedInverse,
+}
+
+fn route(node: &NodeProto<'_>, spec: &DftSpec<'_>) -> Result<Route, LowerError> {
+    let last = spec.shape.last().copied().unwrap_or(0);
+    match (last, spec.inverse, spec.onesided) {
+        (2, _, false) => Ok(Route::Complex),
+        (2, true, true) => Ok(Route::RealInverse),
+        (1, false, _) => Ok(Route::RealForward),
+        (1, true, false) => Ok(Route::WidenedInverse),
+        (2, false, true) => Err(reject(
+            node,
+            String::from("DFT onesided forward transform takes real input (last dimension 1)"),
+        )),
+        (1, true, true) => Err(reject(
+            node,
+            String::from("DFT onesided inverse transform takes complex input (last dimension 2)"),
+        )),
+        (other, _, _) => Err(reject(
+            node,
+            format!("DFT last dimension must be 1 (real) or 2 (complex), found {other}"),
+        )),
+    }
+}
+
+/// `DFT` or the transform of `STFT`'s windowed frames: `spec.input` through its plan into the
+/// node's first output.
+pub(super) fn lower_planned(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
     spec: &DftSpec<'_>,
-) -> Result<bool, LowerError> {
-    if !covered(spec) {
-        return Ok(false);
-    }
-    let length = spec.length as usize;
-    let factors = dft_plan::factorize(length);
-    let input = lookup_materialized(program, values, node, 0)?;
+) -> Result<(), LowerError> {
+    let route = route(node, spec)?;
+    let found = lookup_by_name(values, spec.input, node.op_type, node.name)?;
+    let input = materialize_view(program, node, found)?;
     let dtype = dtype_or_error(program, input.node, node)?;
-    let codec = table_codec(node, dtype)?;
-    let axis = spec.axis;
+    let length = spec.length as usize;
     let mut stage = Stage {
         program,
         fold,
         node,
-        codec,
+        codec: table_codec(node, dtype)?,
         dtype,
         forward: !spec.inverse,
         scope: spec.output.to_string(),
-        pre: spec.shape[..axis].to_vec(),
-        post: spec.shape[axis + 1..spec.shape.len() - 1].to_vec(),
-        factors,
+        pre: spec.shape[..spec.axis].to_vec(),
+        post: spec.shape[spec.axis + 1..spec.shape.len() - 1].to_vec(),
+        factors: dft_plan::factorize(length),
         fct: spec.inverse.then(|| 1.0 / length as ConstantLiteral),
     };
-    let sized = stage.resize(&input, axis, spec.length)?;
-    let output = if spec.shape.last() == Some(&1) {
-        real_spectrum(&mut stage, &sized, spec.onesided)?
-    } else {
-        match dft_plan::engine(length) {
-            Engine::Packed => stage.transform(&sized)?,
-            Engine::Bluestein => bluestein(&mut stage, &sized, (axis, length))?,
-        }
-    };
+    let output = planned(&mut stage, &input, (spec, route))?;
     bind_output(values, node, 0, output.node, output.shape);
-    Ok(true)
+    Ok(())
 }
 
-fn covered(spec: &DftSpec<'_>) -> bool {
-    match spec.shape.last() {
-        Some(2) => !spec.onesided,
-        Some(1) => !spec.inverse && real_packed(spec.length as usize),
-        _ => false,
+fn planned(
+    stage: &mut Stage<'_, '_>,
+    input: &Value,
+    (spec, route): (&DftSpec<'_>, Route),
+) -> Result<Value, LowerError> {
+    let (axis, length) = (spec.axis, spec.length as usize);
+    if matches!(route, Route::RealInverse) {
+        return real_inverse(stage, input, length);
+    }
+    let sized = stage.resize(input, axis, spec.length)?;
+    match route {
+        Route::RealForward => real_spectrum(stage, &sized, spec.onesided),
+        Route::WidenedInverse => {
+            let widened = stage.widen(&sized)?;
+            stage.complex(&widened, (axis, length))
+        }
+        _ => stage.complex(&sized, (axis, length)),
     }
 }
 
-/// A length the real plan runs packed through `radf2..radf5`.
-fn real_packed(length: usize) -> bool {
-    let factors = dft_plan::real_factorize(length);
-    dft_plan::real_engine(length) == Engine::Packed && factors.into_iter().all(has_radf)
-}
-
 impl Stage<'_, '_> {
+    fn complex(
+        &mut self,
+        value: &Value,
+        (axis, length): (usize, usize),
+    ) -> Result<Value, LowerError> {
+        match dft_plan::engine(length) {
+            Engine::Packed => self.transform(value),
+            Engine::Bluestein => bluestein(self, value, (axis, length)),
+        }
+    }
+
+    /// numpy's `ifft` of a real array: the same signal with a zero imaginary part.
+    fn widen(&mut self, value: &Value) -> Result<Value, LowerError> {
+        let zeros = self.zero_leaf("Imag", value.shape.clone())?;
+        let last = value.shape.len() - 1;
+        concat_pair(self.program, self.node, value, &zeros, last)
+    }
+
     /// `value` cropped to its first `length` entries along `axis`.
     pub(super) fn crop(&mut self, value: &Value, axis: usize, length: u64) -> Value {
         let rank = value.shape.len();
@@ -99,7 +145,12 @@ impl Stage<'_, '_> {
     }
 
     /// `numpy`'s `n=`: crop when the signal is longer than `length`, zero-pad when shorter.
-    fn resize(&mut self, value: &Value, axis: usize, length: u64) -> Result<Value, LowerError> {
+    pub(super) fn resize(
+        &mut self,
+        value: &Value,
+        axis: usize,
+        length: u64,
+    ) -> Result<Value, LowerError> {
         let extent = value.shape[axis];
         if length < extent {
             return Ok(self.crop(value, axis, length));
