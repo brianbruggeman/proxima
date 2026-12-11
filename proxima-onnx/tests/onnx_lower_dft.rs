@@ -231,3 +231,53 @@ fn inverse_reproduces_every_reference_word_bit_for_bit() {
         "(index, got, want) mismatches: {mismatches:x?}"
     );
 }
+
+fn two_point_graph<'a>(signal: TensorProto<'a>) -> GraphProto<'a> {
+    let node = NodeProto {
+        input: vec!["x"],
+        output: vec!["y"],
+        op_type: "DFT",
+        name: "dft",
+        attribute: vec![flag("axis", 1)],
+        ..NodeProto::default()
+    };
+    GraphProto {
+        node: vec![node],
+        name: "dft_graph",
+        initializer: vec![signal],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    }
+}
+
+#[test]
+fn a_double_precision_dft_is_refused_with_its_dtype() {
+    let signal = TensorProto {
+        dims: vec![1, 2, 2],
+        data_type: 11,
+        double_data: vec![1.0, 0.5, -2.0, 0.25],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let error = evaluate(&two_point_graph(signal)).expect_err("the codec cannot carry the tables");
+    let message = format!("{error}");
+    assert!(message.contains("PROXIMAONNX-195"), "{message}");
+    assert!(message.contains("DFT of"), "{message}");
+}
+
+#[test]
+fn altered_control_the_same_signal_in_single_precision_lowers() {
+    let signal = TensorProto {
+        dims: vec![1, 2, 2],
+        data_type: 1,
+        float_data: vec![1.0, 0.5, -2.0, 0.25],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let (values, shape) = evaluate(&two_point_graph(signal)).expect("single precision lowers");
+    assert_eq!(shape, vec![1, 2, 2]);
+    assert_eq!(values, vec![-1.0, 0.75, 3.0, 0.25]);
+}
