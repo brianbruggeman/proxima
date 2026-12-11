@@ -13,9 +13,11 @@ use alloc::vec::Vec;
 use proxima_numeric::DType;
 #[cfg(proxima_lower_front)]
 use proxima_tensor::bind::LeafFormats;
-use proxima_tensor::{NodeId, TensorError};
 #[cfg(proxima_lower_front)]
-use proxima_tensor::{Executes, Form, Op, QuantizedBlock, Shapes, block_node_ids, index_node_ids};
+use proxima_tensor::{
+    Executes, Form, Op, QuantizedBlock, Shapes, block_node_ids, index_subgraph_ids,
+};
+use proxima_tensor::{NodeId, TensorError};
 
 #[cfg(proxima_lower_front)]
 use crate::lowering::Codec;
@@ -55,7 +57,8 @@ fn within_device_word(dtype: DType, facts: &Executes) -> bool {
     }
 }
 
-// a gather's `indices` node is an exact integer carried in the device word, and a packed
+// a gather's `indices` node and the integer subgraph that computes it (a negative-index wrap's compare, add
+// and select over an index input) are exact integers carried in the device word, and a packed
 // operand's declared dtype only marks "these are bytes"; both are exempt as in the reference
 // executor's own gate
 #[cfg(proxima_lower_front)]
@@ -64,7 +67,7 @@ pub(crate) fn reject_unsupported_gpu_dtype(
     packed_nodes: &BTreeSet<NodeId>,
     facts: &Executes,
 ) -> Result<(), TensorError> {
-    let index_nodes = index_node_ids(program);
+    let index_nodes = index_subgraph_ids(program);
     for (position, expr) in program.iter().enumerate() {
         let node = NodeId(position as u32);
         if index_nodes.contains(&node) || packed_nodes.contains(&node) {
@@ -74,7 +77,7 @@ pub(crate) fn reject_unsupported_gpu_dtype(
             return Err(TensorError::NotLowerable {
                 node,
                 reason: "the device holds only float operands within its word, \
-                         except for a gather's indices",
+                         except for a gather's indices and the integers that compute them",
             });
         }
     }

@@ -1213,6 +1213,72 @@ pub(crate) fn push_indices_node(map: &IndexMap, nodes: &mut BTreeSet<NodeId>) {
     }
 }
 
+fn data_operand_edges(program: &[Op]) -> Vec<(NodeId, NodeId)> {
+    let mut edges = Vec::new();
+    for (position, expr) in program.iter().enumerate() {
+        let reader = NodeId(position as u32);
+        match expr {
+            Op::Elementwise { operands, .. } => {
+                edges.extend(operands.iter().map(|(operand, _)| (reader, *operand)));
+            }
+            Op::Reduce(fold) => edges.push((reader, fold.operand)),
+            Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. } => {}
+        }
+    }
+    edges
+}
+
+/// The gather's index subgraph: every [`index_node_ids`] node plus the
+/// operands its elementwise nodes read transitively (a negative-index wrap's
+/// compare, add and select over an index input), minus any node some node
+/// outside the subgraph also reads as data. A non-float32 input outside this
+/// set feeds ordinary arithmetic and stays rejected by a float-only executor's dtype gate.
+#[must_use]
+pub fn index_subgraph_ids(program: &[Op]) -> BTreeSet<NodeId> {
+    let edges = data_operand_edges(program);
+    let mut members = index_node_ids(program);
+    grow_through_elementwise(program, &edges, &mut members);
+    prune_escaping(&edges, &mut members);
+    members
+}
+
+fn grow_through_elementwise(
+    program: &[Op],
+    edges: &[(NodeId, NodeId)],
+    members: &mut BTreeSet<NodeId>,
+) {
+    loop {
+        let grown: Vec<NodeId> = edges
+            .iter()
+            .filter(|(reader, operand)| {
+                members.contains(reader)
+                    && !members.contains(operand)
+                    && matches!(program.get(reader.0 as usize), Some(Op::Elementwise { .. }))
+            })
+            .map(|(_, operand)| *operand)
+            .collect();
+        if grown.is_empty() {
+            return;
+        }
+        members.extend(grown);
+    }
+}
+
+fn prune_escaping(edges: &[(NodeId, NodeId)], members: &mut BTreeSet<NodeId>) {
+    loop {
+        let escaping: Vec<NodeId> = edges
+            .iter()
+            .filter(|(reader, operand)| !members.contains(reader) && members.contains(operand))
+            .map(|(_, operand)| *operand)
+            .collect();
+        if escaping.is_empty() {
+            return;
+        }
+        for operand in escaping {
+            members.remove(&operand);
+        }
+    }
+}
 /// Per-node retire sets over the *emitted* (post-fusion) node sequence:
 /// `result[p]` is every node whose last read is `resolved[p]`. Distinct from
 /// [`live::annotate`], which computes liveness over the PROGRAM's own

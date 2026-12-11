@@ -175,6 +175,17 @@ fn float_layout_admit_keeps_gather_index_exemption() {
         reject_unsupported_gpu_dtype(&not_an_index, &BTreeSet::new(), &executes()).is_err(),
         "Int32 as a non-index operand stays rejected"
     );
+
+    let wrapped = wrap_index_reads(program.clone(), false);
+    reject_unsupported_gpu_dtype(&wrapped, &BTreeSet::new(), &executes())
+        .expect("the Int32 input read only by the index wrap stays exempt");
+
+    let escaping = wrap_index_reads(program, true);
+    let rejection = reject_unsupported_gpu_dtype(&escaping, &BTreeSet::new(), &executes());
+    assert!(
+        matches!(rejection, Err(TensorError::NotLowerable { node, .. }) if node == NodeId(1)),
+        "an index input also read as data stays rejected: {rejection:?}"
+    );
 }
 
 #[test]
@@ -271,4 +282,43 @@ fn zero_length_input_reserves_the_capacity_of_its_own_dtype() {
         physical,
         allocation_capacity(0, dtype).expect("capacity of one element") as u64
     );
+}
+
+// the negative-index wrap `Select(0 > idx, idx + extent, idx)` reads a gathered program's index
+// input through ordinary elementwise nodes before the gather's `indices` node; `escapes` adds one
+// more reader of that input outside the wrap. every dtype comes from the program it wraps.
+fn wrap_index_reads(mut program: Vec<Op>, escapes: bool) -> Vec<Op> {
+    let (table_dtype, indices_dtype) = (program[0].dtype(), program[1].dtype());
+    let ids = NodeId(1);
+    let read = || IndexMap::Affine(map::projection(1, &[0]));
+    let mut elementwise = |dtype, body, operands: Vec<NodeId>| {
+        let operands = operands.into_iter().map(|node| (node, read())).collect();
+        append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body,
+                operands,
+                name: None,
+            },
+        )
+    };
+    let negative = elementwise(table_dtype, ScalarOp::Greater, vec![ids, ids]);
+    let shifted = elementwise(table_dtype, ScalarOp::Add, vec![ids, ids]);
+    let wrapped = elementwise(
+        indices_dtype,
+        ScalarOp::Select,
+        vec![negative, shifted, ids],
+    );
+    if escapes {
+        elementwise(table_dtype, ScalarOp::Negate, vec![ids]);
+    }
+    let Op::Elementwise { operands, .. } = &mut program[2] else {
+        unreachable!("the gathered program ends in its negate");
+    };
+    let (_, IndexMap::Computed { indices, .. }) = &mut operands[0] else {
+        unreachable!("the negate reads the table through computed indices");
+    };
+    *indices = wrapped;
+    program
 }

@@ -180,14 +180,12 @@ use half::{bf16, f16};
 
 // the per-codec on-disk modules the tests name
 #[cfg(test)]
-use proxima_gguf::quant::{
-    iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q4_k, q5_1, q5_k, q6_k, q8_0,
-};
+use proxima_gguf::quant::{iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q4_k, q5_1, q5_k, q6_k, q8_0};
 
 use crate::bind::{
     self, BoundOp, BoundOpKind, ComposedBody, Executes, Form, MoeWeighting, ReadyBatch, StepArg,
-    block_node_ids, dead_resolved_nodes, index_node_ids, node_retirement, push_indices_node,
-    read_nodes,
+    block_node_ids, dead_resolved_nodes, index_node_ids, index_subgraph_ids, node_retirement,
+    push_indices_node, read_nodes,
 };
 #[cfg(feature = "config")]
 use crate::config::TensorExecutionConfig;
@@ -263,13 +261,13 @@ pub use epilogue::*;
 pub use gemm_dot_quant::*;
 #[cfg(target_arch = "aarch64")]
 use gemm_packed::*;
-#[cfg(target_arch = "aarch64")]
-use reduce_scale_split::*;
 #[cfg(all(target_arch = "x86_64", feature = "q6k-int8-dot"))]
 use gemm_q6k_avx2::dot_q6k_q8k_block_avx2;
 pub use gemm_q8_0_act::matmul_q8_0_activation_f32;
 use gemm_q8_0_act::*;
 pub use gemm_q8k::*;
+#[cfg(target_arch = "aarch64")]
+use reduce_scale_split::*;
 // every item gemm_tile exports `pub` is aarch64-gated; glob re-exporting an
 // empty pub set fails to compile on other targets. `PackedWidthPanels` stays
 // `pub(super)` on every target (one `run_reduce` signature everywhere), so
