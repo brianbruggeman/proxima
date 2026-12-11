@@ -35,11 +35,11 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, attribute_dtype, bind_output, broadcast_shapes, build_elementwise,
-    build_pointwise, build_reduce, constant_scalar, declared_dtype, folded_array, identity_pattern,
-    lookup, lookup_materialized, materialize_view, onnx_dtype_to_op_dtype, operand_pattern,
-    optional_input, pad_axis, physical_read, plain_value, plan_pool, require_merged,
-    resolve_constant_array, scalar_broadcast_pattern, single_term_axis, window_axis,
-    window_materialize,
+    build_pointwise, build_reduce, constant_scalar, declared_dtype, dtype_or_error,
+    exact_integer_limit, folded_array, identity_pattern, lookup, lookup_materialized,
+    materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis,
+    physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
+    scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -3322,23 +3322,54 @@ pub(super) fn lower_blackman_window(
     lower_cosine_window(program, values, node, fold, (0.42, 0.5, 0.08))
 }
 
-fn require_float_fmod(
+fn require_exact_mod_operands(
+    program: &[Op],
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    lhs: &Value,
+) -> Result<(), LowerError> {
+    let dtype = dtype_or_error(program, lhs.node, node)?;
+    let limit = exact_integer_limit(dtype).ok_or_else(|| {
+        reject(
+            node,
+            alloc::format!("integer Mod needs an exact-integer compute type, {dtype:?} has none"),
+        )
+    })?;
+    for name in &node.input {
+        let past = fold.initializer_data.get(*name).is_some_and(|data| {
+            data.iter()
+                .any(|value| value.abs() > limit as ConstantLiteral)
+        });
+        if past {
+            let reason = alloc::format!(
+                "integer Mod operand {name:?} holds a value above the {limit} its compute type {dtype:?} stores exactly"
+            );
+            return Err(reject(node, reason));
+        }
+    }
+    Ok(())
+}
+
+/// The rounding `Mod` applies to the quotient: [`ScalarOp::Trunc`] for `fmod = 1` (the dividend's
+/// sign), [`ScalarOp::Floor`] for an integer input at `fmod = 0` (the divisor's sign). The class
+/// comes from the declared element type, never the compute dtype an integer is stored in.
+fn mod_rounding(
     program: &[Op],
     values: &alloc::collections::BTreeMap<String, Value>,
     fold: &FoldState,
-    node: &NodeProto<'_>,
-) -> Result<(), LowerError> {
+    (node, lhs): (&NodeProto<'_>, &Value),
+) -> Result<ScalarOp, LowerError> {
     let dividend = node
         .input
         .first()
         .ok_or_else(|| reject(node, "Mod has no dividend".to_string()))?;
     let declared = declared_dtype(program, values, fold, (node, dividend))?;
     match (!declared.is_float(), attr_int(node, "fmod").unwrap_or(0)) {
-        (true, 0) => Err(reject(
-            node,
-            "integer Mod with fmod 0 (floor semantics) is not lowered yet".to_string(),
-        )),
-        (true, _) | (false, 1) => Ok(()),
+        (true, 0) => {
+            require_exact_mod_operands(program, fold, node, lhs)?;
+            Ok(ScalarOp::Floor)
+        }
+        (true, _) | (false, 1) => Ok(ScalarOp::Trunc),
         (false, _) => Err(reject(
             node,
             "Mod on floating inputs requires the fmod attribute to be 1".to_string(),
@@ -3346,8 +3377,9 @@ fn require_float_fmod(
     }
 }
 
-/// `Mod(a, b)` with `fmod = 1`: `a - b * Trunc(a / b)`, the C `fmod` sign rule, built from
-/// [`ScalarOp::Divide`], [`ScalarOp::Trunc`], [`ScalarOp::Multiply`] and [`ScalarOp::Subtract`].
+/// `Mod(a, b)`: `a - b * round(a / b)`, built from [`ScalarOp::Divide`], [`mod_rounding`]'s
+/// op, [`ScalarOp::Multiply`] and [`ScalarOp::Subtract`]; `Trunc` is the C `fmod` sign rule,
+/// `Floor` the integer default that takes the divisor's sign.
 pub(super) fn lower_mod(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
@@ -3356,7 +3388,7 @@ pub(super) fn lower_mod(
 ) -> Result<(), LowerError> {
     let lhs = lookup(values, node, 0)?.clone();
     let rhs = lookup(values, node, 1)?.clone();
-    require_float_fmod(program, values, fold, node)?;
+    let rounding = mod_rounding(program, values, fold, (node, &lhs))?;
     let out_shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
     let rank = out_shape.len();
     let read_lhs = (
@@ -3372,7 +3404,7 @@ pub(super) fn lower_mod(
         ScalarOp::Divide,
         alloc::vec![read_lhs.clone(), read_rhs.clone()],
     );
-    let whole = pointwise(program, ScalarOp::Trunc, quotient, rank);
+    let whole = pointwise(program, rounding, quotient, rank);
     let whole_read = (whole, IndexMap::Affine(identity_pattern(rank)));
     let product = build_elementwise(
         program,

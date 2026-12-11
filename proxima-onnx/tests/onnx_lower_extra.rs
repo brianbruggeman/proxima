@@ -3469,6 +3469,62 @@ fn onnx_lower_extra_mod_live_integer_fmod_one_takes_the_dividend_sign() {
     );
 }
 
+// node test test_mod_mixed_sign_int8: fmod = 0 takes the divisor's sign
+#[test]
+fn onnx_lower_extra_mod_live_signed_integer_takes_the_divisor_sign() {
+    let actual = live_mod(3, Vec::new(), (&MIXED_SIGN_DIVIDEND, &MIXED_SIGN_DIVISOR))
+        .expect("integer Mod with fmod 0 lowers");
+
+    assert_eq!(actual, [0.0, -2.0, 5.0, 0.0, 2.0, 3.0]);
+    assert_ne!(
+        actual,
+        [0.0, 1.0, 5.0, 0.0, -1.0, 3.0],
+        "control: the dividend's sign would differ"
+    );
+}
+
+// node test test_mod_uint8: x = [4, 7, 5], y = [2, 3, 8] -> [0, 1, 5]
+#[test]
+fn onnx_lower_extra_mod_live_unsigned_integer_matches_the_node_test() {
+    let actual =
+        live_mod(2, Vec::new(), (&[4.0, 7.0, 5.0], &[2.0, 3.0, 8.0])).expect("unsigned Mod lowers");
+
+    assert_eq!(actual, [0.0, 1.0, 5.0]);
+    assert_ne!(
+        actual,
+        [0.0, 1.0, 4.0],
+        "control: an altered remainder differs"
+    );
+}
+
+#[test]
+fn onnx_lower_extra_mod_integer_constant_past_the_exact_range_is_refused_by_limit() {
+    let graph = GraphProto {
+        node: vec![node("Mod", &["x", "z"], "y", Vec::new())],
+        name: "past_exact",
+        input: vec![live_input("x", 6, 1)],
+        initializer: vec![TensorProto {
+            dims: vec![1],
+            data_type: 6,
+            int32_data: vec![20_000_001],
+            name: "z",
+            ..TensorProto::default()
+        }],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let outcome = lower_graph(&graph);
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("16777216")),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn onnx_lower_extra_mod_live_float_without_fmod_still_names_the_attribute() {
     let outcome = live_mod(1, Vec::new(), (&[5.0], &[3.0]));
@@ -3521,7 +3577,7 @@ fn onnx_lower_extra_mod_float_with_fmod_one_does_not_name_the_attribute() {
 
 // node tests test_mod_int64_fmod, test_mod_mixed_sign_int*: integer Mod over
 // lower-time constants folds at lower time (PROXIMAONNX-141); live integer Mod
-// still waits for PROXIMAONNX-5's integer storage
+// lowers to the floor form (the tests above)
 #[test]
 fn onnx_lower_extra_mod_integer_constants_fold_at_lower_time() {
     let (actual, _) = mod_outcome!(
