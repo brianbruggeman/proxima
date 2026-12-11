@@ -1762,7 +1762,8 @@ fn reads_as_tensor(
         return false;
     }
     match node.op_type {
-        "Slice" | "Unsqueeze" | "If" | "Loop" => false,
+        "Slice" | "Unsqueeze" | "If" => false,
+        "Loop" => index >= 2,
         "Size" => !data_folded,
         "Gather" => index <= 1 && (!data_folded || gather_indices_live(values, fold, node)),
         "Concat" => !data_folded,

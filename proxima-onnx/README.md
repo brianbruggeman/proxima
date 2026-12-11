@@ -12,7 +12,7 @@ The parser core operates on `&[u8]` and never performs IO. Field numbers and enu
 
 ## Lower-time folds
 
-Elementwise ops whose operands are all lower-time constants fold in the lowering and never become a live `Op`, so a `Pad` fill or a `Loop` trip count computed by an ONNX function body stays readable as a constant. Every lower-time scalar read goes through the fold state's arrays, so a folded result is read the same way an initializer is. `tests/onnx_folded_scalar.rs` reads a `Pad` fill computed by `Sub`.
+Elementwise ops whose operands are all lower-time constants fold in the lowering and never become a live `Op`, so a `Pad` fill or a `Loop` trip count computed by an ONNX function body stays readable as a constant. Every lower-time scalar read goes through the fold state's arrays, so a folded result is read the same way an initializer is. `tests/onnx_folded_scalar.rs` reads a `Pad` fill computed by `Sub`. A `Loop` state input pinned by value binds as a tensor read; `tests/onnx_loop_pinned_state.rs` unrolls one.
 
 ## Tiers and features
 
