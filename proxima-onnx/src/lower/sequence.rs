@@ -15,8 +15,9 @@ use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::{
-    FoldState, LowerError, Value, attr_int, concat_pair, folded_array, lookup, materialize_view,
-    onnx_dtype_to_op_dtype, optional_input, slice_axis_range,
+    FoldState, LowerError, Value, attr_int, branch_value, concat_pair, folded_array, lookup,
+    lower_subgraph_nodes, materialize_view, onnx_dtype_to_op_dtype, optional_input,
+    required_graph_attr, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -280,6 +281,87 @@ pub(super) fn lower_concat_from(
         .first()
         .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
     values.insert((*output).to_string(), joined);
+    Ok(())
+}
+
+/// One `SequenceMap` input: a sequence supplies its element `k` to iteration
+/// `k`, a tensor is passed unchanged to every iteration.
+enum MapInput {
+    Each(Vec<Value>),
+    Whole(Value),
+}
+
+fn map_inputs(
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(Vec<MapInput>, usize), LowerError> {
+    let mut inputs = Vec::with_capacity(node.input.len());
+    let mut length: Option<usize> = None;
+    for (index, name) in node.input.iter().enumerate() {
+        if let Some(elements) = fold.sequences.get(*name) {
+            if length.is_some_and(|known| known != elements.len()) {
+                return Err(reject(
+                    node,
+                    format!(
+                        "input sequences differ in length: {} then {}",
+                        length.unwrap_or_default(),
+                        elements.len()
+                    ),
+                ));
+            }
+            length = Some(elements.len());
+            inputs.push(MapInput::Each(elements.clone()));
+        } else {
+            inputs.push(MapInput::Whole(lookup(values, node, index)?.clone()));
+        }
+    }
+    let count =
+        length.ok_or_else(|| reject(node, "needs at least one sequence input".to_string()))?;
+    Ok((inputs, count))
+}
+
+/// `SequenceMap`: the body subgraph lowered once per element through
+/// [`lower_subgraph_nodes`], the way `lower_scan` re-binds its body inputs
+/// each iteration; body output `j` of iteration `k` is element `k` of output
+/// sequence `j`.
+pub(super) fn lower_map(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let body = required_graph_attr(node, "body")?;
+    let (inputs, count) = map_inputs(values, fold, node)?;
+    if body.input.len() != inputs.len() || body.output.len() != node.output.len() {
+        return Err(reject(
+            node,
+            format!(
+                "body has {} inputs and {} outputs but the node has {} and {}",
+                body.input.len(),
+                body.output.len(),
+                inputs.len(),
+                node.output.len()
+            ),
+        ));
+    }
+    let mut results: Vec<Vec<Value>> = alloc::vec![Vec::with_capacity(count); body.output.len()];
+    for step in 0..count {
+        for (declared, input) in body.input.iter().zip(&inputs) {
+            let bound = match input {
+                MapInput::Each(elements) => elements[step].clone(),
+                MapInput::Whole(value) => value.clone(),
+            };
+            values.insert(declared.name.to_string(), bound);
+        }
+        lower_subgraph_nodes(program, values, fold, body)?;
+        for (declared, pieces) in body.output.iter().zip(results.iter_mut()) {
+            pieces.push(branch_value(program, values, fold, node, declared.name)?);
+        }
+    }
+    for (name, pieces) in node.output.iter().zip(results) {
+        fold.sequences.insert((*name).to_string(), pieces);
+    }
     Ok(())
 }
 

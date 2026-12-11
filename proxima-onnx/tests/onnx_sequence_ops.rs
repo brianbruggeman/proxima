@@ -627,6 +627,65 @@ fn concat_from_sequence_of_nothing_is_refused_by_name() {
     );
 }
 
+fn add_body() -> AttributeProto<'static> {
+    let body = GraphProto {
+        node: vec![node("Add", &["left", "right"], "total")],
+        input: vec![tensor_info("left", &[]), tensor_info("right", &[])],
+        output: vec![tensor_info("total", &[])],
+        ..GraphProto::default()
+    };
+    AttributeProto {
+        name: "body",
+        g: Some(body),
+        ..AttributeProto::default()
+    }
+}
+
+fn map_add_shapes(
+    sequence: &[&[u64]],
+    other: Option<&[&[u64]]>,
+) -> Result<Vec<Vec<u64>>, LowerError> {
+    let second = if other.is_some() { "t" } else { "x" };
+    let mut mapper = node("SequenceMap", &["s", second], "r");
+    mapper.attribute = vec![add_body()];
+    let mut inputs = vec![sequence_info("s")];
+    let mut structures = sequence_of(sequence);
+    match other {
+        Some(shapes) => {
+            inputs.push(sequence_info("t"));
+            let shapes = shapes.iter().map(|shape| shape.to_vec()).collect();
+            structures.insert("t".to_string(), InputStructure::Sequence(shapes));
+        }
+        None => inputs.push(tensor_info("x", &[2])),
+    }
+    let model = graph(mapper, inputs, sequence_info("r"));
+    lower(&model, &structures).map(|lowered| output_shapes(&lowered))
+}
+
+#[test]
+fn sequence_map_lowers_its_body_once_per_element_of_two_sequences() {
+    let added = map_add_shapes(&[&[2], &[3]], Some(&[&[2], &[3]])).expect("map lowers");
+
+    assert_eq!(added, vec![vec![2], vec![3]]);
+    assert_ne!(added, vec![vec![2]]);
+}
+
+#[test]
+fn sequence_map_passes_a_tensor_input_to_every_iteration() {
+    let added = map_add_shapes(&[&[2], &[2], &[2]], None).expect("map lowers");
+
+    assert_eq!(added, vec![vec![2]; 3]);
+    assert_ne!(added.len(), 2);
+}
+
+#[test]
+fn sequence_map_over_sequences_of_unequal_length_is_refused_with_both_lengths() {
+    let refusal = map_add_shapes(&[&[2], &[3]], Some(&[&[2]])).expect_err("2 against 1");
+
+    let message = refusal.to_string();
+    assert!(message.contains("2 then 1"), "{message}");
+}
+
 #[test]
 fn sequence_at_past_the_end_is_refused_with_the_length() {
     let refusal = sequence_at_shapes(3).expect_err("3 is out of range");
