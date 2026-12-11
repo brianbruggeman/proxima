@@ -136,6 +136,20 @@ impl Stage<'_, '_> {
         }
     }
 
+    /// `ROTX90<fwd>` (pocketfft_hdronly.h:293): a quarter turn, signed by direction.
+    pub(super) fn quarter_turn(&mut self, value: &Complex) -> Complex {
+        let (real, imag) = value;
+        match self.forward {
+            true => (imag.clone(), self.negate(real)),
+            false => (self.negate(imag), real.clone()),
+        }
+    }
+
+    /// `(fwd ? -1 : 1) * word`: the header's direction sign on an imaginary constant.
+    pub(super) fn directed(&self, word: ConstantLiteral) -> ConstantLiteral {
+        if self.forward { -word } else { word }
+    }
+
     /// The digit axis of the physical digit at `index` among a leg's iteration axes, which are
     /// the leg axis, then every other digit in physical order.
     fn digit_axis(&self, pass: &Pass, index: usize) -> usize {
