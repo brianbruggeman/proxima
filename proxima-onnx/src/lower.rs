@@ -5598,21 +5598,15 @@ fn lower_loop(
             ));
         }
     };
-    if let Some(cond_name) = optional_input(node, 1) {
-        match constant_scalar_value(cond_name, &fold.initializer_data, &fold.constant_values) {
-            Some(value) if value != 0.0 => {}
-            Some(_) => {
-                return Err(boundary(
-                    "initial cond is a lower-time-constant false, zero iterations is not modeled",
-                ));
-            }
-            None => {
-                return Err(boundary(
-                    "cond is only known from computed data, so iterations may terminate early at runtime",
-                ));
-            }
+    let cond_name = optional_input(node, 1);
+    let mut condition = match cond_name {
+        Some(cond_name) => {
+            constant_scalar_value(cond_name, &fold.initializer_data, &fold.constant_values)
+                .ok_or_else(|| boundary(COMPUTED_CONDITION))?
         }
-    }
+        None => 1.0,
+    };
+    let trip_count = if condition == 0.0 { 0 } else { trip_count };
 
     let body = required_graph_attr(node, "body")?;
     let num_state = node.input.len().saturating_sub(2);
@@ -5647,16 +5641,20 @@ fn lower_loop(
                 },
             );
         }
-        let cond_node = constant_scalar(program, 1.0);
-        values.insert(
-            body.input[1].name.to_string(),
-            Value {
-                node: cond_node,
-                shape: Vec::new(),
-                view: None,
-                flatten_source: None,
-            },
-        );
+        let cond_dtype = cond_name.and_then(|cond| fold.constant_dtypes.get(cond).copied());
+        record_iteration(fold, body.input[1].name, cond_dtype, condition);
+        if reads_as_data(body, body.input[1].name) {
+            let cond_node = constant_scalar(program, condition);
+            values.insert(
+                body.input[1].name.to_string(),
+                Value {
+                    node: cond_node,
+                    shape: Vec::new(),
+                    view: None,
+                    flatten_source: None,
+                },
+            );
+        }
         for (state_index, state_value) in state.iter().enumerate() {
             values.insert(
                 body.input[state_index + 2].name.to_string(),
@@ -5673,6 +5671,16 @@ fn lower_loop(
             let output = body.output[scan_start + index].name;
             pieces.push(lookup_by_name(values, output, "Loop", node.name)?.clone());
         }
+        condition = folded_condition(fold, body.output[0].name)
+            .ok_or_else(|| boundary(COMPUTED_CONDITION))?;
+        if condition == 0.0 {
+            break;
+        }
+    }
+    if scans.iter().any(Vec::is_empty) {
+        return Err(boundary(
+            "zero iterations leave a scan output with no element to stack",
+        ));
     }
 
     for (index, state_value) in state.iter().enumerate() {
@@ -5690,6 +5698,8 @@ fn lower_loop(
     }
     Ok(())
 }
+
+const COMPUTED_CONDITION: &str = "the Loop's condition is only known from computed data, so iterations may terminate early at runtime";
 
 // a counter only read through value-carrying ops stays a fold, so a Slice bound built from it is lower-time
 fn reads_as_data(body: &GraphProto<'_>, name: &str) -> bool {
@@ -12743,13 +12753,22 @@ mod tests {
         let state_initializer = f32_initializer("state0", &[], &[0.0]);
         let one_initializer = f32_initializer("one", &[], &[1.0]);
         let body = GraphProto {
-            node: vec![NodeProto {
-                input: vec!["state_in", "one"],
-                output: vec!["state_out"],
-                op_type: "Add",
-                name: "body_add",
-                ..NodeProto::default()
-            }],
+            node: vec![
+                NodeProto {
+                    input: vec!["state_in", "one"],
+                    output: vec!["state_out"],
+                    op_type: "Add",
+                    name: "body_add",
+                    ..NodeProto::default()
+                },
+                NodeProto {
+                    input: vec!["cond_in"],
+                    output: vec!["cond_out_unused"],
+                    op_type: "Identity",
+                    name: "body_cond",
+                    ..NodeProto::default()
+                },
+            ],
             name: "loop_body",
             input: vec![
                 ValueInfoProto {

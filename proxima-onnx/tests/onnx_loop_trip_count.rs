@@ -97,46 +97,75 @@ fn scalar_int64(name: &'static str) -> ValueInfoProto<'static> {
     }
 }
 
-fn body() -> GraphProto<'static> {
+fn cond_passes_through() -> Vec<NodeProto<'static>> {
+    vec![node("Identity", &["cond_in"], "cond_out", vec![])]
+}
+
+fn cond_false_from_iteration_two() -> Vec<NodeProto<'static>> {
+    vec![
+        constant(tensor("two", 7, &[], &[2.0])),
+        node("Less", &["iter_count", "two"], "cond_out", vec![]),
+    ]
+}
+
+fn cond_from_data() -> Vec<NodeProto<'static>> {
+    vec![node("Less", &["y_out", "slice_out"], "cond_out", vec![])]
+}
+
+fn body(cond_nodes: Vec<NodeProto<'static>>, with_scan: bool) -> GraphProto<'static> {
+    let mut outputs = vec![info("cond_out"), info("y_out")];
+    let mut nodes = body_nodes();
+    nodes.extend(cond_nodes);
+    if with_scan {
+        nodes.push(node("Identity", &["y_out"], "scan_out", vec![]));
+        outputs.push(info("scan_out"));
+    }
     GraphProto {
-        node: vec![
-            constant(tensor("x", 1, &[5], &[1.0, 2.0, 3.0, 4.0, 5.0])),
-            constant(tensor("one", 7, &[], &[1.0])),
-            constant(tensor("axes_zero", 7, &[1], &[0.0])),
-            node("Identity", &["cond_in"], "cond_out", vec![]),
-            node("Add", &["iter_count", "one"], "end", vec![]),
-            node(
-                "Unsqueeze",
-                &["iter_count", "axes_zero"],
-                "slice_start",
-                vec![],
-            ),
-            node("Unsqueeze", &["end", "axes_zero"], "slice_end", vec![]),
-            node(
-                "Slice",
-                &["x", "slice_start", "slice_end"],
-                "slice_out",
-                vec![],
-            ),
-            node("Add", &["y_in", "slice_out"], "y_out", vec![]),
-            node("Identity", &["y_out"], "scan_out", vec![]),
-        ],
+        node: nodes,
         name: "loop_body",
         input: vec![info("iter_count"), info("cond_in"), info("y_in")],
-        output: vec![info("cond_out"), info("y_out"), info("scan_out")],
+        output: outputs,
         ..GraphProto::default()
     }
 }
 
-fn loop_graph() -> GraphProto<'static> {
+fn body_nodes() -> Vec<NodeProto<'static>> {
+    vec![
+        constant(tensor("x", 1, &[5], &[1.0, 2.0, 3.0, 4.0, 5.0])),
+        constant(tensor("one", 7, &[], &[1.0])),
+        constant(tensor("axes_zero", 7, &[1], &[0.0])),
+        node("Add", &["iter_count", "one"], "end", vec![]),
+        node(
+            "Unsqueeze",
+            &["iter_count", "axes_zero"],
+            "slice_start",
+            vec![],
+        ),
+        node("Unsqueeze", &["end", "axes_zero"], "slice_end", vec![]),
+        node(
+            "Slice",
+            &["x", "slice_start", "slice_end"],
+            "slice_out",
+            vec![],
+        ),
+        node("Add", &["y_in", "slice_out"], "y_out", vec![]),
+    ]
+}
+
+fn loop_graph_of(cond_nodes: Vec<NodeProto<'static>>, with_scan: bool) -> GraphProto<'static> {
     let body_attribute = AttributeProto {
         name: "body",
-        g: Some(body()),
+        g: Some(body(cond_nodes, with_scan)),
         ..AttributeProto::default()
+    };
+    let names = if with_scan {
+        vec!["res_y", "res_scan"]
+    } else {
+        vec!["res_y"]
     };
     GraphProto {
         node: vec![NodeProto {
-            output: vec!["res_y", "res_scan"],
+            output: names.clone(),
             ..node(
                 "Loop",
                 &["trip_count", "cond", "y"],
@@ -147,15 +176,19 @@ fn loop_graph() -> GraphProto<'static> {
         name: "loop11",
         initializer: vec![tensor("y", 1, &[1], &[-2.0])],
         input: vec![scalar_int64("trip_count"), info("cond")],
-        output: vec![info("res_y"), info("res_scan")],
+        output: names.into_iter().map(info).collect(),
         ..GraphProto::default()
     }
 }
 
-fn pinned(trip_count: ConstantLiteral) -> NamedTensors {
+fn loop_graph() -> GraphProto<'static> {
+    loop_graph_of(cond_passes_through(), true)
+}
+
+fn pinned(trip_count: ConstantLiteral, cond: ConstantLiteral) -> NamedTensors {
     [
         ("trip_count".to_string(), vec![trip_count]),
-        ("cond".to_string(), vec![1.0]),
+        ("cond".to_string(), vec![cond]),
     ]
     .into_iter()
     .collect()
@@ -175,10 +208,62 @@ fn evaluate(lowered: &Lowered, which: usize) -> Outcome<Vec<ConstantLiteral>> {
 }
 
 fn run(trip_count: ConstantLiteral, which: usize) -> Outcome<Vec<ConstantLiteral>> {
-    let graph = loop_graph();
-    let lowered = lower_graph_pinned_with_values(&graph, &BTreeMap::new(), &pinned(trip_count))
-        .map_err(|source| source.to_string())?;
+    run_graph(&loop_graph(), trip_count, 1.0, which)
+}
+
+fn run_graph(
+    graph: &GraphProto<'static>,
+    trip_count: ConstantLiteral,
+    cond: ConstantLiteral,
+    which: usize,
+) -> Outcome<Vec<ConstantLiteral>> {
+    let lowered =
+        lower_graph_pinned_with_values(graph, &BTreeMap::new(), &pinned(trip_count, cond))
+            .map_err(|source| source.to_string())?;
     evaluate(&lowered, which)
+}
+
+#[test]
+fn a_cond_out_that_folds_false_at_iteration_two_stops_with_three_steps() -> Outcome {
+    let graph = loop_graph_of(cond_false_from_iteration_two(), true);
+
+    let state = run_graph(&graph, 5.0, 1.0, 0)?;
+    let scan = run_graph(&graph, 5.0, 1.0, 1)?;
+
+    assert_close!("stopped y", state, [4.0]);
+    assert_close!("stopped scan", scan, [-1.0, 1.0, 4.0]);
+    Ok(())
+}
+
+#[test]
+fn an_initial_cond_of_false_runs_zero_iterations_and_returns_the_initial_state() -> Outcome {
+    let graph = loop_graph_of(cond_passes_through(), false);
+
+    let state = run_graph(&graph, 5.0, 0.0, 0)?;
+
+    assert_close!("initial state", state, [-2.0]);
+    Ok(())
+}
+
+#[test]
+fn an_initial_cond_of_false_with_a_scan_output_is_refused_by_name() {
+    let outcome = run_graph(&loop_graph(), 5.0, 0.0, 0);
+
+    let message = outcome.expect_err("an empty scan output cannot be stacked");
+    assert!(message.contains("zero iterations"), "{message}");
+}
+
+#[test]
+fn a_cond_out_computed_from_data_is_refused_by_name() {
+    let graph = loop_graph_of(cond_from_data(), true);
+
+    let outcome = run_graph(&graph, 5.0, 1.0, 0);
+
+    let message = outcome.expect_err("a data-computed cond cannot be unrolled");
+    assert!(
+        message.contains("condition is only known from computed data"),
+        "{message}"
+    );
 }
 
 #[test]
