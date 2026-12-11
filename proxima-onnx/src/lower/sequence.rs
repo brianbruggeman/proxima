@@ -10,11 +10,13 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::extra::reject;
+use super::extra::{materialize_squeeze, normalized_axis, reject};
+use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::{
-    FoldState, LowerError, Value, folded_array, lookup, onnx_dtype_to_op_dtype, optional_input,
+    FoldState, LowerError, Value, attr_int, folded_array, lookup, onnx_dtype_to_op_dtype,
+    optional_input, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -211,6 +213,93 @@ fn bind_sequence(
         .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
     fold.sequences.insert((*name).to_string(), elements);
     Ok(())
+}
+
+/// The lengths of the pieces along an axis of `extent`: one per slice when
+/// `split` is omitted, equal chunks (the last one smaller) for a scalar
+/// `split`, the listed lengths for a 1-D `split`.
+fn piece_lengths(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    extent: u64,
+) -> Result<Option<Vec<u64>>, LowerError> {
+    let Some(name) = optional_input(node, 1) else {
+        return Ok(None);
+    };
+    let literals = folded_array(fold, name).ok_or_else(|| {
+        reject(
+            node,
+            format!("split {name:?} is a runtime value; piece lengths must be known at lower time"),
+        )
+    })?;
+    let given = literals
+        .iter()
+        .map(|&literal| u64::try_from(literal as i64).ok())
+        .collect::<Option<Vec<u64>>>()
+        .ok_or_else(|| reject(node, format!("split {name:?} has a negative length")))?;
+    let scalar = fold
+        .constant_tensor_shapes
+        .get(name)
+        .is_some_and(Vec::is_empty);
+    if !scalar {
+        return exact_partition(node, given, extent).map(Some);
+    }
+    let chunk = given.first().copied().filter(|&chunk| chunk > 0);
+    let chunk = chunk.ok_or_else(|| reject(node, "scalar split must be positive".to_string()))?;
+    let count = extent.div_ceil(chunk);
+    Ok(Some(
+        (0..count)
+            .map(|piece| chunk.min(extent - piece * chunk))
+            .collect(),
+    ))
+}
+
+fn exact_partition(
+    node: &NodeProto<'_>,
+    lengths: Vec<u64>,
+    extent: u64,
+) -> Result<Vec<u64>, LowerError> {
+    let total: u64 = lengths.iter().sum();
+    if total == extent {
+        return Ok(lengths);
+    }
+    Err(reject(
+        node,
+        format!("split lengths sum to {total} but the axis has {extent} elements"),
+    ))
+}
+
+/// `SplitToSequence(input, split?; axis = 0, keepdims = 1)`: each piece is one
+/// [`slice_axis_range`] window along `axis`, the same window `Split` cuts. With
+/// no `split` every slice is its own element and `keepdims = 0` drops the
+/// axis; a given `split` ignores `keepdims`.
+pub(super) fn lower_split_to_sequence(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = input.shape.len();
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(0), rank)?;
+    let extent = input.shape[axis];
+    let given = piece_lengths(fold, node, extent)?;
+    let drop_axis = given.is_none() && attr_int(node, "keepdims").unwrap_or(1) == 0;
+    let lengths = given.unwrap_or_else(|| alloc::vec![1; extent as usize]);
+    let kept: Vec<usize> = (0..rank).filter(|&other| other != axis).collect();
+    let mut start = 0;
+    let mut elements = Vec::with_capacity(lengths.len());
+    for length in lengths {
+        let piece = slice_axis_range(program, &input, axis, start, length);
+        start += length;
+        elements.push(if drop_axis {
+            let shape = kept.iter().map(|&other| piece.shape[other]).collect();
+            materialize_squeeze(program, node, &piece, &kept, shape)?
+        } else {
+            piece
+        });
+    }
+    bind_sequence(fold, node, elements)
 }
 
 /// `SequenceConstruct`: the inputs, in order, become the elements.

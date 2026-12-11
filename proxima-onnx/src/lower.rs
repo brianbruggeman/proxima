@@ -876,6 +876,7 @@ pub fn lower_graph_pinned_cached<'cache>(
 /// decides); every reader above reads both through that one function.
 const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("SequenceInsert", &[2]),
+    ("SplitToSequence", &[1]),
     ("Reshape", &[1]),
     ("Squeeze", &[1]),
     ("Unsqueeze", &[1]),
@@ -1343,6 +1344,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "OptionalGetElement",
     "Optional",
     "SequenceEmpty",
+    "SplitToSequence",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1554,6 +1556,7 @@ fn lower_node(
         "OptionalGetElement" => sequence::lower_get_element(values, fold, node),
         "Optional" => sequence::lower_optional(values, fold, node),
         "SequenceEmpty" => sequence::lower_empty(fold, node),
+        "SplitToSequence" => sequence::lower_split_to_sequence(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

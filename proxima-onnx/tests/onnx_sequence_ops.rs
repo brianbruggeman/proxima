@@ -11,8 +11,8 @@ use proxima_onnx::lower::{
     lower_graph_pinned_structured,
 };
 use proxima_onnx::messages::{
-    Dimension, DimensionValue, GraphProto, NodeProto, TensorProto, TensorShapeProto, TypeProto,
-    TypeProtoTensor, TypeValue, ValueInfoProto,
+    AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
+    TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 use proxima_tensor::op::ConstantLiteral;
 
@@ -402,4 +402,104 @@ fn sequence_insert_at_a_runtime_position_is_refused_by_name() {
         refusal.to_string().contains("runtime_position"),
         "{refusal}"
     );
+}
+
+fn int_attribute(name: &'static str, value: i64) -> AttributeProto<'static> {
+    AttributeProto {
+        name,
+        i: value,
+        ..AttributeProto::default()
+    }
+}
+
+fn split_model(
+    attributes: Vec<AttributeProto<'static>>,
+    split: Option<(Vec<i64>, Vec<i64>)>,
+) -> GraphProto<'static> {
+    let mut splitter = node("SplitToSequence", &["data", "split"], "seq");
+    splitter.attribute = attributes;
+    let mut model = graph(
+        splitter,
+        vec![tensor_info("data", &[3, 6])],
+        sequence_info("seq"),
+    );
+    match split {
+        Some((dims, entries)) => model.initializer.push(TensorProto {
+            data_type: INDEX_ID,
+            dims,
+            int64_data: entries,
+            name: "split",
+            ..TensorProto::default()
+        }),
+        None => model.node[0].input.truncate(1),
+    }
+    model
+}
+
+fn split_shapes(model: &GraphProto<'static>) -> Result<Vec<Vec<u64>>, LowerError> {
+    lower(model, &NamedStructures::new()).map(|lowered| output_shapes(&lowered))
+}
+
+// test_split_to_sequence_1: data (3,6), scalar split 2, axis 1
+#[test]
+fn split_to_sequence_with_a_scalar_split_cuts_equal_chunks() {
+    let model = split_model(vec![int_attribute("axis", 1)], Some((vec![], vec![2])));
+
+    let shapes = split_shapes(&model).expect("scalar split lowers");
+
+    assert_eq!(shapes, vec![vec![3, 2]; 3]);
+    assert_ne!(shapes, vec![vec![3, 2]; 2]);
+}
+
+// test_split_to_sequence_2: data (3,6), split [2,1], axis 0
+#[test]
+fn split_to_sequence_with_a_vector_split_cuts_listed_lengths() {
+    let model = split_model(vec![int_attribute("axis", 0)], Some((vec![2], vec![2, 1])));
+
+    let shapes = split_shapes(&model).expect("vector split lowers");
+
+    assert_eq!(shapes, vec![vec![2, 6], vec![1, 6]]);
+    assert_ne!(shapes, vec![vec![1, 6], vec![2, 6]]);
+}
+
+// test_split_to_sequence_nokeepdims: data (3,6), no split, axis 1, keepdims 0
+#[test]
+fn split_to_sequence_without_keepdims_drops_the_axis_of_each_slice() {
+    let attributes = vec![int_attribute("axis", 1), int_attribute("keepdims", 0)];
+    let model = split_model(attributes, None);
+
+    let shapes = split_shapes(&model).expect("keepdims 0 lowers");
+
+    assert_eq!(shapes, vec![vec![3]; 6]);
+    assert_ne!(shapes, vec![vec![3, 1]; 6]);
+}
+
+#[test]
+fn split_to_sequence_keeps_unit_axes_by_default() {
+    let model = split_model(vec![int_attribute("axis", 0)], None);
+
+    let shapes = split_shapes(&model).expect("default split lowers");
+
+    assert_eq!(shapes, vec![vec![1, 6]; 3]);
+}
+
+#[test]
+fn split_to_sequence_lengths_that_miss_the_axis_are_refused_with_both_numbers() {
+    let model = split_model(vec![int_attribute("axis", 0)], Some((vec![2], vec![2, 2])));
+
+    let refusal = split_shapes(&model).expect_err("4 does not cover 3");
+
+    let message = refusal.to_string();
+    assert!(message.contains('4') && message.contains('3'), "{message}");
+}
+
+#[test]
+fn split_to_sequence_at_a_runtime_split_is_refused_by_name() {
+    let mut model = split_model(vec![], None);
+    model.node[0].input = vec!["data", "runtime_split"];
+    model.input.push(tensor_info("runtime_split", &[]));
+
+    let refusal = lower(&model, &NamedStructures::new()).expect_err("split not pinned");
+
+    assert!(refusal.to_string().contains("runtime_split"), "{refusal}");
 }
