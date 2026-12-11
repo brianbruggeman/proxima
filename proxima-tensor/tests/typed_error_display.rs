@@ -54,3 +54,16 @@ fn not_representable_names_node_and_dtype() -> Result<(), String> {
         .then_some(())
         .ok_or_else(|| error.to_string())
 }
+
+#[test]
+fn past_exact_limit_names_node_dtype_and_limit() -> Result<(), String> {
+    let error = TensorError::PastExactLimit {
+        node: NodeId(720),
+        dtype: dtype("int32")?,
+        limit: 16_777_216,
+    };
+    let want = "node %720 cannot store a value past 16777216 in Int32: the compute word holds integers exactly only below 16777216";
+    (error.to_string() == want)
+        .then_some(())
+        .ok_or_else(|| error.to_string())
+}

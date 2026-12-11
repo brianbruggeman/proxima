@@ -951,12 +951,13 @@ fn exact_integer_word<T: Element>(
     let NumericFormat::Scalar(layout) = <ConstantLiteral as Element>::DTYPE.numeric_format() else {
         return Ok(word);
     };
-    let bound = (1_u64 << (u32::from(layout.mantissa_bits) + 1)) as ConstantLiteral;
-    (word.abs() < bound || word.is_nan())
+    let limit = 1_u64 << (u32::from(layout.mantissa_bits) + 1);
+    (word.abs() < limit as ConstantLiteral || word.is_nan())
         .then_some(word)
-        .ok_or(TensorError::NotRepresentable {
+        .ok_or(TensorError::PastExactLimit {
             node,
             dtype: T::DTYPE,
+            limit,
         })
 }
 

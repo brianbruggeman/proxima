@@ -104,6 +104,17 @@ pub enum TensorError {
     #[error("node {node} cannot store a value that {dtype:?} does not represent")]
     NotRepresentable { node: NodeId, dtype: DType },
 
+    /// An integer row refused a word because the evaluator's compute word names integers
+    /// exactly only below `limit`; past it a sum has already rounded to a neighbour.
+    #[error(
+        "node {node} cannot store a value past {limit} in {dtype:?}: the compute word holds integers exactly only below {limit}"
+    )]
+    PastExactLimit {
+        node: NodeId,
+        dtype: DType,
+        limit: u64,
+    },
+
     #[error("node {node} is {dtype:?}, a layout the scalar codec cannot narrow to: {cause}")]
     LayoutRefused {
         node: NodeId,

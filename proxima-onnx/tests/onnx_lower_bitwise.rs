@@ -229,6 +229,61 @@ fn xor_of_int16_matches_the_node_suite_output() {
     );
 }
 
+fn evaluate_refusal(op_type: &'static str, operands: &[&Fixture]) -> String {
+    let names = ["x", "y"];
+    let node = NodeProto {
+        input: names[..operands.len()].to_vec(),
+        output: vec!["z"],
+        op_type,
+        name: "bit_node",
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "bit_graph",
+        input: operands
+            .iter()
+            .zip(names)
+            .map(|(fixture, name)| live_input(name, fixture))
+            .collect(),
+        output: vec![live_input("z", operands[0])],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph).expect("the bitwise op lowers");
+    let named: Vec<(&str, &[ConstantLiteral])> = operands
+        .iter()
+        .zip(names)
+        .map(|(fixture, name)| (name, fixture.values.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let refused = evaluate_named(&lowered.program, &[], &named, &[output]);
+    refused
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+fn and_of_full_range_int32_is_refused_with_the_exact_limit() {
+    let lhs = node_values!("test_bitwise_and_i32_2d", "input_0");
+    let rhs = node_values!("test_bitwise_and_i32_2d", "input_1");
+
+    let message = evaluate_refusal("BitwiseAnd", &[&lhs, &rhs]);
+
+    assert!(message.contains("past 16777216 in Int32"), "{message}");
+    assert!(message.contains("below 16777216"), "{message}");
+}
+
+#[test]
+fn the_exact_limit_of_a_full_range_int32_refusal_is_not_another_power() {
+    let lhs = node_values!("test_bitwise_and_i32_2d", "input_0");
+    let rhs = node_values!("test_bitwise_and_i32_2d", "input_1");
+
+    let message = evaluate_refusal("BitwiseAnd", &[&lhs, &rhs]);
+
+    assert!(!message.contains("past 33554432"), "{message}");
+}
+
 #[test]
 fn a_shift_direction_outside_left_and_right_is_refused() {
     let value = node_values!("test_bitshift_left_uint16", "input_0");

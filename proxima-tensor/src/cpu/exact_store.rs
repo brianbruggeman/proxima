@@ -347,7 +347,7 @@ mod tests {
             let (refused, node) = sum_stored_to(dtype, 16_777_215.0);
 
             assert!(
-                matches!(refused, Err(TensorError::NotRepresentable { node: named, .. }) if named == node),
+                matches!(refused, Err(TensorError::PastExactLimit { node: named, limit: 16_777_216, .. }) if named == node),
                 "2^24 + 1 stored to {dtype:?} must be refused naming the node: {refused:?}"
             );
             checked += 1;
