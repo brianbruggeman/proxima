@@ -693,6 +693,9 @@ pub struct StaticArena {
     /// `free_buffers` serves the f32 ones — one list matched by dtype and
     /// capacity instead of a per-format `Vec<Vec<f64>>`.
     pub(super) typed_pool: Vec<TypedBuffer>,
+    /// The f64 island's per-node wide table, sized once on the first FLOAT64
+    /// node and reused across calls so a steady-state call reallocates nothing.
+    pub(super) wide: Vec<Option<Cow<'static, [f64]>>>,
     /// The most buffers the retirement schedule holds live at once, counted
     /// the way `evaluate_quantized_with_scratch` counts them (inputs live
     /// from the start, one per produced node, one per fused fire, one less
@@ -1034,6 +1037,7 @@ pub(super) fn build_static_arena_with_packed(
         retires,
         free_buffers: Vec::new(),
         typed_pool: Vec::new(),
+        wide: Vec::new(),
         peak_live_buffers: 0,
     };
     arena.peak_live_buffers = arena.peak_live_under(&logical_retires);
@@ -1411,7 +1415,6 @@ pub(super) fn run_resolved_nodes_in_arena(
         .and_then(|cohort| cohort.enter().ok());
     #[cfg(feature = "epilogue-profile-probe")]
     let reduce_nodes = epilogue_profile_reduce_flags(&arena.resolved, arena.buffers.len());
-    let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
     for position in 0..arena.resolved.len() {
         let computed = &arena.resolved[position];
         let node = computed.node;
@@ -1422,7 +1425,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 arena.elements[position],
                 &mut arena.buffers,
                 &arena.exact,
-                &mut wide,
+                &mut arena.wide,
                 &mut arena.typed_pool,
                 &mut arena.free_buffers,
                 program_len,
@@ -1430,7 +1433,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 float64_island::IslandStep::NotIsland => {}
                 float64_island::IslandStep::Wide => {
                     float64_island::retire(
-                        &mut wide,
+                        &mut arena.wide,
                         &mut arena.typed_pool,
                         &arena.retires[position],
                         |_| false,
@@ -1444,7 +1447,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                         arena.free_buffers.push(presized);
                     }
                     float64_island::retire(
-                        &mut wide,
+                        &mut arena.wide,
                         &mut arena.typed_pool,
                         &arena.retires[position],
                         |_| false,
@@ -1670,14 +1673,14 @@ pub(super) fn run_resolved_nodes_in_arena(
             }
         }
         float64_island::retire(
-            &mut wide,
+            &mut arena.wide,
             &mut arena.typed_pool,
             &arena.retires[position],
             |_| false,
         );
         retire_arena_buffers(arena, position);
     }
-    exact_store::hand_back(&wide, &arena.effective_outputs, &mut arena.exact);
+    exact_store::hand_back(&arena.wide, &arena.effective_outputs, &mut arena.exact);
     Ok(())
 }
 

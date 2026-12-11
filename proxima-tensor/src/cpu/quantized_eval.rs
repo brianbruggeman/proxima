@@ -1540,10 +1540,8 @@ pub(super) fn run_prepared_step(
     // every exact buffer (the Int32 index nodes) goes back to the typed pool;
     // `finish` cloned the requested outputs out of `exact`, so handing the
     // originals back loses nothing and lets the next call reuse them.
-    for slot in exact {
-        if let Some(buffer) = slot {
-            typed_pool.push(buffer);
-        }
+    for buffer in exact.into_iter().flatten() {
+        typed_pool.push(buffer);
     }
     // real signal (peak live bytes, per-phase wall time) committed once per
     // call into the crate's own counter mechanism -- see
