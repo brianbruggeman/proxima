@@ -441,12 +441,35 @@ impl FloatLayout {
             .find_map(|(named, name)| named.same_format(self).then_some(*name))
     }
 
-    /// The layout a canonical name denotes; the inverse of [`Self::name`].
+    /// The layout a name denotes: a row of `NAMED_LAYOUTS` first, then the integer grammar
+    /// `int<N>` (two's complement) or `uint<N>` (no sign), N parsed from the spelling. Inverse of
+    /// [`Self::name`] over every named layout.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         NAMED_LAYOUTS
             .iter()
             .find_map(|(layout, named)| (*named == name).then_some(*layout))
+            .or_else(|| Self::from_integer_spelling(name))
+    }
+
+    /// `int<N>` or `uint<N>` as [`Self::integer`]; `None` when N is not plain decimal digits, is
+    /// below the narrowest layout the sign encoding can hold, or is past what the codec supports.
+    fn from_integer_spelling(name: &str) -> Option<Self> {
+        let (sign, digits) = match name.strip_prefix("uint") {
+            Some(digits) => (SignEncoding::Absent, digits),
+            None => (SignEncoding::TwosComplement, name.strip_prefix("int")?),
+        };
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let width: u8 = digits.parse().ok()?;
+        let narrowest = match sign {
+            SignEncoding::Absent => 1,
+            SignEncoding::Magnitude | SignEncoding::TwosComplement => 2,
+        };
+        (width >= narrowest)
+            .then(|| Self::integer(width, sign))
+            .filter(|layout| crate::float_layout_codec::layout_supported(layout).is_ok())
     }
 }
 
@@ -764,6 +787,78 @@ mod tests {
     fn float_layout_derived_min_subnormal_per_layout() {
         let minima = CASES.map(|case| case.0.min_subnormal());
         assert_eq!(minima, CASES.map(|case| case.5));
+    }
+
+    fn integer_rows() -> impl Iterator<Item = (FloatLayout, &'static str)> {
+        NAMED_LAYOUTS
+            .iter()
+            .copied()
+            .filter(|(layout, _)| crate::float_layout_codec::layout_supported(layout).is_ok())
+            .filter(|(_, name)| name.starts_with("int") || name.starts_with("uint"))
+            .filter(|(_, name)| {
+                name.trim_start_matches("uint")
+                    .trim_start_matches("int")
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            })
+    }
+
+    #[test]
+    fn integer_grammar_agrees_with_every_named_integer_row() {
+        let rows: std::vec::Vec<_> = integer_rows().collect();
+
+        assert!(
+            !rows.is_empty(),
+            "no named int<N>/uint<N> rows were checked"
+        );
+        for (layout, name) in rows {
+            assert_eq!(
+                FloatLayout::from_integer_spelling(name),
+                Some(layout),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_grammar_signed_spelling_is_not_the_unsigned_row_of_the_same_width() {
+        let signed: std::vec::Vec<_> = integer_rows()
+            .filter(|(_, name)| !name.starts_with("uint"))
+            .collect();
+
+        assert!(!signed.is_empty(), "no signed rows were checked");
+        for (layout, name) in signed {
+            let unsigned = std::format!("u{name}");
+            if let Some(unsigned_row) = NAMED_LAYOUTS.iter().find(|(_, named)| *named == unsigned) {
+                assert_ne!(unsigned_row.0, layout, "{name}");
+                assert_ne!(
+                    FloatLayout::from_integer_spelling(&unsigned),
+                    Some(layout),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer_grammar_reads_a_signed_two_bit_width_no_named_row_has() {
+        let layout = FloatLayout::from_name("int2").expect("int2 is the int<N> grammar");
+
+        assert!(NAMED_LAYOUTS.iter().all(|(named, _)| *named != layout));
+        let decoded = [0b00_u32, 0b01, 0b10, 0b11]
+            .map(|code| crate::float_layout_codec::decode(code, layout));
+        assert_eq!(decoded, [0.0, 1.0, -2.0, -1.0]);
+        assert_ne!(decoded, [0.0, 1.0, -1.0, -2.0]);
+    }
+
+    #[test]
+    fn integer_grammar_refuses_zero_narrow_malformed_and_unsupported_widths() {
+        for spelling in [
+            "int0", "uint0", "int1", "int+3", "int", "uint", "int3x", "Int3", "int33", "uint33",
+            "int300",
+        ] {
+            assert_eq!(FloatLayout::from_name(spelling), None, "{spelling}");
+        }
     }
 
     // ocp_mx_v1_0.txt:500-505 (Table 7): E8M0 has no zero, code 0 is 2^-127, 0xff is NaN
