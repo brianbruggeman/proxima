@@ -3595,6 +3595,43 @@ fn onnx_lower_extra_mod_integer_constant_past_the_exact_range_is_refused_by_limi
 }
 
 #[test]
+fn onnx_lower_extra_mod_fmod_one_integer_constant_past_the_exact_range_is_refused_by_limit() {
+    let graph = GraphProto {
+        node: vec![node(
+            "Mod",
+            &["x", "z"],
+            "y",
+            vec![int_attribute("fmod", 1)],
+        )],
+        name: "past_exact_fmod",
+        input: vec![live_input("x", 6, 1)],
+        initializer: vec![TensorProto {
+            dims: vec![1],
+            data_type: 6,
+            int32_data: vec![20_000_001],
+            name: "z",
+            ..TensorProto::default()
+        }],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let outcome = lower_graph(&graph);
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("integer Mod operand") && reason.contains("16777216")),
+        "{outcome:?}"
+    );
+    assert!(
+        !matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("33554432")),
+        "control: a wrong limit is not named"
+    );
+}
+
+#[test]
 fn onnx_lower_extra_mod_live_float_without_fmod_still_names_the_attribute() {
     let outcome = live_mod(1, Vec::new(), (&[5.0], &[3.0]));
 

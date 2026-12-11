@@ -3431,17 +3431,22 @@ pub(super) fn lower_blackman_window(
     lower_cosine_window(program, values, node, fold, (0.42, 0.5, 0.08))
 }
 
-fn require_exact_mod_operands(
+/// Refuses an integer `node` whose compute type cannot store its integers exactly, or whose
+/// initializer holds a value past [`exact_integer_limit`]; the message names the node's op.
+pub(super) fn require_exact_integer_operands(
     program: &[Op],
     fold: &FoldState,
     node: &NodeProto<'_>,
     lhs: &Value,
 ) -> Result<(), LowerError> {
+    let op_type = node.op_type;
     let dtype = dtype_or_error(program, lhs.node, node)?;
     let limit = exact_integer_limit(dtype).ok_or_else(|| {
         reject(
             node,
-            alloc::format!("integer Mod needs an exact-integer compute type, {dtype:?} has none"),
+            alloc::format!(
+                "integer {op_type} needs an exact-integer compute type, {dtype:?} has none"
+            ),
         )
     })?;
     for name in &node.input {
@@ -3451,7 +3456,7 @@ fn require_exact_mod_operands(
         });
         if past {
             let reason = alloc::format!(
-                "integer Mod operand {name:?} holds a value above the {limit} its compute type {dtype:?} stores exactly"
+                "integer {op_type} operand {name:?} holds a value above the {limit} its compute type {dtype:?} stores exactly"
             );
             return Err(reject(node, reason));
         }
@@ -3475,10 +3480,14 @@ fn mod_rounding(
     let declared = declared_dtype(program, values, fold, (node, dividend))?;
     match (!declared.is_float(), attr_int(node, "fmod").unwrap_or(0)) {
         (true, 0) => {
-            require_exact_mod_operands(program, fold, node, lhs)?;
+            require_exact_integer_operands(program, fold, node, lhs)?;
             Ok(ScalarOp::Floor)
         }
-        (true, _) | (false, 1) => Ok(ScalarOp::Trunc),
+        (true, _) => {
+            require_exact_integer_operands(program, fold, node, lhs)?;
+            Ok(ScalarOp::Trunc)
+        }
+        (false, 1) => Ok(ScalarOp::Trunc),
         (false, _) => Err(reject(
             node,
             "Mod on floating inputs requires the fmod attribute to be 1".to_string(),
