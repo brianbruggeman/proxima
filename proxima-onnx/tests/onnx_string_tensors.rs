@@ -295,7 +295,7 @@ fn equal_of_identical_strings_is_not_the_expected_mixed_output() {
 
 #[test]
 fn a_string_op_this_lowering_lacks_stays_an_unsupported_op() {
-    let graph = binary_graph("BitCast");
+    let graph = binary_graph("Gradient");
     let decoded = decode_initializers(&graph).expect("no initializers");
     let mut structures = NamedStructures::new();
     let words = strings_of(node_file!("test_string_concat", "input_0"));
@@ -305,7 +305,7 @@ fn a_string_op_this_lowering_lacks_stays_an_unsupported_op() {
 
     let refusal =
         lower_graph_with_strings(&graph, &BTreeMap::new(), &decoded, (&pinned, &structures))
-            .expect_err("BitCast is not lowered");
+            .expect_err("Gradient is not lowered");
 
     assert!(
         matches!(refusal, LowerError::UnsupportedOp { .. }),

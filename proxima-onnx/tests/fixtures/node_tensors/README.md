@@ -233,3 +233,6 @@ JP2 file holding a 32x32 Pillow-saved checkerboard: one tile, one layer, LRCP, 5
 levels, reversible 5/3, no quantization, no component transform, 64x64 code-blocks; `output_0` the
 uint8 `[32, 32, 3]` RGB image, which that lossless stream reproduces exactly) feed the same test
 file, which folds `ImageDecoder` over the constant bytes.
+
+The ten `test_bitcast_*` files (`input_0` and `output_0` each) feed `../../onnx_lower_bitcast.rs`,
+which lowers `BitCast` and compares the output's bits, never its words.

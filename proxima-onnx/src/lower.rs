@@ -68,6 +68,7 @@ pub use string_tensor::{NamedStrings, StringTensor, decode_string_tensor};
 mod affine_grid;
 mod attention;
 mod batch_norm;
+mod bitcast;
 mod bitwise;
 mod causal_conv;
 mod col2im;
@@ -739,20 +740,21 @@ fn live_leaf_dtype(
     if graph_input_feeds_gather_indices(graph, input.name) {
         return Ok(declared);
     }
-    if graph_input_feeds_bitwise(graph, input.name) {
+    if graph_input_feeds_exact_row(graph, input.name) {
         return Ok(declared_output_dtype(input)?.unwrap_or(declared));
     }
     Ok(DType::FLOAT32)
 }
 
-/// Whether `name` is an operand of a bitwise node: its leaf is bound at the declared integer
-/// element, so the evaluator is fed the exact integers and the bitwise [`ScalarOp`]s compute in
-/// that element's own row ([`bitwise`]).
-fn graph_input_feeds_bitwise(graph: &GraphProto<'_>, name: &str) -> bool {
+/// Whether `name` is an operand of a node whose body runs only in an exact element row
+/// ([`ScalarOp::runs_only_in_exact_row`], read through [`bitwise::exact_row_body`]): its leaf is
+/// bound at the declared element, so the evaluator is fed the exact bits and the body computes in
+/// that element's own row.
+fn graph_input_feeds_exact_row(graph: &GraphProto<'_>, name: &str) -> bool {
     graph
         .node
         .iter()
-        .any(|node| bitwise::is_bitwise(node.op_type) && node.input.contains(&name))
+        .any(|node| bitwise::feeds_exact_row(node) && node.input.contains(&name))
 }
 
 /// Lowers every node in order; returns the `MatMul` outputs by node id.
@@ -1406,6 +1408,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "BitwiseAnd",
     "BitwiseOr",
     "BitwiseXor",
+    "BitCast",
     "Round",
     "Ceil",
     "Floor",
@@ -1650,17 +1653,12 @@ fn lower_node(
         "Softplus" => extra::lower_softplus(program, values, node),
         "Softsign" => extra::lower_softsign(program, values, node),
         "Mod" => extra::lower_mod(program, values, fold, node),
-        "BitShift" => bitwise::lower_bitshift(program, values, fold, node),
-        "BitwiseNot" => bitwise::lower_bitwise_not(program, values, fold, node),
-        "BitwiseAnd" => {
-            bitwise::lower_bitwise(program, values, fold, (node, bitwise::BitCombine::And))
-        }
-        "BitwiseOr" => {
-            bitwise::lower_bitwise(program, values, fold, (node, bitwise::BitCombine::Or))
-        }
-        "BitwiseXor" => {
-            bitwise::lower_bitwise(program, values, fold, (node, bitwise::BitCombine::Xor))
-        }
+        "BitShift" => bitwise::lower_exact_row(program, values, fold, node),
+        "BitwiseNot" => bitwise::lower_exact_row(program, values, fold, node),
+        "BitwiseAnd" => bitwise::lower_exact_row(program, values, fold, node),
+        "BitwiseOr" => bitwise::lower_exact_row(program, values, fold, node),
+        "BitwiseXor" => bitwise::lower_exact_row(program, values, fold, node),
+        "BitCast" => bitwise::lower_exact_row(program, values, fold, node),
         "Round" => extra::lower_round(program, values, node),
         "Ceil" => extra::lower_ceil(program, values, node),
         "Floor" => extra::lower_floor(program, values, node),
@@ -10969,7 +10967,7 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "BitCast",
+            op_type: "Gradient",
             name: "deform",
             ..NodeProto::default()
         };
@@ -10984,7 +10982,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("BitCast has no lowering");
+        let error = lower_graph(&graph).expect_err("Gradient has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"

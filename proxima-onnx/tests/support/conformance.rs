@@ -696,8 +696,15 @@ fn leaf_dtype(lowered: &Lowered, name: &str) -> Option<DType> {
         .map(Op::dtype)
 }
 
-// a live input whose lowered leaf is an integer of the dtype it was declared at is fed at that
-// width through its element row; no row that holds its bytes is a refusal naming the input
+// whether the word holds every value of `dtype`: true only for a float no wider than the word; an
+// integer, a bool and a wider float each have values the word rounds
+fn word_holds_every_value(dtype: DType) -> bool {
+    dtype.is_float() && dtype.bits() <= core::mem::size_of::<ConstantLiteral>() * 8
+}
+
+// a live input whose lowered leaf is of the dtype it was declared at, and the word cannot hold
+// every value of that dtype, is fed at that width through its element row; no row that holds its
+// bytes is a refusal naming the input
 fn exact_feeds<'a>(
     lowered: &'a Lowered,
     live: LiveFeeds<'_>,
@@ -707,7 +714,7 @@ fn exact_feeds<'a>(
         let Some((dtype, bytes)) = payload else {
             continue;
         };
-        if leaf_dtype(lowered, name) != Some(*dtype) || !dtype.is_integer() {
+        if leaf_dtype(lowered, name) != Some(*dtype) || word_holds_every_value(*dtype) {
             continue;
         }
         let buffer = TypedBuffer::from_le_bytes(*dtype, bytes).ok_or_else(|| {
@@ -1142,12 +1149,12 @@ mod tests {
 
     #[test]
     fn an_op_lower_graph_lacks_is_unsupported_with_its_op_type() {
-        let dir = write_test_dir(&model_bytes("BitCast", &["x"]), &[left()], &[sum()]);
+        let dir = write_test_dir(&model_bytes("Gradient", &["x"]), &[left()], &[sum()]);
 
         assert_eq!(
             run_node_test(dir.path()),
             Outcome::Unsupported {
-                op_type: "BitCast".to_owned()
+                op_type: "Gradient".to_owned()
             }
         );
     }
@@ -1176,7 +1183,7 @@ mod tests {
             &[sum()],
         );
         fs::rename(passing.path(), suite.path().join("test_add")).expect("move test dir");
-        let unsupported = write_test_dir(&model_bytes("BitCast", &["x"]), &[left()], &[sum()]);
+        let unsupported = write_test_dir(&model_bytes("Gradient", &["x"]), &[left()], &[sum()]);
         fs::rename(unsupported.path(), suite.path().join("test_sin")).expect("move test dir");
 
         let results = run_suite(suite.path()).expect("suite");

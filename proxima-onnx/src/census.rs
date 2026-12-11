@@ -90,9 +90,9 @@ mod tests {
     use crate::pipe::parse_complete;
 
     const LOWER_RS_SOURCE: &str = include_str!("lower.rs");
-    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] = [("BitCast", 3), ("Multinomial", 3)];
+    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] = [("Gradient", 3), ("Multinomial", 3)];
     const EXPECTED_UNLOWERABLE_RENDER: &str = "census nodes=7 distinct=3 unlowerable=2\n\
-         unlowerable op=BitCast nodes=3\n\
+         unlowerable op=Gradient nodes=3\n\
          unlowerable op=Multinomial nodes=3\n";
 
     fn node(op_type: &'static str, name: &'static str) -> NodeProto<'static> {
@@ -144,7 +144,7 @@ mod tests {
     fn repeated_unlowerable_nodes() -> Vec<NodeProto<'static>> {
         let mut nodes: Vec<NodeProto<'static>> = Vec::new();
         for _ in 0..3 {
-            nodes.push(node("BitCast", "deformable"));
+            nodes.push(node("Gradient", "deformable"));
             nodes.push(node("Multinomial", "detector"));
         }
         nodes.push(node("Add", "residual"));
@@ -190,15 +190,15 @@ mod tests {
     #[test]
     fn onnx_census_unlowerable_agrees_with_lower_graph() {
         let graph = graph_of(vec![
-            node("BitCast", "deformable"),
-            node("BitCast", "second"),
+            node("Gradient", "deformable"),
+            node("Gradient", "second"),
         ]);
 
         let counted = census(&graph);
         let lowered = lower_graph(&graph);
 
         let Err(LowerError::UnsupportedOp { op_type, .. }) = lowered else {
-            panic!("lower_graph must reject a BitCast graph with UnsupportedOp");
+            panic!("lower_graph must reject a Gradient graph with UnsupportedOp");
         };
         let census_names: Vec<&str> = counted.unlowerable.iter().map(|(name, _)| *name).collect();
         assert_eq!(census_names, vec![op_type.as_str()]);
