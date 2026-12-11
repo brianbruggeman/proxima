@@ -88,6 +88,7 @@ mod pow;
 mod quantize;
 mod recurrence;
 mod resize;
+mod roi_align;
 mod rotary;
 mod scatter;
 mod sequence;
@@ -1312,6 +1313,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "TensorScatter",
     "GridSample",
     "DeformConv",
+    "RoiAlign",
     "ThresholdedRelu",
     "Shrink",
     "PRelu",
@@ -1539,6 +1541,7 @@ fn lower_node(
         "TensorScatter" => tensor_scatter::lower_tensor_scatter(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "DeformConv" => deform_conv::lower_deform_conv(program, values, fold, node),
+        "RoiAlign" => roi_align::lower_roi_align(program, values, fold, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),

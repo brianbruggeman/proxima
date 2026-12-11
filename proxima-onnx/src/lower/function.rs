@@ -51,6 +51,16 @@ impl BodyStep {
         step
     }
 
+    pub(super) fn floats_constant(output: &str, values: &[ConstantLiteral]) -> Self {
+        let mut step = Self::new("Constant", &[], &[output]);
+        step.attributes.push(AttributeProto {
+            name: "value_floats",
+            floats: values.to_vec(),
+            ..AttributeProto::default()
+        });
+        step
+    }
+
     pub(super) fn ints(mut self, name: &'static str, values: &[i64]) -> Self {
         self.attributes.push(AttributeProto {
             name,

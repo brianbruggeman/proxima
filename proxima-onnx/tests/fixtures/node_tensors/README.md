@@ -34,6 +34,10 @@ The `test_gridsample`, `test_gridsample_reflection_padding`,
 `output_0`) feed `../../onnx_lower_grid_sample.rs`, which lowers GridSample and compares
 against `output_0`.
 
+The `test_roialign_aligned_false` and `test_roialign_mode_max` files (`input_0` X, `input_1`
+rois, `input_2` batch_indices, `output_0`) feed `../../onnx_lower_roi_align.rs`, which lowers
+RoiAlign and compares against `output_0`.
+
 The `test_scatter_elements_with_duplicate_indices` files (`input_0` data, `input_1` indices,
 `input_2` updates, `output_0`) feed `../../onnx_lower_scatter.rs`, which lowers the
 add-reduction ScatterElements and compares against `output_0`.
