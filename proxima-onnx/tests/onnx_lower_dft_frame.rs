@@ -1,6 +1,7 @@
-//! `DFT` framing around pocketfft's passes: a real signal run as complex with a zero imaginary
-//! part, `dft_length` cropping or zero-padding the signal axis, and the one-sided forward crop.
-//! Every case runs real data against an exact transform of the same framed signal.
+//! `DFT` framing around pocketfft's passes: `dft_length` cropping or zero-padding the signal
+//! axis of a complex signal (through the passes), and real signals and the one-sided forward
+//! crop (through the matrix lowering until the real plan lands). Every case runs data against an
+//! exact transform of the same framed signal.
 
 // the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
 #![allow(clippy::expect_used)]

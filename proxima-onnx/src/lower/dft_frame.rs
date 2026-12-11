@@ -1,6 +1,7 @@
-//! The frame around the passes: numpy's `n=` crop or zero-pad of the signal axis, a real signal
-//! run as complex with a zero imaginary part (the ufunc loop `CFLOAT/FLOAT -> CFLOAT`), and the
-//! one-sided crop of a real forward transform.
+//! The frame around the passes: numpy's `n=` crop or zero-pad of the signal axis. Real signals
+//! stay on the matrix lowering: the conformance rows `test_dft` and `test_dft_rfft` carry words
+//! a complex transform of a zero imaginary part does not produce (numpy's real plan, pocketfft's
+//! `rfftp`, is the unported part).
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -50,19 +51,13 @@ pub(super) fn lower_complex(
         factors,
     };
     let sized = stage.resize(&input, axis, spec.length)?;
-    let complex = stage.complexify(&sized)?;
-    let mut output = stage.transform(&complex)?;
-    if spec.onesided {
-        output = stage.crop(&output, axis, spec.length / 2 + 1);
-    }
+    let output = stage.transform(&sized)?;
     bind_output(values, node, 0, output.node, output.shape);
     Ok(true)
 }
 
 fn covered(spec: &DftSpec<'_>, factors: &[usize]) -> bool {
-    let last = spec.shape.last().copied();
-    let real = last == Some(1);
-    let shaped = real || (last == Some(2) && !spec.onesided);
+    let shaped = spec.shape.last() == Some(&2) && !spec.onesided;
     let planned = factors.iter().all(|&factor| dft_radix::has_pass(factor));
     shaped && planned && dft_plan::engine(spec.length as usize) == Engine::Packed
 }
@@ -97,16 +92,6 @@ impl Stage<'_, '_> {
         shape[axis] = length - extent;
         let zeros = self.zero_leaf("Pad", shape)?;
         concat_pair(self.program, self.node, value, &zeros, axis)
-    }
-
-    /// A real signal (last dimension 1) joined with a zero imaginary part.
-    fn complexify(&mut self, value: &Value) -> Result<Value, LowerError> {
-        let last = value.shape.len() - 1;
-        if value.shape[last] == 2 {
-            return Ok(value.clone());
-        }
-        let zeros = self.zero_leaf("Imag", value.shape.clone())?;
-        concat_pair(self.program, self.node, value, &zeros, last)
     }
 
     fn zero_leaf(&mut self, name: &str, shape: Vec<u64>) -> Result<Value, LowerError> {
