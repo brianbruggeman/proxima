@@ -9,7 +9,7 @@ Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a8
 | question | omega / proxima | onnxruntime |
 |---|---|---|
 | input format | `proxima_onnx` sans-IO `ModelProto` parser, `proxima-onnx/src/lib.rs:1-2` | native; upstream docs, not verified here |
-| execution | parse, then to `Op` by `lower_graph` (`proxima-onnx/src/lower.rs:309`), then `proxima_tensor::cpu::evaluate_named` or a `StaticArena` (`proxima-onnx/examples/bge_eval.rs:1-5`) | a session over a graph the runtime rewrites first; upstream docs, not verified here |
+| execution | parse, then to `Op` by `lower_graph` (`proxima-onnx/src/lower.rs:310`), then `proxima_tensor::cpu::evaluate_named` or a `StaticArena` (`proxima-onnx/examples/bge_eval.rs:1-5`) | a session over a graph the runtime rewrites first; upstream docs, not verified here |
 | ops supported | the count is line 5 of `proxima-onnx/docs/op_coverage.md:5` and grows as ops land, so this page does not copy it; that list is generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | 197 operator names for the CPU execution provider in the `ai.onnx` domain, `onnxruntime@ef965a9/docs/OperatorKernels.md:27-540`; that is a 2026-09-01 checkout, and the timing arm loads 1.20.1, whose list can differ |
 | `no_std` | the crate root is `#![cfg_attr(not(feature = "std"), no_std)]` (`proxima-onnx/src/lib.rs:57`); the parser core never performs IO (`:12-17`); `lower` has no cfg gate (`:67`), so it is inside the `@nostd:alloc` row the feature gate builds (`scripts/feature-target-gate.sh:146`) with `--lib --no-default-features --features alloc` (`:377-378`) | no: a C++ library the arm loads at run time with `libloading` (`tools/ort-arm/src/bindings.rs:3049`), and its build links `Threads::Threads` and the dl library, `onnxruntime@ef965a9/cmake/CMakeLists.txt:1773` |
 | new op policy | an op that cannot be composed is a recorded gap, never a new `Op` form, `proxima-onnx/src/lib.rs:8-11` | execution providers per backend; upstream docs, not verified here |
@@ -177,6 +177,6 @@ Only arms, harness flags and installs that do not exist yet:
 
 | aspect | omega / proxima | onnxruntime |
 |---|---|---|
-| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:943`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
+| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:944`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
 | arena | one `StaticArena` per distinct pinned sentence length, with the graph's initializers as constants (`bge_eval.rs:6-8`) | upstream docs, not verified here |
 | Accelerate | default-off route, switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2956`); the `bge_eval` arm runs with it off and on (`bge_eval.rs:52-56,246`) | not used |

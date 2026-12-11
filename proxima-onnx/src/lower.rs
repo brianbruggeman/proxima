@@ -86,6 +86,7 @@ mod image_decoder;
 mod integer_fold;
 mod linear_attention;
 mod loss;
+mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
 mod movement;
@@ -1405,6 +1406,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "CausalConvWithState",
     "LinearAttention",
     "ConvInteger",
+    "MatMulInteger",
     "RNN",
     "GRU",
     "LSTM",
@@ -1659,6 +1661,7 @@ fn lower_node(
         }
         "LinearAttention" => linear_attention::lower_linear_attention(program, values, fold, node),
         "ConvInteger" => conv_integer::lower_conv_integer(program, values, fold, node),
+        "MatMulInteger" => matmul_integer::lower_matmul_integer(program, values, fold, node),
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "GRU" => recurrence::lower_gru(program, values, fold, node),
         "LSTM" => recurrence::lower_lstm(program, values, fold, node),
