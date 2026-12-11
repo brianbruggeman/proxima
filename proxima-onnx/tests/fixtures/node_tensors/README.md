@@ -182,3 +182,7 @@ The `test_ai_onnx_ml_tree_ensemble_single_tree` (3x2 double `X`) and
 `test_ai_onnx_ml_tree_ensemble_set_membership` (6x1 float `X`) files each hold the node test's
 `model.onnx` (renamed `.model.onnx`; a `.pb` here must be a TensorProto, and the tree attributes are tensors), `input_0` and `output_0`; the same
 test file lowers the model's `TreeEnsemble` node and checks the output against `output_0`.
+
+The `test_nonzero_example` files (`input_0` is the bool `condition`, `output_0` the int64
+`[rank, count]` coordinates) feed `../../onnx_lower_non_zero.rs`, which folds `NonZero` over the
+constant input and checks the output's element type and values against them.

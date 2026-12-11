@@ -120,14 +120,15 @@ fn as_literals(indices: &[usize]) -> Vec<ConstantLiteral> {
         .collect()
 }
 
-fn input_constant(
+pub(super) fn input_constant(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
     let name = node.input.first().copied().unwrap_or_default();
+    let op_type = node.op_type;
     let data = folded_array(fold, name).ok_or_else(|| {
-        let reason = alloc::string::String::from(
-            "Unique's output shape depends on X's values, so X (input 0) must be a lower-time constant",
+        let reason = alloc::format!(
+            "{op_type}'s output shape depends on X's values, so X (input 0) must be a lower-time constant"
         );
         reject(node, reason)
     })?;
@@ -138,7 +139,7 @@ fn input_constant(
         .unwrap_or_else(|| alloc::vec![data.len() as u64]);
     if dims.iter().product::<u64>() != data.len() as u64 {
         let reason = alloc::format!(
-            "Unique X {name:?} has {} elements for shape {dims:?}",
+            "{op_type} X {name:?} has {} elements for shape {dims:?}",
             data.len()
         );
         return Err(reject(node, reason));
