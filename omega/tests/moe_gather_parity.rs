@@ -342,31 +342,16 @@ fn moe_gather_parity_q8_0_within_measured_tolerance_on_metal() {
 /// `ffn_down_exps` is `Q6_K`) -- this closes the gap S3's own parity left
 /// (f32 and `Q8_0` only).
 ///
-/// MEASURED, not a wrong-value bug: a per-element trace of every output
-/// (`cpu`/`metal`/`diff` printed per index during root-causing) showed
-/// `max_abs_diff` scaling with the OUTPUT's own magnitude -- `q4_k`'s worst
-/// index was `diff=4.62` on `cpu=4578.56` (relative `1.01e-3`), `q6_k`'s
-/// worst was `diff=4.42` on `cpu=4612.81` (relative `9.59e-4`) -- not a
-/// fixed offset, not a wrong-expert 9x factor (`KQUANT_EXPERT_SCALES`'
-/// own discriminator), and not concentrated in one nibble/sub-block
-/// position. That is the signature of the SAME per-thread-reduction-order
-/// float noise `moe_gather_parity_q8_0_within_measured_tolerance_on_metal`'s
-/// own doc already names for its 32-wide reduce (CPU strict serial `+=` vs
-/// Metal's per-thread accumulation order) -- here the reduce is 256-wide
-/// (`KQUANT_K`), 8x `Q8_0`'s fixture, so proportionally larger
-/// float-reassociation error across the wider sum is exactly what this
-/// mechanism predicts, not a new defect. A manual trace of `q4k_element`/
-/// `q6k_element` (`msl.rs`'s `Q4K_UNPACK_MSL`/`Q6K_UNPACK_MSL`) against
-/// `proxima_gguf::quant::q4_k::dequantize_block`/`q6_k::dequantize_block`
-/// found the block-index math (`group`/`within`/`sub_block`/`byte_index`),
-/// the `d`/`dmin`/scale/min decode, and `Q4K_BLOCK_ELEMENTS`/
-/// `*_BLOCK_BYTES` byte-pointer arithmetic bit-for-bit identical to the
-/// Rust reference -- no addressing bug to fix. Asserted as a RELATIVE
-/// tolerance (not `Q8_0`'s fixed absolute one) because this fixture's
-/// output magnitude (~400-5300) makes a fixed absolute bound meaningless
-/// across codecs/scales; bounded at `2e-3`, roughly double the measured
-/// worst case, the same "measured value plus headroom" convention `Q8_0`'s
-/// own tolerance uses.
+/// MEASURED against the exact CPU evaluator (`evaluate_quantized_named_exact_with_scratch`, the same
+/// reference the `Q8_0` cell uses): the largest relative difference (`|cpu - metal| / max(|cpu|, 1)`)
+/// is `1.92e-7` for `Q4_K` over two tokens, `1.06e-7` for `Q6_K` over two tokens and `0` for the
+/// one-token `Q4_K` cell, on outputs up to 5324. In absolute terms the worst index differs by
+/// `9.2e-5` (`Q4_K`) and `4.9e-4` (`Q6_K`), and both evaluators sit within `3.8e-4` of an f64
+/// oracle over the dequantized bytes, so the residual is f32 summation order across the 256-wide
+/// reduce and nothing else. The earlier `~1e-3` relative gap was the default evaluator's own
+/// activation-quantized fast path, not Metal. Bounded at `1e-6`, about five times the worst
+/// measured value, so a wrong expert or a wrong nibble (a gross factor) and any quantization-sized
+/// error fail while f32 reassociation noise passes.
 const KQUANT_N_EXPERTS: u32 = 2;
 const KQUANT_ROWS: u32 = 4;
 const KQUANT_K: u32 = 256;
@@ -465,7 +450,7 @@ fn kquant_gather_parity<Q>(
 
     let mut free_buffers = proxima_tensor::cpu::BufferPools::default();
     let mut validated = None;
-    let cpu = proxima_tensor::cpu::evaluate_quantized_named_with_scratch(
+    let cpu = proxima_tensor::cpu::evaluate_quantized_named_exact_with_scratch(
         &program,
         &symbols,
         &named,
@@ -515,7 +500,7 @@ fn moe_gather_parity_q4_k_within_tolerance_on_metal() {
         "q4_k",
         BLOCK_BYTES,
         |row, blocks| quantize(row, blocks).expect("row length is one q4_k super-block"),
-        2e-3,
+        1e-6,
         KQUANT_SEQ,
         &KQUANT_ROUTE_DATA,
     );
@@ -528,7 +513,7 @@ fn moe_gather_parity_q6_k_within_tolerance_on_metal() {
         "q6_k",
         BLOCK_BYTES,
         |row, blocks| quantize(row, blocks).expect("row length is one q6_k super-block"),
-        2e-3,
+        1e-6,
         KQUANT_SEQ,
         &KQUANT_ROUTE_DATA,
     );
@@ -542,7 +527,7 @@ fn one_token_moe_gather_q4_k_uses_the_routed_expert_on_metal() {
         "q4_k",
         BLOCK_BYTES,
         |row, blocks| quantize(row, blocks).expect("row length is one q4_k super-block"),
-        2e-3,
+        1e-6,
         1,
         &[1.0],
     );
