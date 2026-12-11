@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod bmp;
 pub mod pnm;
 
 /// The node's `pixel_format` attribute: `RGB` (the default), `BGR` or `Grayscale`.
@@ -22,7 +23,7 @@ pub enum PixelFormat {
 /// Why encoded bytes did not become a raster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImageError {
-    #[error("the encoded bytes start with no container this decoder implements (PNM)")]
+    #[error("the encoded bytes start with no container this decoder implements (BMP, PNM)")]
     UnknownContainer,
     #[error("{container} {field} {value} is not implemented")]
     Unsupported {
@@ -112,6 +113,7 @@ fn luma(pixel: &[u8]) -> u8 {
 /// Decodes `encoded` by its magic bytes into a raster with the container's own channel count.
 pub fn decode(encoded: &[u8]) -> Result<Raster, ImageError> {
     match encoded {
+        [b'B', b'M', ..] => bmp::decode(encoded),
         [b'P', ..] => pnm::decode(encoded),
         _ => Err(ImageError::UnknownContainer),
     }

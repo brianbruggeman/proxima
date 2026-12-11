@@ -193,6 +193,10 @@ The `test_melweightmatrix` files (`input_0` to `input_4` are `num_mel_bins`, `df
 feed `../../onnx_lower_mel_weight_matrix.rs`, which folds `MelWeightMatrix` over the constant
 scalars and checks the output's element type and values against them.
 
+The `test_image_decoder_decode_bmp_rgb` files (`input_0` is the uint8 encoded image, a 32x32
+24-bit uncompressed bottom-up BMP with a 40-byte info header; `output_0` the uint8 `[32, 32, 3]`
+RGB image) feed the same test file, which folds `ImageDecoder` over the constant bytes.
+
 The `test_image_decoder_decode_pnm_rgb` files (`input_0` is the uint8 encoded P6 image, a 32x32
 `maxval` 255 PNM; `output_0` the uint8 `[32, 32, 3]` RGB image) feed `../../onnx_lower_image_decoder.rs`,
 which folds `ImageDecoder` over the constant bytes and checks the output's element type and values
