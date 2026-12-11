@@ -32,6 +32,7 @@ use proxima_onnx::lower::{
     InputStructure, NamedStructures, NamedTensors, decode_initializers, element_format,
     lower_graph_pinned_structured, lower_time_inputs,
 };
+use proxima_onnx::messages::DimensionValue;
 use proxima_onnx::{
     GraphProto, LowerError, Lowered, OnnxError, OptionalProto, TensorProto, TypeValue,
     ValueInfoProto, decode_numeric_tensor, decode_optional, decode_sequence, decode_tensor,
@@ -181,10 +182,49 @@ fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<Lowered>, Outcome> {
             .and_then(|declared| declared.value.as_ref());
         matches!(value, Some(TypeValue::Sequence(_) | TypeValue::Optional(_)))
     });
-    if structured || !lower_time_inputs(graph).is_empty() {
+    if structured || !lower_time_inputs(graph).is_empty() || has_symbolic_dim(graph) {
         return Ok(None);
     }
-    lower_with(graph, &BTreeMap::new(), &BTreeMap::new()).map(Some)
+    lower_with(
+        graph,
+        (&BTreeMap::new(), &BTreeMap::new()),
+        &BTreeMap::new(),
+    )
+    .map(Some)
+}
+
+fn declared_dims<'a, 'graph>(
+    info: &'a ValueInfoProto<'graph>,
+) -> &'a [proxima_onnx::messages::Dimension<'graph>] {
+    match info
+        .r#type
+        .as_ref()
+        .and_then(|declared| declared.value.as_ref())
+    {
+        Some(TypeValue::Tensor(tensor)) => tensor.shape.as_ref().map_or(&[], |shape| &shape.dim),
+        _ => &[],
+    }
+}
+
+fn has_symbolic_dim(graph: &GraphProto<'_>) -> bool {
+    graph.input.iter().any(|info| {
+        declared_dims(info)
+            .iter()
+            .any(|dim| matches!(dim.value, Some(DimensionValue::Param(_))))
+    })
+}
+
+// a symbolic dimension takes the extent its data set's tensor has on that axis
+fn pin_symbolic_dims(
+    info: &ValueInfoProto<'_>,
+    tensor: &TensorProto<'_>,
+    pins: &mut BTreeMap<String, u64>,
+) {
+    for (dim, &extent) in declared_dims(info).iter().zip(&tensor.dims) {
+        if let Some(DimensionValue::Param(name)) = &dim.value {
+            pins.insert((*name).to_string(), extent as u64);
+        }
+    }
 }
 
 /// Runs every subdirectory of `root` that holds a `model.onnx`, in name
@@ -349,12 +389,16 @@ fn feed_names<'graph>(graph: &GraphProto<'graph>) -> Vec<&'graph str> {
 
 fn lower_with(
     graph: &GraphProto<'_>,
-    pinned: &NamedTensors,
-    structures: &NamedStructures,
+    (pinned, structures): (&NamedTensors, &NamedStructures),
+    extents: &BTreeMap<String, u64>,
 ) -> Result<Lowered, Outcome> {
+    let pins = extents
+        .iter()
+        .map(|(name, &extent)| (name.as_str(), extent))
+        .collect();
     let lowering = || {
         let decoded = decode_initializers(graph)?;
-        lower_graph_pinned_structured(graph, &BTreeMap::new(), &decoded, (pinned, structures))
+        lower_graph_pinned_structured(graph, &pins, &decoded, (pinned, structures))
     };
     match guarded(lowering) {
         Ok(Ok(lowered)) => Ok(lowered),
@@ -386,6 +430,7 @@ fn run_data_set(graph: &GraphProto<'_>, fixed: Option<&Lowered>, data_set: &Path
 struct SplitInputs {
     pinned: NamedTensors,
     structures: NamedStructures,
+    extents: BTreeMap<String, u64>,
     live: Vec<Vec<ConstantLiteral>>,
 }
 
@@ -398,9 +443,13 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
     let mut split = SplitInputs {
         pinned: NamedTensors::new(),
         structures: NamedStructures::new(),
+        extents: BTreeMap::new(),
         live: Vec::new(),
     };
     for (info, group) in declared.iter().zip(&groups) {
+        if let Some(tensor) = group.iter().flatten().next() {
+            pin_symbolic_dims(info, tensor, &mut split.extents);
+        }
         let value = info
             .r#type
             .as_ref()
@@ -447,7 +496,7 @@ fn run_lowered(
     let live = split.live.as_slice();
     match fixed {
         Some(lowered) => evaluate_and_compare(lowered, live, wants),
-        None => match lower_with(graph, &split.pinned, &split.structures) {
+        None => match lower_with(graph, (&split.pinned, &split.structures), &split.extents) {
             Ok(lowered) => evaluate_and_compare(&lowered, live, wants),
             Err(outcome) => outcome,
         },
@@ -694,6 +743,42 @@ mod tests {
             }),
             doc_string: "",
         }
+    }
+
+    fn symbolic_input(name: &'static str, param: &'static str) -> ValueInfoProto<'static> {
+        let mut info = float_input(name);
+        if let Some(TypeValue::Tensor(tensor)) = info
+            .r#type
+            .as_mut()
+            .and_then(|declared| declared.value.as_mut())
+        {
+            tensor.shape = Some(TensorShapeProto {
+                dim: vec![Dimension {
+                    value: Some(DimensionValue::Param(param)),
+                    denotation: "",
+                }],
+            });
+        }
+        info
+    }
+
+    #[test]
+    fn a_symbolic_dimension_takes_the_extent_of_its_data_set_tensor() {
+        let data = TensorProto {
+            dims: vec![4],
+            float_data: vec![0.5, 1.5, 2.5, 3.5],
+            ..TensorProto::default()
+        };
+        let mut extents = BTreeMap::new();
+
+        pin_symbolic_dims(&symbolic_input("x1", "N"), &data, &mut extents);
+
+        assert_eq!(extents.get("N"), Some(&4));
+        assert_ne!(extents.get("N"), Some(&5));
+        assert!(has_symbolic_dim(&GraphProto {
+            input: vec![symbolic_input("x1", "N")],
+            ..GraphProto::default()
+        }));
     }
 
     fn model_bytes(op_type: &'static str, inputs: &[&'static str]) -> Vec<u8> {
