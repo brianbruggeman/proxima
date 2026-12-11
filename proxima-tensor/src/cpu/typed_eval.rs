@@ -106,12 +106,17 @@ pub(super) trait Element: Copy + Default + 'static {
 
     /// The inverse of [`Element::from_value`]: this element's own bits as a
     /// [`ConstantValue`], so every row encodes and decodes through its own type.
-    #[cfg_attr(not(test), expect(dead_code, reason = "PROXIMAONNX-94 reads it"))]
     fn to_value(self) -> ConstantValue;
 
     /// This value as the evaluator's word, the inverse of [`Element::from_literal`] for any
     /// value the row holds exactly.
     fn to_word(self) -> ConstantLiteral;
+
+    /// One element read from its little-endian bytes, `None` when the row has no integer payload
+    /// form or `chunk` is not exactly one element wide.
+    fn from_le_chunk(_chunk: &[u8]) -> Option<Self> {
+        None
+    }
 
     /// A word stored into this row: `NotRepresentable` at `node` when the row cannot hold it
     /// exactly, so a stored value always reads back as the word that produced it.
@@ -273,6 +278,10 @@ macro_rules! impl_element_signed_integer {
             fn to_word(self) -> ConstantLiteral {
                 self as ConstantLiteral
             }
+
+            fn from_le_chunk(chunk: &[u8]) -> Option<Self> {
+                chunk.try_into().ok().map(<$ty>::from_le_bytes)
+            }
         }
     };
 }
@@ -403,6 +412,10 @@ macro_rules! impl_element_unsigned_integer {
 
             fn to_word(self) -> ConstantLiteral {
                 self as ConstantLiteral
+            }
+
+            fn from_le_chunk(chunk: &[u8]) -> Option<Self> {
+                chunk.try_into().ok().map(<$ty>::from_le_bytes)
             }
         }
     };
@@ -837,6 +850,39 @@ impl TypedBuffer {
         self.len() == 0
     }
 
+    /// A buffer of `dtype` read from little-endian element bytes, through the element row of that
+    /// dtype; `None` when no integer row backs the dtype or `bytes` is not whole elements.
+    #[must_use]
+    pub fn from_le_bytes(dtype: DType, bytes: &[u8]) -> Option<Self> {
+        ELEMENT_ROWS
+            .iter()
+            .find(|element| element.dtype == dtype)
+            .and_then(|element| (element.from_le)(bytes))
+    }
+
+    /// Whether every element reads back as the same integer through the evaluator's word, so a
+    /// word reader and this buffer agree; false past the word's significand width.
+    #[must_use]
+    pub fn words_are_exact(&self) -> bool {
+        let dtype = self.dtype();
+        ELEMENT_ROWS
+            .iter()
+            .find(|element| element.dtype == dtype)
+            .is_some_and(|element| (element.words_exact)(self))
+    }
+
+    /// The first element this buffer and `other` hold differently, each side as the bits its
+    /// element row stores, compared without a trip through the evaluator's word; `None` when
+    /// they agree over their common length or no row backs the dtype.
+    #[must_use]
+    pub fn first_difference(&self, other: &Self) -> Option<(usize, ConstantValue, ConstantValue)> {
+        let dtype = self.dtype();
+        ELEMENT_ROWS
+            .iter()
+            .find(|element| element.dtype == dtype)
+            .and_then(|element| (element.difference)(self, other))
+    }
+
     /// Every element as the evaluator's word, read through the element row of this buffer's
     /// dtype (`Element::to_word`); `None` when no row backs the dtype.
     #[must_use]
@@ -1015,6 +1061,48 @@ pub(super) struct ElementRow {
     pub(super) store: WordStore,
     words: WordsReader,
     pub(super) own: RowRunner,
+    from_le: LeReader,
+    words_exact: WordsExact,
+    difference: Difference,
+}
+
+type LeReader = fn(&[u8]) -> Option<TypedBuffer>;
+
+type WordsExact = fn(&TypedBuffer) -> bool;
+
+type Difference = fn(&TypedBuffer, &TypedBuffer) -> Option<(usize, ConstantValue, ConstantValue)>;
+
+// the first element two buffers of this row disagree on, each side as the bits its row holds
+fn buffer_difference<T: Element>(
+    left: &TypedBuffer,
+    right: &TypedBuffer,
+) -> Option<(usize, ConstantValue, ConstantValue)> {
+    let (left, right) = (T::unwrap_block(left)?, T::unwrap_block(right)?);
+    left.iter()
+        .zip(right)
+        .map(|(&held, &other)| (held.to_value(), other.to_value()))
+        .enumerate()
+        .find(|(_, (held, other))| held != other)
+        .map(|(index, (held, other))| (index, held, other))
+}
+
+fn buffer_from_le<T: Element>(bytes: &[u8]) -> Option<TypedBuffer> {
+    let width = core::mem::size_of::<T>();
+    if !bytes.len().is_multiple_of(width) {
+        return None;
+    }
+    bytes
+        .chunks_exact(width)
+        .map(T::from_le_chunk)
+        .collect::<Option<Vec<T>>>()
+        .map(T::wrap)
+}
+
+fn buffer_words_exact<T: Element>(buffer: &TypedBuffer) -> bool {
+    T::unwrap_block(buffer).is_some_and(|data| {
+        data.iter()
+            .all(|&value| exact_integer_word::<T>(NodeId(0), value.to_word()).is_ok())
+    })
 }
 
 pub(super) type RowRunner = fn(
@@ -1155,6 +1243,9 @@ const fn row<T: Element>() -> ElementRow {
         store: store_words::<T>,
         words: buffer_words::<T>,
         own: run_row_elementwise::<T>,
+        from_le: buffer_from_le::<T>,
+        words_exact: buffer_words_exact::<T>,
+        difference: buffer_difference::<T>,
     }
 }
 

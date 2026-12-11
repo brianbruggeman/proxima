@@ -164,6 +164,26 @@ pub(super) fn admits_node(expr: &Op) -> bool {
     ) && admits(expr.dtype())
 }
 
+/// Whether `expr` is an input leaf of an element the store has a row for: fed as words it is read
+/// through the word table, fed as an exact buffer ([`evaluate_named_exact`](super::evaluate_named_exact))
+/// it is read from the exact table, so an integer row reads the leaf at its own width. Only a
+/// leaf every elementwise reader of which runs in that same row is admitted: a leaf of that
+/// element read by a reader of another element (a packed weight bound as words) stays refused.
+pub(super) fn admits_input(program: &[Op], node: NodeId) -> bool {
+    let Some(expr) = program.get(node.0 as usize) else {
+        return false;
+    };
+    let reads_in_row = |consumer: &Op| match consumer {
+        Op::Elementwise { operands, .. } => {
+            let reads = operands.iter().any(|(operand, _)| *operand == node);
+            !reads || consumer.dtype() == expr.dtype()
+        }
+        Op::Reduce(fold) => fold.operand != node,
+        _ => true,
+    };
+    matches!(expr, Op::Input { .. }) && admits(expr.dtype()) && program.iter().all(reads_in_row)
+}
+
 /// Whether `expr` is a node [`float64_island::step`] runs in the wide row: an elementwise, reduce,
 /// constant or iota whose element is the widest float. Both rejection passes call this, so an
 /// island node is one rule for inputs and for requested outputs.

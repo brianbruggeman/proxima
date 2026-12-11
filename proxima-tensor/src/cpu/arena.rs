@@ -1,5 +1,6 @@
 use super::compute_element::ComputeElement;
 use super::*;
+use crate::op::ConstantLiteral;
 
 pub(super) type MatmulCohort = ThreadCohort<TensorError>;
 pub(super) type MatmulSession<'a> = CohortSession<'a, TensorError>;
@@ -360,7 +361,60 @@ pub fn evaluate_named(
     named: &[(&str, &[f32])],
     outputs: &[NodeId],
 ) -> Result<Evaluated, TensorError> {
-    evaluate_named_via_arena(program, symbols, named, outputs)
+    evaluate_named_via_arena(program, symbols, named, (&[], outputs))
+}
+
+/// [`evaluate_named`] with some inputs fed as exact [`TypedBuffer`]s: an input named in `exact`
+/// is held in its own element row of the exact table, never narrowed to a word, so an integer
+/// past the word's significand width reaches an integer row as it is. A word reader of such an
+/// input is refused by [`TensorError::FormatMismatch`] naming the input node; a value the word
+/// holds exactly is also readable as a word. An `exact` buffer whose dtype is not its input
+/// node's, or whose length is not the node's element count, is refused naming the node.
+///
+/// # Errors
+/// [`TensorError::UnboundInputName`] for a name no input leaf carries,
+/// [`TensorError::FormatMismatch`] for a dtype that is not the leaf's, and every error
+/// [`evaluate_named`] raises.
+pub fn evaluate_named_exact(
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, &[ConstantLiteral])],
+    (exact, outputs): (&[(&str, &TypedBuffer)], &[NodeId]),
+) -> Result<Evaluated, TensorError> {
+    let mut narrowed = Vec::with_capacity(exact.len());
+    for (name, buffer) in exact {
+        let node = exact_input_node(program, name, buffer)?;
+        let words = buffer.to_words().ok_or(TensorError::SlotMissing { node })?;
+        narrowed.push((*name, words));
+    }
+    let mut all: Vec<(&str, &[ConstantLiteral])> = named.to_vec();
+    all.extend(
+        narrowed
+            .iter()
+            .map(|(name, words)| (*name, words.as_slice())),
+    );
+    evaluate_named_via_arena(program, symbols, &all, (exact, outputs))
+}
+
+fn exact_input_node(
+    program: &[Op],
+    name: &str,
+    buffer: &TypedBuffer,
+) -> Result<NodeId, TensorError> {
+    let index = program
+        .iter()
+        .position(|leaf| matches!(leaf, Op::Input { .. }) && leaf.name() == Some(name))
+        .ok_or_else(|| TensorError::UnboundInputName(name.to_string()))?;
+    let node = NodeId(index as u32);
+    let expected = program[index].dtype();
+    match buffer.dtype() == expected {
+        true => Ok(node),
+        false => Err(TensorError::FormatMismatch {
+            node,
+            expected,
+            found: buffer.dtype(),
+        }),
+    }
 }
 
 /// [`evaluate_named`] with every input carried as a [`QuantizedBlock`]: an
@@ -382,7 +436,7 @@ pub fn evaluate_named_operands(
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
 ) -> Result<Evaluated, TensorError> {
-    evaluate_named_via_arena(program, symbols, named, outputs)
+    evaluate_named_via_arena(program, symbols, named, (&[], outputs))
 }
 
 /// One output-set-dependent decision the planner made while building
@@ -1959,7 +2013,7 @@ pub(super) fn evaluate_named_via_arena<'operand, Operand>(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, Operand)],
-    outputs: &[NodeId],
+    (exact, outputs): (&[(&str, &TypedBuffer)], &[NodeId]),
 ) -> Result<Evaluated, TensorError>
 where
     Operand: Into<QuantizedBlock<'operand>> + Copy,
@@ -1983,12 +2037,15 @@ where
     let packed = packed_blocks_of(program, named);
     let mut entry = checkout_arena(program, symbols, &effective_outputs, named, &packed)?;
     let arena = &mut entry.arena;
+    let mut fed = Vec::new();
     let run = require_every_input_named(arena, named)
         .and_then(|()| bind_named_inputs_into_arena(arena, named, true))
+        .and_then(|()| bind_exact_inputs(arena, exact, &mut fed))
         .and_then(|()| run_resolved_nodes_in_arena(arena, &packed));
     match run {
         Ok(()) => {
             let results = arena_results(arena)?;
+            release_exact_inputs(arena, &fed);
             let evaluated = Evaluated::from_typed_parts(
                 arena.root,
                 results,
@@ -1999,6 +2056,52 @@ where
             Ok(evaluated)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// An input node an exact feed bound, with the word slot length it gave up when the word table
+/// cannot hold the feed exactly.
+type FedInput = (NodeId, Option<usize>);
+
+/// Binds each `exact` input into the exact table; an input whose words are not exact gives up
+/// its word slot, so a word reader is refused by [`slot_words`] naming the node instead of reading
+/// a rounded value.
+fn bind_exact_inputs(
+    arena: &mut StaticArena,
+    exact: &[(&str, &TypedBuffer)],
+    fed: &mut Vec<FedInput>,
+) -> Result<(), TensorError> {
+    for (name, buffer) in exact {
+        let node = arena
+            .input_names
+            .iter()
+            .find(|(_, candidate)| candidate == name)
+            .map(|(node, _)| *node)
+            .ok_or_else(|| TensorError::UnboundInputName((*name).to_string()))?;
+        let index = node.0 as usize;
+        let slot = arena
+            .exact
+            .get_mut(index)
+            .ok_or(TensorError::SlotMissing { node })?;
+        *slot = Some((*buffer).clone());
+        let given_up = match buffer.words_are_exact() {
+            true => None,
+            false => arena.buffers[index].take().map(|words| words.len()),
+        };
+        fed.push((node, given_up));
+    }
+    Ok(())
+}
+
+/// Puts every exact-fed input's word slot back and empties its exact slot, so the cached arena
+/// the next call checks out binds words exactly as it did before this call.
+fn release_exact_inputs(arena: &mut StaticArena, fed: &[FedInput]) {
+    for (node, given_up) in fed {
+        let index = node.0 as usize;
+        arena.exact[index] = None;
+        if let Some(length) = given_up {
+            arena.buffers[index] = Some(vec![0.0; *length]);
+        }
     }
 }
 

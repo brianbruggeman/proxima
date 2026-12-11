@@ -3107,7 +3107,8 @@ pub(super) fn reject_non_float32(
             matches!(expr, Op::Input { .. }) && !referenced_nodes.contains(&node);
         let is_index_input = matches!(expr, Op::Input { .. }) && index_subgraph.contains(&node);
         let is_wide_island_node = exact_store::is_wide_island_node(expr);
-        let is_exact_store_node = exact_store::admits_node(expr);
+        let is_exact_store_node =
+            exact_store::admits_node(expr) || exact_store::admits_input(program, node);
         if expr.dtype() != DType::FLOAT32
             && !index_nodes.contains(&node)
             && !is_quantized_weight
