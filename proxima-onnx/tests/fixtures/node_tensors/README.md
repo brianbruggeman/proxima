@@ -111,3 +111,7 @@ and checks the output's element type and values against them. So do the
 The `test_affine_grid_2d_expanded` file (`input_1`, the int64 `size`) feeds
 `../../onnx_folded_branches.rs`, which takes it through a folded `If` whose `Split` outputs reach
 a negative-axis `Concat`.
+
+The `test_compress_0`, `test_compress_1`, `test_compress_default_axis` and `test_compress_negative_axis` files
+(`input_0` data, `input_1` the bool condition, `output_0`) feed `../../onnx_lower_compress.rs`, which lowers
+Compress to a Gather of the condition's true positions and compares against `output_0`.
