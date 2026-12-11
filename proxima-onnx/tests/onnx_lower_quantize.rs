@@ -26,6 +26,10 @@ const WIRE_FLOAT: i32 = 1;
 const WIRE_UINT8: i32 = 2;
 const WIRE_UINT16: i32 = 4;
 const WIRE_INT16: i32 = 5;
+const WIRE_BOOL: i32 = 9;
+const WIRE_FLOAT8E4M3FN: i32 = 17;
+const WIRE_FLOAT8E5M2: i32 = 19;
+const WIRE_FLOAT4E2M1: i32 = 23;
 
 /// One live graph input: its name, dims, ONNX element type id and elements.
 struct Feed {
@@ -500,18 +504,108 @@ fn quantize_rounds_a_half_to_the_even_neighbour() {
     );
 }
 
+fn float_target_feeds(wire: i32, scale: &[ConstantLiteral]) -> Vec<Feed> {
+    vec![
+        feed("x", &[5], WIRE_FLOAT, &[0.0, 1.0, 2.0, 100_000.0, 200.0]),
+        feed("y_scale", &[], WIRE_FLOAT, scale),
+        feed("y_zero_point", &[], wire, &[0.0]),
+    ]
+}
+
 #[test]
-fn quantize_to_a_non_integer_target_names_the_saturate_policy() {
+fn quantize_to_float8_e4m3_saturates_at_the_largest_normal() {
+    let actual = quantize(vec![], &float_target_feeds(WIRE_FLOAT8E4M3FN, &[2.0]))
+        .expect("QuantizeLinear to float8e4m3fn lowers");
+
+    assert_close!(
+        "test_quantizelinear_e4m3fn",
+        actual,
+        [0.0, 0.5, 1.0, 448.0, 96.0],
+        vec![5]
+    );
+}
+
+#[test]
+fn quantize_to_float8_e5m2_rounds_to_the_layout_grid() {
+    let actual = quantize(vec![], &float_target_feeds(WIRE_FLOAT8E5M2, &[2.0]))
+        .expect("QuantizeLinear to float8e5m2 lowers");
+
+    assert_close!(
+        "test_quantizelinear_e5m2",
+        actual,
+        [0.0, 0.5, 1.0, 49152.0, 96.0],
+        vec![5]
+    );
+}
+
+#[test]
+fn quantize_to_float4_e2m1_adds_the_zero_point_and_saturates_per_axis() {
+    let actual = quantize(
+        vec![int_attribute("axis", 0)],
+        &[
+            feed(
+                "x",
+                &[3, 4],
+                WIRE_FLOAT,
+                &[
+                    0.0, 2.5, 4.8, 8.6, -30.0, -20.0, 6.0, 9.0, -0.0, -2.5, -4.8, -8.6,
+                ],
+            ),
+            feed("y_scale", &[3], WIRE_FLOAT, &[2.0, 3.0, 4.0]),
+            feed("y_zero_point", &[3], WIRE_FLOAT4E2M1, &[0.0, 0.0, 0.0]),
+        ],
+    )
+    .expect("QuantizeLinear to float4e2m1 lowers");
+
+    assert_close!(
+        "test_quantizelinear_float4e2m1",
+        actual,
+        [
+            0.0, 1.0, 2.0, 4.0, -6.0, -6.0, 2.0, 3.0, 0.0, -0.5, -1.0, -2.0
+        ],
+        vec![3, 4]
+    );
+}
+
+#[test]
+fn quantize_to_float8_e5m2_without_saturate_keeps_the_overflow_as_infinity() {
+    let (words, _) = quantize(
+        vec![int_attribute("saturate", 0)],
+        &float_target_feeds(WIRE_FLOAT8E5M2, &[0.1]),
+    )
+    .expect("QuantizeLinear to float8e5m2 lowers");
+
+    assert!(words[3].is_infinite(), "{words:?}");
+    assert!(words[4].is_finite(), "{words:?}");
+}
+
+#[test]
+fn quantize_to_float8_e4m3_without_saturate_turns_the_overflow_into_nan() {
+    let (words, _) = quantize(
+        vec![int_attribute("saturate", 0)],
+        &float_target_feeds(WIRE_FLOAT8E4M3FN, &[2.0]),
+    )
+    .expect("QuantizeLinear to float8e4m3fn lowers");
+
+    assert!(words[3].is_nan(), "{words:?}");
+    assert!(words[4].is_finite(), "{words:?}");
+}
+
+#[test]
+fn quantize_to_a_target_that_is_neither_integer_nor_float_is_refused() {
     let refusal = quantize(
-        vec![int_attribute("output_dtype", 17)],
+        vec![int_attribute("output_dtype", i64::from(WIRE_BOOL))],
         &[
             feed("x", &[2], WIRE_FLOAT, &[1.0, 2.0]),
             feed("y_scale", &[], WIRE_FLOAT, &[1.0]),
         ],
     )
-    .expect_err("a non-integer target has no integer range");
+    .expect_err("a bool target has no integer range");
 
-    assert!(refusal.to_string().contains("saturate"), "{refusal}");
+    assert!(
+        refusal.to_string().contains("no integer range"),
+        "{refusal}"
+    );
 }
 
 /// `DynamicQuantizeLinear` over `words` shaped `dims`: its `y`, `y_scale` and

@@ -21,8 +21,8 @@ use super::{
     FoldState, LowerError, Value, as_index, attr_int, attribute_dtype, build_elementwise_dtype,
     build_reduce, constant_scalar_of, declared_dtype, dtype_or_error, exact_integer_limit,
     gather_covered, gather_op, gathered_value, identity_pattern, lookup, lookup_materialized,
-    materialize_view, onnx_dtype_to_op_dtype, optional_input, physical_read, plain_value,
-    retag_value, scalar_broadcast_pattern, settle_flattened,
+    materialize_view, narrowed_for_cast, onnx_dtype_to_op_dtype, optional_input, physical_read,
+    plain_value, retag_value, scalar_broadcast_pattern, settle_flattened,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -248,8 +248,8 @@ fn quantized_dtype(
 }
 
 /// The integer range `target` stores, read from its layout, as exact words of
-/// `compute`. A target that is not an integer layout (the 8-bit float outputs
-/// follow `saturate`, PROXIMAONNX-152) and a range `compute` cannot hold
+/// `compute`. A target that is not an integer layout (a float target follows
+/// `saturate`, see [`float_quantized`]) and a range `compute` cannot hold
 /// exactly are refused naming both.
 pub(super) fn integer_range(
     node: &NodeProto<'_>,
@@ -262,9 +262,7 @@ pub(super) fn integer_range(
             .numeric_format()
             .name()
             .unwrap_or("an unnamed format");
-        let reason = format!(
-            "QuantizeLinear to {name} has no integer range to clamp to; its overflow follows saturate (PROXIMAONNX-152)"
-        );
+        let reason = format!("QuantizeLinear to {name} has no integer range to clamp to");
         return Err(reject(node, reason));
     };
     let span = 1u64.checked_shl(u32::from(layout.mantissa_bits));
@@ -302,6 +300,25 @@ fn clamped(
     )
 }
 
+/// A float target: `x / scale + zero_point` in `compute` (onnx's
+/// `op_quantize_linear.py` adds the zero point read as a float, and rounds
+/// nowhere), then `Cast`'s own `saturate` steps ([`narrowed_for_cast`]) and
+/// retag, so the layout's store rounds and `saturate=0` keeps an overflow as
+/// the layout stores it.
+fn float_quantized(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (quotient, compute, target): (Value, DType, DType),
+    zero: Option<&Value>,
+) -> Result<Value, LowerError> {
+    let moved = match zero {
+        Some(zero) => pointwise_in(program, node, compute, (ScalarOp::Add, &[&quotient, zero]))?,
+        None => quotient,
+    };
+    let narrowed = narrowed_for_cast(program, node, moved, target)?;
+    retag_value(program, node, (&narrowed, target))
+}
+
 /// `Clip(RoundEven(x / scale) + zero_point, low, high)` in `compute`, then the
 /// integer retag to `target`. `scale` and `zero` are already aligned to `x`.
 fn quantized(
@@ -310,8 +327,11 @@ fn quantized(
     (x, compute, target): (&Value, DType, DType),
     (scale, zero): (&Value, Option<&Value>),
 ) -> Result<Value, LowerError> {
-    let range = integer_range(node, target, compute)?;
     let quotient = pointwise_in(program, node, compute, (ScalarOp::Divide, &[x, scale]))?;
+    if target.is_float() {
+        return float_quantized(program, node, (quotient, compute, target), zero);
+    }
+    let range = integer_range(node, target, compute)?;
     let rounded = pointwise_in(program, node, compute, (ScalarOp::RoundEven, &[&quotient]))?;
     let moved = match zero {
         Some(zero) => pointwise_in(program, node, compute, (ScalarOp::Add, &[&rounded, zero]))?,

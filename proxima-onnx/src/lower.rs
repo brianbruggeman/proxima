@@ -6009,12 +6009,25 @@ fn lower_cast(
     let dtype = element_format(id)?
         .to_dtype()
         .ok_or(LowerError::UnknownElementType { data_type: id })?;
+    let input = narrowed_for_cast(program, node, input, dtype)?;
+    retag_input(program, values, node, (&input, dtype))
+}
+
+/// The steps ahead of the retag that `Cast` and a float-target `QuantizeLinear`
+/// share: the `saturate` policy applied to `input` for `dtype`, in order the
+/// power-of-two rounding, [`saturate_float8`], [`overflow_to_nan`] and
+/// [`nan_to_sign_code`].
+fn narrowed_for_cast(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    dtype: DType,
+) -> Result<Value, LowerError> {
     refuse_unsaturated(node, dtype)?;
     let input = power_of_two_cast(program, node, input, dtype)?;
     let input = saturate_float8(program, node, input, dtype)?;
     let input = overflow_to_nan(program, node, input, dtype)?;
-    let input = nan_to_sign_code(program, node, input, dtype)?;
-    retag_input(program, values, node, (&input, dtype))
+    nan_to_sign_code(program, node, input, dtype)
 }
 
 /// A float layout whose every step is a power of two

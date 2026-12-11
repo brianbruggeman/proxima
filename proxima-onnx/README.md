@@ -14,6 +14,8 @@ The parser core operates on `&[u8]` and never performs IO. Field numbers and enu
 
 Elementwise ops whose operands are all lower-time constants (`Add`, `Sub`, `Div`, `Max`, `Ceil`, `Relu`, `Cast`, `CastLike`, ...) fold in the lowering and never become a live `Op`, so a `Pad` fill or a `Loop` trip count computed by an ONNX function body stays readable as a constant. Every lower-time scalar read goes through the fold state's arrays, so a folded result is read the same way an initializer is. `tests/onnx_folded_scalar.rs` reads a `Pad` fill computed by `Sub`. A float result rounds to its declared element through `proxima-numeric`'s codec; `tests/onnx_float_fold.rs` runs the `test_range_*_expanded` node-test models (copied under `tests/fixtures/node_tensors`) through the trip-count fold, and the attention mask's `-inf` `Pad` fill cast like the mask. A `Loop` state input pinned by value binds as a tensor read; `tests/onnx_loop_pinned_state.rs` unrolls one.
 
+`QuantizeLinear` to a float layout (float8, float4) is `x / scale + zero_point` followed by the same `saturate` steps and retag `Cast` runs (`narrowed_for_cast` in `src/lower.rs`); an integer target rounds to even and clamps to the layout's range.
+
 ## Tiers and features
 
 `alloc` is the floor (`no_std` + alloc); `std` (default) adds `std::error::Error`, forwards `proxima-protocols/std` and enables the conflaguration-backed `config` module. Diagnostic and bench features are listed under `[features]` in `Cargo.toml`.
