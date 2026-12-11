@@ -18,7 +18,7 @@ Elementwise ops whose operands are all lower-time constants (`Add`, `Sub`, `Div`
 
 ## String tensors
 
-A string tensor never enters the `Op` algebra. It is lower-time structure beside sequences: `decode_string_tensor` reads a `TensorProto`'s `string_data`, `InputStructure::Strings` pins it per data set, and `lower_graph_with_strings` returns the strings the graph computes. Covered by `tests/onnx_string_tensors.rs` on `test_equal_string`'s real input files.
+A string tensor never enters the `Op` algebra. It is lower-time structure beside sequences: `decode_string_tensor` reads a `TensorProto`'s `string_data`, `InputStructure::Strings` pins it per data set, and `lower_graph_with_strings` returns the strings the graph computes. `StringConcat` folds over two lower-time string tensors with numpy broadcasting. Covered by `tests/onnx_string_tensors.rs` on the node tests' real input and output files.
 
 ## Tiers and features
 

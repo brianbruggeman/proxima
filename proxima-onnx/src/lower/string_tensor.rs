@@ -9,11 +9,12 @@
 //! output from the [`NamedStrings`] [`super::lower_graph_with_strings`] returns.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{FoldState, LowerError, undecodable};
-use crate::messages::{TensorProto, TypeProto, TypeValue};
+use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
 
 /// A string tensor's dims and its elements in row-major order.
@@ -50,6 +51,122 @@ pub fn decode_string_tensor(tensor: &TensorProto<'_>) -> Result<StringTensor, Lo
         return Err(undecodable(tensor));
     }
     Ok((dims, elements))
+}
+
+fn refuse(node: &NodeProto<'_>, reason: String) -> LowerError {
+    LowerError::UnsupportedShape {
+        name: String::from(node.name),
+        op_type: String::from(node.op_type),
+        reason,
+    }
+}
+
+fn operand<'fold>(
+    fold: &'fold FoldState,
+    node: &NodeProto<'_>,
+    index: usize,
+) -> Result<&'fold StringTensor, LowerError> {
+    let name = node.input.get(index).copied().unwrap_or_default();
+    fold.strings.get(name).ok_or_else(|| {
+        refuse(
+            node,
+            format!("input {name:?} is not a lower-time string tensor"),
+        )
+    })
+}
+
+fn padded(dims: &[u64], rank: usize) -> Vec<u64> {
+    let leading = core::iter::repeat_n(1, rank - dims.len());
+    leading.chain(dims.iter().copied()).collect()
+}
+
+// numpy broadcasting: dims align on the right and each pair is equal or has a 1
+fn broadcast_dims(left: &[u64], right: &[u64]) -> Option<Vec<u64>> {
+    let rank = left.len().max(right.len());
+    let pairs = padded(left, rank).into_iter().zip(padded(right, rank));
+    pairs
+        .map(|(near, far)| match (near, far) {
+            (same, other) if same == other => Some(same),
+            (1, other) | (other, 1) => Some(other),
+            _ => None,
+        })
+        .collect()
+}
+
+// the row-major element a broadcast output position reads from an operand of `dims` (padded to the output rank)
+fn source_index(position: u64, out: &[u64], dims: &[u64]) -> usize {
+    let (mut index, mut out_stride, mut source_stride) = (0, 1, 1);
+    for (&extent, &source_extent) in out.iter().zip(dims).rev() {
+        let coordinate = (position / out_stride) % extent;
+        if source_extent != 1 {
+            index += coordinate * source_stride;
+        }
+        out_stride *= extent;
+        source_stride *= source_extent;
+    }
+    index as usize
+}
+
+/// Applies `combine` to every broadcast pair of the node's two string operands.
+fn paired<Item>(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    combine: impl Fn(&str, &str) -> Item,
+) -> Result<(Vec<u64>, Vec<Item>), LowerError> {
+    let (left, right) = (operand(fold, node, 0)?, operand(fold, node, 1)?);
+    let dims = broadcast_dims(&left.0, &right.0).ok_or_else(|| {
+        let reason = format!(
+            "string operands {:?} and {:?} do not broadcast",
+            left.0, right.0
+        );
+        refuse(node, reason)
+    })?;
+    let (near, far) = (padded(&left.0, dims.len()), padded(&right.0, dims.len()));
+    let items = (0..dims.iter().product::<u64>())
+        .map(|position| {
+            let first = &left.1[source_index(position, &dims, &near)];
+            let second = &right.1[source_index(position, &dims, &far)];
+            combine(first, second)
+        })
+        .collect();
+    Ok((dims, items))
+}
+
+/// `StringConcat(X, Y)`: the element-wise concatenation of two lower-time string tensors,
+/// broadcast like numpy. `np.char.add(x.astype(np.str_), y.astype(np.str_))` in
+/// `op_string_concat.py`.
+fn fold_string_concat(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<(), LowerError> {
+    let joined = paired(fold, node, |first, second| format!("{first}{second}"))?;
+    if let Some(name) = node.output.first() {
+        fold.strings.insert(String::from(*name), joined);
+    }
+    Ok(())
+}
+
+/// Folds `node` when it reads a lower-time string tensor; false when it reads none.
+pub(super) fn fold_over_strings(
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<bool, LowerError> {
+    if !node
+        .input
+        .iter()
+        .any(|name| fold.strings.contains_key(*name))
+    {
+        return Ok(false);
+    }
+    match node.op_type {
+        "StringConcat" => fold_string_concat(fold, node).map(|()| true),
+        _ => Ok(false),
+    }
+}
+
+/// The refusal for a `StringConcat` that reads no lower-time string tensor.
+pub(super) fn refuse_unfolded(node: &NodeProto<'_>) -> Result<(), LowerError> {
+    Err(refuse(
+        node,
+        String::from("StringConcat inputs are not lower-time string tensors"),
+    ))
 }
 
 /// Records `tensor` as the lower-time string tensor `name`.

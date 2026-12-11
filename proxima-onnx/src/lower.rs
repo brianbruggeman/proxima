@@ -1471,6 +1471,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "TreeEnsemble",
     "NonZero",
     "ImageDecoder",
+    "StringConcat",
     "MelWeightMatrix",
     "Trilu",
     "EyeLike",
@@ -1530,6 +1531,9 @@ fn lower_node(
         && let (Some(from), Some(to)) = (node.input.first(), node.output.first())
         && forward(fold, from, to)
     {
+        return Ok(());
+    }
+    if string_tensor::fold_over_strings(fold, node)? {
         return Ok(());
     }
     if integer_fold::fold_integer_elementwise(fold, node)? {
@@ -1726,6 +1730,7 @@ fn lower_node(
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
+        "StringConcat" => string_tensor::refuse_unfolded(node),
         "MelWeightMatrix" => {
             mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
         }

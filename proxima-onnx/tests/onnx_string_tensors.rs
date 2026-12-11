@@ -108,3 +108,149 @@ fn a_string_input_with_no_pinned_strings_is_refused_by_name() {
 
     assert!(refusal.to_string().contains("\"x\""), "{refusal}");
 }
+
+macro_rules! node_file {
+    ($test:literal, $file:literal) => {
+        include_bytes!(concat!(
+            "fixtures/string_tensors/",
+            $test,
+            ".",
+            $file,
+            ".pb"
+        ))
+    };
+}
+
+fn binary_graph(op_type: &'static str) -> GraphProto<'static> {
+    let node = NodeProto {
+        input: vec!["x", "y"],
+        output: vec!["z"],
+        op_type,
+        name: "combine",
+        ..NodeProto::default()
+    };
+    GraphProto {
+        node: vec![node],
+        input: vec![string_info("x"), string_info("y")],
+        output: vec![string_info("z")],
+        ..GraphProto::default()
+    }
+}
+
+fn lower_binary(op_type: &'static str, left: &[u8], right: &[u8]) -> Option<StringTensor> {
+    let graph = binary_graph(op_type);
+    let decoded = decode_initializers(&graph).expect("no initializers");
+    let mut structures = NamedStructures::new();
+    structures.insert("x".to_string(), InputStructure::Strings(strings_of(left)));
+    structures.insert("y".to_string(), InputStructure::Strings(strings_of(right)));
+    let pinned = NamedTensors::new();
+    let lowering =
+        lower_graph_with_strings(&graph, &BTreeMap::new(), &decoded, (&pinned, &structures));
+    let (_, mut strings) = lowering.expect("string op lowers");
+    strings.remove("z")
+}
+
+fn concat_gives(left: &[u8], right: &[u8], want: &[u8]) {
+    assert_eq!(
+        lower_binary("StringConcat", left, right),
+        Some(strings_of(want))
+    );
+}
+
+#[test]
+fn concat_joins_each_pair_of_a_two_element_tensor() {
+    concat_gives(
+        node_file!("test_string_concat", "input_0"),
+        node_file!("test_string_concat", "input_1"),
+        node_file!("test_string_concat", "output_0"),
+    );
+}
+
+#[test]
+fn concat_broadcasts_a_one_element_operand_over_three() {
+    concat_gives(
+        node_file!("test_string_concat_broadcasting", "input_0"),
+        node_file!("test_string_concat_broadcasting", "input_1"),
+        node_file!("test_string_concat_broadcasting", "output_0"),
+    );
+}
+
+#[test]
+fn concat_with_an_empty_string_keeps_the_other_side() {
+    concat_gives(
+        node_file!("test_string_concat_empty_string", "input_0"),
+        node_file!("test_string_concat_empty_string", "input_1"),
+        node_file!("test_string_concat_empty_string", "output_0"),
+    );
+}
+
+#[test]
+fn concat_joins_utf8_elements_without_splitting_a_character() {
+    concat_gives(
+        node_file!("test_string_concat_utf8", "input_0"),
+        node_file!("test_string_concat_utf8", "input_1"),
+        node_file!("test_string_concat_utf8", "output_0"),
+    );
+}
+
+#[test]
+fn concat_of_two_scalars_is_a_scalar() {
+    concat_gives(
+        node_file!("test_string_concat_zero_dimensional", "input_0"),
+        node_file!("test_string_concat_zero_dimensional", "input_1"),
+        node_file!("test_string_concat_zero_dimensional", "output_0"),
+    );
+}
+
+#[test]
+fn concat_does_not_return_another_cases_expected_output() {
+    let got = lower_binary(
+        "StringConcat",
+        node_file!("test_string_concat", "input_0"),
+        node_file!("test_string_concat", "input_1"),
+    );
+
+    let other = strings_of(node_file!("test_string_concat_broadcasting", "output_0"));
+    assert_ne!(got, Some(other));
+}
+
+#[test]
+fn a_string_op_this_lowering_lacks_stays_an_unsupported_op() {
+    let graph = binary_graph("StringSplit");
+    let decoded = decode_initializers(&graph).expect("no initializers");
+    let mut structures = NamedStructures::new();
+    let words = strings_of(node_file!("test_string_concat", "input_0"));
+    structures.insert("x".to_string(), InputStructure::Strings(words.clone()));
+    structures.insert("y".to_string(), InputStructure::Strings(words));
+    let pinned = NamedTensors::new();
+
+    let refusal =
+        lower_graph_with_strings(&graph, &BTreeMap::new(), &decoded, (&pinned, &structures))
+            .expect_err("StringSplit is not lowered");
+
+    assert!(
+        matches!(refusal, LowerError::UnsupportedOp { .. }),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn concat_of_operands_that_do_not_broadcast_is_refused_by_name() {
+    let graph = binary_graph("StringConcat");
+    let decoded = decode_initializers(&graph).expect("no initializers");
+    let mut structures = NamedStructures::new();
+    let wide = strings_of(node_file!("test_string_concat_broadcasting", "input_0"));
+    let narrow = strings_of(node_file!("test_string_concat", "input_0"));
+    structures.insert("x".to_string(), InputStructure::Strings(wide));
+    structures.insert("y".to_string(), InputStructure::Strings(narrow));
+    let pinned = NamedTensors::new();
+
+    let refusal =
+        lower_graph_with_strings(&graph, &BTreeMap::new(), &decoded, (&pinned, &structures))
+            .expect_err("[3] and [2] do not broadcast");
+
+    assert!(
+        refusal.to_string().contains("do not broadcast"),
+        "{refusal}"
+    );
+}
