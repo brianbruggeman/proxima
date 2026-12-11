@@ -139,3 +139,7 @@ The `test_batchnorm_example_training_mode` files (`input_0` x, `input_1` scale, 
 `input_3` input_mean, `input_4` input_var, and `output_0` y, `output_1` output_mean, `output_2`
 output_var) feed `../../onnx_lower_batch_norm.rs`, which lowers `BatchNormalization` with
 `training_mode=1` from batch reductions and compares all three outputs.
+
+`../../onnx_loop_trip_count.rs` carries `test_loop11`'s values by hand (trip count 5 from
+`input_0`, the state -2 from `input_2`, the scan `output_1` of -1, 1, 4, 8, 13 and the state
+`output_0` of 13); no tensor file is copied for it.

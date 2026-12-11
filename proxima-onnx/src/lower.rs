@@ -920,6 +920,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("CumSum", &[1]),
     ("ConstantOfShape", &[0]),
     ("Range", &[0, 1, 2]),
+    ("Loop", &[0, 1]),
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
     ("CumProd", &[1]),
@@ -1785,15 +1786,26 @@ fn bind_folded_leaf(
         .iter()
         .map(|&extent| Extent::Static(extent as u32))
         .collect();
+    let taken = fold
+        .initializers
+        .iter()
+        .filter(|(existing, _)| existing == name || existing.starts_with(&format!("{name}#")))
+        .count();
+    // an unrolled loop body binds the same output name each iteration; evaluation binds leaves by name
+    let leaf_name = if taken == 0 {
+        name.to_string()
+    } else {
+        format!("{name}#{taken}")
+    };
     let leaf = Op::Input {
         dtype: DType::FLOAT32,
         shape: extents,
-        name: Some(name.to_string()),
+        name: Some(leaf_name.clone()),
     };
     let bytes = data.iter().flat_map(|value| value.to_le_bytes()).collect();
     fold.initializer_bytes
-        .push((name.to_string(), leaf.dtype(), bytes));
-    fold.initializers.push((name.to_string(), data));
+        .push((leaf_name.clone(), leaf.dtype(), bytes));
+    fold.initializers.push((leaf_name, data));
     append(program, leaf)
 }
 
@@ -5604,24 +5616,42 @@ fn lower_loop(
 
     let body = required_graph_attr(node, "body")?;
     let num_state = node.input.len().saturating_sub(2);
-    if body.input.len() != num_state + 2 || body.output.len() != num_state + 1 {
+    if body.input.len() != num_state + 2 || body.output.len() < num_state + 1 {
         return Err(LowerError::UnsupportedShape {
             name,
             op_type,
-            reason: "Loop lowering requires body inputs [iter_num, cond, state...] and outputs [cond_out, state...] with matching state counts".to_string(),
+            reason: "Loop lowering requires body inputs [iter_num, cond, state...] and outputs [cond_out, state..., scan outputs...] with matching state counts".to_string(),
         });
     }
+    let scan_start = num_state + 1;
+    let mut scans: Vec<Vec<Value>> = alloc::vec![Vec::new(); body.output.len() - scan_start];
 
     let mut state: Vec<Value> = (0..num_state)
         .map(|index| lookup(values, node, index + 2).cloned())
         .collect::<Result<_, _>>()?;
 
+    let counter_dtype = optional_input(node, 0).and_then(|name| fold.constant_dtypes.get(name));
+    let counter_dtype = counter_dtype.copied();
     for iteration in 0..trip_count {
-        let iter_node = constant_scalar(program, iteration as f32);
+        let iteration_value = iteration as f32;
+        record_iteration(fold, body.input[0].name, counter_dtype, iteration_value);
+        if reads_as_data(body, body.input[0].name) {
+            let iter_node = constant_scalar(program, iteration_value);
+            values.insert(
+                body.input[0].name.to_string(),
+                Value {
+                    node: iter_node,
+                    shape: Vec::new(),
+                    view: None,
+                    flatten_source: None,
+                },
+            );
+        }
+        let cond_node = constant_scalar(program, 1.0);
         values.insert(
-            body.input[0].name.to_string(),
+            body.input[1].name.to_string(),
             Value {
-                node: iter_node,
+                node: cond_node,
                 shape: Vec::new(),
                 view: None,
                 flatten_source: None,
@@ -5639,6 +5669,10 @@ fn lower_loop(
                 lookup_by_name(values, body.output[index + 1].name, "Loop", node.name).cloned()
             })
             .collect::<Result<_, _>>()?;
+        for (index, pieces) in scans.iter_mut().enumerate() {
+            let output = body.output[scan_start + index].name;
+            pieces.push(lookup_by_name(values, output, "Loop", node.name)?.clone());
+        }
     }
 
     for (index, state_value) in state.iter().enumerate() {
@@ -5650,7 +5684,36 @@ fn lower_loop(
             state_value.shape.clone(),
         );
     }
+    for (index, pieces) in scans.iter().enumerate() {
+        let stacked = stack_pieces(program, node, pieces, 0)?;
+        bind_output(values, node, num_state + index, stacked.node, stacked.shape);
+    }
     Ok(())
+}
+
+// a counter only read through value-carrying ops stays a fold, so a Slice bound built from it is lower-time
+fn reads_as_data(body: &GraphProto<'_>, name: &str) -> bool {
+    body.node
+        .iter()
+        .any(|node| node.input.contains(&name) && !carries_values(node.op_type))
+        || body.output.iter().any(|output| output.name == name)
+}
+
+// the body's iteration counter is a lower-time constant of the trip count's own element type
+fn record_iteration(
+    fold: &mut FoldState,
+    name: &str,
+    dtype: Option<DType>,
+    value: ConstantLiteral,
+) {
+    fold.constant_arrays
+        .insert(name.to_string(), alloc::vec![value]);
+    fold.constant_tensor_shapes
+        .insert(name.to_string(), Vec::new());
+    match dtype {
+        Some(dtype) => fold.constant_dtypes.insert(name.to_string(), dtype),
+        None => fold.constant_dtypes.remove(name),
+    };
 }
 
 /// `Pow(base, exponent)` with a lower-time-constant `exponent`: a
@@ -12751,13 +12814,13 @@ mod tests {
     }
 
     /// The RISC-sufficiency boundary this crate's control-flow lowering
-    /// does not cross: `Loop`'s trip count `M` is only known from computed
-    /// data (a graph input, never a constant), so there is no lower-time
-    /// answer to "how many times does the body append" --
-    /// [`LowerError::DataDependentControlFlow`], never a fabricated
-    /// primitive and never a silently truncated unroll.
+    /// does not cross: `Loop`'s trip count `M` is a graph input whose value
+    /// is not pinned, so there is no lower-time answer to "how many times
+    /// does the body append" -- the error names the Loop slot that needs a
+    /// pinned value, never a fabricated primitive and never a silently
+    /// truncated unroll.
     #[test]
-    fn loop_with_runtime_trip_count_is_a_named_data_dependent_control_flow_boundary() {
+    fn loop_with_unpinned_trip_count_names_the_slot_that_needs_a_pinned_value() {
         let state_initializer = f32_initializer("state0", &[], &[0.0]);
         let one_initializer = f32_initializer("one", &[], &[1.0]);
         let body = GraphProto {
@@ -12815,11 +12878,11 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error =
-            lower_graph(&graph).expect_err("a graph-input trip count is not a lower-time constant");
+        let error = lower_graph(&graph)
+            .expect_err("an unpinned graph-input trip count has no lower-time value");
         assert!(
-            matches!(error, LowerError::DataDependentControlFlow { .. }),
-            "expected DataDependentControlFlow, got {error:?}"
+            matches!(&error, LowerError::UnsupportedShape { reason, .. } if reason.contains("must be pinned")),
+            "expected the unpinned Loop slot to be named, got {error:?}"
         );
     }
 
