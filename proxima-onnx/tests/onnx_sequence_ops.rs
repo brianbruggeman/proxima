@@ -703,6 +703,54 @@ fn sequence_map_lowers_its_body_once_per_element_of_two_sequences() {
     assert_ne!(added, vec![vec![2]]);
 }
 
+fn element_typed_sequence_info(name: &'static str, element: i32) -> ValueInfoProto<'static> {
+    let mut info = tensor_info(name, &[]);
+    if let Some(TypeValue::Tensor(tensor)) = info.r#type.as_mut().and_then(|t| t.value.as_mut()) {
+        tensor.elem_type = element;
+    }
+    ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Sequence(Box::new(
+                info.r#type.take().unwrap_or_default(),
+            ))),
+            denotation: "",
+        }),
+        ..ValueInfoProto::default()
+    }
+}
+
+fn shape_map_model(output: ValueInfoProto<'static>) -> GraphProto<'static> {
+    let body = GraphProto {
+        node: vec![node("Shape", &["left"], "dims")],
+        input: vec![tensor_info("left", &[])],
+        output: vec![tensor_info("dims", &[])],
+        ..GraphProto::default()
+    };
+    let mut mapper = node("SequenceMap", &["s"], "r");
+    mapper.attribute = vec![AttributeProto {
+        name: "body",
+        g: Some(body),
+        ..AttributeProto::default()
+    }];
+    graph(mapper, vec![sequence_info("s")], output)
+}
+
+fn mapped_shape_element_dtype(element: i32) -> Option<String> {
+    let model = shape_map_model(element_typed_sequence_info("r", element));
+    let lowered = lower(&model, &sequence_of(&[&[2, 3], &[4]])).ok()?;
+    let (_, output) = lowered.graph_outputs.first()?;
+    Some(format!("{:?}", lowered.program[output.0 as usize].dtype()))
+}
+
+#[test]
+fn sequence_elements_take_the_element_type_the_output_declares() {
+    let declared_index = mapped_shape_element_dtype(INDEX_ID).expect("index sequence lowers");
+    let declared_input = mapped_shape_element_dtype(ELEMENT_ID).expect("input sequence lowers");
+
+    assert_ne!(declared_index, declared_input);
+}
+
 #[test]
 fn sequence_map_passes_a_tensor_input_to_every_iteration() {
     let added = map_add_shapes(&[&[2], &[2], &[2]], None).expect("map lowers");

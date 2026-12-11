@@ -762,10 +762,14 @@ fn bind_graph_output(
 /// The element type a graph output declares, through [`element_format`]: `None` when the output
 /// carries no tensor type, an [`LowerError::UnknownElementType`] when its id maps to no dtype.
 fn declared_output_dtype(output: &ValueInfoProto<'_>) -> Result<Option<DType>, LowerError> {
-    let Some(TypeValue::Tensor(tensor_type)) = output
-        .r#type
-        .as_ref()
-        .and_then(|type_proto| type_proto.value.as_ref())
+    let mut current = output.r#type.as_ref();
+    while let Some(TypeValue::Sequence(inner) | TypeValue::Optional(inner)) =
+        current.and_then(|type_proto| type_proto.value.as_ref())
+    {
+        current = Some(inner);
+    }
+    let Some(TypeValue::Tensor(tensor_type)) =
+        current.and_then(|type_proto| type_proto.value.as_ref())
     else {
         return Ok(None);
     };

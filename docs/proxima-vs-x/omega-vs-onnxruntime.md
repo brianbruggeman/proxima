@@ -177,6 +177,6 @@ Only arms, harness flags and installs that do not exist yet:
 
 | aspect | omega / proxima | onnxruntime |
 |---|---|---|
-| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:872`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
+| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:876`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
 | arena | one `StaticArena` per distinct pinned sentence length, with the graph's initializers as constants (`bge_eval.rs:6-8`) | upstream docs, not verified here |
 | Accelerate | default-off route, switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2956`); the `bge_eval` arm runs with it off and on (`bge_eval.rs:52-56,246`) | not used |
