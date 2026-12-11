@@ -11,7 +11,10 @@
 #![allow(clippy::expect_used)]
 
 use proxima_onnx::lower::{LowerError, lower_graph};
-use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::messages::{
+    AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
+    TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
+};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -3397,6 +3400,83 @@ macro_rules! mod_outcome {
             vec![$dividend, $divisor],
         )
     };
+}
+
+fn live_input(name: &'static str, element_type: i32, length: i64) -> ValueInfoProto<'static> {
+    ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Tensor(TypeProtoTensor {
+                elem_type: element_type,
+                shape: Some(TensorShapeProto {
+                    dim: vec![Dimension {
+                        value: Some(DimensionValue::Value(length)),
+                        denotation: "",
+                    }],
+                }),
+            })),
+            denotation: "",
+        }),
+        doc_string: "",
+    }
+}
+
+fn live_mod(
+    element_type: i32,
+    attribute: Vec<AttributeProto<'static>>,
+    (dividend, divisor): (&[ConstantLiteral], &[ConstantLiteral]),
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    let graph = GraphProto {
+        node: vec![node("Mod", &["x", "z"], "y", attribute)],
+        name: "live_mod",
+        input: vec![
+            live_input("x", element_type, dividend.len() as i64),
+            live_input("z", element_type, divisor.len() as i64),
+        ],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let named = [("x", dividend), ("z", divisor)];
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+        .expect("the lowered program evaluates on the cpu backend");
+    let (data, _) = evaluated.get(output).expect("the graph output is present");
+    Ok(data.to_vec())
+}
+
+const MIXED_SIGN_DIVIDEND: [ConstantLiteral; 6] = [-4.0, 7.0, 5.0, 4.0, -7.0, 8.0];
+const MIXED_SIGN_DIVISOR: [ConstantLiteral; 6] = [2.0, -3.0, 8.0, -2.0, 3.0, 5.0];
+
+// node test test_mod_int64_fmod: an integer input with fmod = 1 keeps the dividend's sign
+#[test]
+fn onnx_lower_extra_mod_live_integer_fmod_one_takes_the_dividend_sign() {
+    let actual = live_mod(
+        6,
+        vec![int_attribute("fmod", 1)],
+        (&MIXED_SIGN_DIVIDEND, &MIXED_SIGN_DIVISOR),
+    )
+    .expect("integer Mod with fmod 1 lowers");
+
+    assert_eq!(actual, [0.0, 1.0, 5.0, 0.0, -1.0, 3.0]);
+    assert_ne!(
+        actual,
+        [0.0, -2.0, 5.0, 0.0, 2.0, 3.0],
+        "control: the divisor's sign would differ"
+    );
+}
+
+#[test]
+fn onnx_lower_extra_mod_live_float_without_fmod_still_names_the_attribute() {
+    let outcome = live_mod(1, Vec::new(), (&[5.0], &[3.0]));
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("floating")),
+        "{outcome:?}"
+    );
 }
 
 // node test test_mod_mixed_sign_float32: fmod = 1 keeps the dividend's sign

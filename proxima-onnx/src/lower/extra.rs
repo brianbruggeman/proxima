@@ -35,10 +35,11 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, attribute_dtype, bind_output, broadcast_shapes, build_elementwise,
-    build_pointwise, build_reduce, constant_scalar, folded_array, identity_pattern, lookup,
-    lookup_materialized, materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input,
-    pad_axis, physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
-    scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
+    build_pointwise, build_reduce, constant_scalar, declared_dtype, folded_array, identity_pattern,
+    lookup, lookup_materialized, materialize_view, onnx_dtype_to_op_dtype, operand_pattern,
+    optional_input, pad_axis, physical_read, plain_value, plan_pool, require_merged,
+    resolve_constant_array, scalar_broadcast_pattern, single_term_axis, window_axis,
+    window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -3321,14 +3322,23 @@ pub(super) fn lower_blackman_window(
     lower_cosine_window(program, values, node, fold, (0.42, 0.5, 0.08))
 }
 
-fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {
-    let integer = !program[lhs.node.0 as usize].dtype().is_float();
-    match (integer, attr_int(node, "fmod").unwrap_or(0)) {
-        (true, _) => Err(reject(
+fn require_float_fmod(
+    program: &[Op],
+    values: &alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let dividend = node
+        .input
+        .first()
+        .ok_or_else(|| reject(node, "Mod has no dividend".to_string()))?;
+    let declared = declared_dtype(program, values, fold, (node, dividend))?;
+    match (!declared.is_float(), attr_int(node, "fmod").unwrap_or(0)) {
+        (true, 0) => Err(reject(
             node,
-            "integer Mod (floor semantics) waits for PROXIMAONNX-5's integer storage".to_string(),
+            "integer Mod with fmod 0 (floor semantics) is not lowered yet".to_string(),
         )),
-        (false, 1) => Ok(()),
+        (true, _) | (false, 1) => Ok(()),
         (false, _) => Err(reject(
             node,
             "Mod on floating inputs requires the fmod attribute to be 1".to_string(),
@@ -3341,11 +3351,12 @@ fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Resu
 pub(super) fn lower_mod(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let lhs = lookup(values, node, 0)?.clone();
     let rhs = lookup(values, node, 1)?.clone();
-    require_float_fmod(program, node, &lhs)?;
+    require_float_fmod(program, values, fold, node)?;
     let out_shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
     let rank = out_shape.len();
     let read_lhs = (

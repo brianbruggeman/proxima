@@ -1269,7 +1269,7 @@ fn lower_node(
         "Selu" => extra::lower_selu(program, values, node),
         "Softplus" => extra::lower_softplus(program, values, node),
         "Softsign" => extra::lower_softsign(program, values, node),
-        "Mod" => extra::lower_mod(program, values, node),
+        "Mod" => extra::lower_mod(program, values, fold, node),
         "Round" => extra::lower_round(program, values, node),
         "Ceil" => extra::lower_ceil(program, values, node),
         "Floor" => extra::lower_floor(program, values, node),
