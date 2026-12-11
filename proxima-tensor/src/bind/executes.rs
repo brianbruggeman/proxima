@@ -253,7 +253,7 @@ pub struct ContractionLimits {
     /// Token rows sharing one dense weight.
     pub tiled_min_tokens: u64,
     /// Expected token rows sharing ONE expert's weight
-    /// ([`ProductContraction::expected_tokens_per_expert`]), not the routed total: the grouped
+    /// ([`ProductContraction::expected_tokens_per_expert`][crate::ProductContraction::expected_tokens_per_expert]), not the routed total: the grouped
     /// tile amortises a weight read only over the tokens that land on the same expert.
     pub grouped_min_tokens: u64,
     /// Bit `index` is set when `NumericFormat::ALL[index]` takes the tiled form from
