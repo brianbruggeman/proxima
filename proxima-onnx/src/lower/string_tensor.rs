@@ -13,7 +13,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{FoldState, LowerError, undecodable};
+use proxima_tensor::Op;
+use proxima_tensor::op::ConstantLiteral;
+
+use super::{FoldState, LowerError, Value, bind_folded_leaf, onnx_dtype_to_op_dtype, undecodable};
 use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
 
@@ -143,8 +146,31 @@ fn fold_string_concat(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<(), 
     Ok(())
 }
 
+/// `Equal(A, B)` over two lower-time string tensors: a `bool` folded leaf of the broadcast
+/// shape, `np.equal(a, b)` in `op_equal.py`. The leaf is float-tagged like every folded leaf and a
+/// graph output retags it to its declared `bool`; `constant_dtypes` records the `bool` type.
+fn fold_string_equal(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let (dims, hits) = paired(fold, node, |first, second| {
+        ConstantLiteral::from(first == second)
+    })?;
+    if let Some(name) = node.output.first() {
+        let leaf = bind_folded_leaf(program, fold, name, &dims, hits);
+        values.insert(String::from(*name), Value::leaf(leaf, dims));
+        let boolean = onnx_dtype_to_op_dtype(DataType::Bool as i32);
+        fold.constant_dtypes.insert(String::from(*name), boolean);
+    }
+    Ok(())
+}
+
 /// Folds `node` when it reads a lower-time string tensor; false when it reads none.
 pub(super) fn fold_over_strings(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<bool, LowerError> {
@@ -157,6 +183,7 @@ pub(super) fn fold_over_strings(
     }
     match node.op_type {
         "StringConcat" => fold_string_concat(fold, node).map(|()| true),
+        "Equal" => fold_string_equal(program, values, fold, node).map(|()| true),
         _ => Ok(false),
     }
 }

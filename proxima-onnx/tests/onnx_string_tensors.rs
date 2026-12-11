@@ -12,14 +12,15 @@ use std::collections::BTreeMap;
 
 use proxima_onnx::lower::{
     InputStructure, LowerError, NamedStrings, NamedStructures, NamedTensors, StringTensor,
-    decode_initializers, decode_string_tensor, lower_graph_with_strings,
+    decode_initializers, decode_string_tensor, element_format, lower_graph_with_strings,
 };
 use proxima_onnx::messages::{
     GraphProto, NodeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
-use proxima_onnx::{Lowered, decode_tensor};
+use proxima_onnx::{Lowered, decode_numeric_tensor, decode_tensor};
 
 const STRING_ELEMENT_ID: i32 = 8;
+const BOOL_ELEMENT_ID: i32 = 9;
 const FIRST_INPUT: &[u8] = include_bytes!("fixtures/string_tensors/test_equal_string.input_0.pb");
 const SECOND_INPUT: &[u8] = include_bytes!("fixtures/string_tensors/test_equal_string.input_1.pb");
 
@@ -212,6 +213,84 @@ fn concat_does_not_return_another_cases_expected_output() {
 
     let other = strings_of(node_file!("test_string_concat_broadcasting", "output_0"));
     assert_ne!(got, Some(other));
+}
+
+fn bool_info(name: &'static str) -> ValueInfoProto<'static> {
+    let mut info = string_info(name);
+    info.r#type = Some(TypeProto {
+        value: Some(TypeValue::Tensor(TypeProtoTensor {
+            elem_type: BOOL_ELEMENT_ID,
+            shape: None,
+        })),
+        denotation: "",
+    });
+    info
+}
+
+fn lower_equal(left: &[u8], right: &[u8]) -> Lowered {
+    let graph = GraphProto {
+        output: vec![bool_info("z")],
+        ..binary_graph("Equal")
+    };
+    let decoded = decode_initializers(&graph).expect("no initializers");
+    let mut structures = NamedStructures::new();
+    structures.insert("x".to_string(), InputStructure::Strings(strings_of(left)));
+    structures.insert("y".to_string(), InputStructure::Strings(strings_of(right)));
+    let pinned = NamedTensors::new();
+    let lowering =
+        lower_graph_with_strings(&graph, &BTreeMap::new(), &decoded, (&pinned, &structures));
+    lowering.expect("string equal lowers").0
+}
+
+fn equal_gives(left: &[u8], right: &[u8], want: &[u8]) {
+    let lowered = lower_equal(left, right);
+    let expected = decode_tensor(want).expect("node test output is a TensorProto");
+    let dims = expected
+        .dims
+        .iter()
+        .map(|&dim| dim as u64)
+        .collect::<Vec<_>>();
+    let (_, node) = lowered.graph_outputs[0].clone();
+    let bool_dtype = element_format(BOOL_ELEMENT_ID)
+        .expect("bool has a format")
+        .to_dtype();
+
+    assert_eq!(Some(lowered.program[node.0 as usize].dtype()), bool_dtype);
+    assert_eq!(lowered.graph_output_shapes[0].1, dims);
+    assert_eq!(
+        lowered.initializers[0].1,
+        decode_numeric_tensor(&expected).expect("bool output decodes")
+    );
+}
+
+#[test]
+fn equal_compares_two_string_tensors_element_by_element() {
+    equal_gives(
+        node_file!("test_equal_string", "input_0"),
+        node_file!("test_equal_string", "input_1"),
+        node_file!("test_equal_string", "output_0"),
+    );
+}
+
+#[test]
+fn equal_broadcasts_a_one_element_string_operand() {
+    equal_gives(
+        node_file!("test_equal_string_broadcast", "input_0"),
+        node_file!("test_equal_string_broadcast", "input_1"),
+        node_file!("test_equal_string_broadcast", "output_0"),
+    );
+}
+
+#[test]
+fn equal_of_identical_strings_is_not_the_expected_mixed_output() {
+    let lowered = lower_equal(
+        node_file!("test_equal_string", "input_0"),
+        node_file!("test_equal_string", "input_0"),
+    );
+
+    let expected = decode_tensor(node_file!("test_equal_string", "output_0")).expect("tensor");
+    let words = decode_numeric_tensor(&expected).expect("bool output decodes");
+    assert_ne!(lowered.initializers[0].1, words);
 }
 
 #[test]

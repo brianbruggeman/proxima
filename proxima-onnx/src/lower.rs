@@ -1533,7 +1533,7 @@ fn lower_node(
     {
         return Ok(());
     }
-    if string_tensor::fold_over_strings(fold, node)? {
+    if string_tensor::fold_over_strings(program, values, fold, node)? {
         return Ok(());
     }
     if integer_fold::fold_integer_elementwise(fold, node)? {
