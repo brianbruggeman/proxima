@@ -81,6 +81,7 @@ mod movement;
 mod optimizer;
 mod pow;
 mod quantize;
+mod recurrence;
 mod resize;
 mod rotary;
 mod scatter;
@@ -1285,6 +1286,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Attention",
     "RotaryEmbedding",
     "CausalConvWithState",
+    "RNN",
     "FlexAttention",
     "TopK",
     "GridSample",
@@ -1501,6 +1503,7 @@ fn lower_node(
         "CausalConvWithState" => {
             causal_conv::lower_causal_conv_with_state(program, values, fold, node)
         }
+        "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "FlexAttention" => flex_attention::lower_flex_attention(program, values, fold, node),
         "TopK" => topk::lower_topk(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),

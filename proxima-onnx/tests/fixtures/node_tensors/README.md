@@ -85,3 +85,7 @@ The `test_top_k` (float, largest) and `test_top_k_same_values_2d` (int64, every 
 files (`input_0` data, `input_1` k, `output_0` values, `output_1` indices) feed
 `../../onnx_lower_topk.rs`, which lowers TopK through its pairwise-rank body and compares
 `values` and `indices` against them.
+
+The `test_simple_rnn_defaults` files (`input_0` X, `input_1` W, `input_2` R and `output_0` Y_h)
+feed `../../onnx_lower_rnn.rs`, which lowers RNN by unrolling its steps and compares `Y_h`
+against `output_0`.
