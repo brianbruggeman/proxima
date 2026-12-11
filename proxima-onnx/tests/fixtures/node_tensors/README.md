@@ -177,3 +177,8 @@ output's element type and values against them.
 The `test_ai_onnx_ml_array_feature_extractor` files (`input_0` is the 3x4 float `x`, `input_1` the
 int64 `y` holding columns 0 and 1; `output_0` is the 3x2 `z`) feed the same test file, which
 lowers `ArrayFeatureExtractor` as a last-axis gather and checks the output against them.
+
+The `test_ai_onnx_ml_tree_ensemble_single_tree` (3x2 double `X`) and
+`test_ai_onnx_ml_tree_ensemble_set_membership` (6x1 float `X`) files each hold the node test's
+`model.onnx` (renamed `.model.onnx`; a `.pb` here must be a TensorProto, and the tree attributes are tensors), `input_0` and `output_0`; the same
+test file lowers the model's `TreeEnsemble` node and checks the output against `output_0`.

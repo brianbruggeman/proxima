@@ -11,7 +11,7 @@ use proxima_onnx::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
     TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
-use proxima_onnx::{decode_numeric_tensor, decode_tensor};
+use proxima_onnx::{decode_model_proto, decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::{TypedBuffer, evaluate_named};
 use proxima_tensor::op::ConstantLiteral;
 
@@ -78,7 +78,14 @@ fn run_ml(
         output: vec![value_info("y", want)],
         ..GraphProto::default()
     };
-    let lowered = lower_graph(&graph).expect("the op lowers");
+    run_graph(&graph, inputs)
+}
+
+fn run_graph(
+    graph: &GraphProto<'_>,
+    inputs: &[(&str, &TensorProto<'_>)],
+) -> (TypedBuffer, Vec<ConstantLiteral>) {
+    let lowered = lower_graph(graph).expect("the op lowers");
     let decoded: Vec<Vec<ConstantLiteral>> = inputs
         .iter()
         .map(|(_, tensor)| decode_numeric_tensor(tensor).expect("fixture decodes"))
@@ -115,6 +122,49 @@ fn assert_output(want: &TensorProto<'_>, got: &(TypedBuffer, Vec<ConstantLiteral
         *first += 1.0;
     }
     assert_ne!(got.1, altered, "an altered expectation must not match");
+}
+
+macro_rules! node_model {
+    ($name:literal) => {{
+        let bytes: &[u8] = include_bytes!(concat!("fixtures/node_tensors/", $name, ".model.onnx"));
+        decode_model_proto(bytes)
+            .expect("fixture is a ModelProto")
+            .graph
+            .expect("the model has a graph")
+    }};
+}
+
+#[test]
+fn tree_ensemble_sums_a_single_tree_over_two_targets() {
+    let graph = node_model!("test_ai_onnx_ml_tree_ensemble_single_tree");
+    let x = node_tensor!("test_ai_onnx_ml_tree_ensemble_single_tree", "input_0");
+    let want = node_tensor!("test_ai_onnx_ml_tree_ensemble_single_tree", "output_0");
+    assert_output(&want, &run_graph(&graph, &[("X", &x)]));
+}
+
+#[test]
+fn tree_ensemble_routes_set_membership_nodes_to_four_targets() {
+    let graph = node_model!("test_ai_onnx_ml_tree_ensemble_set_membership");
+    let x = node_tensor!("test_ai_onnx_ml_tree_ensemble_set_membership", "input_0");
+    let want = node_tensor!("test_ai_onnx_ml_tree_ensemble_set_membership", "output_0");
+    assert_output(&want, &run_graph(&graph, &[("X", &x)]));
+}
+
+#[test]
+fn tree_ensemble_with_min_aggregation_is_refused_by_name() {
+    let mut graph = node_model!("test_ai_onnx_ml_tree_ensemble_single_tree");
+    for attribute in &mut graph.node[0].attribute {
+        if attribute.name == "aggregate_function" {
+            attribute.i = 2;
+        }
+    }
+    let error = lower_graph(&graph).expect_err("MIN aggregation is not lowered");
+    assert!(
+        error
+            .to_string()
+            .contains("aggregate_function 2 (MIN or MAX)"),
+        "refusal names the aggregate: {error}"
+    );
 }
 
 #[test]
