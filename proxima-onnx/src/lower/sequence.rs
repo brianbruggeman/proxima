@@ -15,9 +15,9 @@ use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::{
-    FoldState, LowerError, Value, attr_int, branch_value, concat_pair, folded_array, lookup,
-    lower_subgraph_nodes, materialize_view, onnx_dtype_to_op_dtype, optional_input,
-    required_graph_attr, slice_axis_range,
+    FoldState, LowerError, Value, attr_int, begin_body_iteration, branch_value, concat_pair,
+    folded_array, lookup, lower_subgraph_nodes, materialize_view, onnx_dtype_to_op_dtype,
+    optional_input, required_graph_attr, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -348,6 +348,7 @@ pub(super) fn lower_map(
     }
     let mut results: Vec<Vec<Value>> = alloc::vec![Vec::with_capacity(count); body.output.len()];
     for step in 0..count {
+        begin_body_iteration(values, fold, body);
         for (declared, input) in body.input.iter().zip(&inputs) {
             let bound = match input {
                 MapInput::Each(elements) => elements[step].clone(),

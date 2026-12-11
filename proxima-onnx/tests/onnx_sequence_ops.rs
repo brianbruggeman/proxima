@@ -736,6 +736,25 @@ fn shape_map_model(output: ValueInfoProto<'static>) -> GraphProto<'static> {
     graph(mapper, vec![sequence_info("s")], output)
 }
 
+fn mapped_shape_data() -> Result<Vec<Vec<ConstantLiteral>>, LowerError> {
+    let model = shape_map_model(sequence_info("r"));
+    let lowered = lower(&model, &sequence_of(&[&[2, 3], &[4]]))?;
+    Ok(lowered
+        .initializers
+        .iter()
+        .filter(|(name, _)| name.starts_with("dims"))
+        .map(|(_, data)| data.clone())
+        .collect())
+}
+
+#[test]
+fn sequence_map_gives_each_element_the_shape_of_its_own_input() {
+    let data = mapped_shape_data().expect("map lowers");
+
+    assert_eq!(data, vec![vec![2.0, 3.0], vec![4.0]]);
+    assert_ne!(data[0], data[1]);
+}
+
 fn mapped_shape_element_dtype(element: i32) -> Option<String> {
     let model = shape_map_model(element_typed_sequence_info("r", element));
     let lowered = lower(&model, &sequence_of(&[&[2, 3], &[4]])).ok()?;

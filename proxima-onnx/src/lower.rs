@@ -4899,6 +4899,27 @@ fn lower_subgraph_nodes(
     Ok(())
 }
 
+/// The step an unrolled body takes before each iteration: forgets every name
+/// the body's nodes and outputs bound last time, so a folded output is
+/// materialized again for this iteration's data instead of reading the
+/// previous iteration's leaf. Call it before binding the iteration's inputs.
+fn begin_body_iteration(
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    body: &GraphProto<'_>,
+) {
+    let produced = body
+        .node
+        .iter()
+        .flat_map(|node| node.output.iter().copied());
+    let declared = body.output.iter().map(|output| output.name);
+    for name in produced.chain(declared) {
+        values.remove(name);
+        fold.sequences.remove(name);
+        fold.absent.remove(name);
+    }
+}
+
 fn folded_condition(fold: &FoldState, name: &str) -> Option<ConstantLiteral> {
     let single = folded_array(fold, name).filter(|data| data.len() == 1);
     single
@@ -5460,6 +5481,7 @@ impl<'a> Scan<'a> {
         states: &[Value],
         slices: Vec<Value>,
     ) -> Result<Vec<Value>, LowerError> {
+        begin_body_iteration(values, fold, self.body);
         let fed = states.iter().cloned().chain(slices);
         for (input, value) in self.body.input.iter().zip(fed) {
             values.insert(input.name.to_string(), value);
