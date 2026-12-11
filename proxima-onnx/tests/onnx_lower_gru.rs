@@ -138,3 +138,58 @@ fn reverse_direction_is_refused_by_name() {
         "{error}"
     );
 }
+
+fn reset_after_inputs() -> Vec<(&'static str, Fixture)> {
+    vec![
+        ("X", (vec![1, 1, 1], vec![0.5])),
+        ("W", (vec![1, 3, 1], vec![0.0, 0.0, 1.0])),
+        ("R", (vec![1, 3, 1], vec![0.0, 0.0, 1.0])),
+        ("B", (vec![1, 6], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.5])),
+        ("H0", (vec![1, 1, 1], vec![1.0])),
+    ]
+}
+
+fn reset_after_node<'a>(linear_before_reset: i64) -> NodeProto<'a> {
+    let attribute = vec![
+        AttributeProto {
+            name: "hidden_size",
+            i: 1,
+            ..AttributeProto::default()
+        },
+        AttributeProto {
+            name: "linear_before_reset",
+            i: linear_before_reset,
+            ..AttributeProto::default()
+        },
+    ];
+    NodeProto {
+        input: vec!["X", "W", "R", "B", "", "H0"],
+        output: vec!["", "Y_h"],
+        op_type: "GRU",
+        name: "gru",
+        attribute,
+        ..NodeProto::default()
+    }
+}
+
+// hand derivation, hidden 1, input 1, one step, x = 0.5, H0 = 1:
+//   z = sigmoid(0.5*0 + 1*0 + 0) = 0.5 and r = 0.5, since only Wh, Rh and Rbh are nonzero
+//   linear_before_reset = 1: h = tanh(x*Wh + r*(H0*Rh + Rbh) + Wbh)
+//     = tanh(0.5 + 0.5*(1 + 0.5) + 0) = tanh(1.25) = 0.8482836399575129
+//     Y_h = (1 - z)*h + z*H0 = 0.5*0.8482836399575129 + 0.5 = 0.9241418199787565
+//   linear_before_reset = 0: h = tanh(x*Wh + (r*H0)*Rh + Wbh + Rbh)
+//     = tanh(0.5 + 0.5 + 0.5) = tanh(1.5) = 0.9051482536448664
+//     Y_h = 0.5*0.9051482536448664 + 0.5 = 0.9525741268224332
+#[test]
+fn reset_after_recurrence_matches_the_hand_derived_hidden_state() {
+    let out = lower_and_run(reset_after_node(1), &reset_after_inputs())
+        .expect("the reset-after node lowers");
+    assert_close!("Y_h", out, [0.924_141_8], vec![1, 1, 1]);
+}
+
+#[test]
+fn reset_before_recurrence_differs_from_reset_after_on_the_same_weights() {
+    let out = lower_and_run(reset_after_node(0), &reset_after_inputs())
+        .expect("the reset-before node lowers");
+    assert_close!("Y_h", out, [0.952_574_1], vec![1, 1, 1]);
+}

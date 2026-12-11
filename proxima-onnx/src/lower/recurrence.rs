@@ -23,6 +23,8 @@ pub(super) struct Scope {
     prefix: String,
     has_bias: bool,
     has_initial: bool,
+    has_initial_cell: bool,
+    has_peepholes: bool,
 }
 
 impl Scope {
@@ -37,6 +39,8 @@ impl Scope {
             prefix: prefix.to_string(),
             has_bias: optional_input(node, 3).is_some(),
             has_initial: optional_input(node, 5).is_some(),
+            has_initial_cell: optional_input(node, 6).is_some(),
+            has_peepholes: optional_input(node, 7).is_some(),
         }
     }
 
@@ -56,6 +60,17 @@ impl Scope {
         match step {
             0 => self.has_initial.then(|| self.name("H_init")),
             _ => Some(self.state(step - 1)),
+        }
+    }
+
+    pub(super) fn cell(&self, step: usize) -> String {
+        self.name(&format!("C{step}"))
+    }
+
+    pub(super) fn previous_cell(&self, step: usize) -> Option<String> {
+        match step {
+            0 => self.has_initial_cell.then(|| self.name("C_init")),
+            _ => Some(self.cell(step - 1)),
         }
     }
 }
@@ -162,7 +177,8 @@ fn prepare_steps(
     }
     let source = if batchwise { sequence.as_str() } else { input };
     steps.extend(weight_steps(node, scope));
-    steps.extend(initial_steps(node, scope, batchwise));
+    steps.extend(initial_steps(node, scope, batchwise, (5, "H_init")));
+    steps.extend(initial_steps(node, scope, batchwise, (6, "C_init")));
     steps.extend(slice_steps(scope, source, length));
     steps
 }
@@ -190,14 +206,19 @@ fn weight_steps(node: &NodeProto<'_>, scope: &Scope) -> Vec<BodyStep> {
     steps
 }
 
-fn initial_steps(node: &NodeProto<'_>, scope: &Scope, batchwise: bool) -> Vec<BodyStep> {
-    let Some(initial) = optional_input(node, 5) else {
+fn initial_steps(
+    node: &NodeProto<'_>,
+    scope: &Scope,
+    batchwise: bool,
+    (index, role): (usize, &str),
+) -> Vec<BodyStep> {
+    let Some(initial) = optional_input(node, index) else {
         return Vec::new();
     };
     let (axis_zero, ordered, squeezed) = (
         scope.name("Axis0"),
-        scope.name("H_init_ordered"),
-        scope.name("H_init"),
+        scope.name(&format!("{role}_ordered")),
+        scope.name(role),
     );
     let source = if batchwise { ordered.as_str() } else { initial };
     let mut steps = Vec::new();
@@ -250,7 +271,20 @@ fn output_steps(
         steps.extend(sequence_steps(scope, sequence, batchwise, length));
     }
     if let Some(last) = wanted(1) {
-        steps.extend(last_state_steps(scope, last, batchwise, length));
+        steps.extend(last_state_steps(
+            scope,
+            last,
+            &scope.state(length - 1),
+            batchwise,
+        ));
+    }
+    if let Some(last) = wanted(2) {
+        steps.extend(last_state_steps(
+            scope,
+            last,
+            &scope.cell(length - 1),
+            batchwise,
+        ));
     }
     steps
 }
@@ -288,15 +322,14 @@ fn sequence_steps(scope: &Scope, output: &str, batchwise: bool, length: usize) -
     steps
 }
 
-fn last_state_steps(scope: &Scope, output: &str, batchwise: bool, length: usize) -> Vec<BodyStep> {
-    let (axis_zero, direction) = (scope.name("Axis0"), scope.name("Yh_dir"));
-    let last = scope.state(length - 1);
+fn last_state_steps(scope: &Scope, output: &str, last: &str, batchwise: bool) -> Vec<BodyStep> {
+    let (axis_zero, direction) = (scope.name("Axis0"), scope.name(&format!("{last}_dir")));
     let target = if batchwise {
         direction.as_str()
     } else {
         output
     };
-    let mut steps = alloc::vec![BodyStep::new("Unsqueeze", &[&last, &axis_zero], &[target])];
+    let mut steps = alloc::vec![BodyStep::new("Unsqueeze", &[last, &axis_zero], &[target])];
     if batchwise {
         steps.push(BodyStep::new("Transpose", &[target], &[output]).ints("perm", &[1, 0, 2]));
     }
@@ -514,25 +547,38 @@ fn gru_setup(
 ) -> Result<Vec<BodyStep>, LowerError> {
     require_gru_activations(node)?;
     let mut steps = gate_steps(node, scope, 3)?;
-    if scope.has_bias {
-        let summed = if reset_after { 2 } else { 3 };
-        for gate in 0..summed {
-            steps.push(BodyStep::new(
+    steps.extend(bias_sum_steps(scope, if reset_after { 2 } else { 3 }));
+    steps.extend(clip_bound_steps(node, scope));
+    Ok(steps)
+}
+
+fn bias_sum_steps(scope: &Scope, summed: usize) -> Vec<BodyStep> {
+    if !scope.has_bias {
+        return Vec::new();
+    }
+    (0..summed)
+        .map(|gate| {
+            BodyStep::new(
                 "Add",
                 &[
                     &scope.name(&format!("Wb{gate}")),
                     &scope.name(&format!("Rb{gate}")),
                 ],
                 &[&scope.name(&format!("Bg{gate}"))],
-            ));
-        }
-    }
-    if let Some(bound) = find_attr(node, "clip") {
-        let (low, high) = (scope.name("ClipLow"), scope.name("ClipHigh"));
-        steps.push(BodyStep::float_constant_from(&high, bound));
-        steps.push(BodyStep::new("Neg", &[&high], &[&low]));
-    }
-    Ok(steps)
+            )
+        })
+        .collect()
+}
+
+fn clip_bound_steps(node: &NodeProto<'_>, scope: &Scope) -> Vec<BodyStep> {
+    let Some(bound) = find_attr(node, "clip") else {
+        return Vec::new();
+    };
+    let (low, high) = (scope.name("ClipLow"), scope.name("ClipHigh"));
+    alloc::vec![
+        BodyStep::float_constant_from(&high, bound),
+        BodyStep::new("Neg", &[&high], &[&low]),
+    ]
 }
 
 fn project(
@@ -589,6 +635,30 @@ fn gate_activation(
     step: usize,
     gate: usize,
 ) -> String {
+    let sum = gate_preactivation(steps, scope, step, gate);
+    activated(steps, scope, node, (step, gate), sum, "Sigmoid")
+}
+
+fn activated(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    node: &NodeProto<'_>,
+    (step, gate): (usize, usize),
+    sum: String,
+    function: &'static str,
+) -> String {
+    let bounded = clipped(steps, scope, node, &format!("ClippedG{gate}_{step}"), sum);
+    let output = scope.name(&format!("Gate{gate}_{step}"));
+    steps.push(BodyStep::new(function, &[&bounded], &[&output]));
+    output
+}
+
+fn gate_preactivation(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    step: usize,
+    gate: usize,
+) -> String {
     let weight = format!("WG{gate}");
     let mut sum = project(
         steps,
@@ -624,10 +694,7 @@ fn gate_activation(
             &scope.name(&format!("Bg{gate}")),
         );
     }
-    let bounded = clipped(steps, scope, node, &format!("ClippedG{gate}_{step}"), sum);
-    let output = scope.name(&format!("Gate{gate}_{step}"));
-    steps.push(BodyStep::new("Sigmoid", &[&bounded], &[&output]));
-    output
+    sum
 }
 
 /// The candidate `h`: `linear_before_reset = 0` multiplies `r` into `H` before
@@ -758,5 +825,177 @@ fn gru_cell(scope: &Scope, node: &NodeProto<'_>, step: usize) -> Result<Vec<Body
     let reset = gate_activation(&mut steps, scope, node, step, 1);
     let candidate = candidate_activation(&mut steps, scope, node, step, &reset);
     blend_state(&mut steps, scope, step, &update, &candidate);
+    Ok(steps)
+}
+
+/// `LSTM(X, W, R, B?, sequence_lens?, initial_h?, initial_c?, P?)` into
+/// `(Y?, Y_h?, Y_c?)`.
+pub(super) fn lower_lstm(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_recurrence(program, values, fold, node, lstm_cell)
+}
+
+fn require_lstm_defaults(node: &NodeProto<'_>) -> Result<(), LowerError> {
+    if find_attr(node, "activation_alpha").is_some() || find_attr(node, "activation_beta").is_some()
+    {
+        return Err(reject(
+            node,
+            "LSTM activation_alpha and activation_beta are not lowered".to_string(),
+        ));
+    }
+    if attr_int(node, "input_forget").unwrap_or(0) != 0 {
+        return Err(reject(node, "LSTM input_forget is not lowered".to_string()));
+    }
+    let named =
+        find_attr(node, "activations").map_or(&[][..], |attribute| attribute.strings.as_slice());
+    match named {
+        [] => Ok(()),
+        [gate, cell, output]
+            if gate.eq_ignore_ascii_case(b"Sigmoid")
+                && cell.eq_ignore_ascii_case(b"Tanh")
+                && output.eq_ignore_ascii_case(b"Tanh") =>
+        {
+            Ok(())
+        }
+        _ => Err(reject(
+            node,
+            "LSTM activations must be Sigmoid, Tanh then Tanh".to_string(),
+        )),
+    }
+}
+
+/// Splits the squeezed peephole vector `P` into `PG0` (i), `PG1` (o) and
+/// `PG2` (f), reusing the gate bounds `gate_steps` already bound.
+fn peephole_steps(node: &NodeProto<'_>, scope: &Scope) -> Vec<BodyStep> {
+    let Some(source) = optional_input(node, 7) else {
+        return Vec::new();
+    };
+    let (axis_zero, peephole) = (scope.name("Axis0"), scope.name("P"));
+    let mut steps = alloc::vec![BodyStep::new(
+        "Squeeze",
+        &[source, &axis_zero],
+        &[&peephole],
+    )];
+    for gate in 0..3 {
+        steps.push(BodyStep::new(
+            "Slice",
+            &[
+                &peephole,
+                &scope.name(&format!("GStart{gate}")),
+                &scope.name(&format!("GEnd{gate}")),
+                &axis_zero,
+            ],
+            &[&scope.name(&format!("PG{gate}"))],
+        ));
+    }
+    steps
+}
+
+fn lstm_setup(node: &NodeProto<'_>, scope: &Scope) -> Result<Vec<BodyStep>, LowerError> {
+    require_lstm_defaults(node)?;
+    let mut steps = gate_steps(node, scope, 4)?;
+    steps.extend(bias_sum_steps(scope, 4));
+    steps.extend(clip_bound_steps(node, scope));
+    steps.extend(peephole_steps(node, scope));
+    Ok(steps)
+}
+
+/// A sigmoid gate whose pre-activation also carries `P_gate * cell` when
+/// peepholes are given and the cell it reads exists.
+fn peephole_gate(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    node: &NodeProto<'_>,
+    (step, gate): (usize, usize),
+    cell: Option<&str>,
+) -> String {
+    let mut sum = gate_preactivation(steps, scope, step, gate);
+    if let (true, Some(cell)) = (scope.has_peepholes, cell) {
+        let weight = scope.name(&format!("PG{gate}"));
+        let term = combine(
+            steps,
+            scope,
+            &format!("PeepG{gate}_{step}"),
+            "Mul",
+            &weight,
+            cell,
+        );
+        sum = combine(
+            steps,
+            scope,
+            &format!("PeepSumG{gate}_{step}"),
+            "Add",
+            &sum,
+            &term,
+        );
+    }
+    activated(steps, scope, node, (step, gate), sum, "Sigmoid")
+}
+
+/// `C_t = f * C_(t-1) + i * c`, with the first term absent when there is no
+/// previous cell (the same sum with `C = 0`).
+fn blend_cell(
+    steps: &mut Vec<BodyStep>,
+    scope: &Scope,
+    step: usize,
+    (input_gate, forget_gate, candidate): (&str, &str, &str),
+) {
+    let fresh = combine(
+        steps,
+        scope,
+        &format!("IC{step}"),
+        "Mul",
+        input_gate,
+        candidate,
+    );
+    let Some(previous) = scope.previous_cell(step) else {
+        steps.push(BodyStep::new("Identity", &[&fresh], &[&scope.cell(step)]));
+        return;
+    };
+    let kept = combine(
+        steps,
+        scope,
+        &format!("FC{step}"),
+        "Mul",
+        forget_gate,
+        &previous,
+    );
+    steps.push(BodyStep::new("Add", &[&kept, &fresh], &[&scope.cell(step)]));
+}
+
+fn lstm_cell(
+    scope: &Scope,
+    node: &NodeProto<'_>,
+    step: usize,
+) -> Result<Vec<BodyStep>, LowerError> {
+    let mut steps = if step == 0 {
+        lstm_setup(node, scope)?
+    } else {
+        Vec::new()
+    };
+    let previous = scope.previous_cell(step);
+    let input_gate = peephole_gate(&mut steps, scope, node, (step, 0), previous.as_deref());
+    let forget_gate = peephole_gate(&mut steps, scope, node, (step, 2), previous.as_deref());
+    let candidate_sum = gate_preactivation(&mut steps, scope, step, 3);
+    let candidate = activated(&mut steps, scope, node, (step, 3), candidate_sum, "Tanh");
+    blend_cell(
+        &mut steps,
+        scope,
+        step,
+        (&input_gate, &forget_gate, &candidate),
+    );
+    let cell = scope.cell(step);
+    let output_gate = peephole_gate(&mut steps, scope, node, (step, 1), Some(&cell));
+    let squashed = scope.name(&format!("TanhC{step}"));
+    steps.push(BodyStep::new("Tanh", &[&cell], &[&squashed]));
+    steps.push(BodyStep::new(
+        "Mul",
+        &[&output_gate, &squashed],
+        &[&scope.state(step)],
+    ));
     Ok(steps)
 }

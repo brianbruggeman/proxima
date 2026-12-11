@@ -96,3 +96,8 @@ against `output_0`.
 The `test_gru_defaults` files (`input_0` X, `input_1` W, `input_2` R and `output_0` Y_h)
 feed `../../onnx_lower_gru.rs`, which lowers GRU as a recurrence cell and compares `Y_h`
 against `output_0`.
+
+The `test_lstm_with_peepholes` files (`input_0` X, `input_1` W, `input_2` R, `input_3` B,
+`input_4` sequence_lens, `input_5` initial_h, `input_6` initial_c, `input_7` P and `output_0` Y_h)
+feed `../../onnx_lower_lstm.rs`, which lowers LSTM as a recurrence cell and compares `Y_h`
+against `output_0`.

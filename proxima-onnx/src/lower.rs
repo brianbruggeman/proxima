@@ -920,6 +920,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("AffineGrid", &[1]),
     ("DFT", &[1, 2]),
     ("STFT", &[1, 3]),
+    ("LSTM", &[4]),
 ];
 
 const FOLDED_SLOTS: &[(&str, &[usize])] = &[("Pow", &[1])];
@@ -1288,6 +1289,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "CausalConvWithState",
     "RNN",
     "GRU",
+    "LSTM",
     "FlexAttention",
     "TopK",
     "GridSample",
@@ -1506,6 +1508,7 @@ fn lower_node(
         }
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "GRU" => recurrence::lower_gru(program, values, fold, node),
+        "LSTM" => recurrence::lower_lstm(program, values, fold, node),
         "FlexAttention" => flex_attention::lower_flex_attention(program, values, fold, node),
         "TopK" => topk::lower_topk(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
@@ -10565,8 +10568,8 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "LSTM",
-            name: "lstm",
+            op_type: "DeformConv",
+            name: "deform",
             ..NodeProto::default()
         };
         let graph = GraphProto {
@@ -10580,7 +10583,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("LSTM has no lowering");
+        let error = lower_graph(&graph).expect_err("DeformConv has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"
