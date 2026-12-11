@@ -4710,15 +4710,11 @@ fn optional_input<'node>(node: &'node NodeProto<'_>, index: usize) -> Option<&'n
 /// [`lower_if`]/[`lower_loop`] use to decide whether a condition or trip
 /// count is a lower-time constant (unrollable) or only known from computed
 /// data (the RISC-sufficiency boundary, [`LowerError::DataDependentControlFlow`]).
-fn constant_scalar_value(
-    name: &str,
-    initializer_data: &BTreeMap<String, Vec<f32>>,
-    constant_values: &BTreeMap<String, f32>,
-) -> Option<f32> {
-    if let Some(&value) = constant_values.get(name) {
+fn constant_scalar_value(name: &str, fold: &FoldState) -> Option<f32> {
+    if let Some(&value) = fold.constant_values.get(name) {
         return Some(value);
     }
-    let data = initializer_data.get(name)?;
+    let data = folded_array(fold, name)?;
     let first = *data.first()?;
     data.iter()
         .all(|&element| element == first)
@@ -4947,7 +4943,7 @@ fn folded_condition(fold: &FoldState, name: &str) -> Option<ConstantLiteral> {
     let single = folded_array(fold, name).filter(|data| data.len() == 1);
     single
         .and_then(|data| data.first().copied())
-        .or_else(|| constant_scalar_value(name, &fold.initializer_data, &fold.constant_values))
+        .or_else(|| constant_scalar_value(name, fold))
 }
 
 fn alias_folded(fold: &mut FoldState, source: &str, target: &str) -> bool {
@@ -5682,16 +5678,14 @@ fn lower_loop(
     };
 
     let trip_count = match optional_input(node, 0) {
-        Some(trip_name) => {
-            match constant_scalar_value(trip_name, &fold.initializer_data, &fold.constant_values) {
-                Some(value) => value as u64,
-                None => {
-                    return Err(boundary(
-                        "trip count M is only known from computed data, not a lower-time constant",
-                    ));
-                }
+        Some(trip_name) => match constant_scalar_value(trip_name, fold) {
+            Some(value) => value as u64,
+            None => {
+                return Err(boundary(
+                    "trip count M is only known from computed data, not a lower-time constant",
+                ));
             }
-        }
+        },
         None => {
             return Err(boundary(
                 "no trip count M was given, so iteration count depends only on a runtime cond",
@@ -5701,8 +5695,7 @@ fn lower_loop(
     let cond_name = optional_input(node, 1);
     let mut condition = match cond_name {
         Some(cond_name) => {
-            constant_scalar_value(cond_name, &fold.initializer_data, &fold.constant_values)
-                .ok_or_else(|| boundary(COMPUTED_CONDITION))?
+            constant_scalar_value(cond_name, fold).ok_or_else(|| boundary(COMPUTED_CONDITION))?
         }
         None => 1.0,
     };
@@ -5956,11 +5949,7 @@ fn pow_exponent(
             op_type: node.op_type.to_string(),
             index: 1,
         })?;
-    Ok(constant_scalar_value(
-        name,
-        &fold.initializer_data,
-        &fold.constant_values,
-    ))
+    Ok(constant_scalar_value(name, fold))
 }
 
 /// `base^count`; a zero count is [`ones_of_shape`] over the physical extents
@@ -6567,12 +6556,12 @@ fn lower_dropout(
 ) -> Result<(), LowerError> {
     let training_mode_active = match optional_input(node, 2) {
         None => false,
-        Some(name) => constant_scalar_value(name, &fold.initializer_data, &fold.constant_values)
+        Some(name) => constant_scalar_value(name, fold)
             .map(|value| value != 0.0)
             .unwrap_or(true),
     };
     let zero_ratio = optional_input(node, 1)
-        .and_then(|name| constant_scalar_value(name, &fold.initializer_data, &fold.constant_values))
+        .and_then(|name| constant_scalar_value(name, fold))
         .is_some_and(|ratio| ratio == 0.0);
     if training_mode_active && !zero_ratio {
         return Err(LowerError::UnsupportedShape {

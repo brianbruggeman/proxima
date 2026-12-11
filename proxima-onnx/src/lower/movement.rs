@@ -423,7 +423,7 @@ fn pad_fill(node: &NodeProto<'_>, fold: &FoldState) -> Result<ConstantLiteral, L
     let Some(name) = optional_input(node, 2) else {
         return Ok(0.0);
     };
-    constant_scalar_value(name, &fold.initializer_data, &fold.constant_values).ok_or_else(|| {
+    constant_scalar_value(name, fold).ok_or_else(|| {
         reject(
             node,
             "Pad constant_value must be a lower-time constant".into(),

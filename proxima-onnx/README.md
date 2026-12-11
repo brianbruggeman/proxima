@@ -10,6 +10,10 @@ The parser core operates on `&[u8]` and never performs IO. Field numbers and enu
 - `proxima-tensor` (the `Op` algebra the lowering targets)
 - `proxima-primitives` (`Pipe`)
 
+## Lower-time folds
+
+Elementwise ops whose operands are all lower-time constants fold in the lowering and never become a live `Op`, so a `Pad` fill or a `Loop` trip count computed by an ONNX function body stays readable as a constant. Every lower-time scalar read goes through the fold state's arrays, so a folded result is read the same way an initializer is. `tests/onnx_folded_scalar.rs` reads a `Pad` fill computed by `Sub`.
+
 ## Tiers and features
 
 `alloc` is the floor (`no_std` + alloc); `std` (default) adds `std::error::Error`, forwards `proxima-protocols/std` and enables the conflaguration-backed `config` module. Diagnostic and bench features are listed under `[features]` in `Cargo.toml`.
