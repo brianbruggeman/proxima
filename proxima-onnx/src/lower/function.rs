@@ -50,6 +50,27 @@ impl BodyStep {
         step
     }
 
+    pub(super) fn ints(mut self, name: &'static str, values: &[i64]) -> Self {
+        self.attributes.push(AttributeProto {
+            name,
+            ints: values.to_vec(),
+            ..AttributeProto::default()
+        });
+        self
+    }
+
+    /// A scalar float `Constant` that copies the value of a node attribute,
+    /// so the body never spells the float type.
+    pub(super) fn float_constant_from(output: &str, source: &AttributeProto<'_>) -> Self {
+        let mut step = Self::new("Constant", &[], &[output]);
+        step.attributes.push(AttributeProto {
+            name: "value_float",
+            f: source.f,
+            ..AttributeProto::default()
+        });
+        step
+    }
+
     fn node(&self) -> NodeProto<'_> {
         NodeProto {
             input: self.inputs.iter().map(String::as_str).collect(),

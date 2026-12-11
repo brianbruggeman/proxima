@@ -69,6 +69,7 @@ mod causal_conv;
 mod det;
 mod einsum;
 mod extra;
+mod flex_attention;
 mod function;
 mod generate;
 mod grid_sample;
@@ -1273,6 +1274,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Attention",
     "RotaryEmbedding",
     "CausalConvWithState",
+    "FlexAttention",
     "GridSample",
     "ThresholdedRelu",
     "Shrink",
@@ -1474,6 +1476,7 @@ fn lower_node(
         "CausalConvWithState" => {
             causal_conv::lower_causal_conv_with_state(program, values, fold, node)
         }
+        "FlexAttention" => flex_attention::lower_flex_attention(program, values, fold, node),
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),

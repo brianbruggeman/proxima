@@ -54,3 +54,7 @@ The `test_causal_conv_with_state_basic`, `test_causal_conv_with_state_silu` and
 `test_causal_conv_with_state_with_bias_and_past_state` files (every `input_N` and
 `output_N`) feed `../../onnx_lower_causal_conv.rs`, which lowers CausalConvWithState
 through its function body and compares `output` and `present_state` against them.
+
+The `test_flexattention` and `test_flexattention_score_mod` files (every `input_N` and
+`output_0`) feed `../../onnx_lower_flex_attention.rs`, which lowers FlexAttention through
+its function body, with the score_mod subgraph rebuilt by hand, and compares `Y` against them.
