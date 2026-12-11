@@ -91,6 +91,7 @@ mod sequence;
 mod stft;
 mod tfidf;
 mod topk;
+mod unpool;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -912,6 +913,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("TopK", &[1]),
     ("Compress", &[1]),
     ("Col2Im", &[1, 2]),
+    ("MaxUnpool", &[2]),
     ("Dropout", &[1, 2]),
     ("CumSum", &[1]),
     ("ConstantOfShape", &[0]),
@@ -1242,6 +1244,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Conv",
     "ConvTranspose",
     "MaxPool",
+    "MaxUnpool",
     "AveragePool",
     "BatchNormalization",
     "Cast",
@@ -1456,6 +1459,7 @@ fn lower_node(
         "Conv" => lower_conv(program, values, node),
         "ConvTranspose" => lower_convtranspose(program, values, node),
         "MaxPool" => lower_maxpool(program, values, node),
+        "MaxUnpool" => unpool::lower_max_unpool(program, values, fold, node),
         "AveragePool" => lower_averagepool(program, values, node),
         "BatchNormalization" => lower_batchnorm(program, values, node),
         "Cast" => lower_cast(program, values, node),

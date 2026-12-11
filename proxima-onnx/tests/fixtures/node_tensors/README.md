@@ -59,6 +59,11 @@ The `test_flexattention` and `test_flexattention_score_mod` files (every `input_
 `output_0`) feed `../../onnx_lower_flex_attention.rs`, which lowers FlexAttention through
 its function body, with the score_mod subgraph rebuilt by hand, and compares `Y` against them.
 
+The `test_maxunpool_export_without_output_shape` files (`input_0` values, `input_1` indices,
+`output_0`) and the `test_maxunpool_export_with_output_shape` files (the same, plus `input_2`
+the int64 `output_shape`) feed `../../onnx_lower_unpool.rs`, which lowers MaxUnpool through its
+flatten-scatter-reshape body and compares against `output_0`.
+
 The `test_bitshift_left_uint16` and `test_bitshift_right_uint8` files (`input_0` value,
 `input_1` shift amount, `output_0`) and the `test_bitwise_not_3d` and `test_bitwise_not_4d`
 files (`input_0`, `output_0`) feed `../../onnx_lower_bitwise.rs`, which lowers BitShift and
