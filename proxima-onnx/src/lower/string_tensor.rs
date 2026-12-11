@@ -21,7 +21,10 @@ use super::{string_normalizer, string_split};
 use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
 
+mod label_encoder;
 mod regex_full_match;
+
+pub(super) use label_encoder::refuse_over_numeric;
 
 /// A string tensor's dims and its elements in row-major order.
 pub type StringTensor = (Vec<u64>, Vec<String>);
@@ -233,6 +236,9 @@ pub(super) fn fold_over_strings(
         }
         "RegexFullMatch" => {
             regex_full_match::fold_regex_full_match(program, values, fold, node).map(|()| true)
+        }
+        "LabelEncoder" => {
+            label_encoder::fold_label_encoder(program, values, fold, node).map(|()| true)
         }
         _ => Ok(false),
     }
