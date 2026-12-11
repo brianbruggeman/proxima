@@ -20,12 +20,14 @@ use super::{
     FoldState, LowerError, MASK_ELEMENT_TYPE, Value, attr_float, attr_int, bind_folded_leaf,
     bind_output, build_elementwise_dtype, constant_scalar_value, dtype_or_error, element_dtype,
     extra, identity_pattern, lookup, lower_pointwise, optional_input, plain_value,
+    resolve_constant_array,
 };
 use crate::messages::NodeProto;
 
 const FRACTION_BITS: u32 = 23;
 const EXPONENT_BIAS_PLUS_FRACTION: i32 = 150;
 const UNIT_BITS: i32 = 53;
+const DRAW_RANGE: u64 = 1 << UNIT_BITS;
 const UNIT: ConstantLiteral = 1.0 / 9_007_199_254_740_992.0;
 
 /// The seed of a node, which numpy's `RandomState(int)` takes as an unsigned 32-bit value. A node
@@ -148,6 +150,122 @@ pub(super) fn lower_random_uniform_like(
     Ok(())
 }
 
+/// `Bernoulli` as the reference runs it: `RandomState(seed).binomial(1, p=x)`, element by element
+/// over a probability array that is a lower-time constant. The stream position of element `i`
+/// depends on how many earlier elements drew, so `x` must be known here, and an `x` known only at
+/// run time is refused. The whole output is one folded leaf.
+///
+/// `RandomState.binomial` runs `legacy_random_binomial_original`, which has no `p == 0` early
+/// return: every element takes exactly one uniform `U`, because `legacy_random_binomial_inversion`
+/// draws before its loop. `p <= 0.5` is 1 iff `U > 1 - p` (so `p == 0` gives 0); `p > 0.5` is
+/// `1 - inversion(1 - p)`, 1 iff `U <= p` (so `p == 1` gives 1). A `p` below 0, above 1 or NaN
+/// raises `ValueError` in numpy, so it is refused here by name.
+/// Numpy's inversion compares against `exp(n * log(q))`, which can differ from `q` by an ulp; that
+/// matters only for a `U` within an ulp of the boundary, and this fold compares exactly.
+pub(super) fn lower_bernoulli(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let name = optional_input(node, 0)
+        .ok_or_else(|| extra::reject(node, "Bernoulli has no probability input".to_string()))?;
+    let probabilities = constant_probabilities(fold, node, name)?;
+    let shape = fold
+        .constant_tensor_shapes
+        .get(name)
+        .cloned()
+        .ok_or_else(|| {
+            extra::reject(
+                node,
+                format!("Bernoulli probability {name:?} has no known shape"),
+            )
+        })?;
+    let generator = Mt19937::new(float_seed(node)?);
+    let outcomes = bernoulli_outcomes(node, generator, &probabilities)?;
+    let leaf_name = format!("{}.bernoulli", output_stem(node)?);
+    let leaf = bind_folded_leaf(program, fold, &leaf_name, &shape, outcomes);
+    require_probability_dtype(program, fold, node, (name, leaf))?;
+    bind_output(values, node, 0, leaf, shape);
+    Ok(())
+}
+
+fn constant_probabilities(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    name: &str,
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    resolve_constant_array(
+        name,
+        &fold.initializer_data,
+        &fold.constant_values,
+        &fold.constant_arrays,
+    )
+    .ok_or_else(|| {
+        let reason = "Bernoulli probability is not a lower-time constant; the draw stream position depends on its values";
+        extra::reject(node, reason.to_string())
+    })
+}
+
+fn require_probability_dtype(
+    program: &[Op],
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    (name, leaf): (&str, NodeId),
+) -> Result<(), LowerError> {
+    let carried = dtype_or_error(program, leaf, node)?;
+    if fold.constant_dtypes.get(name) != Some(&carried) {
+        let reason =
+            format!("a seeded draw folds for the constant literal's type only, not {name:?}'s");
+        return Err(extra::reject(node, reason));
+    }
+    match attr_int(node, "dtype").filter(|wire| *wire != 0) {
+        Some(wire) => require_wire_dtype(program, node, wire_id(node, wire)?, leaf),
+        None => Ok(()),
+    }
+}
+
+fn wire_id(node: &NodeProto<'_>, wire: i64) -> Result<i32, LowerError> {
+    i32::try_from(wire)
+        .map_err(|_| extra::reject(node, format!("dtype {wire} is not an element type id")))
+}
+
+/// One outcome per probability, one draw from `generator` per element, 0 and 1 included.
+fn bernoulli_outcomes(
+    node: &NodeProto<'_>,
+    mut generator: Mt19937,
+    probabilities: &[ConstantLiteral],
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    probabilities
+        .iter()
+        .map(|&probability| bernoulli_outcome(node, &mut generator, probability))
+        .collect()
+}
+
+fn bernoulli_outcome(
+    node: &NodeProto<'_>,
+    generator: &mut Mt19937,
+    probability: ConstantLiteral,
+) -> Result<ConstantLiteral, LowerError> {
+    if !(0.0..=1.0).contains(&probability) {
+        let reason = format!(
+            "probability {probability} is outside [0, 1]; numpy's binomial raises ValueError for p < 0, p > 1 and NaN"
+        );
+        return Err(extra::reject(node, reason));
+    }
+    let draw = generator.next_u53();
+    if probability <= 0.0 || probability >= 1.0 {
+        return Ok(if probability <= 0.0 { 0.0 } else { 1.0 });
+    }
+    let threshold = keep_threshold(node, probability)?;
+    let kept = if probability <= 0.5 {
+        DRAW_RANGE - draw < threshold
+    } else {
+        draw <= threshold
+    };
+    Ok(if kept { 1.0 } else { 0.0 })
+}
+
 struct Draw {
     node: NodeId,
     shape: Vec<u64>,
@@ -258,6 +376,43 @@ mod tests {
     use super::*;
 
     const SEED_ZERO_FIRST_DRAW: u64 = 4_943_272_583_565_992;
+
+    /// test_bernoulli_seed's `input_0` and `output_0`. The node test's expected output was drawn
+    /// from numpy's global stream after `x` took its first ten draws (`bernoulli.py` never reseeds,
+    /// and says the case is "for informational purpose"), so it is reproduced here from a
+    /// generator advanced by ten; `RandomState(seed)` itself starts at draw 0.
+    #[test]
+    fn the_binomial_rule_reproduces_the_node_tests_expected_samples() {
+        let node = NodeProto::default();
+        let bits = [
+            0x3f0c_7f0b_u32,
+            0x3f37_16a6,
+            0x3f1a_4eb3,
+            0x3f0b_7d77,
+            0x3ed8_e948,
+            0x3f25_5951,
+            0x3ee0_0b6e,
+            0x3f64_4b3c,
+            0x3f76_b29a,
+            0x3ec4_5272,
+        ]
+        .map(ConstantLiteral::from_bits);
+        let mut generator = Mt19937::new(0);
+        for _ in 0..10 {
+            generator.next_u53();
+        }
+        let drawn = bernoulli_outcomes(&node, generator, &bits).expect("probabilities in range");
+        let expected = [0., 1., 1., 0., 0., 1., 0., 1., 1., 1.];
+        assert_eq!(drawn, expected);
+        let mut altered = expected;
+        altered[9] = 0.0;
+        assert_ne!(drawn, altered, "an altered expected sample must not match");
+        let fresh = bernoulli_outcomes(&node, Mt19937::new(0), &bits).expect("in range");
+        assert_ne!(
+            fresh, expected,
+            "RandomState(0) starts at draw 0, not draw 10"
+        );
+    }
 
     #[test]
     fn a_zero_seed_draws_the_numpy_random_sample_integers() {

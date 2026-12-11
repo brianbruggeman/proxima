@@ -940,6 +940,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Col2Im", &[1, 2]),
     ("MaxUnpool", &[2]),
     ("Dropout", &[1, 2]),
+    ("Bernoulli", &[0]),
     ("CumSum", &[1]),
     ("ConstantOfShape", &[0]),
     ("Range", &[0, 1, 2]),
@@ -1300,6 +1301,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Pow",
     "Slice",
     "Dropout",
+    "Bernoulli",
     "RandomUniformLike",
     "LayerNormalization",
     "Gelu",
@@ -1535,6 +1537,7 @@ fn lower_node(
         "Pow" => lower_pow(program, values, fold, node),
         "Slice" => lower_slice(program, values, fold, node),
         "Dropout" => lower_dropout(program, values, fold, node),
+        "Bernoulli" => seeded::lower_bernoulli(program, values, fold, node),
         "RandomUniformLike" => seeded::lower_random_uniform_like(program, values, fold, node),
         "LayerNormalization" => extra::lower_layer_normalization(program, values, node),
         "Gelu" => extra::lower_gelu(program, values, node),
@@ -14530,6 +14533,93 @@ mod tests {
         let expected = [0x3f0c_7f0b_u32, 0x3f37_16a6, 0x3f1a_4eb3].map(ConstantLiteral::from_bits);
         assert_eq!(drawn, expected);
         assert_ne!(drawn, [expected[0], expected[1], expected[1]]);
+    }
+
+    fn bernoulli_graph(
+        probabilities: &[ConstantLiteral],
+        seed: Option<ConstantLiteral>,
+    ) -> GraphProto<'static> {
+        let probability = TensorProto {
+            dims: alloc::vec![probabilities.len() as i64],
+            data_type: 1,
+            float_data: probabilities.to_vec(),
+            name: "x",
+            ..TensorProto::default()
+        };
+        GraphProto {
+            node: alloc::vec![seeded_node("Bernoulli", seed)],
+            name: "bernoulli_graph",
+            initializer: alloc::vec![probability],
+            output: alloc::vec![typed_output("y", 1)],
+            ..GraphProto::default()
+        }
+    }
+
+    /// test_bernoulli_seed's `input_0.pb` as x with seed 0 draws from `RandomState(0)` at draw 0,
+    /// where every x is its own draw rounded to binary32. The node test's `output_0.pb` is not
+    /// this: it came from numpy's global stream after x's ten draws, which the generator test in
+    /// `seeded.rs` reproduces exactly.
+    #[test]
+    fn a_seeded_bernoulli_draws_from_the_start_of_the_seeded_stream() {
+        let feed = [
+            0x3f0c_7f0b_u32,
+            0x3f37_16a6,
+            0x3f1a_4eb3,
+            0x3f0b_7d77,
+            0x3ed8_e948,
+            0x3f25_5951,
+            0x3ee0_0b6e,
+            0x3f64_4b3c,
+            0x3f76_b29a,
+            0x3ec4_5272,
+        ]
+        .map(ConstantLiteral::from_bits);
+        let expected = [1., 0., 0., 1., 0., 0., 0., 0., 0., 0.];
+        let drawn = evaluate_seeded(&bernoulli_graph(&feed, Some(0.0)), &[]);
+        assert_eq!(drawn, expected);
+        let mut altered = expected;
+        altered[0] = 0.0;
+        assert_ne!(drawn, altered, "an altered expected sample must not match");
+    }
+
+    /// p = 0 gives 0 and, as in numpy's legacy inversion, consumes one draw, so the next element
+    /// reads draw 1 (0.7152, above 0.6) and drops.
+    #[test]
+    fn a_zero_probability_gives_zero_and_consumes_a_draw() {
+        let drawn = evaluate_seeded(&bernoulli_graph(&[0.0, 0.6], Some(0.0)), &[]);
+        assert_eq!(drawn, [0., 0.]);
+        assert_ne!(drawn, [0., 1.], "an altered expected sample must not match");
+    }
+
+    /// p = 1 gives 1 and consumes one draw, so the next element reads draw 1 and drops.
+    #[test]
+    fn a_probability_of_one_gives_one_and_consumes_a_draw() {
+        let drawn = evaluate_seeded(&bernoulli_graph(&[1.0, 0.6], Some(0.0)), &[]);
+        assert_eq!(drawn, [1., 0.]);
+        assert_ne!(drawn, [1., 1.], "an altered expected sample must not match");
+    }
+
+    /// numpy's binomial raises ValueError for p < 0, p > 1 and NaN, so each is refused by name.
+    #[test]
+    fn a_probability_outside_zero_to_one_is_refused_quoting_numpy() {
+        for probability in [-0.1, 1.5, ConstantLiteral::NAN] {
+            let error = lower_graph(&bernoulli_graph(&[0.5, probability], Some(0.0)))
+                .expect_err("an out-of-range probability is unsupported");
+            assert!(
+                matches!(&error, LowerError::UnsupportedShape { reason, .. } if reason.contains("ValueError")),
+                "{probability}: expected UnsupportedShape quoting ValueError, got {error:?}"
+            );
+        }
+    }
+
+    /// An unseeded Bernoulli is refused naming the seed.
+    #[test]
+    fn an_unseeded_bernoulli_is_refused_naming_the_seed() {
+        let error = lower_graph(&bernoulli_graph(&[0.5], None)).expect_err("unseeded");
+        assert!(
+            matches!(&error, LowerError::UnsupportedShape { reason, .. } if reason.contains("seed")),
+            "expected UnsupportedShape naming the seed, got {error:?}"
+        );
     }
 
     /// A uniform draw with no seed attribute is unseeded, refused naming the seed.
