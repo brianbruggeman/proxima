@@ -107,3 +107,7 @@ The `test_dropout_default_mask` (`input_0` data, `output_1` the bool mask) and
 `output_0`) files feed `../../onnx_lower_static_dtype.rs`, which lowers the node, evaluates it
 and checks the output's element type and values against them. So do the
 `test_eyelike_without_dtype` files (`input_0` and `output_0`).
+
+The `test_affine_grid_2d_expanded` file (`input_1`, the int64 `size`) feeds
+`../../onnx_folded_branches.rs`, which takes it through a folded `If` whose `Split` outputs reach
+a negative-axis `Concat`.

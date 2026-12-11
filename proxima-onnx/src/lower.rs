@@ -6680,6 +6680,19 @@ fn flatten_value(
     }
 }
 
+/// Whether `node`'s `axis` names axis 0 of its folded operands: a negative
+/// axis counts from the first operand's folded rank (rank 1 when no shape is
+/// declared, the form a `Split` or `Shape` result takes).
+fn folds_along_axis_zero(fold: &FoldState, node: &NodeProto<'_>) -> bool {
+    let rank = node
+        .input
+        .first()
+        .and_then(|name| fold.constant_tensor_shapes.get(*name))
+        .map_or(0, Vec::len)
+        .max(1) as i64;
+    attr_int(node, "axis").is_some_and(|axis| axis == 0 || axis == -rank)
+}
+
 /// `Concat(inputs..., axis)`: folded pairwise (`concat(a, b, c) =
 /// concat(concat(a, b), c)`), each pairwise step a "clamped select" -- the
 /// deferred doc's own sketch. Neither operand can be addressed by a plain
@@ -6712,7 +6725,7 @@ fn lower_concat(
     // resolves", not "the first is fold-only": a reshape's target dims can
     // open on a uniform `Constant` node, which also has a live leaf.
     // a flat append equals Concat only along axis 0; a missing axis never folds
-    let resolved: Option<Vec<Vec<_>>> = (attr_int(node, "axis") == Some(0))
+    let resolved: Option<Vec<Vec<_>>> = folds_along_axis_zero(fold, node)
         .then(|| {
             node.input
                 .iter()

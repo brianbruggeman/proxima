@@ -9,6 +9,7 @@ use std::error::Error;
 
 use proxima_onnx::lower::{Lowered, lower_graph};
 use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -253,5 +254,93 @@ fn reshape_between_zero_element_shapes_takes_the_target_shape() -> TestResult {
 
     assert_eq!(shape, vec![3, 4, 0]);
     assert_ne!(shape, vec![0, 3, 4], "control: the input shape is not kept");
+    Ok(())
+}
+
+const SIZE_BYTES: &[u8] =
+    include_bytes!("fixtures/node_tensors/test_affine_grid_2d_expanded.input_1.pb");
+
+fn split_branch(source: &'static str, outputs: [&'static str; 4]) -> GraphProto<'static> {
+    let body = NodeProto {
+        input: vec![source],
+        output: outputs.to_vec(),
+        op_type: "Split",
+        name: "Split",
+        attribute: vec![int_attribute("num_outputs", 4)],
+        ..NodeProto::default()
+    };
+    GraphProto {
+        node: vec![body],
+        name: "branch",
+        output: outputs
+            .iter()
+            .map(|name| ValueInfoProto {
+                name,
+                ..ValueInfoProto::default()
+            })
+            .collect(),
+        ..GraphProto::default()
+    }
+}
+
+fn split_concat_run(
+    compared_count: ConstantLiteral,
+) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let fixture = decode_tensor(SIZE_BYTES)?;
+    let values = decode_numeric_tensor(&fixture)?;
+    let count = fixture.dims.iter().product::<i64>();
+    let size = float_tensor("size", &fixture.dims, &values);
+    let nodes = vec![
+        node("Size", &["size"], "element_count", vec![]),
+        node("Equal", &["element_count", "four"], "cond", vec![]),
+        NodeProto {
+            input: vec!["cond"],
+            output: vec!["n", "c", "h", "w"],
+            op_type: "If",
+            name: "If",
+            attribute: vec![
+                graph_attribute(
+                    "then_branch",
+                    split_branch("size", ["tn", "tc", "th", "tw"]),
+                ),
+                graph_attribute(
+                    "else_branch",
+                    split_branch("bias", ["en", "ec", "eh", "ew"]),
+                ),
+            ],
+            ..NodeProto::default()
+        },
+        node(
+            "Concat",
+            &["n", "c", "h", "w"],
+            "joined",
+            vec![int_attribute("axis", -1)],
+        ),
+        node("Add", &["joined", "bias"], "y", vec![]),
+    ];
+    let initializer = vec![
+        size,
+        float_tensor("four", &[], &[compared_count]),
+        float_tensor("bias", &[count], &[10.0, 20.0, 30.0, 40.0]),
+    ];
+    let lowered = lower_graph(&graph_of(nodes, initializer))?;
+    evaluate(&lowered)
+}
+
+#[test]
+fn if_split_outputs_reach_a_negative_axis_concat() -> TestResult {
+    let actual = split_concat_run(4.0)?;
+
+    assert_close!("folded", actual, [12.0, 23.0, 35.0, 46.0]);
+    Ok(())
+}
+
+#[test]
+fn if_split_concat_control_takes_the_else_branch_when_the_count_differs() -> TestResult {
+    let then_side = split_concat_run(4.0)?;
+    let else_side = split_concat_run(5.0)?;
+
+    assert_close!("folded", else_side.clone(), [20.0, 40.0, 60.0, 80.0]);
+    assert_ne!(then_side, else_side, "control: the branch picked changes y");
     Ok(())
 }
