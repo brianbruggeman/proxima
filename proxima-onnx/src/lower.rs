@@ -94,8 +94,10 @@ mod non_max_suppression;
 mod non_zero;
 mod optimizer;
 mod pow;
+mod qlinear_matmul;
 mod quantize;
 mod recurrence;
+mod requantize;
 mod resize;
 mod roi_align;
 mod rotary;
@@ -1407,6 +1409,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "LinearAttention",
     "ConvInteger",
     "MatMulInteger",
+    "QLinearMatMul",
     "RNN",
     "GRU",
     "LSTM",
@@ -1662,6 +1665,7 @@ fn lower_node(
         "LinearAttention" => linear_attention::lower_linear_attention(program, values, fold, node),
         "ConvInteger" => conv_integer::lower_conv_integer(program, values, fold, node),
         "MatMulInteger" => matmul_integer::lower_matmul_integer(program, values, fold, node),
+        "QLinearMatMul" => qlinear_matmul::lower_qlinear_matmul(program, values, fold, node),
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "GRU" => recurrence::lower_gru(program, values, fold, node),
         "LSTM" => recurrence::lower_lstm(program, values, fold, node),
