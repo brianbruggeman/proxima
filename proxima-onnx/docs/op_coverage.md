@@ -2,7 +2,7 @@
 
 Generated from `src/lower.rs`'s own `lower_node` match arms by `examples/generate_op_coverage_doc.rs` -- do not hand-edit. Regenerate with `cargo run -p proxima-onnx --example generate_op_coverage_doc`. `tests/op_coverage_doc_drift.rs` fails the build if this file falls out of sync.
 
-183 ops lower today; any ONNX op not in this list hits `LowerError::UnsupportedOp`.
+184 ops lower today; any ONNX op not in this list hits `LowerError::UnsupportedOp`.
 
 | onnx op |
 | --- |
@@ -164,6 +164,7 @@ Generated from `src/lower.rs`'s own `lower_node` match arms by `examples/generat
 | Range |
 | Unique |
 | NonMaxSuppression |
+| Binarizer |
 | Trilu |
 | EyeLike |
 | Size |

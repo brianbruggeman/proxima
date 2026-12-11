@@ -82,6 +82,7 @@ mod generate;
 mod grid_sample;
 mod integer_fold;
 mod loss;
+mod ml;
 mod movement;
 mod non_max_suppression;
 mod optimizer;
@@ -1369,6 +1370,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Range",
     "Unique",
     "NonMaxSuppression",
+    "Binarizer",
     "Trilu",
     "EyeLike",
     "Size",
@@ -1608,6 +1610,7 @@ fn lower_node(
         "NonMaxSuppression" => {
             non_max_suppression::lower_non_max_suppression(program, values, fold, node)
         }
+        "Binarizer" => ml::lower_binarizer(program, values, fold, node),
         "Trilu" => generate::lower_trilu(program, values, fold, node),
         "EyeLike" => generate::lower_eye_like(program, values, fold, node),
         "Size" => generate::lower_size(values, fold, node),

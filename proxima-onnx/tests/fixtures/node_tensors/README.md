@@ -169,3 +169,7 @@ files (`input_0` to `input_4` are `boxes`, `scores`, `max_output_boxes_per_class
 `iou_threshold` and `score_threshold`; `output_0` is `selected_indices`) feed
 `../../onnx_lower_non_max_suppression.rs`, which folds `NonMaxSuppression` over the constant
 inputs and checks the int64 output's element type and values against them.
+
+The `test_ai_onnx_ml_binarizer` files (`input_0` is `X`, a 3x4x5 float tensor; `output_0` is `Y`)
+feed `../../onnx_lower_ml.rs`, which lowers `Binarizer` with `threshold = 1.0` and checks the
+output's element type and values against them.
