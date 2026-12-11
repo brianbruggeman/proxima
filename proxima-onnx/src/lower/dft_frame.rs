@@ -1,7 +1,7 @@
-//! The frame around the passes: numpy's `n=` crop or zero-pad of the signal axis. Real signals
-//! stay on the matrix lowering: the conformance rows `test_dft` and `test_dft_rfft` carry words
-//! a complex transform of a zero imaginary part does not produce (numpy's real plan, pocketfft's
-//! `rfftp`, is the unported part).
+//! The frame around the passes: numpy's `n=` crop or zero-pad of the signal axis. A real forward
+//! signal runs pocketfft's real plan (`rfftp`), not the complex one, because numpy's `fft` of a
+//! real array takes `rfft_impl`; real inverse input, radices above 5 and real Bluestein lengths
+//! stay on the matrix lowering.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -12,8 +12,10 @@ use proxima_tensor::{AxisIndex, AxisTerm, Extent, Op, ScalarOp};
 
 use super::dft::DftSpec;
 use super::dft_blue::bluestein;
+use super::dft_half::real_spectrum;
 use super::dft_pass::{Stage, pattern, plain_axis};
 use super::dft_plan::{self, Engine};
+use super::dft_radf::has_radf;
 use super::dft_twiddle::table_codec;
 use super::{
     FoldState, LowerError, Value, bind_output, build_elementwise, concat_pair, dtype_or_error,
@@ -53,16 +55,30 @@ pub(super) fn lower_complex(
         fct: spec.inverse.then(|| 1.0 / length as ConstantLiteral),
     };
     let sized = stage.resize(&input, axis, spec.length)?;
-    let output = match dft_plan::engine(length) {
-        Engine::Packed => stage.transform(&sized)?,
-        Engine::Bluestein => bluestein(&mut stage, &sized, (axis, length))?,
+    let output = if spec.shape.last() == Some(&1) {
+        real_spectrum(&mut stage, &sized, spec.onesided)?
+    } else {
+        match dft_plan::engine(length) {
+            Engine::Packed => stage.transform(&sized)?,
+            Engine::Bluestein => bluestein(&mut stage, &sized, (axis, length))?,
+        }
     };
     bind_output(values, node, 0, output.node, output.shape);
     Ok(true)
 }
 
 fn covered(spec: &DftSpec<'_>) -> bool {
-    spec.shape.last() == Some(&2) && !spec.onesided
+    match spec.shape.last() {
+        Some(2) => !spec.onesided,
+        Some(1) => !spec.inverse && real_packed(spec.length as usize),
+        _ => false,
+    }
+}
+
+/// A length the real plan runs packed through `radf2..radf5`.
+fn real_packed(length: usize) -> bool {
+    let factors = dft_plan::real_factorize(length);
+    dft_plan::real_engine(length) == Engine::Packed && factors.into_iter().all(has_radf)
 }
 
 impl Stage<'_, '_> {

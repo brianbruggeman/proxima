@@ -40,6 +40,24 @@ pub(super) fn factorize(length: usize) -> Vec<usize> {
     factors
 }
 
+/// `rfftp::factorize` (pocketfft_hdronly.h:2349): 4s, then one 2 swapped to the front, odd divisors.
+pub(super) fn real_factorize(length: usize) -> Vec<usize> {
+    let mut factors = Vec::new();
+    let mut rest = length;
+    while rest.is_multiple_of(4) {
+        factors.push(4);
+        rest >>= 2;
+    }
+    if rest.is_multiple_of(2) {
+        rest >>= 1;
+        factors.push(2);
+        let last = factors.len() - 1;
+        factors.swap(0, last);
+    }
+    odd_factors(&mut factors, rest);
+    factors
+}
+
 fn odd_factors(factors: &mut Vec<usize>, mut rest: usize) {
     let mut divisor = 3;
     while divisor * divisor <= rest {
@@ -150,6 +168,15 @@ fn scan_threes(start: usize, length: usize, best: &mut usize) -> Option<usize> {
 /// The `pocketfft_c` constructor's choice: lengths under 50 or whose largest prime factor
 /// squared fits are packed; otherwise Bluestein when its guessed cost (x 1.5) undercuts.
 pub(super) fn engine(length: usize) -> Engine {
+    choose(length, 1)
+}
+
+/// The `pocketfft_r` constructor's choice: the same rule against half the packed cost.
+pub(super) fn real_engine(length: usize) -> Engine {
+    choose(length, 2)
+}
+
+fn choose(length: usize, packed_halvings: usize) -> Engine {
     let prime = if length < BLUESTEIN_MIN_LENGTH {
         0
     } else {
@@ -160,7 +187,7 @@ pub(super) fn engine(length: usize) -> Engine {
     }
     let packed = cost_guess_tenths(length);
     let padded = 3 * cost_guess_tenths(good_size(2 * length - 1));
-    if padded < packed {
+    if padded * packed_halvings < packed {
         Engine::Bluestein
     } else {
         Engine::Packed
@@ -189,6 +216,29 @@ mod tests {
         for (length, expected) in cases {
             assert_eq!(factorize(length), expected, "length {length}");
         }
+    }
+
+    #[test]
+    fn real_factorize_follows_the_header() {
+        let cases: [(usize, &[usize]); 7] = [
+            (2, &[2]),
+            (8, &[2, 4]),
+            (10, &[2, 5]),
+            (12, &[4, 3]),
+            (16, &[4, 4]),
+            (100, &[4, 5, 5]),
+            (101, &[101]),
+        ];
+        for (length, expected) in cases {
+            assert_eq!(real_factorize(length), expected, "length {length}");
+        }
+        assert_ne!(real_factorize(8), [4, 2]);
+    }
+
+    #[test]
+    fn the_real_plan_stays_packed_where_the_complex_plan_pads() {
+        assert_eq!(engine(101), Engine::Bluestein);
+        assert_eq!(real_engine(101), Engine::Packed);
     }
 
     #[test]
