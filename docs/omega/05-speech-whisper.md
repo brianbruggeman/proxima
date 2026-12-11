@@ -12,7 +12,7 @@ Two files in this crate pair are both named `generic_lowering.rs` — one in `pr
 
 | piece | function | what it does |
 |---|---|---|
-| log-mel front end | `stft_log_mel`, `proxima-tensor/src/spec/generic_lowering.rs:1296` | frames the signal, runs a DFT against precomputed tables, clamps and rescales |
+| log-mel front end | `stft_log_mel`, `proxima-tensor/src/spec/generic_lowering.rs:1358` | frames the signal, runs a DFT against precomputed tables, clamps and rescales |
 | its configuration | `StftLogMelConfig`, `generic_lowering.rs:1168` | window, `n_fft` (400), `hop` (160), floor, dynamic range, final scale/offset |
 | cross-attention | `non_causal_attention_heads` (one builder, head-first), `generic_lowering.rs` | attention with no causal mask, for a decoder reading an encoder |
 | encoder convolution | `conv1d`, `proxima-autograd/src/conv.rs:205` | 1-D convolution with stride, padding and dilation, differentiable |
@@ -20,9 +20,9 @@ Two files in this crate pair are both named `generic_lowering.rs` — one in `pr
 | rotary tables | `multi_axis_rope_tables`, `generic_lowering.rs:1066` | per-axis rotary position tables |
 | layer taps | `tap_layers`, `generic_lowering.rs:1108` | stack chosen intermediate layers as one tensor |
 
-Each row's test lives beside its function in the same file, on a shape that is not a whisper model — for the front end, `stft_log_mel_matches_a_direct_dft_reference_on_a_64_sample_signal` (`generic_lowering.rs:1638`). The cross-attention test is in the other crate (`proxima-model-interop/src/generic_lowering.rs:82`), and the convolution's is `proxima-autograd/src/conv.rs:1931`.
+Each row's test lives beside its function in the same file, on a shape that is not a whisper model — for the front end, `stft_log_mel_matches_a_direct_dft_reference_on_a_64_sample_signal` (`generic_lowering.rs:1700`). The cross-attention test is in the other crate (`proxima-model-interop/src/generic_lowering.rs:82`), and the convolution's is `proxima-autograd/src/conv.rs:1931`.
 
-The front end is the part that is not a transformer at all, so here it is. `StftLogMelConfig` (`generic_lowering.rs:1168`) carries exactly five numbers: `n_fft` 400 (`:1172`), `hop` 160 (`:1174`), a floor of `1e-10` (`:1176`), a dynamic range of 8 decades (`:1178`), and the final affine rescale `(x + 4) / 4` (`:1180`, `:1182`). Those are the whole "family default" the spec allows; everything else comes from the checkpoint's tensor names and `config.json`. The tables are built by `stft_tables` (`:1258`), and padding the signal is the caller's job.
+The front end is the part that is not a transformer at all, so here it is. `StftLogMelConfig` (`generic_lowering.rs:1168`) carries exactly five numbers: `n_fft` 400 (`:1172`), `hop` 160 (`:1174`), a floor of `1e-10` (`:1176`), a dynamic range of 8 decades (`:1178`), and the final affine rescale `(x + 4) / 4` (`:1180`, `:1182`). Those are the whole "family default" the spec allows; everything else comes from the checkpoint's tensor names and `config.json`. The tables are built by `stft_tables` (`:1316`), and padding the signal is the caller's job.
 
 Run the front end's reference test. It compares the lowering against a direct DFT on 64 samples, the smallest input where a framing or bin error shows up:
 

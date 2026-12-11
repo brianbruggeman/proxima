@@ -14,7 +14,7 @@ Incumbent: whisper.cpp tag v1.9.5, commit `d1be6fde`, the pin recorded in
 | question | omega | whisper.cpp v1.9.5 |
 |---|---|---|
 | what it is | `Model::load` (`proxima-model-interop/src/families/encoder_decoder_host.rs:808`) and `Model::transcribe` (`:1135`) run mel, encoder, cross-KV cache and token loop from the checkpoint's tensors and `config.json`; no per-model profile, `proxima-model-interop/specs/whisper/SPEC.md:27` | C/C++ on ggml, upstream docs, not verified here |
-| log-mel | `stft_log_mel`, `proxima-tensor/src/spec/generic_lowering.rs:1296`, a DFT lowered against precomputed tables, `docs/omega/05-speech-whisper.md:15` | built in, not opened here |
+| log-mel | `stft_log_mel`, `proxima-tensor/src/spec/generic_lowering.rs:1358`, a DFT lowered against precomputed tables, `docs/omega/05-speech-whisper.md:15` | built in, not opened here |
 | who is faster, per call, by stage | Measured, one table per model; per-stage timers are `mel_us`, `encode_us`, `decode_us` (`proxima-model-interop/examples/whisper.rs:110`) | `mel time`, `encode time`, `decode time` parsed from the CLI log (`scripts/whisper_reference/run.sh:91-93`) |
 | who is faster, one-shot process | Measured, wall row of each table | one `whisper-cli` process |
 | CPU | omega at `--gpu-layers 0` (`proxima-model-interop/examples/whisper.rs:37-43`); the forward then runs the `proxima-tensor` evaluator, not an omega backend (`whisper_encoder_op_timed.rs:15-18`) | ggml CPU, `-ng` |
@@ -166,5 +166,5 @@ Only arms, harness flags and installs that do not exist yet:
 
 ## Where the designs differ
 
-- omega's mel is a lowered matmul against precomputed DFT tables (`docs/omega/05-speech-whisper.md:15`, `proxima-tensor/src/spec/generic_lowering.rs:1296`).
+- omega's mel is a lowered matmul against precomputed DFT tables (`docs/omega/05-speech-whisper.md:15`, `proxima-tensor/src/spec/generic_lowering.rs:1358`).
 - A weight store and weights bound in their stored format exist as serving settings (`proxima-model-interop/src/serving_settings.rs`, `weight_precision_rules`); the rerun records which are on.

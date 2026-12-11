@@ -1247,10 +1247,69 @@ impl StftLogMelConfig {
     }
 }
 
+/// `(cos, sin)` of `2*pi*numerator/denominator`, folded into the first octant by pocketfft's
+/// `sincos_2pibyn` integer reduction (pocketfft_hdronly.h:306-338), so quarter turns are exact
+/// and the sign and the cos/sin swap are decided by integers. One double `cos` and `sin` of the
+/// reduced angle (`pi/4` is `atan(1)`), rounded once to the word `encode_table` takes. The
+/// header's `v1*v2` two-table product is not ported: it differs from this word only within a few
+/// double ulps of a rounding midpoint. `None` when `denominator` is zero or a reduced angle
+/// exceeds `u32`.
+///
+/// Compose it with `encode_table` for a table in a bound dtype; [`stft_tables`] does.
+#[must_use]
+pub fn unit_root(numerator: u64, denominator: u32) -> Option<(f32, f32)> {
+    let span = u64::from(denominator);
+    let index = numerator.checked_rem(span)?;
+    let mirrored = 2 * index > span;
+    let (quadrant, low, reach) = fold_octant(if mirrored { span - index } else { index }, span);
+    let unit = libm::atan(1.0) / f64::from(denominator);
+    let angle = f64::from(u32::try_from(reach).ok()?) * unit;
+    let (cosine, sine) = rotate(quadrant, low, libm::cos(angle), libm::sin(angle));
+    Some((cosine as f32, if mirrored { -sine } else { sine } as f32))
+}
+
+fn fold_octant(index: u64, span: u64) -> (u8, bool, u64) {
+    let eighths = 8 * index;
+    let (quadrant, rest) = if eighths < 4 * span {
+        match eighths < 2 * span {
+            true => (0, eighths),
+            false => (1, eighths - 2 * span),
+        }
+    } else {
+        let mirrored = 8 * span - eighths;
+        match mirrored < 2 * span {
+            true => (2, mirrored),
+            false => (3, mirrored - 2 * span),
+        }
+    };
+    match rest < span {
+        true => (quadrant, true, rest),
+        false => (quadrant, false, 2 * span - rest),
+    }
+}
+
+fn rotate<Number: core::ops::Neg<Output = Number>>(
+    quadrant: u8,
+    low: bool,
+    cosine: Number,
+    sine: Number,
+) -> (Number, Number) {
+    match (quadrant, low) {
+        (0, true) => (cosine, sine),
+        (0, false) => (sine, cosine),
+        (1, true) => (-sine, cosine),
+        (1, false) => (-cosine, sine),
+        (2, true) => (cosine, -sine),
+        (2, false) => (sine, -cosine),
+        (_, true) => (-sine, -cosine),
+        (_, false) => (-cosine, -sine),
+    }
+}
+
 /// Host tables for [`stft_log_mel`]: the window and the `[n_fft, bins]` cosine and sine matrices
 /// (`cos(2*pi*t*k / n_fft)`, `sin(...)`), encoded as `dtype` through [`FormatCodec`] like
 /// [`multi_axis_rope_tables`]. The sine table is positive; the power spectrum squares it, so the
-/// sign convention of the DFT is immaterial.
+/// sign convention of the DFT is immaterial. The angles come from [`unit_root`].
 ///
 /// # Errors
 ///
@@ -1262,13 +1321,17 @@ pub fn stft_tables(config: &StftLogMelConfig, dtype: DType) -> Result<StftTables
             reason: "stft needs n_fft >= 2",
         });
     }
-    let length = f64::from(config.n_fft);
     let (mut cos, mut sin) = (Vec::new(), Vec::new());
     for tap in 0..config.n_fft {
         for bin in 0..config.bins() {
-            let angle = core::f64::consts::TAU * f64::from(tap) * f64::from(bin) / length;
-            cos.push(libm::cos(angle) as f32);
-            sin.push(libm::sin(angle) as f32);
+            let (cosine, sine) = unit_root(u64::from(tap) * u64::from(bin), config.n_fft).ok_or(
+                TensorError::NotLowerable {
+                    node: NodeId(0),
+                    reason: "stft table angle is outside the unit-root range",
+                },
+            )?;
+            cos.push(cosine);
+            sin.push(sine);
         }
     }
     Ok(StftTables {
@@ -1884,6 +1947,69 @@ pub fn non_causal_attention_heads(
         ScalarOp::Identity,
         &[(attended, attended_order.as_str())],
     )
+}
+
+#[cfg(test)]
+mod unit_root_tests {
+    use super::*;
+
+    // words C1, S1, C2, S2 of the length-10 pass-5 chain of test_dft_inverse, rounded by hand
+    // from cos and sin of 2pi/5 and 2pi/10 (the card's idft_hand_nofma.txt)
+    const FIFTH_WORDS: (u32, u32) = (0x3e9e_377a, 0x3f73_7871);
+    const TENTH_WORDS: (u32, u32) = (0x3f4f_1bbd, 0x3f16_7918);
+    const ONE_WORD: u32 = 0x3f80_0000;
+    const SIGN_BIT: u32 = 0x8000_0000;
+
+    fn words(numerator: u64, denominator: u32) -> (u32, u32) {
+        let (cosine, sine) = unit_root(numerator, denominator).expect("denominator is nonzero");
+        (cosine.to_bits(), sine.to_bits())
+    }
+
+    #[test]
+    fn a_fifth_of_a_turn_rounds_to_the_hand_words() {
+        assert_eq!(words(1, 5), FIFTH_WORDS);
+    }
+
+    #[test]
+    fn a_tenth_of_a_turn_rounds_to_the_hand_words() {
+        assert_eq!(words(1, 10), TENTH_WORDS);
+    }
+
+    #[test]
+    fn altered_control_a_fifth_is_not_a_tenth() {
+        assert_ne!(words(1, 5), TENTH_WORDS);
+    }
+
+    #[test]
+    fn a_quarter_turn_is_exactly_zero_and_one() {
+        let (cosine, sine) = words(1, 4);
+        assert_eq!(
+            cosine & !SIGN_BIT,
+            0,
+            "cos of a quarter turn is an exact zero"
+        );
+        assert_eq!(sine, ONE_WORD);
+    }
+
+    #[test]
+    fn altered_control_a_quarter_turn_cosine_is_not_the_fifth_word() {
+        assert_ne!(words(1, 4).0 & !SIGN_BIT, FIFTH_WORDS.0);
+    }
+
+    #[test]
+    fn a_half_turn_is_exactly_minus_one() {
+        assert_eq!(words(1, 2), (SIGN_BIT | ONE_WORD, SIGN_BIT));
+    }
+
+    #[test]
+    fn the_second_half_mirrors_the_sine() {
+        assert_eq!(words(4, 5), (FIFTH_WORDS.0, SIGN_BIT | FIFTH_WORDS.1));
+    }
+
+    #[test]
+    fn a_zero_denominator_has_no_root() {
+        assert_eq!(unit_root(3, 0), None);
+    }
 }
 
 #[cfg(test)]
