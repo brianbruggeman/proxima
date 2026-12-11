@@ -70,6 +70,7 @@ mod bitwise;
 mod causal_conv;
 mod col2im;
 mod compress;
+mod conv_integer;
 mod det;
 mod dft;
 mod einsum;
@@ -1298,6 +1299,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Attention",
     "RotaryEmbedding",
     "CausalConvWithState",
+    "ConvInteger",
     "RNN",
     "GRU",
     "LSTM",
@@ -1523,6 +1525,7 @@ fn lower_node(
         "CausalConvWithState" => {
             causal_conv::lower_causal_conv_with_state(program, values, fold, node)
         }
+        "ConvInteger" => conv_integer::lower_conv_integer(program, values, fold, node),
         "RNN" => recurrence::lower_rnn(program, values, fold, node),
         "GRU" => recurrence::lower_gru(program, values, fold, node),
         "LSTM" => recurrence::lower_lstm(program, values, fold, node),

@@ -148,3 +148,9 @@ The `test_unique_sorted_with_axis_3d` and `test_unique_not_sorted_without_axis` 
 is `X`; `output_0` to `output_3` are `Y`, `indices`, `inverse_indices` and `counts`) feed
 `../../onnx_lower_unique.rs`, which folds `Unique` over the constant `X` and checks all four
 outputs' element types and values against them.
+
+The `test_convinteger_with_padding` files (`input_0` x, `input_1` w, `input_2` x_zero_point,
+`input_3` w_zero_points and `output_0` y) and the `test_convinteger_without_padding` files
+(`input_0` x, `input_1` w, `input_2` x_zero_point and `output_0` y) feed
+`../../onnx_lower_conv_integer.rs`, which lowers ConvInteger as a zero-point-shifted `Conv` and
+compares the int32 `y` against `output_0`.
