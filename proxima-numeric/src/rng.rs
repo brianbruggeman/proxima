@@ -22,6 +22,14 @@ const KEY_BUMP_HIGH: u32 = 0xBB67_AE85;
 const ROUNDS: u32 = 10;
 const TWO_POW_NEG_32: f32 = 2.328_306_4e-10;
 const TWO_POW_NEG_32_TAU: f32 = TWO_POW_NEG_32 * 6.283_185_5;
+const STATE_WORDS: usize = 624;
+const SHIFT: usize = 397;
+const INIT_MULTIPLIER: u32 = 1_812_433_253;
+const MATRIX_A: u32 = 0x9908_B0DF;
+const UPPER_MASK: u32 = 0x8000_0000;
+const LOWER_MASK: u32 = 0x7FFF_FFFF;
+const TEMPER_B: u32 = 0x9D2C_5680;
+const TEMPER_C: u32 = 0xEFC6_0000;
 
 /// The `rng` config key refused a value.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -30,8 +38,14 @@ pub enum RngError {
     #[error("rng `{name}` is named but not implemented; use `philox`")]
     Unimplemented { name: &'static str },
     /// A string that names no generator.
-    #[error("unknown rng `{given}`; the only implemented generator is `philox`")]
+    #[error("unknown rng `{given}`; the implemented generators are `philox` and `mt19937`")]
     Unknown { given: alloc_string::Owned },
+    /// A generator was asked for through the constructor of a different kind.
+    #[error("rng `{selected}` selects a different generator than the {wanted} one asked for")]
+    WrongGenerator {
+        selected: &'static str,
+        wanted: &'static str,
+    },
 }
 
 #[cfg(feature = "alloc")]
@@ -50,6 +64,8 @@ pub enum RngKind {
     /// Philox4x32-10 with the Box-Muller sine branch; the default.
     #[default]
     Philox,
+    /// MT19937 seeded the way numpy's legacy `RandomState(int)` seeds it.
+    Mt19937,
 }
 
 impl RngKind {
@@ -58,14 +74,33 @@ impl RngKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Philox => "philox",
+            Self::Mt19937 => "mt19937",
         }
     }
 
-    /// Build this generator for `seed`, offset 0.
-    #[must_use]
-    pub const fn generator(self, seed: u64) -> Philox {
+    /// Build the Philox generator for `seed`, offset 0; any other kind is refused by name.
+    #[must_use = "the refusal names the kind that was selected"]
+    pub const fn generator(self, seed: u64) -> Result<Philox, RngError> {
         match self {
-            Self::Philox => Philox::new(seed),
+            Self::Philox => Ok(Philox::new(seed)),
+            Self::Mt19937 => Err(RngError::WrongGenerator {
+                selected: self.name(),
+                wanted: "philox",
+            }),
+        }
+    }
+
+    /// Build the MT19937 generator for `seed`; any other kind is refused by name. A separate
+    /// constructor because the two generators share no draw shape: Philox is counter-based
+    /// normals, MT19937 is a sequential 32-bit stream.
+    #[must_use = "the refusal names the kind that was selected"]
+    pub fn mt19937_generator(self, seed: u32) -> Result<Mt19937, RngError> {
+        match self {
+            Self::Mt19937 => Ok(Mt19937::new(seed)),
+            Self::Philox => Err(RngError::WrongGenerator {
+                selected: self.name(),
+                wanted: "mt19937",
+            }),
         }
     }
 }
@@ -82,6 +117,7 @@ impl FromStr for RngKind {
     fn from_str(text: &str) -> Result<Self, RngError> {
         match text {
             "philox" | "philox4x32_10_box_muller" => Ok(Self::Philox),
+            "mt19937" => Ok(Self::Mt19937),
             "std_default" => Err(RngError::Unimplemented {
                 name: "std_default",
             }),
@@ -143,6 +179,69 @@ impl Philox {
     }
 }
 
+/// MT19937, initialised by `init_genrand` exactly as numpy's legacy `RandomState(int)` does, so
+/// the stream matches `RandomState(seed)`. A sequential generator: each draw advances the state.
+///
+/// Teaching pointer: [`Mt19937::next_u32`] is the raw tempered word; [`Mt19937::next_u53`] is the
+/// integer behind numpy's `random_sample` (`k / 2^53`), kept an integer so a comparison against a
+/// threshold stays exact. The state is a fixed array, so the type builds with no allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mt19937 {
+    words: [u32; STATE_WORDS],
+    position: usize,
+}
+
+impl Mt19937 {
+    /// A generator seeded like `RandomState(seed)`: `mt[0] = seed`,
+    /// `mt[i] = 1812433253 * (mt[i-1] ^ (mt[i-1] >> 30)) + i`.
+    #[must_use]
+    pub fn new(seed: u32) -> Self {
+        let mut words = [0_u32; STATE_WORDS];
+        let mut previous = seed;
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = previous;
+            previous = INIT_MULTIPLIER
+                .wrapping_mul(previous ^ (previous >> 30))
+                .wrapping_add(index as u32 + 1);
+        }
+        Self {
+            words,
+            position: STATE_WORDS,
+        }
+    }
+
+    /// The next tempered 32-bit output.
+    pub fn next_u32(&mut self) -> u32 {
+        if self.position >= STATE_WORDS {
+            self.twist();
+        }
+        let mut word = self.words[self.position];
+        self.position += 1;
+        word ^= word >> 11;
+        word ^= (word << 7) & TEMPER_B;
+        word ^= (word << 15) & TEMPER_C;
+        word ^ (word >> 18)
+    }
+
+    /// The 53-bit integer `k` of numpy's `random_sample`, `(a >> 5) * 2^26 + (b >> 6)` over two
+    /// outputs `a` then `b`; the sample is `k / 2^53`.
+    pub fn next_u53(&mut self) -> u64 {
+        let high = u64::from(self.next_u32() >> 5);
+        let low = u64::from(self.next_u32() >> 6);
+        (high << 26) | low
+    }
+
+    fn twist(&mut self) {
+        for index in 0..STATE_WORDS {
+            let joined = (self.words[index] & UPPER_MASK)
+                | (self.words[(index + 1) % STATE_WORDS] & LOWER_MASK);
+            let matrix = if joined & 1 == 1 { MATRIX_A } else { 0 };
+            self.words[index] = self.words[(index + SHIFT) % STATE_WORDS] ^ (joined >> 1) ^ matrix;
+        }
+        self.position = 0;
+    }
+}
+
 fn philox_round(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
     let product_low = u64::from(counter[0]) * u64::from(MULTIPLIER_LOW);
     let product_high = u64::from(counter[2]) * u64::from(MULTIPLIER_HIGH);
@@ -172,6 +271,12 @@ fn box_muller(first: f32, second: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEED_ZERO_SAMPLES: [u64; 3] = [
+        4_943_272_583_565_992,
+        6_441_853_127_788_339,
+        5_429_209_831_737_675,
+    ];
 
     #[test]
     fn philox_is_the_default_and_both_spellings_select_it() {
@@ -209,6 +314,43 @@ mod tests {
         assert_ne!(first, second);
         generator.manual_seed(42);
         assert_eq!(generator.normal(8), first);
+    }
+
+    #[test]
+    fn mt19937_seed_zero_reproduces_numpys_first_random_samples() {
+        let mut generator = Mt19937::new(0);
+        let drawn: Vec<u64> = (0..3).map(|_| generator.next_u53()).collect();
+        assert_eq!(drawn, SEED_ZERO_SAMPLES);
+    }
+
+    #[test]
+    fn mt19937_a_wrong_expected_sample_is_caught() {
+        let mut generator = Mt19937::new(0);
+        assert_ne!(generator.next_u53(), SEED_ZERO_SAMPLES[0] + 1);
+    }
+
+    #[test]
+    fn mt19937_seed_one_differs_and_the_stream_survives_a_twist() {
+        let mut zero = Mt19937::new(0);
+        let mut one = Mt19937::new(1);
+        assert_ne!(zero.next_u32(), one.next_u32());
+        let mut long = Mt19937::new(0);
+        let wrapped: Vec<u32> = (0..1300).map(|_| long.next_u32()).collect();
+        let mut again = Mt19937::new(0);
+        assert!(wrapped.iter().all(|&word| word == again.next_u32()));
+    }
+
+    #[test]
+    fn mt19937_is_selected_by_name_and_refused_by_the_philox_constructor() {
+        let kind: RngKind = "mt19937".parse().expect("mt19937 is a named generator");
+        assert_eq!(kind, RngKind::Mt19937);
+        assert_eq!(
+            kind.mt19937_generator(0).expect("selected"),
+            Mt19937::new(0)
+        );
+        let refused = kind.generator(0).expect_err("philox constructor refuses");
+        assert!(refused.to_string().contains("mt19937"), "{refused}");
+        assert!(RngKind::Philox.mt19937_generator(0).is_err());
     }
 
     #[test]

@@ -230,7 +230,8 @@ mod philox {
 
     fn ours(format: &NumericFormat) -> Result<PackedRows, String> {
         let selected: RngKind = "philox".parse().map_err(|why: RngError| why.to_string())?;
-        PackedRows::from_values(format, &selected.generator(SEED).normal(LATENT_VALUES))
+        let mut generator = selected.generator(SEED).map_err(|why| why.to_string())?;
+        PackedRows::from_values(format, &generator.normal(LATENT_VALUES))
             .map_err(|why| why.to_string())
     }
 

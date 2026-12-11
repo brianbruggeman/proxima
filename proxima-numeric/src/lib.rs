@@ -108,7 +108,7 @@ pub use numeric::{NumericPolicy, NumericRewrite, admit, dense_matmul_uses_bf16_t
 pub use numerics::Numerics;
 #[cfg(feature = "alloc")]
 pub use packed_rows::PackedRows;
-pub use rng::{Philox, RngError, RngKind};
+pub use rng::{Mt19937, Philox, RngError, RngKind};
 pub use row_block::{RowBlockShape, row_block_shape};
 pub use schedule::{Schedule, ScheduleError, StepRule, euler_step, step};
 pub use value::Numeric;
