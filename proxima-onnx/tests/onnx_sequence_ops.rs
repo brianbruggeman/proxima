@@ -583,6 +583,50 @@ fn sequence_erase_past_the_end_is_refused_with_the_length() {
     assert!(refusal.to_string().contains("3 elements"), "{refusal}");
 }
 
+fn concat_from_shapes(
+    shapes: &[&[u64]],
+    axis: i64,
+    new_axis: i64,
+) -> Result<Vec<Vec<u64>>, LowerError> {
+    let mut joiner = node("ConcatFromSequence", &["s"], "r");
+    joiner.attribute = vec![
+        int_attribute("axis", axis),
+        int_attribute("new_axis", new_axis),
+    ];
+    let model = graph(joiner, vec![sequence_info("s")], tensor_info("r", &[]));
+    lower(&model, &sequence_of(shapes)).map(|lowered| output_shapes(&lowered))
+}
+
+#[test]
+fn concat_from_sequence_joins_along_the_axis() {
+    let joined = concat_from_shapes(&[&[2, 3], &[2, 5]], 1, 0).expect("concat lowers");
+    let negative = concat_from_shapes(&[&[2, 3], &[2, 5]], -1, 0).expect("negative lowers");
+
+    assert_eq!(joined, vec![vec![2, 8]]);
+    assert_eq!(negative, joined);
+    assert_ne!(joined, vec![vec![4, 3]]);
+}
+
+#[test]
+fn concat_from_sequence_with_a_new_axis_stacks_the_elements() {
+    let stacked = concat_from_shapes(&[&[2, 3], &[2, 3], &[2, 3]], 0, 1).expect("stack lowers");
+    let inner = concat_from_shapes(&[&[2, 3], &[2, 3]], -1, 1).expect("negative stack lowers");
+
+    assert_eq!(stacked, vec![vec![3, 2, 3]]);
+    assert_eq!(inner, vec![vec![2, 3, 2]]);
+    assert_ne!(stacked, vec![vec![2, 2, 3]]);
+}
+
+#[test]
+fn concat_from_sequence_of_nothing_is_refused_by_name() {
+    let refusal = concat_from_shapes(&[], 0, 0).expect_err("empty sequence");
+
+    assert!(
+        refusal.to_string().contains("ConcatFromSequence"),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn sequence_at_past_the_end_is_refused_with_the_length() {
     let refusal = sequence_at_shapes(3).expect_err("3 is out of range");

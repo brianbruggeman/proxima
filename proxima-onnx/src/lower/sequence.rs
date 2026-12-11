@@ -15,8 +15,8 @@ use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::{
-    FoldState, LowerError, Value, attr_int, folded_array, lookup, onnx_dtype_to_op_dtype,
-    optional_input, slice_axis_range,
+    FoldState, LowerError, Value, attr_int, concat_pair, folded_array, lookup, materialize_view,
+    onnx_dtype_to_op_dtype, optional_input, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -215,6 +215,71 @@ pub(super) fn lower_at(
         .first()
         .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
     values.insert((*output).to_string(), elements[at].clone());
+    Ok(())
+}
+
+/// `element` with a unit axis inserted at `axis`, read into its own node: the
+/// `Unsqueeze` view that `new_axis` stacks along.
+fn with_unit_axis(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    element: &Value,
+    axis: usize,
+) -> Result<Value, LowerError> {
+    let base = materialize_view(program, node, element)?;
+    let mut shape = base.shape.clone();
+    shape.insert(axis, 1);
+    let view = (0..shape.len())
+        .map(|position| match position.cmp(&axis) {
+            core::cmp::Ordering::Less => Some(position as u16),
+            core::cmp::Ordering::Equal => None,
+            core::cmp::Ordering::Greater => Some(position as u16 - 1),
+        })
+        .collect();
+    let stacked = Value {
+        node: base.node,
+        shape,
+        view: Some(view),
+        flatten_source: None,
+    };
+    materialize_view(program, node, &stacked)
+}
+
+/// `ConcatFromSequence(input_sequence; axis, new_axis = 0)`: the elements
+/// joined pairwise by [`concat_pair`], the core `Concat` uses. `new_axis`
+/// first gives every element a unit axis at `axis` (a stack).
+pub(super) fn lower_concat_from(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let elements = sequence_input(fold, node, 0)?;
+    let first = elements
+        .first()
+        .ok_or_else(|| reject(node, "cannot concatenate an empty sequence".to_string()))?;
+    let stack = attr_int(node, "new_axis").unwrap_or(0) != 0;
+    let axis_attr = attr_int(node, "axis")
+        .ok_or_else(|| reject(node, "ConcatFromSequence requires an axis".to_string()))?;
+    let rank = first.shape.len() + usize::from(stack);
+    let axis = normalized_axis(node, axis_attr, rank)?;
+    let mut parts = Vec::with_capacity(elements.len());
+    for element in &elements {
+        parts.push(if stack {
+            with_unit_axis(program, node, element, axis)?
+        } else {
+            materialize_view(program, node, element)?
+        });
+    }
+    let mut joined = parts.remove(0);
+    for part in &parts {
+        joined = concat_pair(program, node, &joined, part, axis)?;
+    }
+    let output = node
+        .output
+        .first()
+        .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
+    values.insert((*output).to_string(), joined);
     Ok(())
 }
 
