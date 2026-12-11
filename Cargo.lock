@@ -4948,6 +4948,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "thiserror 2.0.19",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
 
-use super::string_split;
 use super::{FoldState, LowerError, Value, bind_folded_leaf, onnx_dtype_to_op_dtype, undecodable};
+use super::{string_normalizer, string_split};
 use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
 
@@ -203,6 +203,7 @@ pub(super) fn fold_over_strings(
     match node.op_type {
         "StringConcat" => fold_string_concat(fold, node).map(|()| true),
         "Equal" => fold_string_equal(program, values, fold, node).map(|()| true),
+        "StringNormalizer" => string_normalizer::fold_string_normalizer(fold, node).map(|()| true),
         "StringSplit" => {
             string_split::fold_string_split(program, values, fold, node).map(|()| true)
         }

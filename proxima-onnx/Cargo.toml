@@ -77,6 +77,7 @@ conflaguration = { workspace = true, features = ["derive", "toml"], optional = t
 serde = { workspace = true, features = ["derive"], optional = true }
 proxima-tensor = { workspace = true, default-features = false, features = ["alloc"] }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+unicode-normalization = { version = "0.1.25", default-features = false }
 
 [lints]
 workspace = true

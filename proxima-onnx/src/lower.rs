@@ -101,6 +101,7 @@ mod scatter;
 mod seeded;
 mod sequence;
 mod stft;
+mod string_normalizer;
 mod string_split;
 mod string_tensor;
 mod tensor_scatter;
@@ -1474,6 +1475,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ImageDecoder",
     "StringConcat",
     "StringSplit",
+    "StringNormalizer",
     "MelWeightMatrix",
     "Trilu",
     "EyeLike",
@@ -1734,6 +1736,7 @@ fn lower_node(
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
         "StringConcat" => string_tensor::refuse_unfolded(node),
         "StringSplit" => string_tensor::refuse_unfolded(node),
+        "StringNormalizer" => string_tensor::refuse_unfolded(node),
         "MelWeightMatrix" => {
             mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
         }
