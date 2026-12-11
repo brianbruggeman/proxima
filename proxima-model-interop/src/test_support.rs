@@ -4,8 +4,10 @@
 //! private copy per module, per guiding-principle 1 (reuse first).
 
 use std::env;
+use std::fs::File;
 
 use arrayvec::ArrayVec;
+use memmap2::Mmap;
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
 use proxima_gguf::{GgmlType, GgufModel, TensorPayload, parse_complete, write_complete};
@@ -143,6 +145,21 @@ pub(crate) fn hyper_connection_gguf_path() -> String {
     env::var("PROXIMA_HYPER_CONNECTION_GGUF").unwrap_or_else(|_| {
         panic!("PROXIMA_HYPER_CONNECTION_GGUF is not set: export it as the checkpoint gguf path")
     })
+}
+
+pub(crate) fn parsed_gguf_header(path: &str) -> ParsedGguf {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => panic!("the gguf at {path} must open: {error}"),
+    };
+    let mapping = match unsafe { Mmap::map(&file) } {
+        Ok(mapping) => mapping,
+        Err(error) => panic!("the gguf at {path} must map: {error}"),
+    };
+    match parse_complete(&mapping) {
+        Ok(parsed) => parsed,
+        Err(error) => panic!("the gguf at {path} must parse: {error}"),
+    }
 }
 
 /// Fails the calling `#[ignore]`d fixture test loudly, naming `env_var`

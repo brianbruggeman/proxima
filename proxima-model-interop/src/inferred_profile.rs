@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::InteropError;
 use crate::profiles::family_profile;
 use crate::families::{
-    CheckpointSha, DecoderFamily, FactsTable, TensorShape, gguf_config, infer,
+    ArchFacts, CheckpointSha, DecoderFamily, FactsTable, TensorShape, gguf_config, infer,
     infer_profile,
 };
 
@@ -68,14 +68,18 @@ impl ProfileSourceSettings {
 }
 
 /// The profile `parsed`'s header and `settings`' facts describe, or `None` when
-/// the checkpoint matches no family template or the facts have no section for
-/// `architecture`, so the caller keeps the row path.
+/// the checkpoint matches no family template, whatever its facts section, so
+/// the caller keeps the row path. A checkpoint a template matches whose
+/// architecture has no facts section settles against an empty section, so it
+/// returns the `Unresolved` refusal naming the fields the file leaves open, or
+/// the profile-read refusal, and never `None`.
 ///
 /// # Errors
 ///
 /// [`InteropError::FamilyFacts`] when a fact contradicts the file or a field is
 /// still open after the facts; [`InteropError::InvalidFamilyProfile`] when the
-/// family, the settings or the facts file cannot be read.
+/// family, the settings or the facts file cannot be read, or when the header's
+/// gating code names no routing function.
 pub fn inferred_profile(
     parsed: &ParsedGguf,
     architecture: &str,
@@ -101,9 +105,8 @@ pub fn inferred_profile(
         return Ok(None);
     };
     let table = settings.facts(architecture)?;
-    let Some(facts) = table.get(architecture) else {
-        return Ok(None);
-    };
+    let empty_facts = ArchFacts::default();
+    let facts = table.get(architecture).unwrap_or(&empty_facts);
     let read = infer_profile(&family, &inferred, &config).map_err(|error| invalid(error.to_string()))?;
     Ok(Some(read.settle(facts, architecture)?.into_profile(architecture)?))
 }
@@ -195,3 +198,6 @@ pub(crate) fn resolved_profile_from_hf(
     }
     family_profile(family)
 }
+
+#[cfg(all(test, feature = "std", feature = "toml"))]
+mod tests;

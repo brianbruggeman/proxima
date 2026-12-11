@@ -1,15 +1,9 @@
-// a failed open or parse is the test failure; expect names it
-#![allow(clippy::expect_used)]
-
 use std::collections::BTreeSet;
-use std::fs::File;
 
-use memmap2::Mmap;
-use proxima_gguf::parse_complete;
 use serde_json::Value as Json;
 
 use super::*;
-use crate::test_support::{hyper_connection_gguf_path, require_fixture};
+use crate::test_support::{hyper_connection_gguf_path, parsed_gguf_header, require_fixture};
 
 const ROLE_KEYS: [&str; 22] = [
     "attn_qkv_gate",
@@ -37,9 +31,7 @@ const ROLE_KEYS: [&str; 22] = [
 ];
 
 fn directory_of(path: &str) -> (Vec<TensorShape>, Json) {
-    let file = File::open(path).expect("the checkpoint opens");
-    let mapping = unsafe { Mmap::map(&file) }.expect("the checkpoint maps");
-    let parsed = parse_complete(&mapping).expect("the gguf header and tensor directory parse");
+    let parsed = parsed_gguf_header(path);
     let tensors = parsed.tensors.iter().map(|tensor| TensorShape {
         name: tensor.name.clone(),
         shape: tensor.dims.to_vec(),

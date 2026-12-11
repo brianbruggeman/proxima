@@ -359,7 +359,7 @@ fn serving(parsed: &ParsedGguf, arch: &str) -> Result<FamilyProfile, String> {
     let settings = ProfileSourceSettings::builder().inferred(true).build();
     inferred_profile(parsed, arch, &settings)
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("{arch}: no template or no facts section"))
+        .ok_or_else(|| format!("{arch}: no template"))
 }
 
 fn field<T: PartialEq + Debug>(name: &str, served: T, old: T, rows: &mut Vec<String>) {
