@@ -20,9 +20,9 @@ struct Header {
     top_down: bool,
 }
 
-fn le_u32(bytes: &[u8], at: usize) -> Result<u32, ImageError> {
+fn le_u32(bytes: &[u8], offset: usize) -> Result<u32, ImageError> {
     bytes
-        .get(at..at + 4)
+        .get(offset..offset + 4)
         .and_then(|field| <[u8; 4]>::try_from(field).ok())
         .map(u32::from_le_bytes)
         .ok_or(ImageError::Truncated {
@@ -31,9 +31,9 @@ fn le_u32(bytes: &[u8], at: usize) -> Result<u32, ImageError> {
         })
 }
 
-fn le_u16(bytes: &[u8], at: usize) -> Result<u16, ImageError> {
+fn le_u16(bytes: &[u8], offset: usize) -> Result<u16, ImageError> {
     bytes
-        .get(at..at + 2)
+        .get(offset..offset + 2)
         .and_then(|field| <[u8; 2]>::try_from(field).ok())
         .map(u16::from_le_bytes)
         .ok_or(ImageError::Truncated {

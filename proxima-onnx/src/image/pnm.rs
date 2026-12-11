@@ -12,33 +12,41 @@ const CONTAINER: &str = "pnm";
 
 struct Cursor<'bytes> {
     bytes: &'bytes [u8],
-    at: usize,
+    position: usize,
 }
 
 impl Cursor<'_> {
     fn skip_blanks(&mut self) {
-        while let Some(&byte) = self.bytes.get(self.at) {
+        while let Some(&byte) = self.bytes.get(self.position) {
             match byte {
                 b'#' => self.skip_comment(),
-                byte if byte.is_ascii_whitespace() => self.at += 1,
+                byte if byte.is_ascii_whitespace() => self.position += 1,
                 _ => return,
             }
         }
     }
 
     fn skip_comment(&mut self) {
-        while self.bytes.get(self.at).is_some_and(|&byte| byte != b'\n') {
-            self.at += 1;
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(|&byte| byte != b'\n')
+        {
+            self.position += 1;
         }
     }
 
     fn number(&mut self) -> Result<usize, ImageError> {
         self.skip_blanks();
-        let start = self.at;
-        while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
-            self.at += 1;
+        let start = self.position;
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            self.position += 1;
         }
-        let digits = &self.bytes[start..self.at];
+        let digits = &self.bytes[start..self.position];
         digits
             .iter()
             .try_fold(0usize, |value, &digit| {
@@ -76,7 +84,7 @@ pub fn decode(encoded: &[u8]) -> Result<Raster, ImageError> {
     let channels = channels_of(magic)?;
     let mut cursor = Cursor {
         bytes: encoded,
-        at: 2,
+        position: 2,
     };
     let width = cursor.number()?;
     let height = cursor.number()?;
@@ -88,7 +96,7 @@ pub fn decode(encoded: &[u8]) -> Result<Raster, ImageError> {
             value: maxval as u64,
         });
     }
-    let start = cursor.at + 1;
+    let start = cursor.position + 1;
     let count = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(channels))

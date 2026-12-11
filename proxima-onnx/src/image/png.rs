@@ -136,15 +136,23 @@ fn paeth(left: u8, above: u8, corner: u8) -> u8 {
 }
 
 fn unfilter_row(kind: u8, row: &mut [u8], above: &[u8], bpp: usize) -> Result<(), ImageError> {
-    for at in 0..row.len() {
-        let left = if at >= bpp { row[at - bpp] } else { 0 };
-        let corner = if at >= bpp { above[at - bpp] } else { 0 };
+    for position in 0..row.len() {
+        let left = if position >= bpp {
+            row[position - bpp]
+        } else {
+            0
+        };
+        let corner = if position >= bpp {
+            above[position - bpp]
+        } else {
+            0
+        };
         let predictor = match kind {
             0 => 0,
             1 => left,
-            2 => above[at],
-            3 => (left & above[at]) + ((left ^ above[at]) >> 1),
-            4 => paeth(left, above[at], corner),
+            2 => above[position],
+            3 => (left & above[position]) + ((left ^ above[position]) >> 1),
+            4 => paeth(left, above[position], corner),
             other => {
                 return Err(ImageError::Unsupported {
                     container: CONTAINER,
@@ -153,7 +161,7 @@ fn unfilter_row(kind: u8, row: &mut [u8], above: &[u8], bpp: usize) -> Result<()
                 });
             }
         };
-        row[at] = row[at].wrapping_add(predictor);
+        row[position] = row[position].wrapping_add(predictor);
     }
     Ok(())
 }
