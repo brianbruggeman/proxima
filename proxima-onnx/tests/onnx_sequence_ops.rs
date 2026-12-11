@@ -599,6 +599,57 @@ fn loop_carries_a_sequence_through_every_iteration() {
     assert_ne!(grown, 2);
 }
 
+fn branch_of(node_def: NodeProto<'static>, output: &'static str) -> AttributeProto<'static> {
+    let branch = GraphProto {
+        node: vec![node_def],
+        output: vec![sequence_info(output)],
+        ..GraphProto::default()
+    };
+    AttributeProto {
+        name: if output == "then_out" {
+            "then_branch"
+        } else {
+            "else_branch"
+        },
+        g: Some(branch),
+        ..AttributeProto::default()
+    }
+}
+
+fn chosen_sequence_length(cond: i32) -> Result<usize, LowerError> {
+    let mut chooser = node("If", &["cond"], "chosen");
+    chooser.attribute = vec![
+        branch_of(node("SequenceConstruct", &["t"], "then_out"), "then_out"),
+        branch_of(
+            node("SequenceConstruct", &["t", "t"], "else_out"),
+            "else_out",
+        ),
+    ];
+    let mut model = graph(
+        chooser,
+        vec![tensor_info("t", &[3])],
+        sequence_info("chosen"),
+    );
+    model.initializer.push(TensorProto {
+        data_type: BOOL_ID,
+        int32_data: vec![cond],
+        name: "cond",
+        ..TensorProto::default()
+    });
+    let lowered = lower(&model, &NamedStructures::new())?;
+    Ok(lowered.graph_outputs.len())
+}
+
+#[test]
+fn if_with_a_constant_condition_yields_the_chosen_branch_sequence() {
+    let taken = chosen_sequence_length(1).expect("then lowers");
+    let skipped = chosen_sequence_length(0).expect("else lowers");
+
+    assert_eq!(taken, 1);
+    assert_eq!(skipped, 2);
+    assert_ne!(taken, skipped);
+}
+
 fn sequence_at_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(
         graph(

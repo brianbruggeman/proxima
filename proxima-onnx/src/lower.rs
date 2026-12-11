@@ -5022,7 +5022,11 @@ fn lower_if(
                 op_type: node.op_type.to_string(),
                 reason: format!("chosen If branch declares fewer outputs than the If node at position {index}"),
             })?;
-            if let Some(value) = values.get(branch_output.name).cloned() {
+            if let Some(elements) = fold.sequences.get(branch_output.name).cloned() {
+                fold.sequences.insert((*output_name).to_string(), elements);
+            } else if fold.absent.contains(branch_output.name) {
+                fold.absent.insert((*output_name).to_string());
+            } else if let Some(value) = values.get(branch_output.name).cloned() {
                 values.insert((*output_name).to_string(), value);
             } else if !alias_folded(fold, branch_output.name, output_name) {
                 return Err(unknown_if_output(node, branch_output.name));
