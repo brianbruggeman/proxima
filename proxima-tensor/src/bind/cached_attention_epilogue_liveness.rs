@@ -1330,6 +1330,39 @@ pub fn op_read_nodes<F: FnMut(NodeId)>(node: &BoundOp, mut record: F) {
     }
 }
 
+/// Output nodes an op writes besides its own `bound.node`, each with its
+/// element count: the dispatch writes them through extra buffer bindings that
+/// `bindings` does not name, so the arena gives each a dedicated slot and
+/// `encode_op` falls back to a fresh allocation only when the caller did not
+/// resolve them.
+pub fn extra_output_nodes(bound: &BoundOp) -> impl Iterator<Item = (NodeId, usize)> + '_ {
+    let token_count = bound.extents.iter().product::<u64>() as usize;
+    let softmax = match &bound.kind {
+        BoundOpKind::CachedSoftmaxWeights {
+            cached_weight_sum,
+            new_weight_sum,
+            new_attended,
+            attention_rows,
+            head_dim,
+            ..
+        } => Some([
+            (*cached_weight_sum, *attention_rows as usize),
+            (*new_weight_sum, *attention_rows as usize),
+            (*new_attended, (*attention_rows * *head_dim) as usize),
+        ]),
+        _ => None,
+    };
+    let twin = match &bound.kind {
+        BoundOpKind::ElementwiseTwin { twin_node, .. } => Some((*twin_node, bound.output_len())),
+        _ => None,
+    };
+    bound
+        .kind
+        .moe_topk_extra_outputs_iter(token_count)
+        .chain(softmax.into_iter().flatten())
+        .chain(twin)
+}
+
 #[must_use]
 pub fn node_retirement(resolved: &[BoundOp], outputs: &[NodeId]) -> Vec<Vec<NodeId>> {
     let outputs: BTreeSet<NodeId> = outputs.iter().copied().collect();

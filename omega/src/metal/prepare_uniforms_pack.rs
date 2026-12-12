@@ -323,12 +323,13 @@ pub(crate) fn prepare_lowered(
             &effective_outputs,
         );
         let cap_bytes = ARENA_TRANSIENT_CAP.saturating_mul(plan_bind_row_count(symbols) as usize);
-        if let Some((reordered, starts)) = wavefront_schedule(
+        if let Some((reordered, starts)) = proxima_tensor::bind::wavefront_schedule(
             &resolved,
             &chains,
             program.len(),
-            &effective_outputs,
-            cap_bytes,
+            |reordered, starts| {
+                arena_admits_reorder(reordered, starts, &effective_outputs, cap_bytes)
+            },
         ) {
             resolved = reordered;
             level_starts = starts;

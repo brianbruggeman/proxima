@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 27;
+const BACKEND_DECISIONS: usize = 26;
 const KERNEL_BODY_FILES: usize = 19;
 const INFER_SITES: usize = 18;
 const BIND_SITES: usize = 5;
@@ -15,7 +15,6 @@ const MSL_EMIT: &str = "omega/src/msl/emit_and_classify.rs";
 const BACKEND_RS: &str = "omega/src/backend.rs";
 const ARENA_PLAN: &str = "omega/src/metal/device_buffers_arena_plan.rs";
 const BLOCK_QUANTIZE: &str = "omega/src/cuda/block_quantize.rs";
-const WAVEFRONT: &str = "omega/src/metal/wavefront_schedule.rs";
 
 struct DecisionSite {
     tasks_id: &'static str,
@@ -35,7 +34,7 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 27] = [
+const DECISION_SITES: [DecisionSite; 26] = [
     site("2.4", &[MSL_EMIT], "fn classify_tiled_gemm("),
     site("2.4", &[MSL_EMIT], "fn classify_dense_batched_gemm("),
     site(
@@ -89,7 +88,6 @@ const DECISION_SITES: [DecisionSite; 27] = [
     site("2.8", &[BLOCK_QUANTIZE], "fn block_quantize_groups("),
     site("2.8", &[BLOCK_QUANTIZE], "fn block_quantize_grid("),
     site("2.8", &[BLOCK_QUANTIZE], "fn render_block_quantize("),
-    site("2.9", &[WAVEFRONT], "fn wavefront_schedule("),
     site("2.1", &[MSL_EMIT], "fn reduce_is_cooperative_dispatch("),
     site(
         "2.10",

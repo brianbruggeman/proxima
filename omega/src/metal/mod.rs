@@ -218,7 +218,10 @@ use proxima_telemetry::trace;
 use objc2_metal::{MTLCounterSampleBuffer, MTLCounterSet};
 #[cfg(feature = "instrument")]
 use proxima_tensor::apply_repeat_nodes;
-use proxima_tensor::bind::{coalesce_dims, narrow_accumulations};
+use proxima_tensor::bind::{
+    coalesce_dims, defer_retires_to_level_end, extra_output_nodes, narrow_accumulations,
+    snap_to_level_starts,
+};
 #[cfg(feature = "twin-elementwise-fusion")]
 use proxima_tensor::fuse_twin_elementwise;
 #[cfg(feature = "instrument")]

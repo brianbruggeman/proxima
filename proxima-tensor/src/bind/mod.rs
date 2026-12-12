@@ -117,6 +117,7 @@ mod rows_template;
 #[cfg(feature = "top-fraction-fusion")]
 mod top_fraction_fusion;
 mod twin_elementwise;
+mod wavefront;
 pub use activation_layout::{
     ACTIVATION_GROUP_ELEMENTS, ACTIVATION_REACH, Missing, is_int8_run_layout,
     quantize_rule_is_served,
@@ -163,6 +164,10 @@ pub use top_fraction_fusion::{
 };
 pub use twin_elementwise::fuse_twin_elementwise;
 pub use types_layout_boundop::*;
+pub use wavefront::{
+    defer_retires_to_level_end, dependency_csr, snap_to_level_starts, wavefront_levels,
+    wavefront_order, wavefront_schedule,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

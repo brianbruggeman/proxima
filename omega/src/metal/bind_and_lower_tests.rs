@@ -14,7 +14,7 @@ use proxima_tensor::{
 };
 
 use super::prepare_uniforms_pack::{coalesce_reduce_dims, promote_output_placed_nodes};
-use super::wavefront_schedule::{chain_keys, wavefront_schedule};
+use super::wavefront_schedule::chain_keys;
 use super::*;
 use crate::bind_plan::{BindConfig, bind_and_lower, bind_plan, binding_policy};
 
@@ -169,7 +169,12 @@ fn rewrites(
     resolved = fuse_twin_elementwise(resolved, program);
     coalesce_reduce_dims(&mut resolved);
     let chains = chain_keys(&resolved, policy, &[], outputs);
-    match wavefront_schedule(&resolved, &chains, program.len(), outputs, usize::MAX) {
+    match proxima_tensor::bind::wavefront_schedule(
+        &resolved,
+        &chains,
+        program.len(),
+        |_, _| true,
+    ) {
         Some((reordered, _)) => reordered,
         None => resolved,
     }

@@ -134,39 +134,6 @@ impl BufferArena {
     }
 }
 
-/// Output nodes an op writes besides its own `bound.node`, each with its
-/// element count: the dispatch writes them through extra buffer bindings that
-/// `bindings` does not name, so the arena gives each a dedicated slot and
-/// `encode_op` falls back to a fresh allocation only when the caller did not
-/// resolve them.
-pub(super) fn extra_output_nodes(bound: &BoundOp) -> impl Iterator<Item = (NodeId, usize)> + '_ {
-    let token_count = bound.extents.iter().product::<u64>() as usize;
-    let softmax = match &bound.kind {
-        BoundOpKind::CachedSoftmaxWeights {
-            cached_weight_sum,
-            new_weight_sum,
-            new_attended,
-            attention_rows,
-            head_dim,
-            ..
-        } => Some([
-            (*cached_weight_sum, *attention_rows as usize),
-            (*new_weight_sum, *attention_rows as usize),
-            (*new_attended, (*attention_rows * *head_dim) as usize),
-        ]),
-        _ => None,
-    };
-    let twin = match &bound.kind {
-        BoundOpKind::ElementwiseTwin { twin_node, .. } => Some((*twin_node, bound.output_len())),
-        _ => None,
-    };
-    bound
-        .kind
-        .moe_topk_extra_outputs_iter(token_count)
-        .chain(softmax.into_iter().flatten())
-        .chain(twin)
-}
-
 /// The buffer slot, node and element count of every extra output `encode_op`
 /// binds past `bindings`, in bind order: [`extra_output_nodes`] numbered from
 /// `bindings_len`. The live encoder and the replay capture both read this one
