@@ -37,18 +37,44 @@ pub fn causal_conv1d(
     weight: NodeId,
     l_cache: u32,
 ) -> Result<NodeId, TensorError> {
-    causal_conv1d_with_history(program, x, weight, l_cache, None)
+    causal_conv1d_with_history(program, x, weight, l_cache, 1, None)
 }
 
+/// `tap * dilation` as data, except at dilation 1 where the identity keeps an
+/// existing program byte-identical.
+fn dilated_tap_index(
+    program: &mut Vec<Op>,
+    tap_index: NodeId,
+    dilation: u32,
+) -> Result<NodeId, TensorError> {
+    if dilation == 1 {
+        return Ok(tap_index);
+    }
+    let dilation_constant = scalar_constant_like(program, dilation as _, tap_index)?;
+    elementwise_like(
+        program,
+        tap_index,
+        ScalarOp::Multiply,
+        &[(tap_index, "l->l"), (dilation_constant, "->l")],
+    )
+}
+
+/// [`causal_conv1d`] with an explicit dilation: tap `l` reads
+/// `s - (l_cache - 1 - l) * dilation`, and `history` must hold
+/// `(l_cache - 1) * dilation` positions.
 pub(super) fn causal_conv1d_with_history(
     program: &mut Vec<Op>,
     x: NodeId,
     weight: NodeId,
     l_cache: u32,
+    dilation: u32,
     history: Option<NodeId>,
 ) -> Result<NodeId, TensorError> {
     if l_cache == 0 {
         return Err(TensorError::InvalidConvConfig { l_cache });
+    }
+    if dilation == 0 {
+        return Err(TensorError::InvalidConvDilation { dilation });
     }
 
     let sequence_index = op::append(
@@ -65,13 +91,14 @@ pub(super) fn causal_conv1d_with_history(
             extent: Extent::Static(l_cache),
         },
     );
-    let window_offset = scalar_constant(program, -((l_cache - 1) as f32));
+    let dilated_tap = dilated_tap_index(program, tap_index, dilation)?;
+    let window_offset = scalar_constant(program, -(((l_cache - 1) * dilation) as f32));
 
     let sequence_plus_tap = elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Add,
-        &[(sequence_index, "s->sl"), (tap_index, "l->sl")],
+        &[(sequence_index, "s->sl"), (dilated_tap, "l->sl")],
     )?;
     let raw_position = elementwise(
         program,
@@ -1468,13 +1495,24 @@ pub(super) fn append_delta_net_conv_raw(
     history: Option<NodeId>,
 ) -> Result<(NodeId, NodeId, NodeId), TensorError> {
     let qkv_dim = 2 * key_dim + value_dim;
-    let convolved = causal_conv1d_with_history(program, qkv_mixed, conv_weight, l_cache, history)?;
+    let convolved =
+        causal_conv1d_with_history(program, qkv_mixed, conv_weight, l_cache, 1, history)?;
     let activated = silu(program, convolved, one, "sd->sd")?;
+    split_qkv_channels(program, activated, qkv_dim, key_dim, value_dim)
+}
 
+/// The `q|k|v` split of the activated convolution at
+/// `qkv_dim = 2 * key_dim + value_dim`.
+fn split_qkv_channels(
+    program: &mut Vec<Op>,
+    activated: NodeId,
+    qkv_dim: u32,
+    key_dim: u32,
+    value_dim: u32,
+) -> Result<(NodeId, NodeId, NodeId), TensorError> {
     let q_raw = channel_slice(program, activated, qkv_dim, 0, key_dim)?;
     let k_raw = channel_slice(program, activated, qkv_dim, key_dim, key_dim)?;
     let v_conv = channel_slice(program, activated, qkv_dim, 2 * key_dim, value_dim)?;
-
     Ok((q_raw, k_raw, v_conv))
 }
 

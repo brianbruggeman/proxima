@@ -6505,7 +6505,7 @@ async fn causal_conv1d_cached_history_matches_each_hand_computed_window() {
         alloc::vec![Extent::Static(1), Extent::Static(3)],
         "weight",
     );
-    let cached = causal_conv1d_with_history(&mut program, input, weight, 3, Some(history))
+    let cached = causal_conv1d_with_history(&mut program, input, weight, 3, 1, Some(history))
         .expect("cached convolution lowers");
     let empty =
         causal_conv1d(&mut program, input, weight, 3).expect("zero-padded convolution lowers");
@@ -6533,6 +6533,272 @@ async fn causal_conv1d_cached_history_matches_each_hand_computed_window() {
         assert_ne!(
             actual[0], without_history[0],
             "the control must expose discarded history"
+        );
+    }
+}
+
+mod dilated_conv {
+    use super::*;
+
+    const CHANNELS: usize = 2;
+    const KERNEL: usize = 4;
+    const DILATION: usize = 3;
+    const POSITIONS: usize = 7;
+    const HISTORY: usize = (KERNEL - 1) * DILATION;
+    const UNIT_HISTORY: usize = (KERNEL - 1) * CHANNELS;
+    const DIFFERING_AT_UNIT_DILATION: usize = 14;
+
+    /// Seeded dyadic values: `tick / 4` with `tick` in `[-16, 16]`, so every
+    /// product and four-term sum is exact in the evaluator's element type and
+    /// a zero tolerance is meaningful rather than hiding rounding.
+    fn seeded_values<T>(count: usize, seed: u64) -> Vec<T>
+    where
+        T: Copy + From<i8> + core::ops::Div<Output = T>,
+    {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                T::from(((state >> 40) % 33) as i8 - 16) / T::from(4)
+            })
+            .collect()
+    }
+
+    /// The seeded `input` [7, 2], `weight` [2, 4] and `history` [9, 2].
+    fn seeded_case<T>() -> (Vec<T>, Vec<T>, Vec<T>)
+    where
+        T: Copy + From<i8> + core::ops::Div<Output = T>,
+    {
+        let input = seeded_values(POSITIONS * CHANNELS, 0x51ed);
+        let weight = seeded_values(CHANNELS * KERNEL, 0x7a11);
+        let history = seeded_values(HISTORY * CHANNELS, 0x3c0f);
+        (input, weight, history)
+    }
+
+    /// One output element over `combined` (history then input):
+    /// `sum_tap weight[channel, tap] *
+    /// combined[history + position - (kernel - 1 - tap) * dilation]`.
+    fn dilated_element<T>(combined: &[T], weight: &[T], position: usize, channel: usize) -> T
+    where
+        T: Copy + Default + core::ops::Add<Output = T> + core::ops::Mul<Output = T>,
+    {
+        let history_len = (KERNEL - 1) * DILATION;
+        (0..KERNEL).fold(T::default(), |total, tap| {
+            let index = history_len + position - (KERNEL - 1 - tap) * DILATION;
+            total + weight[channel * KERNEL + tap] * combined[index * CHANNELS + channel]
+        })
+    }
+
+    /// `out[position, channel]` by the equation the convolution lowers.
+    fn dilated_reference<T>(history: &[T], input: &[T], weight: &[T]) -> Vec<T>
+    where
+        T: Copy + Default + core::ops::Add<Output = T> + core::ops::Mul<Output = T>,
+    {
+        let combined: Vec<T> = history.iter().chain(input).copied().collect();
+        (0..POSITIONS * CHANNELS)
+            .map(|slot| dilated_element(&combined, weight, slot / CHANNELS, slot % CHANNELS))
+            .collect()
+    }
+
+    /// A named input leaf of `columns` channels over `rows`.
+    fn leaf(program: &mut Vec<Op>, dtype: DType, rows: Extent, columns: u32, name: &str) -> NodeId {
+        let columns = Extent::Static(columns);
+        let shape = alloc::vec![rows, columns];
+        input_leaf(program, dtype, shape, name)
+    }
+
+    /// The named `input`, `weight` and `history` leaves of the convolution.
+    fn dilated_leaves(
+        program: &mut Vec<Op>,
+        dtype: DType,
+        dilation: u32,
+    ) -> (NodeId, NodeId, NodeId) {
+        let channels = CHANNELS as u32;
+        let kernel = KERNEL as u32;
+        let hist = (kernel - 1) * dilation;
+        let input = leaf(program, dtype, Extent::Symbolic(0), channels, "input");
+        let weight = leaf(program, dtype, Extent::Static(channels), kernel, "weight");
+        let history = leaf(program, dtype, Extent::Static(hist), channels, "history");
+        (input, weight, history)
+    }
+
+    /// The convolution over the named leaves at `dilation`.
+    fn dilated_program(dilation: u32) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let seed = scalar_constant(&mut program, 1.0);
+        let dtype = produced_dtype_or_binary32(&program, seed);
+        let (input, weight, history) = dilated_leaves(&mut program, dtype, dilation);
+        let kernel = KERNEL as u32;
+        let output = causal_conv1d_with_history(
+            &mut program,
+            input,
+            weight,
+            kernel,
+            dilation,
+            Some(history),
+        )
+        .expect("dilated convolution lowers");
+        (program, output)
+    }
+
+    #[proxima::test]
+    async fn a_dilated_causal_conv_matches_the_shifted_sum() {
+        let (input, weight, history) = seeded_case();
+        let expected = dilated_reference(&history, &input, &weight);
+        let (program, output) = dilated_program(DILATION as u32);
+        let named = [
+            ("input", input.as_slice()),
+            ("weight", weight.as_slice()),
+            ("history", history.as_slice()),
+        ];
+        let evaluated =
+            crate::cpu::evaluate_named(&program, &[POSITIONS as u64], &named, &[output])
+                .expect("dilated convolution evaluates");
+        let (result, shape) = evaluated.get(output).expect("conv output present");
+        assert_eq!(shape, [POSITIONS as u64, CHANNELS as u64]);
+        assert_within(result, &expected, 0.0);
+    }
+
+    #[proxima::test]
+    async fn a_dilation_of_one_misreads_a_dilated_kernel() {
+        let (input, weight, history) = seeded_case();
+        let expected = dilated_reference(&history, &input, &weight);
+        let (program, output) = dilated_program(1);
+        let unit_history = &history[history.len() - UNIT_HISTORY..];
+        let named = [
+            ("input", input.as_slice()),
+            ("weight", weight.as_slice()),
+            ("history", unit_history),
+        ];
+        let evaluated =
+            crate::cpu::evaluate_named(&program, &[POSITIONS as u64], &named, &[output])
+                .expect("unit-dilation convolution evaluates");
+        let (result, _) = evaluated.get(output).expect("conv output present");
+        let (_, differing) = max_abs_and_beyond(result, &expected, 0.0);
+        assert_eq!(
+            differing, DIFFERING_AT_UNIT_DILATION,
+            "a dilation-1 kernel must misread the dilation-3 reference: differing={differing}"
+        );
+    }
+
+    /// `|actual - expected|` without naming a numeric format.
+    fn abs_difference<T>(actual: T, expected: T) -> T
+    where
+        T: Copy + PartialOrd + core::ops::Sub<Output = T>,
+    {
+        if actual > expected {
+            actual - expected
+        } else {
+            expected - actual
+        }
+    }
+
+    /// The widest absolute difference and how many elements exceed
+    /// `tolerance`.
+    fn max_abs_and_beyond<T>(actual: &[T], expected: &[T], tolerance: T) -> (T, usize)
+    where
+        T: Copy + Default + PartialOrd + core::ops::Sub<Output = T>,
+    {
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(actual, expected)| abs_difference(*actual, *expected))
+            .fold((T::default(), 0), |(widest, beyond), difference| {
+                let widest = if difference > widest {
+                    difference
+                } else {
+                    widest
+                };
+                (widest, beyond + usize::from(difference > tolerance))
+            })
+    }
+
+    /// Asserts every element matches within `tolerance`, printing the widest
+    /// difference and the count beyond it on failure.
+    fn assert_within<T>(actual: &[T], expected: &[T], tolerance: T)
+    where
+        T: Copy + Default + PartialOrd + core::fmt::Debug + core::ops::Sub<Output = T>,
+    {
+        let (max_difference, beyond) = max_abs_and_beyond(actual, expected, tolerance);
+        assert_eq!(
+            (max_difference, beyond),
+            (T::default(), 0),
+            "max abs difference={max_difference:?} count beyond tolerance={beyond}"
+        );
+    }
+
+    /// The fused qkv, conv weight and history leaves of the prefill
+    /// convolution.
+    fn prefill_leaves(program: &mut Vec<Op>, dtype: DType) -> (NodeId, NodeId, NodeId) {
+        let qkv_mixed = leaf(program, dtype, Extent::Symbolic(0), 6, "qkv_mixed");
+        let conv_weight = leaf(program, dtype, Extent::Static(6), 3, "conv_weight");
+        let conv_history = leaf(program, dtype, Extent::Static(2), 6, "conv_history");
+        (qkv_mixed, conv_weight, conv_history)
+    }
+
+    /// [`append_delta_net_conv_raw`]'s prefill convolution at unit dilation.
+    fn unit_dilation_program() -> Vec<Op> {
+        let mut program = Vec::new();
+        let dtype =
+            super::hybrid_routed_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention])
+                .activation_dtype();
+        let (qkv_mixed, conv_weight, conv_history) = prefill_leaves(&mut program, dtype);
+        let one = scalar_constant(&mut program, 1.0);
+        append_delta_net_conv_raw(
+            &mut program,
+            qkv_mixed,
+            conv_weight,
+            one,
+            2,
+            2,
+            3,
+            Some(conv_history),
+        )
+        .expect("the prefill convolution lowers");
+        program
+    }
+
+    /// Measured at the base: [`unit_dilation_program`]'s op count and hash.
+    /// Dilation 1 is the identity, so this tuple must not move.
+    const BASE_UNIT_DILATION_FINGERPRINT: (usize, u64) = (33, 0x0a9f_91f0_b552_4206);
+
+    /// Ops that differ from the base pin: none when it matches, else every op
+    /// is suspect because one hash cannot localize a difference.
+    fn differing_op_count(tip: (usize, u64)) -> usize {
+        if tip == BASE_UNIT_DILATION_FINGERPRINT {
+            0
+        } else {
+            tip.0
+        }
+    }
+
+    #[test]
+    fn a_unit_dilation_program_is_unchanged() {
+        let tip = super::hybrid_routed_descriptor::program_fingerprint(&unit_dilation_program());
+        assert_eq!(
+            tip,
+            BASE_UNIT_DILATION_FINGERPRINT,
+            "differing-op count={} tip={tip:?}",
+            differing_op_count(tip)
+        );
+    }
+
+    #[proxima::test]
+    async fn causal_conv1d_rejects_a_zero_dilation() {
+        let mut program = Vec::new();
+        let seed = scalar_constant(&mut program, 1.0);
+        let dtype = produced_dtype_or_binary32(&program, seed);
+        let channels = CHANNELS as u32;
+        let kernel = KERNEL as u32;
+        let x = leaf(&mut program, dtype, Extent::Symbolic(0), channels, "x");
+        let weight = leaf(&mut program, dtype, Extent::Static(1), kernel, "weight");
+        let error = causal_conv1d_with_history(&mut program, x, weight, kernel, 0, None)
+            .expect_err("dilation=0 collapses every tap onto one position");
+        assert!(
+            matches!(error, TensorError::InvalidConvDilation { dilation: 0 }),
+            "got {error:?}"
         );
     }
 }
@@ -22078,7 +22344,7 @@ mod hybrid_routed_descriptor {
         }
     }
 
-    fn program_fingerprint(program: &[Op]) -> (usize, u64) {
+    pub(super) fn program_fingerprint(program: &[Op]) -> (usize, u64) {
         let debug = alloc::format!("{program:?}");
         let hash = debug.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)

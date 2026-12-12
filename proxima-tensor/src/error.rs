@@ -403,6 +403,11 @@ pub enum TensorError {
     #[error("short convolution needs l_cache >= 1, got {l_cache}")]
     InvalidConvConfig { l_cache: u32 },
 
+    /// `crate::spec::causal_conv1d`'s tap stride: a zero dilation collapses
+    /// every tap onto the current position, so there is no window to derive.
+    #[error("short convolution needs dilation >= 1, got {dilation}")]
+    InvalidConvDilation { dilation: u32 },
+
     /// [`crate::spec::LayerKind::from_tensor_names`] found neither an
     /// attention marker (`blk.{layer}.attn_q.weight`) nor a short-convolution
     /// marker (`blk.{layer}.shortconv.conv.weight`) among the tensor names it
