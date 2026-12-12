@@ -499,8 +499,8 @@ struct PoolSchedule {
 
 /// The device elements the buffer for `bound` holds, each `device_element_bytes(bound.dtype)`
 /// wide. A `BlockQuantize` output is one-byte elements (`BoundOp::output_len`) that this driver
-/// stores packed into device elements, which `cuda::block_quantize::servable_layout` guarantees
-/// by requiring blocks of whole elements.
+/// stores packed into device elements, which the block-quantize admission in `lower`
+/// guarantees by requiring blocks of whole words.
 fn device_elements(bound: &BoundOp) -> usize {
     match &bound.kind {
         BoundOpKind::BlockQuantize { .. } => bound.output_len() / device_element_bytes(bound.dtype),

@@ -144,6 +144,9 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     copy.attention_per_query_head_grid = false;
     copy.attention_splits = None;
     copy.attention_form = None;
+    copy.quantize_groups = None;
+    copy.quantize_block_width = None;
+    copy.quantize_refusal = None;
     copy.batched_contraction_form = None;
     copy.packed_row_k_split = None;
     copy.packed_row_simdgroup_rows = None;

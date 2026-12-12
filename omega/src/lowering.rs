@@ -15,10 +15,10 @@ use proxima_tensor::Op;
 #[cfg(feature = "instrument")]
 use proxima_tensor::contraction_form_cause;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, NodeId,
-    ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
+    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, Missing,
+    NodeId, ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
     contraction_form, dense_batched_contraction, gathered_operand_count, granted_limits,
-    is_int8_run_layout, is_product_of, unit_batched_product_contraction,
+    is_int8_run_layout, is_product_of, quantize_rule_is_served, unit_batched_product_contraction,
 };
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
@@ -212,6 +212,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
         op.attention_splits = attention_splits(op, policy, executes);
         op.attention_form = attention_form(op, policy, executes);
+        write_block_quantize_schedule(op, executes);
         let slot = contraction_slot(op);
         let product = slot.and_then(|slot| unit_batched_product_contraction(op, slot));
         op.contraction_form = product
@@ -438,6 +439,71 @@ fn attention_splits(op: &BoundOp, policy: NumericPolicy, executes: &Executes) ->
     let keys = *cached_key_rows + *new_key_rows;
     let keys_per_split = if keys < at_scale { small } else { at_scale };
     u32::try_from(keys.div_ceil(keys_per_split.max(1)).clamp(1, max)).ok()
+}
+
+/// Why a block quantize cannot produce an activation in `layout`.
+pub(crate) fn producer_missing(layout: &BlockLayout) -> Result<(), Missing> {
+    if !is_int8_run_layout(layout) {
+        return Err(Missing {
+            piece: "a CUDA quantize device function rendered from this layout's EncodeRule: quantize_device writes the peak/127 rule for int8 byte runs as literals",
+            file: file!(),
+            line: line!(),
+        });
+    }
+    if quantize_rule_is_served(layout) {
+        return Ok(());
+    }
+    Err(Missing {
+        piece: "a quantize device function for this layout's scale rule: quantize_device divides the peak by 127 and stores the sum",
+        file: file!(),
+        line: line!(),
+    })
+}
+
+/// Writes the block-quantize schedule (`quantize_groups`, `quantize_block_width`,
+/// `quantize_refusal`) onto a `BlockQuantize` op: the layout must be one a quantize device
+/// function serves, its block bytes a whole number of the device's word bytes, and its source
+/// dense; `quantize_refusal` names the first failed check. An admitted op takes the device's
+/// `block_quantize_width`; a device stating none leaves the schedule unwritten.
+fn write_block_quantize_schedule(op: &mut BoundOp, executes: &Executes) {
+    op.quantize_groups = None;
+    op.quantize_block_width = None;
+    op.quantize_refusal = None;
+    let BoundOpKind::BlockQuantize {
+        layout, operands, ..
+    } = &op.kind
+    else {
+        return;
+    };
+    let dense_source = operands
+        .first()
+        .is_some_and(|(_, layout, _, _)| layout.base == 0 && layout.strides.last() == Some(&1));
+    // no word size stated: the output is f32 words, so `% 4`
+    let word_bytes = executes
+        .word_layout
+        .map(|word| u64::from(word.width()) / 8)
+        .filter(|bytes| *bytes > 0);
+    let word_sized =
+        word_bytes.map_or_else(|| layout.block_bytes % 4 == 0, |bytes| u64::from(layout.block_bytes).is_multiple_of(bytes));
+    let refusal = if producer_missing(layout).is_err() {
+        Some("block_quantize_layout")
+    } else if !word_sized {
+        Some("block_quantize_block_bytes_not_word_sized")
+    } else if !dense_source {
+        Some("block_quantize_source_not_dense")
+    } else {
+        None
+    };
+    if let Some(kind) = refusal {
+        op.quantize_refusal = Some(kind);
+        return;
+    }
+    let Some(width) = executes.block_quantize_width else {
+        return;
+    };
+    let blocks = op.extents.iter().product::<u64>() / u64::from(layout.block_bytes);
+    op.quantize_groups = Some(blocks * u64::from(layout.runs()));
+    op.quantize_block_width = Some(width);
 }
 
 /// Whether `layout` reads element `gid` at `base + gid`: a non-negative base and strides that are
@@ -1392,7 +1458,6 @@ pub(crate) fn is_plain_product_reduce(
 #[cfg(test)]
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
-
     use proxima_tensor::{AttentionLimits, CachedAttentionForm, Executes};
     #[cfg(feature = "metal-attn-split-rows")]
     use proxima_tensor::{AttentionSchedule, FlashSchedule};

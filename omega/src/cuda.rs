@@ -64,8 +64,9 @@ use alloc::vec::Vec;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::{DType, FloatLayout, NumericPolicy, ScaleArithmetic};
 use proxima_tensor::{
-    ActivationLimits, BoundOp, BoundOpKind, BoundOperand, ComposedBody, DeviceMemory, Executes,
-    Form, Keep, Layout, Lookup, NodeId, Op, ReduceInit, Refusal, ScalarOp, ScorePlanes,
+    ACTIVATION_GROUP_ELEMENTS, ActivationLimits, BoundOp, BoundOpKind, BoundOperand,
+    ComposedBody, DeviceMemory, Executes, Form, Keep, Layout, Lookup, NodeId, Op, ReduceInit,
+    Refusal, ScalarOp, ScorePlanes,
 };
 
 use crate::backend::cuda::dialect::{
@@ -104,11 +105,11 @@ mod staged_matvec;
 mod sub_block_dot;
 pub mod target;
 pub use block_quantize::Missing;
-#[cfg(any(test, feature = "cuda-driver"))]
-use block_quantize::block_quantize_groups;
-use block_quantize::{block_quantize_grid, quantize_device, render_block_quantize};
+use block_quantize::{quantize_device, render_block_quantize};
 #[cfg(feature = "cuda-driver")]
-pub(crate) use block_quantize::{consumer_missing, producer_missing};
+pub(crate) use block_quantize::consumer_missing;
+#[cfg(feature = "cuda-driver")]
+pub(crate) use crate::lowering::producer_missing;
 use grouped_gemm::{
     GroupedGemm, compaction_buffer_words, grouped_entry, grouped_gemm_plan, pair, prepass_entry,
     prepass_source,
@@ -645,9 +646,6 @@ fn extent_fields(
     if !resolved.launches() {
         return Ok((CudaGridSpec::idle(), Vec::new()));
     }
-    if matches!(resolved.kind, BoundOpKind::BlockQuantize { .. }) {
-        return Ok((block_quantize_grid(resolved)?, Vec::new()));
-    }
     let cooperative = resolved.reduce_folds_as_tree;
     let row_tile = target
         .card_asm
@@ -663,7 +661,28 @@ fn extent_fields(
         .then(|| staged_matvec_plan(target, resolved, quantized))
         .flatten();
     let kind = resolved.kind.name();
-    let grid = if let Some(plan) = staged.as_ref() {
+    let grid = if matches!(resolved.kind, BoundOpKind::BlockQuantize { .. }) {
+        if let Some(kind) = resolved.quantize_refusal {
+            return Err(EmitError::CudaUnsupportedOpKind {
+                node: resolved.node,
+                kind,
+            });
+        }
+        let groups = resolved.quantize_groups.ok_or(EmitError::CudaUnsupportedOpKind {
+            node: resolved.node,
+            kind: "block_quantize_not_lowered",
+        })?;
+        let width = resolved.quantize_block_width.ok_or(EmitError::CudaUnsupportedOpKind {
+            node: resolved.node,
+            kind: "block_quantize_not_lowered",
+        })?;
+        CudaGridSpec::launch(
+            resolved.node,
+            checked_product(resolved.node, [groups, ACTIVATION_GROUP_ELEMENTS])?,
+            Some(u64::from(width)),
+            "block_quantize",
+        )?
+    } else if let Some(plan) = staged.as_ref() {
         CudaGridSpec::launch(
             resolved.node,
             staged_matvec_threads(resolved, plan),
@@ -1484,7 +1503,17 @@ pub fn pack_cuda_uniforms(resolved: &BoundOp) -> Result<Vec<u8>, EmitError> {
             push_cuda_i64(&mut bytes, resolved.extents.iter().product::<u64>() as i64);
         }
         BoundOpKind::BlockQuantize { .. } => {
-            push_cuda_i64(&mut bytes, block_quantize_groups(resolved)? as i64);
+            if let Some(kind) = resolved.quantize_refusal {
+                return Err(EmitError::CudaUnsupportedOpKind {
+                    node: resolved.node,
+                    kind,
+                });
+            }
+            let groups = resolved.quantize_groups.ok_or(EmitError::CudaUnsupportedOpKind {
+                node: resolved.node,
+                kind: "block_quantize_not_lowered",
+            })?;
+            push_cuda_i64(&mut bytes, groups as i64);
         }
         BoundOpKind::CachedAttention {
             query_rows,
@@ -4097,6 +4126,7 @@ pub fn executes(target: &Target) -> Executes {
             None,
             u32::try_from(MAX_BLOCK_REDUCE_WIDTH).ok(),
         )
+        .with_block_quantize_width(Some(256))
 }
 
 /// Bytes of int8 plus scales a block stages in shared memory; a longer activation takes a global

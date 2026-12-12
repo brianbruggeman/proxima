@@ -335,6 +335,19 @@ pub struct BoundOp {
     /// `attention_splits`, which the single-range merge reads; stale if the key extents change
     /// after `lower` ran; `None` until then.
     pub attention_form: Option<CachedAttentionForm>,
+    /// 32-element groups a block quantize launches over: the extents product over the layout's
+    /// block bytes, times its runs, e.g. `Some(2)` for two blocks of one run. `None` when the op
+    /// is not a block quantize, the device runs no block quantize, or `lower` has not run.
+    /// Written by `lower`; stale if `extents` change after `lower` ran.
+    pub quantize_groups: Option<u64>,
+    /// Threads per block the block quantize launches with, e.g. `Some(256)`. `None` with
+    /// `quantize_groups`. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub quantize_block_width: Option<u32>,
+    /// Why no block quantize can serve this op, e.g.
+    /// `Some("block_quantize_block_bytes_not_word_sized")`: the refusal kind. `Some` only when
+    /// `lower` ran and the layout, word size or source density refused the op. Written by
+    /// `lower`; stale if `extents` change after `lower` ran.
+    pub quantize_refusal: Option<&'static str>,
     /// How a backend executes this op's product contraction, decided from the unit-batched
     /// reading and the device's `Executes`. `None` when the op is not a two-operand product
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
@@ -1020,6 +1033,9 @@ impl BoundOp {
             attention_per_query_head_grid: false,
             attention_splits: None,
             attention_form: None,
+            quantize_groups: None,
+            quantize_block_width: None,
+            quantize_refusal: None,
             contraction_form: None,
             contraction_weight_stage: None,
             contraction_weight_dtype: None,
@@ -1619,6 +1635,9 @@ impl BoundOp {
             attention_per_query_head_grid: self.attention_per_query_head_grid,
             attention_splits: self.attention_splits,
             attention_form: self.attention_form,
+            quantize_groups: self.quantize_groups,
+            quantize_block_width: self.quantize_block_width,
+            quantize_refusal: self.quantize_refusal,
             contraction_form: self.contraction_form,
             contraction_weight_stage: self.contraction_weight_stage,
             contraction_weight_dtype: self.contraction_weight_dtype,

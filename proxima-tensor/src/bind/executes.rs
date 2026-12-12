@@ -752,6 +752,9 @@ pub struct Executes {
     /// Score rows at and above which a top-fraction selection collapses into one form where the
     /// grant renders it, e.g. `Some(8)`; `None` when the device collapses none.
     pub top_fraction_min_rows: Option<u64>,
+    /// Threads per block a backend launches block quantize with, e.g. `Some(256)`; `None` when
+    /// the backend does not run the kind.
+    pub block_quantize_width: Option<u32>,
 }
 
 const _: () = assert!(HARDWARE_COUNT > 0 && HARDWARE_COUNT <= u32::BITS as usize);
@@ -812,6 +815,7 @@ impl Executes {
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
         top_fraction_min_rows: None,
+        block_quantize_width: None,
         attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
@@ -850,6 +854,7 @@ impl Executes {
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
         top_fraction_min_rows: None,
+        block_quantize_width: None,
         attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
@@ -889,6 +894,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            block_quantize_width: self.block_quantize_width,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -929,6 +935,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            block_quantize_width: self.block_quantize_width,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -970,6 +977,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            block_quantize_width: self.block_quantize_width,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1012,6 +1020,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            block_quantize_width: self.block_quantize_width,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1053,6 +1062,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            block_quantize_width: self.block_quantize_width,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1322,6 +1332,16 @@ impl Executes {
         }
     }
 
+    /// Sets the threads per block block quantize launches with; `None` when the backend does not
+    /// run the kind.
+    #[must_use]
+    pub const fn with_block_quantize_width(self, width: Option<u32>) -> Self {
+        Self {
+            block_quantize_width: width,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -1402,6 +1422,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            block_quantize_width: self.block_quantize_width,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1545,6 +1566,10 @@ impl Executes {
             },
             top_fraction_min_rows: match (self.top_fraction_min_rows, other.top_fraction_min_rows) {
                 (Some(left), Some(right)) => Some(if left > right { left } else { right }),
+                _ => None,
+            },
+            block_quantize_width: match (self.block_quantize_width, other.block_quantize_width) {
+                (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
             },
             attention_schedule: self.attention_schedule.intersect(other.attention_schedule),

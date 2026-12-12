@@ -53,7 +53,7 @@ mod tests {
         let refusal = validate_storage(Some(NumericFormat::Mxfp4)).expect_err("mxfp4 has no cuda render yet");
         let producer = refusal.producer.expect("the quantize render lacks a piece");
         let consumer = refusal.consumer.expect("the int8 readers lack a piece");
-        assert!(producer.file.ends_with("cuda/block_quantize.rs") && producer.line > 0, "{producer:?}");
+        assert!(producer.file.ends_with("lowering.rs") && producer.line > 0, "{producer:?}");
         assert!(consumer.file.ends_with("cuda/block_quantize.rs") && consumer.line > 0, "{consumer:?}");
     }
 

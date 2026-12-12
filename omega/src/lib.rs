@@ -109,6 +109,8 @@ pub mod kernel_cache_config;
 pub mod attention_geometry;
 #[cfg(feature = "alloc")]
 mod lowering;
+#[cfg(test)]
+mod lowering_quantize_tests;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 #[cfg(feature = "std")]

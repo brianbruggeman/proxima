@@ -12,14 +12,11 @@ use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_tensor::Missing;
 use proxima_tensor::{
     ACTIVATION_GROUP_ELEMENTS, ACTIVATION_REACH, BoundOp, BoundOpKind, is_int8_run_layout,
-    quantize_rule_is_served,
 };
 
 use super::target::Target;
-use super::{CudaGridSpec, EmitError, MAX_GRID_BLOCKS, word_c};
-use crate::grid::checked_product;
+use super::{EmitError, word_c};
 
-const QUANTIZE_THREADS: u64 = 256;
 const GROUP_ELEMENTS: u64 = ACTIVATION_GROUP_ELEMENTS;
 
 fn unsupported(resolved: &BoundOp, kind: &'static str) -> EmitError {
@@ -39,80 +36,6 @@ pub(crate) fn consumer_missing(layout: &BlockLayout) -> Result<(), Missing> {
         file: file!(),
         line: line!(),
     })
-}
-
-/// Why `render_block_quantize` cannot produce an activation in `layout`.
-pub(crate) fn producer_missing(layout: &BlockLayout) -> Result<(), Missing> {
-    if !is_int8_run_layout(layout) {
-        return Err(Missing {
-            piece: "a CUDA quantize device function rendered from this layout's EncodeRule: quantize_device writes the peak/127 rule for int8 byte runs as literals",
-            file: file!(),
-            line: line!(),
-        });
-    }
-    if quantize_rule_is_served(layout) {
-        return Ok(());
-    }
-    Err(Missing {
-        piece: "a quantize device function for this layout's scale rule: quantize_device divides the peak by 127 and stores the sum",
-        file: file!(),
-        line: line!(),
-    })
-}
-
-fn servable_layout(resolved: &BoundOp) -> Result<(&BlockLayout, ScaleArithmetic), EmitError> {
-    let BoundOpKind::BlockQuantize {
-        layout,
-        operands,
-        arithmetic,
-    } = &resolved.kind
-    else {
-        return Err(EmitError::RenderKindMismatch {
-            node: resolved.node,
-            expected: "block_quantize",
-            found: resolved.kind.name(),
-        });
-    };
-    let dense_source = operands
-        .first()
-        .is_some_and(|(_, layout, _, _)| layout.base == 0 && layout.strides.last() == Some(&1));
-    match (
-        producer_missing(layout).is_ok(),
-        layout.block_bytes % 4 == 0,
-        dense_source,
-    ) {
-        (true, true, true) => Ok((layout, *arithmetic)),
-        (false, _, _) => Err(unsupported(resolved, "block_quantize_layout")),
-        (_, false, _) => Err(unsupported(
-            resolved,
-            "block_quantize_block_bytes_not_word_sized",
-        )),
-        (_, _, false) => Err(unsupported(resolved, "block_quantize_source_not_dense")),
-    }
-}
-
-pub(super) fn block_quantize_groups(resolved: &BoundOp) -> Result<u64, EmitError> {
-    let (layout, _) = servable_layout(resolved)?;
-    let blocks = resolved.extents.iter().product::<u64>() / u64::from(layout.block_bytes);
-    Ok(blocks * u64::from(layout.runs()))
-}
-
-pub(super) fn block_quantize_grid(resolved: &BoundOp) -> Result<CudaGridSpec, EmitError> {
-    let groups = block_quantize_groups(resolved)?;
-    let grid = CudaGridSpec::launch(
-        resolved.node,
-        checked_product(resolved.node, [groups, GROUP_ELEMENTS])?,
-        Some(QUANTIZE_THREADS),
-        "block_quantize",
-    )?;
-    if grid.blocks() > MAX_GRID_BLOCKS {
-        return Err(EmitError::GridExceedsThreadIndex {
-            node: resolved.node,
-            threads: grid.threads(),
-            limit: MAX_GRID_BLOCKS * grid.block_width_or_default(),
-        });
-    }
-    Ok(grid)
 }
 
 /// The lines that turn the group peak `amax` into the scale `d` and the lane code `q`, rendered
@@ -183,14 +106,29 @@ pub(super) fn render_block_quantize(
     resolved: &BoundOp,
     entry: &str,
 ) -> Result<String, EmitError> {
-    let (layout, arithmetic) = servable_layout(resolved)?;
-    let device = quantize_device(layout, arithmetic);
+    let BoundOpKind::BlockQuantize {
+        layout, arithmetic, ..
+    } = &resolved.kind
+    else {
+        return Err(EmitError::RenderKindMismatch {
+            node: resolved.node,
+            expected: "block_quantize",
+            found: resolved.kind.name(),
+        });
+    };
+    if let Some(kind) = resolved.quantize_refusal {
+        return Err(unsupported(resolved, kind));
+    }
+    let Some(width) = resolved.quantize_block_width else {
+        return Err(unsupported(resolved, "block_quantize_not_lowered"));
+    };
+    let device = quantize_device(layout, *arithmetic);
     let lane_mask_define = target.lane_mask_define();
     let word_c = word_c(&target)?;
     Ok(format!(
         "#include <{header}>\n{lane_mask_define}{device}\n\
          struct Uniforms {{ {word_c} groups; }};\n\n\
-         extern \"C\" __global__ void __launch_bounds__({QUANTIZE_THREADS}) {entry}(\n\
+         extern \"C\" __global__ void __launch_bounds__({width}) {entry}(\n\
          \x20   const float* __restrict__ in0,\n\
          \x20   float* __restrict__ out,\n\
          \x20   const Uniforms* __restrict__ u_ptr\n\
