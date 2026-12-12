@@ -399,26 +399,36 @@ pub(super) const ACTIVATION_DOT_ROWS: &[ActivationDotRow] = &[
     },
 ];
 
-/// The registered row for a lowered (weight, activation) pair, or
-/// [`TensorError::ActivationDotUnregistered`] naming the pair.
+/// The registered row for a lowered (weight, activation) pair, if there is one.
+pub(super) fn find_activation_dot_row(
+    weight: &NumericFormat,
+    activation: &NumericFormat,
+) -> Option<&'static ActivationDotRow> {
+    let (weight, activation) = (weight.block_layout()?, activation.block_layout()?);
+    ACTIVATION_DOT_ROWS
+        .iter()
+        .find(|row| row.weight == weight && row.activation == activation)
+}
+
+/// [`find_activation_dot_row`] that refuses: a non-block layout is `NotLowerable` and a pair with
+/// no row is [`TensorError::ActivationDotUnregistered`].
 pub(super) fn activation_dot_row(
     node: NodeId,
     weight: &NumericFormat,
     activation: &NumericFormat,
 ) -> Result<&'static ActivationDotRow, TensorError> {
-    let (Some(weight), Some(activation)) = (weight.block_layout(), activation.block_layout())
+    let (Some(weight_layout), Some(activation_layout)) =
+        (weight.block_layout(), activation.block_layout())
     else {
         return Err(TensorError::NotLowerable {
             node,
             reason: "a lowered activation dot names a non-block layout",
         });
     };
-    ACTIVATION_DOT_ROWS
-        .iter()
-        .find(|row| row.weight == weight && row.activation == activation)
+    find_activation_dot_row(weight, activation)
         .ok_or_else(|| TensorError::ActivationDotUnregistered {
             node,
-            layouts: alloc::boxed::Box::new((weight, activation)),
+            layouts: alloc::boxed::Box::new((weight_layout, activation_layout)),
         })
 }
 
@@ -506,6 +516,42 @@ macro_rules! run_wide_fold {
                 }
             }
         })()
+    };
+}
+
+/// Runs `row`'s kernel for one position's activation row against one ungathered or gathered
+/// weight slab; evaluates to the `rows` dots. A macro for the same reason as [`run_wide_fold`].
+macro_rules! run_position_dot {
+    ($row:expr, $weights:expr, $rows:expr, $activation_row:expr, $session:expr) => {
+        {
+            let (weights, rows, activation_row, session) =
+                ($weights, $rows, $activation_row, $session);
+            match &$row.kernels {
+                ActivationDotKernels::SuperBlock(kind) => match kind {
+                    #[cfg(feature = "q4k-int8-dot")]
+                    SuperBlockDot::First => {
+                        matmul_q4k_q8k_f32_impl(weights, rows, activation_row, 1, session)
+                    }
+                    #[cfg(feature = "q5k-int8-dot")]
+                    SuperBlockDot::Second => {
+                        matmul_q5k_q8k_f32_impl(weights, rows, activation_row, 1, session)
+                    }
+                    #[cfg(feature = "q6k-int8-dot")]
+                    SuperBlockDot::Third => {
+                        matmul_q6k_q8k_f32_impl(weights, rows, activation_row, 1, session)
+                    }
+                },
+                ActivationDotKernels::Staged(kernels) => matmul_q8_0_activation_impl(
+                    weights,
+                    rows,
+                    activation_row,
+                    1,
+                    session,
+                    *kernels,
+                    None,
+                ),
+            }
+        }
     };
 }
 
@@ -975,6 +1021,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
 
     #[cfg(feature = "instrument")]
     counter!(instrument::MATMUL_POSITION_LOOP_ITERS, leading_total as u64);
+    let lowered_activation = lowered_activation_dot(resolved)?;
     let mut plan_slot = None;
     let mut selection_coordinate = vec![0u64; selection_dims.len()];
     for step in 0..leading_total * selection_total {
@@ -1087,6 +1134,14 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         // position, never folded into a single wider row-batch).
         #[cfg(feature = "instrument")]
         let diag_call_started = instrument::read_ticks();
+        // the row for this position's own layout under the op's lowered activation; an entry with
+        // no row (a mixed `ExpertSource`) takes the op's lowered fused-decode path below
+        let position_row = match dispatch_block {
+            QuantizedBlock::Packed { codec, .. } if !wide_positions => lowered_activation
+                .as_ref()
+                .and_then(|activation_format| find_activation_dot_row(&codec, activation_format)),
+            _ => None,
+        };
         let result = match dispatch_block {
             _ if wide_positions => {
                 if wide.is_none() {
@@ -1114,112 +1169,11 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                     consumer: "expert source entry",
                 });
             }
-            QuantizedBlock::Packed {
-                codec: codec @ Codec::Q4K,
-                bytes: _,
-            } if fused_dot || (cfg!(feature = "q4k-int8-dot") && quantized_dot) => {
-                // reachable when `ActivationQuantizedDot` is declined (the wide fold
-                // above declines whenever it is) or a gathered/MoE weight
-                // routes here directly; otherwise unreachable when
-                // `q4k-int8-dot` is on, since the wide fold above already
-                // handled and returned for every non-gathered `Q4K` weight.
-                #[cfg(feature = "q4k-int8-dot")]
-                {
-                    if !quantized_dot {
-                        fused_decode_rows(
-                            plan_for(&mut plan_slot, &codec)?,
-                            weights,
-                            rows,
-                            activation_row,
-                            1,
-                        )?
-                    } else {
-                        matmul_q4k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
-                    }
-                }
-                #[cfg(not(feature = "q4k-int8-dot"))]
-                {
-                    fused_decode_rows(
-                        plan_for(&mut plan_slot, &codec)?,
-                        weights,
-                        rows,
-                        activation_row,
-                        1,
-                    )?
-                }
-            }
-            QuantizedBlock::Packed {
-                codec: codec @ Codec::Q5K,
-                bytes: _,
-            } if fused_dot || (cfg!(feature = "q5k-int8-dot") && quantized_dot) => {
-                // same shape as the `Q4K` arm above.
-                #[cfg(feature = "q5k-int8-dot")]
-                {
-                    if !quantized_dot {
-                        fused_decode_rows(
-                            plan_for(&mut plan_slot, &codec)?,
-                            weights,
-                            rows,
-                            activation_row,
-                            1,
-                        )?
-                    } else {
-                        matmul_q5k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
-                    }
-                }
-                #[cfg(not(feature = "q5k-int8-dot"))]
-                {
-                    fused_decode_rows(
-                        plan_for(&mut plan_slot, &codec)?,
-                        weights,
-                        rows,
-                        activation_row,
-                        1,
-                    )?
-                }
-            }
-            QuantizedBlock::Packed {
-                codec: codec @ Codec::Q6K,
-                bytes: _,
-            } if fused_dot || (cfg!(feature = "q6k-int8-dot") && quantized_dot) => {
-                // same shape as the `Q4K` arm above.
-                #[cfg(feature = "q6k-int8-dot")]
-                {
-                    if !quantized_dot {
-                        fused_decode_rows(
-                            plan_for(&mut plan_slot, &codec)?,
-                            weights,
-                            rows,
-                            activation_row,
-                            1,
-                        )?
-                    } else {
-                        matmul_q6k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
-                    }
-                }
-                #[cfg(not(feature = "q6k-int8-dot"))]
-                {
-                    fused_decode_rows(
-                        plan_for(&mut plan_slot, &codec)?,
-                        weights,
-                        rows,
-                        activation_row,
-                        1,
-                    )?
-                }
-            }
-            QuantizedBlock::Packed {
-                codec: codec @ (Codec::Q8_0 | Codec::Q5_0),
-                bytes: _,
-            } if quantized_dot => matmul_q8_0_activation_impl(
-                weights,
-                rows,
-                activation_row,
-                1,
-                session,
-                activation_dot_for(codec),
-                None,
-            )?,
+            QuantizedBlock::Packed { .. } if position_row.is_some() => position_row
+                .map_or_else(
+                    || Err(shape_error()),
+                    |row| run_position_dot!(row, weights, rows, activation_row, session),
+                )?,
             QuantizedBlock::Packed { codec, .. } => {
                 #[cfg(feature = "instrument")]
                 if let Some(expert_index) = selected_expert_index
@@ -3975,3 +3929,18 @@ pub(super) fn reduce_width_binary_scalar_dispatch(
     }
 }
 
+
+/// The staged kernel set registered for `codec`'s layout, for callers outside the evaluator that
+/// quantize the activation themselves; a codec with no staged row is refused.
+pub(super) fn staged_activation_kernels(codec: &NumericFormat) -> Result<ActivationKernels, TensorError> {
+    let layout = codec.block_layout();
+    ACTIVATION_DOT_ROWS
+        .iter()
+        .find_map(|row| match row.kernels {
+            ActivationDotKernels::Staged(kernels) if Some(row.weight) == layout => Some(kernels),
+            _ => None,
+        })
+        .ok_or(TensorError::QuantizedShapeMismatch {
+            reason: "no staged activation dot is registered for this weight layout",
+        })
+}

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 14;
+const BACKEND_DECISIONS: usize = 13;
 const KERNEL_BODY_FILES: usize = 18;
 const INFER_SITES: usize = 18;
 const BIND_SITES: usize = 5;
@@ -33,7 +33,7 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 14] = [
+const DECISION_SITES: [DecisionSite; 13] = [
     site("2.4", &[MSL_EMIT], "fn classify_tiled_gemm("),
     site("2.4", &[MSL_EMIT], "fn classify_dense_batched_gemm("),
     site("2.5", &[MSL_EMIT], "fn grid_spec_with_tile_height("),
@@ -66,11 +66,6 @@ const DECISION_SITES: [DecisionSite; 14] = [
         "2.10",
         &["proxima-tensor/src/cpu/elementwise_matmul.rs"],
         "fn dot_fn_for(",
-    ),
-    site(
-        "2.10",
-        &["proxima-tensor/src/cpu/gemm_q8_0_act.rs"],
-        "fn activation_dot_for(",
     ),
 ];
 

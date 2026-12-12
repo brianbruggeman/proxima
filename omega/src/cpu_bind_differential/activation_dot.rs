@@ -116,7 +116,7 @@ fn tally_policy(numeric: NumericPolicy, tally: &mut Tally) {
 }
 
 #[test]
-fn lower_writes_the_activation_dot_format_the_old_codec_arms_chose_and_none_under_exact_policy() {
+fn lower_writes_the_activation_dot_layout_the_old_codec_arms_chose_and_none_under_exact_policy() {
     let mut relaxed = Tally::default();
     tally_policy(
         NumericPolicy::bit_exact().with_activation_quantization(true),

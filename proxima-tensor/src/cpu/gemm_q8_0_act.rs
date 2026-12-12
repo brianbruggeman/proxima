@@ -1,3 +1,4 @@
+use super::run_reduce_scan::staged_activation_kernels;
 use super::*;
 
 #[cfg(target_arch = "x86_64")]
@@ -803,13 +804,6 @@ pub(super) fn rows_q5_0_q8_0(
 ) -> Result<(), TensorError> {
     block_dot_rows::<{ q5_0::BLOCK_BYTES }>(weights, row_bytes, activation_q8_0, out, dot_q5_0_q8_0)
 }
-pub(super) fn activation_dot_for(codec: Codec) -> ActivationKernels {
-    match codec {
-        Codec::Q5_0 => (dot_q5_0_q8_0, rows_q5_0_q8_0, units_q5_0_q8_0),
-        _ => (dot_q8_0_q8_0, rows_q8_0_q8_0, units_q8_0_q8_0),
-    }
-}
-
 pub fn matmul_q8_0_activation_f32(
     codec: Codec,
     weights: &[u8],
@@ -823,7 +817,7 @@ pub fn matmul_q8_0_activation_f32(
         activation,
         leading_total,
         None,
-        activation_dot_for(codec),
+        staged_activation_kernels(&codec)?,
         None,
     )
 }
@@ -1156,8 +1150,8 @@ mod tests {
                 let k = blocks * BLOCK_ELEMENTS;
                 let weights = weight_rows_of(codec, rows, blocks, 11 + rows as u64);
                 let activation = lcg_activation(29 + positions as u64, positions * k);
-                let (dot, _, _) = activation_dot_for(codec);
-                let wide = matmul_q8_0_activation_impl(&weights, rows, &activation, positions, None, activation_dot_for(codec), None)
+                let (dot, _, _) = staged_activation_kernels(&codec).expect("a staged row is registered");
+                let wide = matmul_q8_0_activation_impl(&weights, rows, &activation, positions, None, staged_activation_kernels(&codec).expect("a staged row is registered"), None)
                     .expect("multi-row tile runs");
                 let mut quantized = vec![0u8; positions * blocks * Q8_0_ACT_BLOCK_BYTES];
                 quantize_row_q8_0_activation(&activation, &mut quantized).expect("activation quantizes");
@@ -1188,10 +1182,10 @@ mod tests {
                 let blocks = 7;
                 let weights = weight_rows_of(codec, rows, blocks, 3 + rows as u64);
                 let activation = lcg_activation(9 + positions as u64, positions * blocks * BLOCK_ELEMENTS);
-                let wide = matmul_q8_0_activation_impl(&weights, rows, &activation, positions, None, activation_dot_for(codec), None)
+                let wide = matmul_q8_0_activation_impl(&weights, rows, &activation, positions, None, staged_activation_kernels(&codec).expect("a staged row is registered"), None)
                     .expect("wide matmul runs");
                 let mut direct = vec![f32::NAN; rows * positions];
-                matmul_q8_0_activation_impl(&weights, rows, &activation, positions, None, activation_dot_for(codec), Some(&mut direct))
+                matmul_q8_0_activation_impl(&weights, rows, &activation, positions, None, staged_activation_kernels(&codec).expect("a staged row is registered"), Some(&mut direct))
                     .expect("position-major matmul runs");
                 for row in 0..rows {
                     for position in 0..positions {
@@ -1211,7 +1205,7 @@ mod tests {
         let weights = weight_rows_of(Codec::Q5_0, 4, 3, 7);
         let activation = lcg_activation(3, 2 * (3 * BLOCK_ELEMENTS + 1));
         assert!(
-            matmul_q8_0_activation_impl(&weights, 4, &activation, 2, None, activation_dot_for(Codec::Q5_0), None).is_err()
+            matmul_q8_0_activation_impl(&weights, 4, &activation, 2, None, staged_activation_kernels(&Codec::Q5_0).expect("a staged row is registered"), None).is_err()
         );
     }
 
