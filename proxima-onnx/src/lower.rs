@@ -107,6 +107,7 @@ mod loss;
 mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
+mod ml_imputer;
 mod ml_linear;
 mod ml_normalizer;
 mod ml_scaler;
@@ -1521,6 +1522,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "LinearRegressor",
     "Normalizer",
     "Scaler",
+    "Imputer",
     "TreeEnsemble",
     "NonZero",
     "ImageDecoder",
@@ -1786,6 +1788,7 @@ fn lower_node(
         "LinearRegressor" => ml_linear::lower_linear_regressor(program, values, fold, node),
         "Normalizer" => ml_normalizer::lower_normalizer(program, values, fold, node),
         "Scaler" => ml_scaler::lower_scaler(program, values, fold, node),
+        "Imputer" => ml_imputer::lower_imputer(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
