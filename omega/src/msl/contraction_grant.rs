@@ -1,12 +1,13 @@
 use alloc::vec::Vec;
 
 use proxima_numeric::NumericFormat;
-use proxima_numeric::block_layout::BlockLayout;
 use proxima_tensor::{ContractionLimits, Executes, Form, TiledContractionFacts};
 
-use super::expert_grouped_gemm::GROUPED_MAX_TOKEN_AXES;
 use super::executes::KNOB_SWITCHED_LAYOUTS;
-use super::{EmitKnobs, tiled_decode};
+use super::expert_grouped_gemm::GROUPED_MAX_TOKEN_AXES;
+use super::{
+    EmitKnobs, tiled_decode, tiled_gemm_block_k_chunk_aligned, tiled_gemm_codec_chunk_width,
+};
 
 /// The formats `[tiled_gemm] early_formats` names, a comma separated list of format names. A name
 /// no format answers to is dropped here and caught by the unit test below.
@@ -17,12 +18,17 @@ fn early_tiled_formats() -> Vec<NumericFormat> {
         .collect()
 }
 
-/// The staged block extent the tiled decode table states for `NumericFormat::ALL[index]` when
-/// that format is a block layout, `None` otherwise.
-const fn staged_entry(index: usize) -> Option<(BlockLayout, u32)> {
+/// The staged block extent the tiled decode table states for `NumericFormat::ALL[index]`, `None`
+/// for a format the table has no decode for or whose staging chunk the configured `block_k` would
+/// overrun; leaving it unstated is how the admission declines it.
+const fn staged_entry(index: usize) -> Option<(NumericFormat, u32)> {
     let format = NumericFormat::ALL[index];
-    match (format.block_layout(), tiled_decode(format)) {
-        (Some(layout), Some(decode)) => Some((layout, decode.block_elements as u32)),
+    let aligned = tiled_gemm_block_k_chunk_aligned(
+        crate::sized::TILED_GEMM_BLOCK_K,
+        tiled_gemm_codec_chunk_width(format),
+    );
+    match tiled_decode(format) {
+        Some(decode) if aligned => Some((format, decode.block_elements as u32)),
         _ => None,
     }
 }
@@ -39,11 +45,11 @@ const fn staged_count() -> usize {
     count
 }
 
-/// Every block layout the tiled decode table describes with its staged block extent, read from
+/// Every format the tiled decode table describes with its staged block extent, read from
 /// that table so the two cannot drift; the unit test walks every format against it. The array is
-/// seeded with the first described layout and overwritten in `ALL` order. A table that
+/// seeded with the first described format and overwritten in `ALL` order. A table that
 /// describes nothing fails at compile time, which is the only panic here.
-const fn staged_table<const COUNT: usize>() -> [(BlockLayout, u32); COUNT] {
+const fn staged_table<const COUNT: usize>() -> [(NumericFormat, u32); COUNT] {
     let mut seed = None;
     let mut index = 0;
     while seed.is_none() && index < NumericFormat::ALL.len() {
@@ -51,7 +57,7 @@ const fn staged_table<const COUNT: usize>() -> [(BlockLayout, u32); COUNT] {
         index += 1;
     }
     let Some(first) = seed else {
-        panic!("the tiled decode table describes no block layout");
+        panic!("the tiled decode table describes no format");
     };
     let mut table = [first; COUNT];
     let mut filled = 0;
@@ -66,7 +72,7 @@ const fn staged_table<const COUNT: usize>() -> [(BlockLayout, u32); COUNT] {
     table
 }
 
-static DECODE_BLOCK_EXTENT: [(BlockLayout, u32); staged_count()] = staged_table();
+static DECODE_BLOCK_EXTENT: [(NumericFormat, u32); staged_count()] = staged_table();
 
 /// The tiled-contraction inputs `classify_tiled_gemm` reads today, from the same knobs, feature
 /// gates and constants, so the supplied values equal its inputs by construction.

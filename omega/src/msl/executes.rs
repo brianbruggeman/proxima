@@ -426,6 +426,7 @@ mod tests {
     fn metal_tiled_contraction_facts_equal_the_inputs_the_classifier_reads_per_knob_cell() {
         use crate::msl::emit_and_classify::tiled_gemm_extent_multiple;
         use crate::msl::expert_grouped_gemm::GROUPED_MAX_TOKEN_AXES;
+        use crate::msl::{tiled_gemm_block_k_chunk_aligned, tiled_gemm_codec_chunk_width};
 
         let stage = HARDWARE[WORD.index()];
         let cells = [
@@ -442,16 +443,26 @@ mod tests {
                 .expect("metal states contraction limits")
                 .tiled;
             for format in NumericFormat::every() {
+                let aligned = tiled_gemm_block_k_chunk_aligned(
+                    crate::sized::TILED_GEMM_BLOCK_K,
+                    tiled_gemm_codec_chunk_width(format),
+                );
+                let expected = tiled_gemm_extent_multiple(format)
+                    .filter(|_| aligned)
+                    .map(|extent| extent as u32);
+                assert_eq!(tiled.block_extent(&format), expected);
+                assert!(
+                    tiled.block_extent(&format).is_none() || aligned,
+                    "{format:?} is listed with a staging chunk the configured block_k overruns"
+                );
+                compared += 1;
                 let Some(layout) = format.block_layout() else {
                     continue;
                 };
-                let expected = tiled_gemm_extent_multiple(format).map(|extent| extent as u32);
-                assert_eq!(tiled.block_extent(&layout), expected);
                 assert_eq!(
                     tiled.excludes(&layout),
                     !knobs.tiled_gemm_q4_0 && KNOB_SWITCHED_LAYOUTS.contains(&layout)
                 );
-                compared += 1;
             }
             assert_eq!(tiled.weight_stage_override, knobs.grouped_gemm_dequant_out);
             assert_eq!(tiled.dense_admitted, knobs.tiled_gemm_dense);

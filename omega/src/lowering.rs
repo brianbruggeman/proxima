@@ -29,6 +29,9 @@ use crate::render::lowers;
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
 pub(crate) mod packed_row;
 pub(crate) mod token_split;
+mod tiled_tile;
+
+use tiled_tile::tiled_contraction_tile_for;
 
 use packed_row::{
     NO_PACKED_ROWS_REFUSAL, PackedRowBlock, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
@@ -1284,11 +1287,13 @@ fn contraction_tile_for(
         })
 }
 
-/// Writes the tensor-core contraction tile onto `op` from its shape, the policy and the device's
-/// stated stage geometry; a device stating none gets no tile.
+/// Writes the contraction tile onto `op` from its shape, the policy and what the device states:
+/// stage geometry admits the tensor-core tile, tiled facts (with no stage) admit the simdgroup
+/// tile; a device stating neither gets no tile.
 fn write_contraction_tile(op: &mut BoundOp, policy: NumericPolicy, grant: &Executes) {
     op.contraction_tile = None;
     let Some(stage) = grant.contraction.and_then(|limits| limits.stage) else {
+        op.contraction_tile = tiled_contraction_tile_for(op, grant);
         return;
     };
     op.contraction_tile = contraction_tile_for(op, policy, grant, ContractionForm::Tiled, stage)

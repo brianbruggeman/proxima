@@ -252,10 +252,10 @@ impl ActivationLimits {
 /// [`ContractionLimits::with_tiled`] the way [`ContractionLimits::with_stage`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TiledContractionFacts {
-    /// Elements one staged weight block spans, per block layout, e.g. `(Q4_0, 32)`; a reduction
-    /// extent must be a multiple of it. A layout the list omits has no staged decode. Empty when
-    /// the device states none.
-    pub decode_block_extent: &'static [(BlockLayout, u32)],
+    /// Elements one staged weight block spans, per format, e.g. `(Q4_0, 32)` or `(Float16, 32)`;
+    /// a reduction extent must be a multiple of it. A format the list omits has no staged
+    /// decode. Empty when the device states none.
+    pub decode_block_extent: &'static [(NumericFormat, u32)],
     /// Whether an expert-gathered multi-row tile is granted without [`Form::GroupedContraction`].
     pub gathered_without_grouped: bool,
     /// The weight stage the device is told to widen to, replacing the one its matrix-multiply
@@ -285,12 +285,12 @@ impl TiledContractionFacts {
         excluded_layouts: &[],
     };
 
-    /// The staged block extent of `layout`, `None` when the device states none for it.
+    /// The staged block extent of `format`, `None` when the device states none for it.
     #[must_use]
-    pub fn block_extent(&self, layout: &BlockLayout) -> Option<u32> {
+    pub fn block_extent(&self, format: &NumericFormat) -> Option<u32> {
         self.decode_block_extent
             .iter()
-            .find(|(row, _)| row == layout)
+            .find(|(row, _)| row == format)
             .map(|(_, extent)| *extent)
     }
 
@@ -313,13 +313,14 @@ impl TiledContractionFacts {
             },
             gathered_without_grouped: self.gathered_without_grouped
                 && other.gathered_without_grouped,
-            weight_stage_override: match (self.weight_stage_override, other.weight_stage_override)
-            {
+            weight_stage_override: match (self.weight_stage_override, other.weight_stage_override) {
                 (Some(left), Some(right)) if left.same_format(&right) => Some(left),
                 _ => None,
             },
-            max_grouped_token_axes: match (self.max_grouped_token_axes, other.max_grouped_token_axes)
-            {
+            max_grouped_token_axes: match (
+                self.max_grouped_token_axes,
+                other.max_grouped_token_axes,
+            ) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
@@ -405,7 +406,10 @@ impl ContractionLimits {
     /// Names the format the target's matrix-multiply unit takes as a weight operand.
     #[must_use]
     pub const fn with_mma_operand(self, mma_operand: Option<NumericFormat>) -> Self {
-        Self { mma_operand, ..self }
+        Self {
+            mma_operand,
+            ..self
+        }
     }
 
     /// Names the stage geometry the device's contraction tile stages in; `None` when the

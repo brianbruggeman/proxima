@@ -320,6 +320,8 @@ pub(crate) mod tests;
 mod contraction_pin_tests;
 #[cfg(all(test, feature = "metal-tiled-gemm"))]
 mod tiled_key_golden_tests;
+#[cfg(all(test, feature = "metal-tiled-gemm"))]
+mod tiled_tile_equivalence_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod twin_elementwise_tests;
