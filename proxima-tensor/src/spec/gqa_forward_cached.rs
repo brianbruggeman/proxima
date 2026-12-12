@@ -1055,7 +1055,7 @@ pub(super) fn append_cached_dense_ffn(
 /// copies (`x`, shape `[tokens, hc, embedding]`, letters `s,h,i`) and mix
 /// them down to one stream a token mixer or FFN can consume -- reference:
 /// PR 27742 line 2705-2751, `build_hc_mix`. Built entirely from
-/// [`elementwise`]/[`reduce`]/[`silu`]/[`sigmoid`], the same primitives
+/// [`elementwise`]/[`reduce`]/[`sigmoid`], the same primitives
 /// every other builder in this module composes -- no new [`Op`] variant
 /// (`flash-next-plan.md` §3's own "hyper-connections" row: "fully
 /// expressible IN the existing `Op` vocabulary").
@@ -1063,32 +1063,39 @@ pub(super) fn append_cached_dense_ffn(
 /// Steps, each named after its `build_hc_mix` counterpart:
 /// 1. Grouped RMSNorm (reference line 2717-2722): `x` normalized over the
 ///    embedding axis `i` *per stream* `h`, then scaled by `w_norm`
-///    (`[hc, embedding]`, one gamma per `(stream, channel)` pair -- the
-///    checkpoint's own flat `[hc_dim]` gamma reshaped, never a single
-///    shared-across-streams gamma the way [`rmsnorm_per_head`]'s `gamma`
-///    is shared across heads).
-/// 2. Low-rank gate (reference line 2724-2729): `xn` down-projected
-///    (`w_down`, `[hc, embedding, low_rank]`) to `[tokens, low_rank]`,
-///    scaled by `1/hc`, `silu`'d, up-projected (`w_up`,
-///    `[low_rank, hc, embedding]`) back to `[tokens, hc, embedding]`, then
-///    `sigmoid`'d into a gate multiplied against `xn`.
+///    (`[embedding, hc]` in the file's ggml order, one gamma per
+///    `(stream, channel)` pair -- never a single shared-across-streams
+///    gamma the way [`rmsnorm_per_head`]'s `gamma` is shared across heads).
+/// 2. Fused low-rank gate and inject (reference line 2724-2748):
+///    `xn` down-projected by `w_down_inject`
+///    (`[hc*embedding, rank + inject_rows]`) to `[tokens, rank + inject_rows]`,
+///    scaled by `1/hc` on the lo block, `silu`'d, up-projected (`w_up`,
+///    `[rank, hc*embedding]`) back to `[tokens, hc, embedding]`, then
+///    `sigmoid`'d into a gate multiplied against `xn`. The row block
+///    `[rank, rank + inject_rows)` is the scatter weight
+///    [`append_hyper_connection_combine`] consumes -- absent for the final
+///    output mixer (`inject_rows == 0`, reference line 2860-2862: "there is
+///    no output_norm: the final hyper-connection mixer carries it"), present
+///    for every per-layer attn/ffn module (reference line 2816-2821,
+///    2843-2848).
 /// 3. Mean-collapse (reference line 2732-2743): the gated `[tokens, hc,
 ///    embedding]` stream summed over `h` and scaled by `1/hc`.
-/// 4. Optional inject (reference line 2745-2748): `w_inject`
-///    (`[hc, embedding, hc]`) projects `xn` to a `[tokens, hc]` scatter
-///    weight [`append_hyper_connection_combine`] consumes -- `None` for the
-///    final output mixer (reference line 2860-2862: "there is no
-///    output_norm: the final hyper-connection mixer carries it"), `Some`
-///    for every per-layer attn/ffn hyper-connection module (reference line
-///    2816-2821, 2843-2848).
+///
+/// Every leaf is in the file's own layout, ggml order, ne0 first:
+/// element `(k, n)` of a `[K, N]` tensor sits at `k + K*n`, the
+/// convention the binder reads in `bind_direct`. A flat weight is
+/// split into its logical axes by a ones donor before its contraction,
+/// the routed engine's own reshape in
+/// `hybrid_routed_forward`.
 ///
 /// `inv_dim` is `1/embedding` (the RMSNorm mean, [`rmsnorm`]'s own
 /// parameter); `inv_hc` is `1/hc`, reused for the low-rank gate's scale,
-/// the mean-collapse scale, and (when `w_inject` is `Some`) the inject
-/// scale the caller's own [`append_hyper_connection_combine`] finishes.
+/// the mean-collapse scale, and the inject scale the caller's own
+/// [`append_hyper_connection_combine`] finishes. `dtype` is the activation
+/// format every op computes in.
 ///
 /// Returns `(mixed, inject)`, `mixed` shaped `[tokens, embedding]`,
-/// `inject` shaped `[tokens, hc]` (`Some` iff `w_inject` was `Some`).
+/// `inject` shaped `[tokens, inject_rows]` (`None` iff `inject_rows == 0`).
 ///
 /// No `qwen4exp_forward_program` call site lands in this crate (that
 /// assembly is model-specific and lives in its own consuming crate); this
@@ -1104,146 +1111,243 @@ pub fn append_hyper_connection_mix(
     inv_hc: NodeId,
     one: NodeId,
     w_norm: NodeId,
-    w_down: NodeId,
+    w_down_inject: NodeId,
     w_up: NodeId,
-    w_inject: Option<NodeId>,
+    streams: u32,
+    embedding: u32,
+    rank: u32,
+    inject_rows: u32,
+    dtype: DType,
 ) -> Result<(NodeId, Option<NodeId>), TensorError> {
+    let xn = hyper_connection_norm(program, x, inv_dim, eps, w_norm, dtype)?;
+    let product = hyper_connection_down(program, xn, w_down_inject, streams, embedding, dtype)?;
+    let fused = hyper_connection_stream_sum(program, product, dtype)?;
+    let (lo, inject) = hyper_connection_split(program, fused, rank, inject_rows)?;
+    let lo_silu = hyper_connection_scaled_silu(program, lo, inv_hc, one, dtype)?;
+    let up = hyper_connection_up(program, lo_silu, w_up, streams, embedding, dtype)?;
+    let gate = sigmoid(program, up, one, "shi->shi")?;
+    let mixed = hyper_connection_mean(program, xn, gate, inv_hc, dtype)?;
+    Ok((mixed, inject))
+}
+
+fn hyper_connection_inverse_rms(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
     let mean_square =
         mean_of_squares(program, x, inv_dim, "shi->shi", "sh->shi", "sh->sh", "->sh")?;
     let mean_square_eps = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Add,
         &[(mean_square, "sh->sh"), (eps, "s->sh")],
     )?;
     let rms = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::SquareRoot,
         &[(mean_square_eps, "sh->sh")],
     )?;
-    let inv_rms = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Reciprocal,
-        &[(rms, "sh->sh")],
-    )?;
+    elementwise(program, dtype, ScalarOp::Reciprocal, &[(rms, "sh->sh")])
+}
+
+fn hyper_connection_norm(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    w_norm: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let inv_rms = hyper_connection_inverse_rms(program, x, inv_dim, eps, dtype)?;
     let normed = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
         &[(x, "shi->shi"), (inv_rms, "sh->shi")],
     )?;
-    let xn = elementwise(
+    elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
-        &[(normed, "shi->shi"), (w_norm, "hi->shi")],
-    )?;
+        &[(normed, "shi->shi"), (w_norm, "ih->shi")],
+    )
+}
 
-    let down_product = elementwise(
+fn hyper_connection_stream_weight(
+    program: &mut Vec<Op>,
+    weight: NodeId,
+    flat_map: &str,
+    donor_map: &str,
+    streams: u32,
+    embedding: u32,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let ones = op::append(
         program,
-        DType::FLOAT32,
+        Op::Constant {
+            dtype,
+            shape: alloc::vec![Extent::Static(streams), Extent::Static(embedding)],
+            value: 1.0,
+        },
+    );
+    elementwise(
+        program,
+        dtype,
         ScalarOp::Multiply,
-        &[(xn, "shi->shir"), (w_down, "hir->shir")],
-    )?;
-    let down_sum_i = reduce(
+        &[(weight, flat_map), (ones, donor_map)],
+    )
+}
+
+fn hyper_connection_down(
+    program: &mut Vec<Op>,
+    xn: NodeId,
+    w_down_inject: NodeId,
+    streams: u32,
+    embedding: u32,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let down_map = alloc::format!("{embedding}*h+i,r->hir");
+    let down = hyper_connection_stream_weight(
         program,
-        DType::FLOAT32,
+        w_down_inject,
+        &down_map,
+        "hi->hir",
+        streams,
+        embedding,
+        dtype,
+    )?;
+    elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(xn, "shi->shir"), (down, "hir->shir")],
+    )
+}
+
+fn hyper_connection_stream_sum(
+    program: &mut Vec<Op>,
+    product: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let sum_i = reduce(
+        program,
+        dtype,
         ScalarOp::Add,
         ReduceInit::Zero,
-        down_product,
+        product,
         "shir->shir",
         "shr->shir",
     )?;
-    let lo = reduce(
+    reduce(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Add,
         ReduceInit::Zero,
-        down_sum_i,
+        sum_i,
         "shr->shr",
         "sr->shr",
-    )?;
-    let lo_scaled = elementwise(
+    )
+}
+
+fn hyper_connection_split(
+    program: &mut Vec<Op>,
+    fused: NodeId,
+    rank: u32,
+    inject_rows: u32,
+) -> Result<(NodeId, Option<NodeId>), TensorError> {
+    let columns = rank + inject_rows;
+    let lo = channel_slice(program, fused, columns, 0, rank)?;
+    let inject = if inject_rows == 0 {
+        None
+    } else {
+        Some(channel_slice(program, fused, columns, rank, inject_rows)?)
+    };
+    Ok((lo, inject))
+}
+
+fn hyper_connection_scaled_silu(
+    program: &mut Vec<Op>,
+    lo: NodeId,
+    inv_hc: NodeId,
+    one: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let scaled = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
         &[(lo, "sr->sr"), (inv_hc, "->sr")],
     )?;
-    let lo_silu = silu(program, lo_scaled, one, "sr->sr")?;
-
-    let up_product = elementwise(
+    let gate = sigmoid(program, scaled, one, "sr->sr")?;
+    elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
-        &[(lo_silu, "sr->srhi"), (w_up, "rhi->srhi")],
+        &[(scaled, "sr->sr"), (gate, "sr->sr")],
+    )
+}
+
+fn hyper_connection_up(
+    program: &mut Vec<Op>,
+    lo_silu: NodeId,
+    w_up: NodeId,
+    streams: u32,
+    embedding: u32,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let up_map = alloc::format!("r,{embedding}*h+i->rhi");
+    let up = hyper_connection_stream_weight(
+        program, w_up, &up_map, "hi->rhi", streams, embedding, dtype,
     )?;
-    let up_sum_r = reduce(
+    let product = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
+        ScalarOp::Multiply,
+        &[(lo_silu, "sr->srhi"), (up, "rhi->srhi")],
+    )?;
+    reduce(
+        program,
+        dtype,
         ScalarOp::Add,
         ReduceInit::Zero,
-        up_product,
+        product,
         "srhi->srhi",
         "shi->srhi",
-    )?;
-    let gate = sigmoid(program, up_sum_r, one, "shi->shi")?;
+    )
+}
 
+fn hyper_connection_mean(
+    program: &mut Vec<Op>,
+    xn: NodeId,
+    gate: NodeId,
+    inv_hc: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
     let gated = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
         &[(xn, "shi->shi"), (gate, "shi->shi")],
     )?;
-    let mixed_sum = reduce(
+    let summed = reduce(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Add,
         ReduceInit::Zero,
         gated,
         "shi->shi",
         "si->shi",
     )?;
-    let mixed = elementwise(
+    elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
-        &[(mixed_sum, "si->si"), (inv_hc, "->si")],
-    )?;
-
-    let inject = match w_inject {
-        Some(w_inject) => {
-            let inject_product = elementwise(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Multiply,
-                &[(xn, "shi->shio"), (w_inject, "hio->shio")],
-            )?;
-            let inject_sum_i = reduce(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Add,
-                ReduceInit::Zero,
-                inject_product,
-                "shio->shio",
-                "sho->shio",
-            )?;
-            let inject_flat = reduce(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Add,
-                ReduceInit::Zero,
-                inject_sum_i,
-                "sho->sho",
-                "so->sho",
-            )?;
-            Some(inject_flat)
-        }
-        None => None,
-    };
-
-    Ok((mixed, inject))
+        &[(summed, "si->si"), (inv_hc, "->si")],
+    )
 }
 
 /// The residual side of a hyper-connection module -- reference: PR 27742
@@ -1252,7 +1356,7 @@ pub fn append_hyper_connection_mix(
 /// plain residual add, then `block_out` (`[tokens, embedding]`) broadcasts
 /// across every stream, scaled by that weight, and adds into `residual`
 /// (`[tokens, hc, embedding]`). Pairs with
-/// [`append_hyper_connection_mix`]'s `Some(w_inject)` arm; the final output
+/// [`append_hyper_connection_mix`]'s inject return; the final output
 /// mixer has no combine call (reference line 2860-2869: the mixed stream
 /// feeds `output` directly).
 ///
@@ -1271,31 +1375,42 @@ pub fn append_hyper_connection_combine(
     inv_hc: NodeId,
     one: NodeId,
     two: NodeId,
+    dtype: DType,
 ) -> Result<NodeId, TensorError> {
-    let inject_scaled = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(inject, "sh->sh"), (inv_hc, "->sh")],
-    )?;
-    let inject_sigmoid = sigmoid(program, inject_scaled, one, "sh->sh")?;
-    let weight = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(inject_sigmoid, "sh->sh"), (two, "->sh")],
-    )?;
-
+    let weight = hyper_connection_combine_weight(program, inject, inv_hc, one, two, dtype)?;
     let broadcast_out = elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Multiply,
         &[(block_out, "si->shi"), (weight, "sh->shi")],
     )?;
     elementwise(
         program,
-        DType::FLOAT32,
+        dtype,
         ScalarOp::Add,
         &[(residual, "shi->shi"), (broadcast_out, "shi->shi")],
+    )
+}
+
+fn hyper_connection_combine_weight(
+    program: &mut Vec<Op>,
+    inject: NodeId,
+    inv_hc: NodeId,
+    one: NodeId,
+    two: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let inject_scaled = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(inject, "sh->sh"), (inv_hc, "->sh")],
+    )?;
+    let inject_sigmoid = sigmoid(program, inject_scaled, one, "sh->sh")?;
+    elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(inject_sigmoid, "sh->sh"), (two, "->sh")],
     )
 }

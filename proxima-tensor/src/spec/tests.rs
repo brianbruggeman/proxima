@@ -530,41 +530,31 @@ fn public_builders_compose_a_one_layer_forward_program() {
     )
     .expect("broadcast into hc streams lowers");
 
+    let dtype = Numerics::default()
+        .activation
+        .to_dtype()
+        .expect("the reference activation is a scalar format");
+
     let w_norm = input_leaf(
         &mut program,
-        DType::FLOAT32,
-        alloc::vec![Extent::Static(hc), Extent::Static(embedding)],
+        dtype,
+        alloc::vec![Extent::Static(embedding), Extent::Static(hc)],
         "w_norm",
     );
-    let w_down = input_leaf(
+    let w_down_inject = input_leaf(
         &mut program,
-        DType::FLOAT32,
+        dtype,
         alloc::vec![
-            Extent::Static(hc),
-            Extent::Static(embedding),
-            Extent::Static(low_rank)
+            Extent::Static(hc * embedding),
+            Extent::Static(low_rank + hc)
         ],
-        "w_down",
+        "w_down_inject",
     );
     let w_up = input_leaf(
         &mut program,
-        DType::FLOAT32,
-        alloc::vec![
-            Extent::Static(low_rank),
-            Extent::Static(hc),
-            Extent::Static(embedding)
-        ],
+        dtype,
+        alloc::vec![Extent::Static(low_rank), Extent::Static(hc * embedding)],
         "w_up",
-    );
-    let w_inject = input_leaf(
-        &mut program,
-        DType::FLOAT32,
-        alloc::vec![
-            Extent::Static(hc),
-            Extent::Static(embedding),
-            Extent::Static(hc)
-        ],
-        "w_inject",
     );
 
     let (mixed, inject) = append_hyper_connection_mix(
@@ -575,12 +565,16 @@ fn public_builders_compose_a_one_layer_forward_program() {
         inv_hc,
         one,
         w_norm,
-        w_down,
+        w_down_inject,
         w_up,
-        Some(w_inject),
+        hc,
+        embedding,
+        low_rank,
+        hc,
+        dtype,
     )
     .expect("hyper-connection mix lowers");
-    let inject = inject.expect("w_inject was Some, so inject must be Some");
+    let inject = inject.expect("inject_rows was hc, so inject must be Some");
 
     let key_dim = 1u32;
     let value_dim = 2u32;
@@ -715,33 +709,26 @@ fn public_builders_compose_a_one_layer_forward_program() {
         inv_hc,
         one,
         two,
+        dtype,
     )
     .expect("hyper-connection combine lowers");
 
     let final_w_norm = input_leaf(
         &mut program,
-        DType::FLOAT32,
-        alloc::vec![Extent::Static(hc), Extent::Static(embedding)],
+        dtype,
+        alloc::vec![Extent::Static(embedding), Extent::Static(hc)],
         "final_w_norm",
     );
     let final_w_down = input_leaf(
         &mut program,
-        DType::FLOAT32,
-        alloc::vec![
-            Extent::Static(hc),
-            Extent::Static(embedding),
-            Extent::Static(low_rank)
-        ],
+        dtype,
+        alloc::vec![Extent::Static(hc * embedding), Extent::Static(low_rank)],
         "final_w_down",
     );
     let final_w_up = input_leaf(
         &mut program,
-        DType::FLOAT32,
-        alloc::vec![
-            Extent::Static(low_rank),
-            Extent::Static(hc),
-            Extent::Static(embedding)
-        ],
+        dtype,
+        alloc::vec![Extent::Static(low_rank), Extent::Static(hc * embedding)],
         "final_w_up",
     );
     let (final_mixed, no_inject) = append_hyper_connection_mix(
@@ -754,13 +741,14 @@ fn public_builders_compose_a_one_layer_forward_program() {
         final_w_norm,
         final_w_down,
         final_w_up,
-        None,
+        hc,
+        embedding,
+        low_rank,
+        0,
+        dtype,
     )
     .expect("final output mixer lowers");
-    assert!(
-        no_inject.is_none(),
-        "the final output mixer must pass w_inject: None"
-    );
+    assert!(no_inject.is_none(), "inject_rows 0 must return no inject");
 
     // The same rmsnorm + multiply + reduce chain `recurrent_interval_forward_program`
     // ends every program with.
@@ -821,9 +809,9 @@ fn public_builders_compose_a_one_layer_forward_program() {
     let eps_data = alloc::vec![1e-6f32; tokens];
     let table_data = filled_input(vocab as usize * embedding as usize);
     let w_norm_data = filled_input(hc as usize * embedding as usize);
-    let w_down_data = filled_input(hc as usize * embedding as usize * low_rank as usize);
+    let w_down_inject_data =
+        filled_input(hc as usize * embedding as usize * (low_rank as usize + hc as usize));
     let w_up_data = filled_input(low_rank as usize * hc as usize * embedding as usize);
-    let w_inject_data = filled_input(hc as usize * embedding as usize * hc as usize);
     let attn_norm_data = filled_input(embedding as usize);
     let wqkv_data = filled_input(embedding as usize * qkv_dim as usize);
     let wqkv_gate_data = filled_input(embedding as usize * value_dim as usize);
@@ -847,9 +835,8 @@ fn public_builders_compose_a_one_layer_forward_program() {
         ("eps", eps_data.as_slice()),
         ("token_embd.weight", table_data.as_slice()),
         ("w_norm", w_norm_data.as_slice()),
-        ("w_down", w_down_data.as_slice()),
+        ("w_down_inject", w_down_inject_data.as_slice()),
         ("w_up", w_up_data.as_slice()),
-        ("w_inject", w_inject_data.as_slice()),
         ("attn_norm_weight", attn_norm_data.as_slice()),
         ("wqkv", wqkv_data.as_slice()),
         ("wqkv_gate", wqkv_gate_data.as_slice()),

@@ -4,6 +4,7 @@ use super::*;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 pub(super) mod hyper_connection_tests {
     use super::*;
+    use proxima_numeric::Numerics;
 
     /// Deterministic xorshift64, not a real RNG -- reproducible "random"
     /// f32 inputs without a `rand` dependency in this crate's test code.
@@ -18,6 +19,20 @@ pub(super) mod hyper_connection_tests {
         (0..len).map(|_| next_f32(state)).collect()
     }
 
+    /// The binder's own transpose (`transpose_out_in_to_in_out`,
+    /// `proxima-model-interop/src/bind.rs:2637`): a `[rows, columns]` tensor
+    /// stored ggml-order (`row + rows*column`) becomes the program's
+    /// row-major `[rows, columns]` buffer (`row*columns + column`).
+    fn transposed<T: Copy + Default>(data: &[T], rows: usize, columns: usize) -> Vec<T> {
+        let mut out = alloc::vec![T::default(); data.len()];
+        for row in 0..rows {
+            for column in 0..columns {
+                out[row * columns + column] = data[row + rows * column];
+            }
+        }
+        out
+    }
+
     fn sigmoid_f64(x: f64) -> f64 {
         1.0 / (1.0 + (-x).exp())
     }
@@ -28,25 +43,29 @@ pub(super) mod hyper_connection_tests {
 
     /// f64 loop from PR 27742 line 2705-2751's own equations, independent
     /// of every builder above -- the oracle
-    /// [`append_hyper_connection_mix`]'s test compares against.
+    /// [`append_hyper_connection_mix`]'s test compares against. Each weight
+    /// is flat in the file's ggml order: element `(k, n)` of a `[K, N]`
+    /// tensor sits at `k + K*n`.
     #[allow(clippy::too_many_arguments)]
     fn hc_mix_f64_reference(
         tokens: usize,
         hc: usize,
         embedding: usize,
         low_rank: usize,
+        inject_rows: usize,
         x: &[f32],
         w_norm: &[f32],
-        w_down: &[f32],
+        w_down_inject: &[f32],
         w_up: &[f32],
-        w_inject: Option<&[f32]>,
         eps: f64,
     ) -> (Vec<f64>, Option<Vec<f64>>) {
         let at_x = |s: usize, h: usize, i: usize| f64::from(x[(s * hc + h) * embedding + i]);
-        let at_w_norm = |h: usize, i: usize| f64::from(w_norm[h * embedding + i]);
-        let at_w_down =
-            |h: usize, i: usize, r: usize| f64::from(w_down[(h * embedding + i) * low_rank + r]);
-        let at_w_up = |r: usize, h: usize, i: usize| f64::from(w_up[(r * hc + h) * embedding + i]);
+        let at_w_norm = |h: usize, i: usize| f64::from(w_norm[i + embedding * h]);
+        let at_w_down = |h: usize, i: usize, n: usize| {
+            f64::from(w_down_inject[(h * embedding + i) + hc * embedding * n])
+        };
+        let at_w_up =
+            |r: usize, h: usize, i: usize| f64::from(w_up[r + low_rank * (h * embedding + i)]);
 
         let mut xn = alloc::vec![0.0f64; tokens * hc * embedding];
         for s in 0..tokens {
@@ -82,15 +101,13 @@ pub(super) mod hyper_connection_tests {
             }
         }
 
-        let inject = w_inject.map(|w_inject| {
-            let at_w_inject =
-                |h: usize, i: usize, o: usize| f64::from(w_inject[(h * embedding + i) * hc + o]);
-            let mut inject = alloc::vec![0.0f64; tokens * hc];
+        let inject = (inject_rows > 0).then(|| {
+            let mut inject = alloc::vec![0.0; tokens * inject_rows];
             for s in 0..tokens {
-                for o in 0..hc {
-                    inject[s * hc + o] = (0..hc)
+                for o in 0..inject_rows {
+                    inject[s * inject_rows + o] = (0..hc)
                         .flat_map(|h| (0..embedding).map(move |i| (h, i)))
-                        .map(|(h, i)| at_xn(s, h, i) * at_w_inject(h, i, o))
+                        .map(|(h, i)| at_xn(s, h, i) * at_w_down(h, i, low_rank + o))
                         .sum();
                 }
             }
@@ -123,10 +140,63 @@ pub(super) mod hyper_connection_tests {
         result
     }
 
+    /// A mix's outputs beside the reference's: mixed, then inject.
+    type MixOutputs = (Vec<f32>, Vec<f64>, Option<Vec<f32>>, Option<Vec<f64>>);
+
+    /// The largest absolute difference between a program output and the
+    /// reference, and how many elements exceed `tolerance`.
+    fn max_abs_and_beyond<Actual, Expected>(
+        actual: &[Actual],
+        expected: &[Expected],
+        tolerance: Expected,
+    ) -> (Expected, usize)
+    where
+        Actual: Copy + Into<Expected>,
+        Expected: Copy + Default + PartialOrd + core::ops::Sub<Output = Expected>,
+    {
+        actual.iter().zip(expected).fold(
+            (Expected::default(), 0),
+            |(max_abs, beyond), (actual, expected)| {
+                let difference = (*actual).into() - *expected;
+                let magnitude = if difference < Expected::default() {
+                    Expected::default() - difference
+                } else {
+                    difference
+                };
+                let beyond = if magnitude > tolerance {
+                    beyond + 1
+                } else {
+                    beyond
+                };
+                (
+                    if magnitude > max_abs {
+                        magnitude
+                    } else {
+                        max_abs
+                    },
+                    beyond,
+                )
+            },
+        )
+    }
+
+    /// Exchanges the lo and inject column blocks of the fused down weight's
+    /// flat ggml-order storage, element `(row, column)` at `row + rows*column`.
+    /// The blocks differ in width when `rank != inject_rows`, so only their
+    /// shared prefix swaps.
+    fn swap_inject_block<Value>(data: &mut [Value], rows: usize, rank: usize, inject_rows: usize) {
+        for row in 0..rows {
+            for offset in 0..rank.min(inject_rows) {
+                data.swap(row + rows * offset, row + rows * (rank + offset));
+            }
+        }
+    }
+
     /// Builds a program exercising just [`append_hyper_connection_mix`] at
-    /// `(tokens, hc, embedding, low_rank)`, evaluates it on random f32
-    /// inputs, and asserts every output element matches
-    /// [`hc_mix_f64_reference`]'s independent f64 loop within `1e-5`.
+    /// `(tokens, hc, embedding, low_rank)`, evaluates it on random inputs,
+    /// and asserts every output element matches [`hc_mix_f64_reference`]'s
+    /// independent f64 loop within `1e-5`. Returns whether the builder
+    /// produced an inject block.
     fn assert_mix_matches_reference(
         tokens: usize,
         hc: usize,
@@ -134,19 +204,71 @@ pub(super) mod hyper_connection_tests {
         low_rank: usize,
         with_inject: bool,
         seed: u64,
-    ) {
+    ) -> bool {
+        let inject_rows = if with_inject { hc } else { 0 };
+        let (mixed, expected_mixed, inject, expected_inject) =
+            mix_against_reference(tokens, hc, embedding, low_rank, inject_rows, false, seed);
+        let (max_abs_mixed, beyond_mixed) = max_abs_and_beyond(&mixed, &expected_mixed, 1e-5);
+        assert_eq!(
+            beyond_mixed, 0,
+            "mixed count beyond tolerance, max abs difference {max_abs_mixed}"
+        );
+        let inject_present = inject.is_some();
+        match (inject, expected_inject) {
+            (Some(inject), Some(expected_inject)) => {
+                let (max_abs_inject, beyond_inject) =
+                    max_abs_and_beyond(&inject, &expected_inject, 1e-5);
+                assert_eq!(
+                    beyond_inject, 0,
+                    "inject count beyond tolerance, max abs difference {max_abs_inject}"
+                );
+            }
+            (None, None) => {}
+            _ => panic!("builder and reference must agree on whether inject is present"),
+        }
+        inject_present
+    }
+
+    /// [`assert_mix_matches_reference`]'s program, evaluated: the mix at
+    /// `(tokens, hc, embedding, low_rank, inject_rows)` on seeded inputs,
+    /// beside [`hc_mix_f64_reference`]'s independent f64 loop. Each weight is
+    /// the file's flat ggml order transposed into the program's row-major
+    /// `[K, N]` buffer (the binder's own copy); `swap_inject` exchanges the lo
+    /// and inject column blocks of the fused down weight in the program only,
+    /// so the reference still computes the formula on the true weight.
+    fn mix_against_reference(
+        tokens: usize,
+        hc: usize,
+        embedding: usize,
+        low_rank: usize,
+        inject_rows: usize,
+        swap_inject: bool,
+        seed: u64,
+    ) -> MixOutputs {
+        let dtype = Numerics::default()
+            .activation
+            .to_dtype()
+            .expect("the reference activation is a scalar format");
         let mut state = seed;
         let x_data = filled(&mut state, tokens * hc * embedding);
-        let w_norm_data = filled(&mut state, hc * embedding);
-        let w_down_data = filled(&mut state, hc * embedding * low_rank);
+        let w_norm_data = filled(&mut state, embedding * hc);
+        let w_down_inject_data = filled(&mut state, hc * embedding * (low_rank + inject_rows));
         let w_up_data = filled(&mut state, low_rank * hc * embedding);
-        let w_inject_data = with_inject.then(|| filled(&mut state, hc * embedding * hc));
-        let eps_data = alloc::vec![1e-6f32; tokens];
+        let eps_data = alloc::vec![1e-6; tokens];
+        let mut w_down_program_source = w_down_inject_data.clone();
+        if swap_inject {
+            swap_inject_block(
+                &mut w_down_program_source,
+                hc * embedding,
+                low_rank,
+                inject_rows,
+            );
+        }
 
         let mut program = Vec::new();
         let x = input_leaf(
             &mut program,
-            DType::FLOAT32,
+            dtype,
             alloc::vec![
                 Extent::Symbolic(0),
                 Extent::Static(hc as u32),
@@ -156,45 +278,38 @@ pub(super) mod hyper_connection_tests {
         );
         let w_norm = input_leaf(
             &mut program,
-            DType::FLOAT32,
-            alloc::vec![Extent::Static(hc as u32), Extent::Static(embedding as u32)],
+            dtype,
+            alloc::vec![Extent::Static(embedding as u32), Extent::Static(hc as u32)],
             "w_norm",
         );
-        let w_down = input_leaf(
+        let w_down_inject = input_leaf(
             &mut program,
-            DType::FLOAT32,
+            dtype,
             alloc::vec![
-                Extent::Static(hc as u32),
-                Extent::Static(embedding as u32),
-                Extent::Static(low_rank as u32)
+                Extent::Static((hc * embedding) as u32),
+                Extent::Static((low_rank + inject_rows) as u32)
             ],
-            "w_down",
+            "w_down_inject",
         );
         let w_up = input_leaf(
             &mut program,
-            DType::FLOAT32,
+            dtype,
             alloc::vec![
                 Extent::Static(low_rank as u32),
-                Extent::Static(hc as u32),
-                Extent::Static(embedding as u32)
+                Extent::Static((hc * embedding) as u32)
             ],
             "w_up",
         );
-        let w_inject = with_inject.then(|| {
-            input_leaf(
-                &mut program,
-                DType::FLOAT32,
-                alloc::vec![
-                    Extent::Static(hc as u32),
-                    Extent::Static(embedding as u32),
-                    Extent::Static(hc as u32)
-                ],
-                "w_inject",
-            )
-        });
         let inv_dim = count_constant(&mut program, embedding as u32);
-        let eps = symbolic_leaf(&mut program, DType::FLOAT32, "eps");
-        let inv_hc = scalar_constant(&mut program, 1.0 / hc as f32);
+        let eps = symbolic_leaf(&mut program, dtype, "eps");
+        let hc_scalar = scalar_constant(&mut program, hc as _);
+        let inv_hc = elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Reciprocal,
+            &[(hc_scalar, "->")],
+        )
+        .expect("hc reciprocal lowers");
         let one = scalar_constant(&mut program, 1.0);
 
         let (mixed, inject) = append_hyper_connection_mix(
@@ -205,22 +320,30 @@ pub(super) mod hyper_connection_tests {
             inv_hc,
             one,
             w_norm,
-            w_down,
+            w_down_inject,
             w_up,
-            w_inject,
+            hc as u32,
+            embedding as u32,
+            low_rank as u32,
+            inject_rows as u32,
+            dtype,
         )
         .expect("hyper-connection mix lowers");
 
-        let mut named: Vec<(&str, &[f32])> = alloc::vec![
+        let w_norm_program = transposed(&w_norm_data, embedding, hc);
+        let w_down_program = transposed(
+            &w_down_program_source,
+            hc * embedding,
+            low_rank + inject_rows,
+        );
+        let w_up_program = transposed(&w_up_data, low_rank, hc * embedding);
+        let named = alloc::vec![
             ("x", x_data.as_slice()),
-            ("w_norm", w_norm_data.as_slice()),
-            ("w_down", w_down_data.as_slice()),
-            ("w_up", w_up_data.as_slice()),
+            ("w_norm", w_norm_program.as_slice()),
+            ("w_down_inject", w_down_program.as_slice()),
+            ("w_up", w_up_program.as_slice()),
             ("eps", eps_data.as_slice()),
         ];
-        if let Some(w_inject_data) = w_inject_data.as_deref() {
-            named.push(("w_inject", w_inject_data));
-        }
         let mut outputs = alloc::vec![mixed];
         if let Some(inject) = inject {
             outputs.push(inject);
@@ -235,37 +358,26 @@ pub(super) mod hyper_connection_tests {
             hc,
             embedding,
             low_rank,
+            inject_rows,
             &x_data,
             &w_norm_data,
-            &w_down_data,
+            &w_down_inject_data,
             &w_up_data,
-            w_inject_data.as_deref(),
             1e-6,
         );
-        let max_abs_diff_mixed = mixed_values
-            .iter()
-            .zip(expected_mixed.iter())
-            .map(|(actual, expected)| (f64::from(*actual) - expected).abs())
-            .fold(0.0f64, f64::max);
-        assert!(
-            max_abs_diff_mixed <= 1e-5,
-            "mixed max-abs diff {max_abs_diff_mixed} exceeds 1e-5"
-        );
-
-        if let Some(inject_node) = inject {
-            let (inject_values, _) = evaluated.get(inject_node).expect("inject output present");
-            let expected_inject =
-                expected_inject.expect("reference computed inject when w_inject was Some");
-            let max_abs_diff_inject = inject_values
-                .iter()
-                .zip(expected_inject.iter())
-                .map(|(actual, expected)| (f64::from(*actual) - expected).abs())
-                .fold(0.0f64, f64::max);
-            assert!(
-                max_abs_diff_inject <= 1e-5,
-                "inject max-abs diff {max_abs_diff_inject} exceeds 1e-5"
-            );
-        }
+        let inject_values = inject.map(|inject| {
+            evaluated
+                .get(inject)
+                .expect("inject output present")
+                .0
+                .to_vec()
+        });
+        (
+            mixed_values.to_vec(),
+            expected_mixed,
+            inject_values,
+            expected_inject,
+        )
     }
 
     #[test]
@@ -285,20 +397,30 @@ pub(super) mod hyper_connection_tests {
         assert_mix_matches_reference(2, 2, 3, 2, false, 0xd1b5_4a32_d192_ed03);
     }
 
-    #[test]
-    fn combine_matches_f64_reference() {
-        let tokens = 3usize;
-        let hc = 2usize;
-        let embedding = 4usize;
-        let mut state = 0xbf58_476d_1ce4_e5b9u64;
+    /// The combine program at `(tokens, hc, embedding)`, fed the builder's
+    /// `inject` scatter weight and compared against
+    /// [`hc_combine_f64_reference`] fed `expected_inject`: the largest
+    /// absolute difference and how many elements exceed
+    /// [`HYPER_CONNECTION_TOLERANCE`].
+    fn combine_against_reference(
+        tokens: usize,
+        hc: usize,
+        embedding: usize,
+        inject: &[f32],
+        expected_inject: &[f64],
+        seed: u64,
+    ) -> (f64, usize) {
+        let dtype = Numerics::default()
+            .activation
+            .to_dtype()
+            .expect("the reference activation is a scalar format");
+        let mut state = seed;
         let residual_data = filled(&mut state, tokens * hc * embedding);
         let block_out_data = filled(&mut state, tokens * embedding);
-        let inject_data = filled(&mut state, tokens * hc);
-
         let mut program = Vec::new();
         let residual = input_leaf(
             &mut program,
-            DType::FLOAT32,
+            dtype,
             alloc::vec![
                 Extent::Symbolic(0),
                 Extent::Static(hc as u32),
@@ -308,58 +430,133 @@ pub(super) mod hyper_connection_tests {
         );
         let block_out = input_leaf(
             &mut program,
-            DType::FLOAT32,
+            dtype,
             alloc::vec![Extent::Symbolic(0), Extent::Static(embedding as u32)],
             "block_out",
         );
-        let inject = input_leaf(
+        let inject_leaf = input_leaf(
             &mut program,
-            DType::FLOAT32,
+            dtype,
             alloc::vec![Extent::Symbolic(0), Extent::Static(hc as u32)],
             "inject",
         );
-        let inv_hc = scalar_constant(&mut program, 1.0 / hc as f32);
+        let hc_scalar = scalar_constant(&mut program, hc as _);
+        let inv_hc = elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Reciprocal,
+            &[(hc_scalar, "->")],
+        )
+        .expect("hc reciprocal lowers");
         let one = scalar_constant(&mut program, 1.0);
         let two = scalar_constant(&mut program, 2.0);
-
         let combined = append_hyper_connection_combine(
             &mut program,
             residual,
             block_out,
-            inject,
+            inject_leaf,
             inv_hc,
             one,
             two,
+            dtype,
         )
         .expect("hyper-connection combine lowers");
-
         let named: Vec<(&str, &[f32])> = alloc::vec![
             ("residual", residual_data.as_slice()),
             ("block_out", block_out_data.as_slice()),
-            ("inject", inject_data.as_slice()),
+            ("inject", inject),
         ];
         let evaluated = crate::cpu::evaluate_named(&program, &[tokens as u64], &named, &[combined])
             .expect("combine evaluates");
         let (combined_values, _) = evaluated.get(combined).expect("combined output present");
-
-        let inject_f64: Vec<f64> = inject_data.iter().map(|value| f64::from(*value)).collect();
         let expected = hc_combine_f64_reference(
             tokens,
             hc,
             embedding,
             &residual_data,
             &block_out_data,
-            &inject_f64,
+            expected_inject,
         );
-        let max_abs_diff = combined_values
-            .iter()
-            .zip(expected.iter())
-            .map(|(actual, expected)| (f64::from(*actual) - expected).abs())
-            .fold(0.0f64, f64::max);
+        max_abs_and_beyond(combined_values, &expected, 1e-5)
+    }
+
+    #[test]
+    fn combine_matches_f64_reference() {
+        let tokens = 3usize;
+        let hc = 2usize;
+        let embedding = 4usize;
+        let mut state = 0xbf58_476d_1ce4_e5b9u64;
+        let inject_data = filled(&mut state, tokens * hc);
+        let inject_reference: Vec<_> = inject_data.iter().map(|value| (*value).into()).collect();
+        let (max_abs_diff, beyond) = combine_against_reference(
+            tokens,
+            hc,
+            embedding,
+            &inject_data,
+            &inject_reference,
+            0xbf58_476d_1ce4_e5b9,
+        );
+        assert_eq!(
+            beyond, 0,
+            "combine count beyond tolerance, max abs difference {max_abs_diff}"
+        );
+    }
+
+    #[test]
+    fn a_fused_down_inject_mix_matches_the_incumbent_formula() {
+        let (mixed, expected_mixed, inject, expected_inject) =
+            mix_against_reference(2, 4, 8, 3, 4, false, 0x2545_f491_4f6c_dd1d);
+        let (max_abs_mixed, beyond_mixed) = max_abs_and_beyond(&mixed, &expected_mixed, 1e-5);
+        assert_eq!(
+            beyond_mixed, 0,
+            "mixed count beyond tolerance, max abs difference {max_abs_mixed}"
+        );
+        let inject = inject.expect("inject_rows 4 returns an inject block");
+        let expected_inject =
+            expected_inject.expect("the reference computes inject when inject_rows > 0");
+        let (max_abs_inject, beyond_inject) = max_abs_and_beyond(&inject, &expected_inject, 1e-5);
+        assert_eq!(
+            beyond_inject, 0,
+            "inject count beyond tolerance, max abs difference {max_abs_inject}"
+        );
+        let (max_abs_combined, beyond_combined) =
+            combine_against_reference(2, 4, 8, &inject, &expected_inject, 0x2545_f491_4f6c_dd1d);
+        assert_eq!(
+            beyond_combined, 0,
+            "combine count beyond tolerance, max abs difference {max_abs_combined}"
+        );
+        println!(
+            "fused: mixed max abs {max_abs_mixed} beyond {beyond_mixed}, inject max abs {max_abs_inject} beyond {beyond_inject}, combine max abs {max_abs_combined} beyond {beyond_combined}"
+        );
+    }
+
+    #[test]
+    fn a_swapped_inject_slice_changes_the_mix() {
+        let (mixed, expected_mixed, inject, expected_inject) =
+            mix_against_reference(2, 4, 8, 3, 4, true, 0x2545_f491_4f6c_dd1d);
+        let (max_abs_mixed, beyond_mixed) = max_abs_and_beyond(&mixed, &expected_mixed, 1e-5);
         assert!(
-            max_abs_diff <= 1e-5,
-            "combine max-abs diff {max_abs_diff} exceeds 1e-5"
+            beyond_mixed > 0,
+            "a swapped inject slice must move the mix, max abs difference {max_abs_mixed}"
         );
+        let (max_abs_inject, beyond_inject) = max_abs_and_beyond(
+            &inject.expect("inject_rows 4 returns an inject block"),
+            &expected_inject.expect("the reference computes inject when inject_rows > 0"),
+            1e-5,
+        );
+        assert!(
+            beyond_inject > 0,
+            "a swapped inject slice must move the inject, max abs difference {max_abs_inject}"
+        );
+        println!(
+            "swapped: mixed max abs {max_abs_mixed} beyond {beyond_mixed}, inject max abs {max_abs_inject} beyond {beyond_inject}"
+        );
+    }
+
+    #[test]
+    fn a_head_mix_has_no_inject() {
+        let inject_present = assert_mix_matches_reference(2, 4, 8, 3, false, 0xd1b5_4a32_d192_ed03);
+        assert!(!inject_present, "inject_rows 0 must return no inject");
     }
 }
 

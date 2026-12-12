@@ -117,6 +117,8 @@ pub mod hobbit;
 pub mod hobbit_plan;
 #[cfg(feature = "std")]
 mod hobbit_settings;
+#[cfg(all(test, feature = "std"))]
+mod hyper_connection_layout_tests;
 #[cfg(feature = "std")]
 mod moe_expert_precision_settings;
 #[cfg(any(test, all(feature = "std", feature = "metal", target_os = "macos")))]
