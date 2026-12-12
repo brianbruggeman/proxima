@@ -1848,7 +1848,7 @@ impl AttentionRowSchedule {
         }
     }
 
-    /// The part of the schedule that moves the form `lower` writes: what `Plan::set_attention_variant` and the
+    /// The part of the schedule that moves the form `lower` writes: what a plan's `Submission` attention variant and the
     /// attention-variant emit entries state to `lower` through [`EmitKnobs::attention_schedule`]. Every axis
     /// that changes kernel text alone is left out.
     #[cfg(feature = "metal-attn-variants")]

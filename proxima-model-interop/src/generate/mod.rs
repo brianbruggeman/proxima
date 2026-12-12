@@ -126,12 +126,6 @@ use omega::backend::set_math_mode;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use omega::backend::refit_symbols;
 #[cfg(all(
-    feature = "metal",
-    feature = "metal-attn-variants",
-    target_os = "macos"
-))]
-use omega::backend::set_attention_variant;
-#[cfg(all(
     feature = "instrument",
     any(feature = "cuda", all(feature = "metal", target_os = "macos"))
 ))]

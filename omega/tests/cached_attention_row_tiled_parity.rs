@@ -68,6 +68,22 @@ fn assert_storage_mismatch(error: omega::EmitError, selected: &str) {
     }
 }
 
+fn plan_under(
+    fixture: &Fixture,
+    named: &[(&str, QuantizedBlock<'_>)],
+    roots: &[NodeId],
+    policy: NumericPolicy,
+    variant: omega::AttentionVariant,
+) -> Result<omega::Plan, omega::MetalError> {
+    support::plan_under_variant(
+        (&fixture.program, &fixture.symbols),
+        named,
+        roots,
+        policy,
+        variant,
+    )
+}
+
 const VERIFY_ROWS: [usize; 4] = [2, 5, 17, 49];
 const CACHED_LENGTHS: [usize; 6] = [31, 33, 199, 511, 1099, 2047];
 const TOLERANCE: f32 = 1e-4;
@@ -1019,29 +1035,43 @@ fn card_13_mma_precision_f16_exact_fixture_preserves_attention_output_bits() {
         .node;
     let roots = [root];
     let named = as_packed_named_blocks(&fixture.named);
-    let mut f32_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the explicit F32 MMA plan builds");
-    let plan_storage_mismatch = f32_plan.set_attention_variant(omega::AttentionVariant {
-        kv_storage: omega::Codec::from_name("bf8"),
-        ..omega::AttentionVariant::default()
-    });
-    assert_storage_mismatch(plan_storage_mismatch.expect_err("a bf8 selection against dense buffers is refused"), "bf8");
-    f32_plan
-        .set_attention_variant(omega::AttentionVariant {
+    let plan_storage_mismatch = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
+            kv_storage: omega::Codec::from_name("bf8"),
+            ..omega::AttentionVariant::default()
+        },
+    );
+    match plan_storage_mismatch {
+        Err(omega::MetalError::Emit(error)) => assert_storage_mismatch(error, "bf8"),
+        Err(other) => panic!("expected an emit error from creation, got {other:?}"),
+        Ok(_) => panic!("a bf8 selection against dense buffers is refused at creation"),
+    }
+    let f32_plan = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             mma_precision: omega::AttentionMmaPrecision::F32,
             ..omega::AttentionVariant::default()
-        })
-        .expect("F32 MMA is an admitted variant");
-    let mut f16_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the explicit F16 MMA plan builds");
-    f16_plan
-        .set_attention_variant(omega::AttentionVariant {
+        },
+    )
+    .expect("F32 MMA is an admitted variant");
+    let f16_plan = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             mma_precision: omega::AttentionMmaPrecision::F16,
             ..omega::AttentionVariant::default()
-        })
-        .expect("F16 MMA is an admitted variant");
+        },
+    )
+    .expect("F16 MMA is an admitted variant");
     let f32_keys = f32_plan
         .kernel_keys()
         .expect("F32 plan exposes its pipeline identities");
@@ -1103,55 +1133,44 @@ fn card_15_v_reuse_device_keeps_query_rows_independent() {
         .node;
     let roots = [root];
     let named = as_packed_named_blocks(&fixture.named);
-    let mut legacy_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the legacy row-tiled plan builds");
-    legacy_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F32,
-            ..omega::AttentionVariant::default()
-        })
-        .expect("the explicit F32 legacy plan is admitted");
-    let mut shared_k_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the shared K control plan builds");
-    shared_k_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F32,
-            kv_reuse: omega::AttentionKvReuse::SharedK,
-            ..omega::AttentionVariant::default()
-        })
-        .expect("the shared K control is admitted");
-    let mut shared_kv_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the shared K/V plan builds");
-    shared_kv_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F32,
-            kv_reuse: omega::AttentionKvReuse::SharedKv,
-            ..omega::AttentionVariant::default()
-        })
-        .expect("the shared K/V plan is admitted");
-    let mut shared_k_f16_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the F16 shared K control plan builds");
-    shared_k_f16_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F16,
-            kv_reuse: omega::AttentionKvReuse::SharedK,
-            ..omega::AttentionVariant::default()
-        })
-        .expect("the F16 shared K control is admitted");
-    let mut shared_kv_f16_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the F16 shared K/V plan builds");
-    shared_kv_f16_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F16,
-            kv_reuse: omega::AttentionKvReuse::SharedKv,
-            ..omega::AttentionVariant::default()
-        })
-        .expect("the F16 shared K/V plan is admitted");
+    let variant_plan = |mma_precision, kv_reuse| {
+        plan_under(
+            &fixture,
+            &named,
+            &roots,
+            policy,
+            omega::AttentionVariant {
+                mma_precision,
+                kv_reuse,
+                ..omega::AttentionVariant::default()
+            },
+        )
+    };
+    let legacy_plan = variant_plan(
+        omega::AttentionMmaPrecision::F32,
+        omega::AttentionKvReuse::Legacy,
+    )
+    .expect("the explicit F32 legacy plan is admitted");
+    let shared_k_plan = variant_plan(
+        omega::AttentionMmaPrecision::F32,
+        omega::AttentionKvReuse::SharedK,
+    )
+    .expect("the shared K control is admitted");
+    let shared_kv_plan = variant_plan(
+        omega::AttentionMmaPrecision::F32,
+        omega::AttentionKvReuse::SharedKv,
+    )
+    .expect("the shared K/V plan is admitted");
+    let shared_k_f16_plan = variant_plan(
+        omega::AttentionMmaPrecision::F16,
+        omega::AttentionKvReuse::SharedK,
+    )
+    .expect("the F16 shared K control is admitted");
+    let shared_kv_f16_plan = variant_plan(
+        omega::AttentionMmaPrecision::F16,
+        omega::AttentionKvReuse::SharedKv,
+    )
+    .expect("the F16 shared K/V plan is admitted");
 
     let legacy_keys = legacy_plan
         .kernel_keys()
@@ -1273,15 +1292,17 @@ fn card_16_tile_height_plan_dispatches_rows16_and_matches_cpu_payload() {
     let roots = [fixture.logits];
     let legacy_plan = omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
         .expect("the legacy plan resolves");
-    let mut rows16_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the rows16 candidate plan resolves");
-    rows16_plan
-        .set_attention_variant(omega::AttentionVariant {
+    let rows16_plan = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             tile_height: omega::AttentionTileHeight::Rows16,
             ..omega::AttentionVariant::default()
-        })
-        .expect("the 16-row tile fits the selected shape");
+        },
+    )
+    .expect("the rows16 candidate plan resolves: the 16-row tile fits the selected shape");
     let legacy_keys = legacy_plan
         .kernel_keys()
         .expect("legacy keys are collected");
@@ -1308,17 +1329,19 @@ fn card_17_query_parallelism_plan_preserves_shared_kv_and_matches_cpu_payload() 
     let expected = f32_oracle(&fixture, policy);
     let named = as_packed_named_blocks(&fixture.named);
     let roots = [fixture.logits];
-    let mut query_parallel_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the Granite-shaped query-parallel plan resolves");
-    query_parallel_plan
-        .set_attention_variant(omega::AttentionVariant {
+    let query_parallel_plan = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             kv_reuse: omega::AttentionKvReuse::SharedKv,
             tile_height: omega::AttentionTileHeight::Rows8,
             query_parallelism: omega::AttentionQueryParallelism::SimdgroupRows,
             ..omega::AttentionVariant::default()
-        })
-        .expect("query parallelism composes with shared K/V staging");
+        },
+    )
+    .expect("the query-parallel plan resolves: query parallelism composes with shared K/V staging");
     let keys = query_parallel_plan
         .kernel_keys()
         .expect("query-parallel pipeline identities are collected");
@@ -1342,33 +1365,37 @@ fn card_18_prefetch_plan_executes_with_a_partial_live_cache_block() {
     let fixture = fixture_with(8, 31, Geometry::TWO_QUERY_GROUPS);
     let named = as_packed_named_blocks(&fixture.named);
     let roots = [fixture.logits];
-    let mut baseline_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the F16 baseline plan resolves");
-    baseline_plan
-        .set_attention_variant(omega::AttentionVariant {
+    let baseline_plan = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             mma_precision: omega::AttentionMmaPrecision::F16,
             kv_reuse: omega::AttentionKvReuse::SharedKv,
             tile_height: omega::AttentionTileHeight::Rows8,
             query_parallelism: omega::AttentionQueryParallelism::SimdgroupRows,
             ..omega::AttentionVariant::default()
-        })
-        .expect("the F16 SharedKv baseline is admitted");
+        },
+    )
+    .expect("the F16 SharedKv baseline is admitted");
     let baseline = omega::execute_plan_named(&baseline_plan, &named)
         .expect("the F16 SharedKv baseline executes");
-    let mut prefetch_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the partial-cache prefetch plan resolves");
-    prefetch_plan
-        .set_attention_variant(omega::AttentionVariant {
+    let prefetch_plan = plan_under(
+        &fixture,
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             mma_precision: omega::AttentionMmaPrecision::F16,
             kv_reuse: omega::AttentionKvReuse::SharedKv,
             tile_height: omega::AttentionTileHeight::Rows8,
             query_parallelism: omega::AttentionQueryParallelism::SimdgroupRows,
             prefetch: omega::AttentionPrefetch::NextBlock,
             ..omega::AttentionVariant::default()
-        })
-        .expect("the F16 prefetch variant fits the partial-cache fixture");
+        },
+    )
+    .expect("the F16 prefetch variant fits the partial-cache fixture");
     let keys = prefetch_plan
         .kernel_keys()
         .expect("prefetch pipeline identities are collected");
@@ -1395,31 +1422,25 @@ fn card_19_simd_topology_plans_match_cpu_and_keep_axes_fixed() {
     let expected = f32_oracle(&fixture, policy);
     let named = as_packed_named_blocks(&fixture.named);
     let roots = [fixture.logits];
-    let mut per_head_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the per-head topology plan resolves");
-    per_head_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F32,
-            kv_reuse: omega::AttentionKvReuse::SharedKv,
-            tile_height: omega::AttentionTileHeight::Rows16,
-            simd_topology: omega::AttentionSimdTopology::PerHead,
-            simdgroup_count: omega::AttentionSimdgroupCount::Legacy,
-            ..omega::AttentionVariant::default()
-        })
+    let topology_plan = |simd_topology| {
+        plan_under(
+            &fixture,
+            &named,
+            &roots,
+            policy,
+            omega::AttentionVariant {
+                mma_precision: omega::AttentionMmaPrecision::F32,
+                kv_reuse: omega::AttentionKvReuse::SharedKv,
+                tile_height: omega::AttentionTileHeight::Rows16,
+                simd_topology,
+                simdgroup_count: omega::AttentionSimdgroupCount::Legacy,
+                ..omega::AttentionVariant::default()
+            },
+        )
+    };
+    let per_head_plan = topology_plan(omega::AttentionSimdTopology::PerHead)
         .expect("the per-head topology is admitted");
-    let mut grouped_plan =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the grouped-query topology plan resolves");
-    grouped_plan
-        .set_attention_variant(omega::AttentionVariant {
-            mma_precision: omega::AttentionMmaPrecision::F32,
-            kv_reuse: omega::AttentionKvReuse::SharedKv,
-            tile_height: omega::AttentionTileHeight::Rows16,
-            simd_topology: omega::AttentionSimdTopology::GroupedQueries,
-            simdgroup_count: omega::AttentionSimdgroupCount::Legacy,
-            ..omega::AttentionVariant::default()
-        })
+    let grouped_plan = topology_plan(omega::AttentionSimdTopology::GroupedQueries)
         .expect("the grouped-query topology is admitted");
     let per_head_keys = per_head_plan
         .kernel_keys()

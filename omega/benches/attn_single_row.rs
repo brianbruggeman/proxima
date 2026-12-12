@@ -79,15 +79,17 @@ fn bench_single_row_attention(criterion: &mut Criterion) {
         let decode_split =
             omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
                 .expect("the single-query decode-split plan resolves");
-        let mut row_tiled =
-            omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-                .expect("the single-query row-tiled candidate plan resolves");
-        row_tiled
-            .set_attention_variant(omega::AttentionVariant {
+        let row_tiled = support::plan_under_variant(
+            (&fixture.program, &fixture.symbols),
+            &named,
+            &roots,
+            policy,
+            omega::AttentionVariant {
                 kv_reuse: omega::AttentionKvReuse::SharedK,
                 ..omega::AttentionVariant::default()
-            })
-            .expect("the single-query shared-K variant is admitted");
+            },
+        )
+        .expect("the single-query row-tiled candidate plan resolves under its admitted variant");
         assert!(
             row_tiled
                 .kernel_keys()

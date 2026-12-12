@@ -250,7 +250,7 @@ pub struct EmitKnobs {
     /// Element type of every node a plan's elementwise ops read, keyed by producing node. Not a switch: `plan_from_prepared` fills it from the program so an operand is read in the dtype of the node that wrote it; an absent node reads in the op's own dtype.
     #[cfg_attr(feature = "std", serde(skip), setting(skip))]
     pub operand_dtypes: OperandDtypes,
-    /// The form-changing part of the attention row schedule a plan renders under: `executes_for` writes it into the facts `lower` reads, so the form on each op and the kernel text agree. Not a switch: `Plan::set_attention_variant` and the attention-variant emit entries fill it from the selected variant; the neutral value is the Legacy schedule.
+    /// The form-changing part of the attention row schedule a plan renders under: `executes_for` writes it into the facts `lower` reads, so the form on each op and the kernel text agree. Not a switch: a plan's `Submission` attention variant and the attention-variant emit entries fill it from the selected variant; the neutral value is the Legacy schedule.
     #[cfg_attr(feature = "std", serde(skip), setting(skip))]
     pub attention_schedule: AttentionSchedule,
 }

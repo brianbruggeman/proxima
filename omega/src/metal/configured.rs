@@ -86,6 +86,7 @@ pub fn plan_named_with_config_and_placed_inputs(
         outputs,
         (config.numeric, fuse_cached_attention),
         (None, placed_input_nodes),
+        submission,
     )
     .map_err(|error| MetalError::CompileFailed {
         log: error.to_string(),
@@ -164,6 +165,8 @@ pub(crate) fn plan_configured_lowered(
         });
     }
     plan.dense_mma_input_layout = config.dense_mma_input_layout.plan_layout();
+    #[cfg(feature = "metal-attn-variants")]
+    plan.adopt_attention_variant()?;
     plan.configured_input_contract = blocks
         .iter()
         .map(input_contract)

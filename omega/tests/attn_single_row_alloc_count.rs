@@ -47,15 +47,17 @@ fn a_warm_single_query_shared_k_plan_allocates_like_the_decode_split() {
 
     let legacy = omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
         .expect("the single-query decode plan resolves");
-    let mut shared_k =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the single-query shared-K candidate plan resolves");
-    shared_k
-        .set_attention_variant(omega::AttentionVariant {
+    let shared_k = support::plan_under_variant(
+        (&fixture.program, &fixture.symbols),
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             kv_reuse: omega::AttentionKvReuse::SharedK,
             ..omega::AttentionVariant::default()
-        })
-        .expect("the single-query shared-K variant is admitted");
+        },
+    )
+    .expect("the single-query shared-K candidate plan resolves under its admitted variant");
     assert!(
         shared_k
             .kernel_keys()

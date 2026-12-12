@@ -50,15 +50,17 @@ fn single_query_attention_arms_report_per_op_gpu_time() {
 
     let legacy = omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
         .expect("the decode-split plan resolves");
-    let mut row_tiled =
-        omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("the row-tiled candidate plan resolves");
-    row_tiled
-        .set_attention_variant(omega::AttentionVariant {
+    let row_tiled = support::plan_under_variant(
+        (&fixture.program, &fixture.symbols),
+        &named,
+        &roots,
+        policy,
+        omega::AttentionVariant {
             kv_reuse: omega::AttentionKvReuse::SharedK,
             ..omega::AttentionVariant::default()
-        })
-        .expect("the single-query shared-K variant is admitted");
+        },
+    )
+    .expect("the row-tiled candidate plan resolves under its admitted variant");
 
     let (_, legacy_timings) =
         omega::execute_plan_named_with_placements_op_timed(&legacy, &named, &[], &[])

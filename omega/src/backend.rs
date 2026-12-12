@@ -431,6 +431,43 @@ pub struct Submission {
     pub command_buffer_chunks: u32,
     /// Whether the plan is decode-shaped (one new token); the split count above applies only then.
     pub decode_shaped: bool,
+    /// Cached-attention axes the plan lowers under; `None` keeps the default schedule, and a
+    /// backend other than Metal refuses a requested variant at creation.
+    #[cfg(all(
+        feature = "metal",
+        target_os = "macos",
+        feature = "metal-attn-variants"
+    ))]
+    pub attention_variant: Option<crate::AttentionVariant>,
+}
+
+impl Submission {
+    /// The facts a plan under this submission lowers with: `facts` themselves unless a variant
+    /// names an attention schedule, which only the Metal driver can honour.
+    ///
+    /// # Errors
+    /// [`BackendError::AttentionVariantRequiresMetal`] when a variant is requested for another
+    /// driver; the emit error of an axis the Metal emitter cannot render.
+    #[cfg(proxima_lower_front)]
+    fn facts_for(&self, driver: Driver, facts: Executes) -> Result<Executes, BackendError> {
+        #[cfg(all(
+            feature = "metal",
+            target_os = "macos",
+            feature = "metal-attn-variants"
+        ))]
+        if let Some(variant) = self.attention_variant {
+            if !matches!(driver, Driver::Gpu(GpuDriver::Metal)) {
+                return Err(BackendError::AttentionVariantRequiresMetal);
+            }
+            let (_, row_schedule) = crate::msl::AttentionMmaSelection::from_variant(variant)
+                .map_err(|(axis, value)| {
+                    crate::EmitError::CachedAttentionVariantAxisNotSupported { axis, value }
+                })?;
+            return Ok(facts.with_attention_schedule(row_schedule.attention_schedule()));
+        }
+        let _ = driver;
+        Ok(facts)
+    }
 }
 
 /// The program, symbols, named blocks and outputs an entry plans over.
@@ -1158,6 +1195,7 @@ fn plan_driver_configured(
             outputs,
             (driver.for_config(config), true),
             (None, &[]),
+            submission,
         );
         (blocks, front)
     });
@@ -1726,8 +1764,10 @@ pub(crate) fn lower_front<'program>(
     outputs: &[NodeId],
     knobs: (NumericPolicy, bool),
     storage_and_placed: (Option<NumericFormat>, &[NodeId]),
+    submission: Submission,
 ) -> Result<Front<'program>, BackendError> {
-    let facts = driver_facts(driver.into(), config)?;
+    let driver = driver.into();
+    let facts = submission.facts_for(driver, driver_facts(driver, config)?)?;
     let lowered = lower_under(
         &facts,
         config,
@@ -1823,6 +1863,7 @@ fn plan_driver_named(
             outputs,
             (driver.under(numeric, exact), NAMED_FUSES_CACHED_ATTENTION),
             (None, &[]),
+            submission,
         );
         (blocks, front)
     });
@@ -2452,32 +2493,6 @@ pub fn probe_pads_kv(
     }
 }
 
-/// Applies the selected cached-attention axes to a Metal plan before its
-/// attention pipelines resolve.
-#[cfg(all(
-    feature = "metal",
-    target_os = "macos",
-    feature = "metal-attn-variants"
-))]
-pub fn set_attention_variant(
-    plan: &mut Plan,
-    variant: crate::AttentionVariant,
-) -> Result<(), BackendError> {
-    match plan {
-        #[cfg(feature = "cpu")]
-        Plan::Cpu(_) => Err(BackendError::AttentionVariantRequiresMetal),
-        Plan::Metal(metal_plan) => Ok(metal_plan.set_attention_variant(variant)?),
-        #[cfg(feature = "wgpu-backend")]
-        Plan::Wgpu(_) => Err(BackendError::AttentionVariantRequiresMetal),
-        #[cfg(feature = "cuda-driver")]
-        Plan::Cuda(_) => Err(BackendError::AttentionVariantRequiresMetal),
-        #[cfg(feature = "cuda-driver")]
-        Plan::Rocm(_) => Err(BackendError::AttentionVariantRequiresMetal),
-        #[cfg(not(any(feature = "cpu", feature = "wgpu-backend", feature = "cuda-driver")))]
-        _ => match *plan {},
-    }
-}
-
 /// Registers the page-aligned, process-lifetime mapping backing a loaded
 /// checkpoint's tensor bytes -- see `metal::register_checkpoint_mapping`'s
 /// own doc for the mechanism this feeds. A no-op unless the Metal backend is
@@ -2943,6 +2958,7 @@ pub(crate) fn plan_wgpu_blocks(
         outputs,
         (numeric_policy, false),
         (None, &[]),
+        Submission::default(),
     )
     .map_err(wgpu_facts_error)?;
     plan_wgpu_lowered(blocks, config, front)

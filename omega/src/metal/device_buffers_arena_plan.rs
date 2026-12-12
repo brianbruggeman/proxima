@@ -1953,31 +1953,23 @@ pub(super) struct MergedPlanState {
 }
 
 impl Plan {
-    /// Selects the cached-attention variant before the next execution.
-    /// Resolved pipelines are discarded so selected attention axes receive
-    /// independent compiled pipelines.
-    #[cfg(feature = "metal-attn-variants")]
-    pub fn set_attention_variant(
-        &mut self,
-        variant: crate::AttentionVariant,
-    ) -> Result<(), EmitError> {
+    /// Adopts the cached-attention variant the plan's [`crate::backend::Submission`] named: the
+    /// ops were already lowered under its schedule, so this validates each axis against them and
+    /// stores the selection and schedule the pipelines key on. Runs once, inside creation.
+    #[cfg(all(feature = "metal-attn-variants", feature = "metal"))]
+    pub(super) fn adopt_attention_variant(&mut self) -> Result<(), EmitError> {
+        let Some(variant) = self.rebind.submission.attention_variant else {
+            return Ok(());
+        };
         for bound in &self.prepared.resolved {
-            crate::msl::validate_attention_variant_storage(
-                bound,
-                variant.kv_storage,
-            )?;
+            crate::msl::validate_attention_variant_storage(bound, variant.kv_storage)?;
         }
         let (mma_selection, row_schedule) =
             crate::msl::AttentionMmaSelection::from_variant(variant).map_err(|(axis, value)| {
                 EmitError::CachedAttentionVariantAxisNotSupported { axis, value }
             })?;
-        let projection = row_schedule.attention_schedule();
-        let facts = self.rebind.facts.with_attention_schedule(projection);
-        let mut scheduled = self.prepared.resolved.clone();
-        let facts_policy = crate::bind_plan::binding_policy(self.rebind.numeric_policy, &facts);
-        crate::lowering::lower(&mut scheduled, facts_policy, &facts);
         #[cfg(feature = "metal-attn-split-rows")]
-        for bound in &scheduled {
+        for bound in &self.prepared.resolved {
             crate::msl::validate_tile_height_selection(bound, self.numeric_policy, row_schedule)?;
             crate::msl::validate_query_parallelism_selection(
                 bound,
@@ -1995,18 +1987,16 @@ impl Plan {
         }
         self.attention_mma_selection = mma_selection;
         self.attention_row_schedule = row_schedule;
-        self.emit_knobs = self.emit_knobs.clone().with_attention_schedule(projection);
-        self.rebind.facts = facts;
-        self.prepared.resolved = scheduled;
-        self.resolved_steps.get_mut().take();
-        #[cfg(feature = "metal-horizontal-merge")]
-        self.merged.get_mut().take();
+        self.emit_knobs = self
+            .emit_knobs
+            .clone()
+            .with_attention_schedule(row_schedule.attention_schedule());
         Ok(())
     }
 
     /// Selects the flash attention QK MMA operand layout before the next execution: `None` follows the K cache's
     /// storage layout, `Some(layout)` stages Q and K in `layout` (`Some(BF32)` is the binary32 dot of legacy).
-    /// Resolved pipelines are discarded, as [`Plan::set_attention_variant`] does.
+    /// Resolved pipelines are discarded.
     #[cfg(feature = "metal-attn-variants")]
     pub fn set_flash_qk_operand(&mut self, layout: Option<FloatLayout>) {
         self.emit_knobs.flash_qk_operand = layout;

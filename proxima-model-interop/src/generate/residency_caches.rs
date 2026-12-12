@@ -789,6 +789,25 @@ fn submission_for(
         dispatch_type,
         command_buffer_chunks,
         decode_shaped: symbols.first().copied() == Some(1),
+        ..omega::backend::Submission::default()
+    }
+}
+
+/// Names the attention variant a multi-row plan lowers under; a decode step keeps the default schedule.
+#[cfg(all(
+    feature = "metal",
+    feature = "metal-attn-variants",
+    target_os = "macos"
+))]
+fn with_attention_variant(
+    submission: omega::backend::Submission,
+    variant: Option<omega::AttentionVariant>,
+    symbols: &[u64],
+) -> omega::backend::Submission {
+    let multi_row = symbols.first().is_some_and(|query_rows| *query_rows > 1);
+    omega::backend::Submission {
+        attention_variant: variant.filter(|_| multi_row),
+        ..submission
     }
 }
 
@@ -4246,6 +4265,13 @@ impl BackendRuntime {
                 let submission = submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
                 #[cfg(not(all(feature = "metal", target_os = "macos")))]
                 let submission = omega::backend::Submission::default();
+                #[cfg(all(
+                    feature = "metal",
+                    feature = "metal-attn-variants",
+                    target_os = "macos"
+                ))]
+                let submission =
+                    with_attention_variant(submission, self.attention_variant, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
                     plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
                 } else if exact_activations {
@@ -4265,16 +4291,6 @@ impl BackendRuntime {
                         submission,
                     )?
                 };
-                #[cfg(all(
-                    feature = "metal",
-                    feature = "metal-attn-variants",
-                    target_os = "macos"
-                ))]
-                if symbols.first().is_some_and(|query_rows| *query_rows > 1)
-                    && let Some(variant) = self.attention_variant
-                {
-                    set_attention_variant(&mut plan, variant)?;
-                }
                 mark_resident(&mut plan, resident_names);
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 if self.plan_time_constants {
@@ -4800,6 +4816,13 @@ impl BackendRuntime {
                 let submission = submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
                 #[cfg(not(all(feature = "metal", target_os = "macos")))]
                 let submission = omega::backend::Submission::default();
+                #[cfg(all(
+                    feature = "metal",
+                    feature = "metal-attn-variants",
+                    target_os = "macos"
+                ))]
+                let submission =
+                    with_attention_variant(submission, self.attention_variant, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
                     plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
                 } else if exact_activations {
@@ -4819,16 +4842,6 @@ impl BackendRuntime {
                         submission,
                     )?
                 };
-                #[cfg(all(
-                    feature = "metal",
-                    feature = "metal-attn-variants",
-                    target_os = "macos"
-                ))]
-                if symbols.first().is_some_and(|query_rows| *query_rows > 1)
-                    && let Some(variant) = self.attention_variant
-                {
-                    set_attention_variant(&mut plan, variant)?;
-                }
                 mark_resident(&mut plan, resident_names);
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 if self.plan_time_constants {
@@ -5003,6 +5016,13 @@ impl BackendRuntime {
                 );
                 #[cfg(not(all(feature = "metal", target_os = "macos")))]
                 let submission = omega::backend::Submission::default();
+                #[cfg(all(
+                    feature = "metal",
+                    feature = "metal-attn-variants",
+                    target_os = "macos"
+                ))]
+                let submission =
+                    with_attention_variant(submission, self.attention_variant, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
                     plan_with_omega_config(
                         config,
@@ -5026,16 +5046,6 @@ impl BackendRuntime {
                         submission,
                     )?
                 };
-                #[cfg(all(
-                    feature = "metal",
-                    feature = "metal-attn-variants",
-                    target_os = "macos"
-                ))]
-                if symbols.first().is_some_and(|query_rows| *query_rows > 1)
-                    && let Some(variant) = self.attention_variant
-                {
-                    set_attention_variant(&mut plan, variant)?;
-                }
                 mark_resident(&mut plan, resident_names);
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 if self.plan_time_constants {
@@ -5556,6 +5566,8 @@ impl BackendRuntime {
             input_placements.iter().map(|(node, _, _)| *node).collect();
         let submission =
             submission_for(numerics.dispatch_type, numerics.command_buffer_chunks, symbols);
+        #[cfg(feature = "metal-attn-variants")]
+        let submission = with_attention_variant(submission, numerics.attention_variant, symbols);
         let mut plan = if let Some(config) = numerics.omega_runtime {
             omega::metal::plan_named_with_config_and_placed_inputs(
                 program,
@@ -5588,13 +5600,6 @@ impl BackendRuntime {
             plan.mark_plan_time_constants_resident();
         }
         plan.set_math_mode(numerics.math_mode)?;
-        #[cfg(feature = "metal-attn-variants")]
-        if symbols.first().is_some_and(|query_rows| *query_rows > 1)
-            && let Some(variant) = numerics.attention_variant
-        {
-            plan.set_attention_variant(variant)
-                .map_err(omega::backend::BackendError::from)?;
-        }
         Ok(plan)
     }
 
@@ -6231,6 +6236,9 @@ impl BackendRuntime {
             || {
                 let submission =
                     submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                #[cfg(feature = "metal-attn-variants")]
+                let submission =
+                    with_attention_variant(submission, self.attention_variant, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
                     plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
                 } else {
@@ -6242,16 +6250,6 @@ impl BackendRuntime {
                         submission,
                     )?
                 };
-                #[cfg(all(
-                    feature = "metal",
-                    feature = "metal-attn-variants",
-                    target_os = "macos"
-                ))]
-                if symbols.first().is_some_and(|query_rows| *query_rows > 1)
-                    && let Some(variant) = self.attention_variant
-                {
-                    set_attention_variant(&mut plan, variant)?;
-                }
                 mark_resident(&mut plan, resident_names);
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 if self.plan_time_constants {
@@ -6310,6 +6308,9 @@ impl BackendRuntime {
             || {
                 let submission =
                     submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                #[cfg(feature = "metal-attn-variants")]
+                let submission =
+                    with_attention_variant(submission, self.attention_variant, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
                     plan_with_omega_config(
                         config,
@@ -6325,16 +6326,6 @@ impl BackendRuntime {
                         submission,
                     )?
                 };
-                #[cfg(all(
-                    feature = "metal",
-                    feature = "metal-attn-variants",
-                    target_os = "macos"
-                ))]
-                if symbols.first().is_some_and(|query_rows| *query_rows > 1)
-                    && let Some(variant) = self.attention_variant
-                {
-                    set_attention_variant(&mut plan, variant)?;
-                }
                 mark_resident(&mut plan, resident_names);
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 if self.plan_time_constants {

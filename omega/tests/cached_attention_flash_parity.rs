@@ -183,15 +183,25 @@ fn logits_with_qk_operand(
         })
         .collect();
     let roots = [fixture.logits];
-    let mut plan = omega::plan_named(&fixture.program, &fixture.symbols, &blocks, &roots, policy)
-        .expect("metal plans the flint-shaped prefill");
+    let mut plan = omega::plan_named_with_placed_inputs_laid_out(
+        &fixture.program,
+        &fixture.symbols,
+        &blocks,
+        &roots,
+        (policy, None),
+        &[],
+        (true, false),
+        omega::backend::Submission {
+            attention_variant: Some(omega::AttentionVariant {
+                kv_storage: blocks.iter().find_map(|(_, block)| block.format()),
+                decomposition,
+                ..omega::AttentionVariant::default()
+            }),
+            ..omega::backend::Submission::default()
+        },
+    )
+    .expect("metal plans the flint-shaped prefill under a decomposition admitted for the shape");
     plan.set_flash_qk_operand(qk_operand);
-    plan.set_attention_variant(omega::AttentionVariant {
-        kv_storage: blocks.iter().find_map(|(_, block)| block.format()),
-        decomposition,
-        ..omega::AttentionVariant::default()
-    })
-    .expect("the decomposition is admitted for the shape");
     let keys = plan.kernel_keys().expect("pipeline identities are collected");
     let output = omega::execute_plan_named(&plan, &blocks).expect("metal runs the prefill");
     (output.root().iter().map(|value| value.to_bits()).collect(), keys)

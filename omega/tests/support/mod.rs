@@ -350,6 +350,30 @@ pub fn as_packed_named_blocks(owned: &[(String, PackedRows)]) -> Vec<(&str, Quan
         .collect()
 }
 
+/// One Metal plan created under `variant`: every variant is its own plan, built from the same inputs.
+#[cfg(feature = "metal-attn-variants")]
+pub fn plan_under_variant(
+    (program, symbols): (&[Op], &[u64]),
+    named: &[(&str, QuantizedBlock<'_>)],
+    outputs: &[NodeId],
+    policy: NumericPolicy,
+    variant: omega::AttentionVariant,
+) -> Result<omega::Plan, omega::MetalError> {
+    omega::plan_named_with_placed_inputs_laid_out(
+        program,
+        symbols,
+        named,
+        outputs,
+        (policy, None),
+        &[],
+        (true, false),
+        omega::backend::Submission {
+            attention_variant: Some(variant),
+            ..omega::backend::Submission::default()
+        },
+    )
+}
+
 /// The CPU oracle for a GPU parity gate: the strict `NumericPolicy::bit_exact()`
 /// reference with flash narrowing granted and nothing else.
 /// Without the grant the CPU binds `CachedAttentionArithmetic::LlamaFlash`

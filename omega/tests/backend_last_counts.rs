@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 7;
+const BACKEND_DECISIONS: usize = 6;
 const KERNEL_BODY_FILES: usize = 18;
 const INFER_SITES: usize = 18;
 const BIND_SITES: usize = 5;
@@ -12,8 +12,6 @@ const INFER_SITES_TARGET: usize = 1;
 const BIND_SITES_TARGET: usize = 1;
 
 const MSL_EMIT: &str = "omega/src/msl/emit_and_classify.rs";
-const BACKEND_RS: &str = "omega/src/backend.rs";
-const ARENA_PLAN: &str = "omega/src/metal/device_buffers_arena_plan.rs";
 
 struct DecisionSite {
     tasks_id: &'static str,
@@ -33,16 +31,11 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 7] = [
+const DECISION_SITES: [DecisionSite; 6] = [
     site("2.4", &[MSL_EMIT], "fn classify_dense_batched_gemm("),
     site("2.5", &[MSL_EMIT], "fn grid_spec_with_tile_height("),
     site("2.5", &[MSL_EMIT], "fn metal_specialization("),
     site("2.5", &["omega/src/cuda.rs"], "fn extent_fields("),
-    site(
-        "2.6",
-        &[BACKEND_RS, ARENA_PLAN],
-        "fn set_attention_variant(",
-    ),
     site(
         "2.7",
         &["omega/src/msl/index_narrowing.rs"],

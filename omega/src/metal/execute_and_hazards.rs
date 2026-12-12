@@ -54,6 +54,7 @@ pub(super) fn plan_with_placed_inputs(
         outputs,
         (numeric.0, options.0),
         (None, placed_input_nodes),
+        submission,
     )
     .map_err(|error| MetalError::CompileFailed {
         log: error.to_string(),
@@ -119,6 +120,8 @@ pub(crate) fn plan_lowered_for_entry(
         emit_step_phase("prepare", prepare_started.as_raw(), read_ticks().as_raw());
     }
     plan.dense_mma_input_layout = layout.and_then(|layout| layout.plan_layout());
+    #[cfg(feature = "metal-attn-variants")]
+    plan.adopt_attention_variant()?;
     Ok(plan)
 }
 

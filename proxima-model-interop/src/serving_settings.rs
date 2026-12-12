@@ -1882,7 +1882,8 @@ mod serving_attention_variant_tests {
     }
 
     // plans the flint-shaped prefill chunk over a binary16 KV cache, the storage flint binds
-    fn plan_with_f16_cache() -> omega::Plan {
+    // the serving setting selects a decomposition and leaves storage to the bound f16 cache
+    fn plan_with_f16_cache(variant: AttentionVariant) -> omega::Plan {
         let (program, logits, _roots, _moe_sites, _head_repeats) =
             scheduled_two_range_cached_forward_program_with_experts(
                 VOCAB,
@@ -1941,12 +1942,18 @@ mod serving_attention_variant_tests {
                 None => (name.as_str(), QuantizedBlock::Float32(values)),
             })
             .collect();
-        omega::plan_named(
+        omega::plan_named_with_placed_inputs_laid_out(
             &program,
             &symbols,
             &blocks,
             &[logits],
-            NumericPolicy::llama_relaxed(),
+            (NumericPolicy::llama_relaxed(), None),
+            &[],
+            (true, false),
+            omega::backend::Submission {
+                attention_variant: Some(variant),
+                ..omega::backend::Submission::default()
+            },
         )
         .expect("metal plans the flint-shaped prefill over an f16 cache")
     }
@@ -1964,9 +1971,7 @@ mod serving_attention_variant_tests {
     fn flash_where_admitted_setting_plans_over_an_f16_cache_like_the_unset_setting() {
         let variant = flash_where_admitted_variant();
 
-        let mut plan = plan_with_f16_cache();
-        plan.set_attention_variant(variant)
-            .expect("the serving setting selects a decomposition and leaves storage to the bound f16 cache");
+        let plan = plan_with_f16_cache(variant);
 
         let keys = plan.kernel_keys().expect("pipeline identities are collected");
         assert!(
