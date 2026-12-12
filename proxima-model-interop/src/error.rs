@@ -40,6 +40,17 @@ pub enum InteropError {
         family: String,
         combination: String,
     },
+    /// A recurrent-interval header's `{family}.nextn_predict_layers` is at or
+    /// above `block_count`: every layer would be a draft layer, leaving no
+    /// trunk to run.
+    #[error(
+        "header key {key:?} = {draft_layers} is at or above block_count {block_count}: no trunk layer remains"
+    )]
+    DraftLayersCoverTrunk {
+        key: String,
+        draft_layers: u32,
+        block_count: u32,
+    },
     /// A decode step selected no executor arm: the backend places recurrent
     /// state but no placed arm ran, and the host-state evaluator is not an
     /// arm for such a backend.

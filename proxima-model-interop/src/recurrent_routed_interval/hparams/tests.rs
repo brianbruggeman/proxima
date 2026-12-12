@@ -17,8 +17,10 @@ use crate::test_support::{
 };
 use proxima_tensor::spec::FamilyProfile;
 
-const CENSUS_UNCLAIMED: usize = 366;
-const CENSUS_UNBOUND: usize = 203;
+// blk.40 left the trunk: its tensors are no longer claimed by a trunk layer,
+// and layer 40's leaves no longer exist.
+const CENSUS_UNCLAIMED: usize = 380;
+const CENSUS_UNBOUND: usize = 201;
 
 /// `qwen3.6:35b-a3b`'s KV-relevant header (`ollama /api/show`,
 /// 2026-09-29): 40 blocks, `head_count_kv` of 2 on every fourth layer
@@ -88,6 +90,49 @@ fn routed_recurrent_header(reorder: Option<bool>) -> ParsedGguf {
         metadata.push(("qwen35moe.ssm.v_head_reordered", Value::Bool(value)));
     }
     parsed_header_with_extra_tensors(metadata, 8, 16, &[])
+}
+
+/// The recurrence header plus a draft-layer count, and `blk.3.attn_q.weight`
+/// so the last block declares itself attention through its tensor directory.
+fn routed_recurrent_header_with_draft(nextn: Option<u32>) -> ParsedGguf {
+    let mut metadata = routed_recurrent_metadata();
+    if let Some(value) = nextn {
+        metadata.push(("qwen35moe.nextn_predict_layers", Value::U32(value)));
+    }
+    parsed_header_with_extra_tensors(metadata, 8, 16, &[("blk.3.attn_q.weight", 16)])
+}
+
+fn routed_descriptor(parsed: &ParsedGguf) -> proxima_tensor::spec::ModelDescriptor {
+    let profile = family_profile("qwen35moe").expect("the family row exists");
+    let hparams = super::hparams_with_profile(parsed, profile).expect("the header reads");
+    crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+        .expect("the descriptor builds")
+}
+
+#[test]
+fn draft_layers_stay_out_of_the_trunk() {
+    let parsed = routed_recurrent_header_with_draft(Some(1));
+    let descriptor = routed_descriptor(&parsed);
+    assert_eq!(descriptor.layers.len(), 3);
+}
+
+#[test]
+fn a_header_without_draft_layers_keeps_its_count() {
+    let parsed = routed_recurrent_header_with_draft(None);
+    let descriptor = routed_descriptor(&parsed);
+    assert_eq!(descriptor.layers.len(), 4);
+}
+
+#[test]
+fn a_draft_count_at_or_above_the_block_count_is_refused() {
+    let parsed = routed_recurrent_header_with_draft(Some(5));
+    let profile = family_profile("qwen35moe").expect("the family row exists");
+    let error = super::hparams_with_profile(&parsed, profile)
+        .expect_err("5 draft layers over 4 blocks leaves no trunk");
+    let message = error.to_string();
+    assert!(message.contains("nextn_predict_layers"), "{message}");
+    assert!(message.contains('5'), "{message}");
+    assert!(message.contains('4'), "{message}");
 }
 
 /// both profile sources: the facts-inferred one when the tensor-less header
@@ -192,6 +237,11 @@ fn a_hyper_connection_header_bind_census_is_measured() {
         "{}",
         lines.join("\n")
     );
+    let profile = family_profile("qwen35moe").expect("the family row exists");
+    let hparams = super::hparams_with_profile(&parsed, profile).expect("the routed header reads");
+    let layers = hparams.layer_kinds;
+    assert_eq!(layers.len(), 40);
+    assert_eq!(layers[39], super::LayerKind::Attention);
 }
 
 /// Every block of the routed recurrence header reads as a GDN layer: it

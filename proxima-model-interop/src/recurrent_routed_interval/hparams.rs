@@ -98,6 +98,24 @@ fn per_layer_kv(
     }
 }
 
+/// `{family}.nextn_predict_layers` as the draft block count: absent means 0,
+/// and a count that leaves no trunk layer is refused rather than run.
+fn draft_layer_count(
+    parsed: &ParsedGguf,
+    key: &str,
+    block_count: u32,
+) -> Result<u32, InteropError> {
+    let draft_layers = metadata_u32_optional_or(parsed, key, 0);
+    if draft_layers >= block_count {
+        return Err(InteropError::DraftLayersCoverTrunk {
+            key: key.to_owned(),
+            draft_layers,
+            block_count,
+        });
+    }
+    Ok(draft_layers)
+}
+
 pub fn from_metadata(parsed: &ParsedGguf) -> Result<RecurrentRoutedIntervalHparams, InteropError> {
     let family = metadata_str(parsed, "general.architecture")?;
     hparams_with_profile(parsed, resolved_profile(parsed, family)?)
@@ -112,16 +130,19 @@ pub(crate) fn hparams_with_profile(
     let prefix = |name: &str| format!("{family}.{name}");
     let embedding = metadata_u32(parsed, &prefix("embedding_length"))?;
     let block_count = metadata_u32(parsed, &prefix("block_count"))?;
+    let draft_layers = draft_layer_count(parsed, &prefix("nextn_predict_layers"), block_count)?;
+    let trunk_count = block_count - draft_layers;
     let interval = metadata_u32(parsed, &prefix("full_attention_interval"))?;
-    let kv_heads_by_layer = per_layer_kv(parsed, &prefix("attention.head_count_kv"), block_count)?;
-    // The tensor directory is the authoritative layer-kind declaration.  The
-    // interval is only a useful hint: current Qwen3.5 headers contain an
-    // irregular final attention layer (`blk.40`) that the interval alone
-    // misclassifies.  `attn_q.weight` is present only on attention layers;
-    // GDN layers instead carry `attn_qkv.weight`, so this remains correct for
-    // future schedules without baking another architecture exception into
-    // the parser.
-    let layer_kinds = (0..block_count)
+    let mut kv_heads_by_layer =
+        per_layer_kv(parsed, &prefix("attention.head_count_kv"), block_count)?;
+    kv_heads_by_layer.truncate(trunk_count as usize);
+    // The tensor directory is the authoritative layer-kind declaration over
+    // the trunk: a draft block is not a trunk layer, and the interval is only
+    // a hint even within it.  `attn_q.weight` is present only on attention
+    // layers; GDN layers instead carry `attn_qkv.weight`, so this remains
+    // correct for future schedules without baking another architecture
+    // exception into the parser.
+    let layer_kinds = (0..trunk_count)
         .map(|layer| {
             let attention_name = format!("blk.{layer}.attn_q.weight");
             if find_tensor(parsed, &attention_name).is_ok() {
@@ -166,7 +187,7 @@ pub(crate) fn hparams_with_profile(
         ),
         rope_dimension_sections,
         rope_mrope_interleaved,
-        block_count,
+        block_count: trunk_count,
         full_attention_interval: interval,
         rope_freq_base: metadata_f32_optional(
             parsed,
