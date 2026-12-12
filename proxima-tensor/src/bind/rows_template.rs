@@ -149,6 +149,7 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     copy.packed_row_simdgroup_rows = None;
     copy.packed_row_lane_run_bytes = None;
     copy.packed_row_rows = None;
+    copy.packed_row_block = None;
     copy.packed_row_refusal = None;
     copy.packed_row_level_stage_words = None;
     copy.elementwise_decoded_axes = None;

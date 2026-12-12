@@ -303,11 +303,15 @@ pub fn finish_bound(
 }
 
 /// Writes [`BoundOp::contraction_weight_dtype`]: the producer dtype of each contraction's weight
-/// operand when that operand carries no format slot.
+/// operand when that operand carries no format slot, and [`BoundOp::routed_activation_dtype`]:
+/// the routed product activation producer's dtype from the same table.
 fn record_weight_dtypes(resolved: &mut [BoundOp], dtypes: &OperandDtypes) {
     for op in resolved {
         let weight = plain_weight_node(op).and_then(|node| dtypes.get(&node).copied());
         op.contraction_weight_dtype = weight;
+        op.routed_activation_dtype = routed_product_activation(op)
+            .map(|slot| op.operands()[slot].0)
+            .and_then(|node| dtypes.get(&node).copied());
     }
 }
 

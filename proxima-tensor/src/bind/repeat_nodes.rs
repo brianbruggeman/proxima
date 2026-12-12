@@ -172,6 +172,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         packed_row_simdgroup_rows: original.packed_row_simdgroup_rows,
         packed_row_lane_run_bytes: original.packed_row_lane_run_bytes,
         packed_row_rows: original.packed_row_rows,
+        packed_row_block: original.packed_row_block.clone(),
         packed_row_refusal: original.packed_row_refusal,
         packed_row_level_stage_words: original.packed_row_level_stage_words,
         elementwise_decoded_axes: original.elementwise_decoded_axes.clone(),

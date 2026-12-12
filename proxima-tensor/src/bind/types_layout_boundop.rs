@@ -350,6 +350,8 @@ pub struct BoundOp {
     /// float read): the producer's dtype from the bound program. `None` for a packed weight,
     /// an op with no weight slot, or a bind that did not record it. Written by `finish_bound`.
     pub contraction_weight_dtype: Option<DType>,
+    /// The routed product activation producer's dtype, as the bound operand table states it.
+    pub routed_activation_dtype: Option<DType>,
     /// How a backend executes the per-matrix contraction of this op's two unpacked operands:
     /// the dense-batched reading, whose token total is the extent of its tile token axis.
     /// `None` when the op is not such a product (or `lower` has not run). Written by `lower`;
@@ -373,6 +375,10 @@ pub struct BoundOp {
     /// packed-row facts (or `lower` has not run). Written by `lower`; stale if `extents` change
     /// after `lower` ran.
     pub packed_row_rows: Option<u32>,
+    /// The packed-row block `lower` classified for this op, written beside `packed_row_rows`
+    /// and `Some` exactly when it is. Written by `lower`; stale if `extents` change after
+    /// `lower` ran.
+    pub packed_row_block: Option<PackedRowBlock>,
     /// Why the row-blocked packed matvec cannot serve this op and nothing else does, e.g.
     /// `Some("a reduce extent that is a whole number of codec blocks")`: the missing fit.
     /// `Some` only when `lower` ran on a device that states packed-row facts, the op is a
@@ -411,6 +417,27 @@ pub struct BoundOp {
     pub reduce_static_extents: Option<Vec<u64>>,
     /// Whether the literal-extents fold unrolls its loops. Written by `lower`; `false` until then.
     pub reduce_static_unrolled: bool,
+}
+
+/// The packed-row block `lower` classified for a two-operand packed reduce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedRowBlock {
+    /// operand index of the packed weight
+    pub weight: usize,
+    /// operand index of the single non-packed operand (the activation)
+    pub other: usize,
+    pub reduce_dim: usize,
+    /// which codec `weight`'s bytes are packed as — decides the block byte
+    /// width and which unpack function the emitted body calls.
+    pub codec: NumericFormat,
+    /// output axes the activation owns exclusively, outermost first --
+    /// empty when the op's output axes do not split cleanly into a
+    /// token/feature ownership partition (every axis then counts as a
+    /// feature axis; see `push_packed_row_blocked_body`'s single-row arm).
+    pub token_axes: Vec<u16>,
+    /// output axes the weight owns exclusively, outermost first -- every
+    /// output axis when `token_axes` is empty.
+    pub feature_axes: Vec<u16>,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -996,11 +1023,13 @@ impl BoundOp {
             contraction_form: None,
             contraction_weight_stage: None,
             contraction_weight_dtype: None,
+            routed_activation_dtype: None,
             batched_contraction_form: None,
             packed_row_k_split: None,
             packed_row_simdgroup_rows: None,
             packed_row_lane_run_bytes: None,
             packed_row_rows: None,
+            packed_row_block: None,
             packed_row_refusal: None,
             packed_row_level_stage_words: None,
             elementwise_decoded_axes: None,
@@ -1593,11 +1622,13 @@ impl BoundOp {
             contraction_form: self.contraction_form,
             contraction_weight_stage: self.contraction_weight_stage,
             contraction_weight_dtype: self.contraction_weight_dtype,
+            routed_activation_dtype: self.routed_activation_dtype,
             batched_contraction_form: self.batched_contraction_form,
             packed_row_k_split: self.packed_row_k_split,
             packed_row_simdgroup_rows: self.packed_row_simdgroup_rows,
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
             packed_row_rows: self.packed_row_rows,
+            packed_row_block: self.packed_row_block.clone(),
             packed_row_refusal: self.packed_row_refusal,
             packed_row_level_stage_words: self.packed_row_level_stage_words,
             reduce_static_extents: self.reduce_static_extents.clone(),

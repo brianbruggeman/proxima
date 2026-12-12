@@ -116,6 +116,11 @@ pub(crate) fn lowered(
         op.contraction_weight_dtype =
             plain_weight_node(op).map(|node| knobs.operand_dtype(node, dtype));
     }
+    if op.routed_activation_dtype.is_none() {
+        let dtype = op.dtype;
+        op.routed_activation_dtype = crate::bind_plan::routed_product_activation(op)
+            .map(|slot| knobs.operand_dtype(op.operands()[slot].0, dtype));
+    }
     lower(&mut ops, numeric_policy, &executes_for(knobs));
     let [op] = ops;
     op
@@ -535,6 +540,7 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         contraction_form: resolved.contraction_form,
         contraction_weight_stage: resolved.contraction_weight_stage,
         contraction_weight_dtype: resolved.contraction_weight_dtype,
+        routed_activation_dtype: resolved.routed_activation_dtype,
         batched_contraction_form: resolved.batched_contraction_form,
         ..BoundOp::new(
             resolved.node,

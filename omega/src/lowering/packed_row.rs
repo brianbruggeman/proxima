@@ -6,6 +6,7 @@ use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::row_block::{native_field_admitted, plane_read_admitted};
 use proxima_numeric::{DType, LevelFormat, LevelTable, RowBlockShape, row_block_shape};
 use proxima_tensor::{BoundOp, BoundOpKind, ContractionLimits, Executes, Form, Keep};
+pub use proxima_tensor::PackedRowBlock;
 
 use super::token_split::{
     axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
@@ -20,31 +21,6 @@ use crate::error::EmitError;
 /// (`proxima-tensor/src/cpu.rs`'s own doc on its `Q6K_BLOCK_BYTES` makes the
 /// same point); only the packed BYTE width differs per codec.
 pub const Q4K_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q4_k::QK_K;
-
-/// The one decision that both `grid_threads` and
-/// `push_cooperative_reduce_body` must reach identically: whether this
-/// bound op takes the row-blocked packed path. They compute different things
-/// from it (dispatch geometry, kernel body), and a disagreement would not
-/// fail to compile — it would silently fold the wrong rows. So it is decided
-/// once, here, from the bound layout.
-pub(crate) struct PackedRowBlock {
-    /// operand index of the packed weight
-    pub(crate) weight: usize,
-    /// operand index of the single non-packed operand (the activation)
-    pub(crate) other: usize,
-    pub(crate) reduce_dim: usize,
-    /// which codec `weight`'s bytes are packed as — decides the block byte
-    /// width and which unpack function the emitted body calls.
-    pub(crate) codec: Codec,
-    /// output axes the activation owns exclusively, outermost first --
-    /// empty when the op's output axes do not split cleanly into a
-    /// token/feature ownership partition (every axis then counts as a
-    /// feature axis; see `push_packed_row_blocked_body`'s single-row arm).
-    pub(crate) token_axes: Vec<u16>,
-    /// output axes the weight owns exclusively, outermost first -- every
-    /// output axis when `token_axes` is empty.
-    pub(crate) feature_axes: Vec<u16>,
-}
 
 /// Product of `block.token_axes`' extents -- `1` when empty (no distinct
 /// token axis, or the split did not apply), matching an ordinary product
@@ -213,7 +189,10 @@ pub(crate) fn classify_packed_row_block_facts(
         executes.contraction,
     )?;
     if crate::bind_plan::routed_product_activation(resolved).is_some()
-        && !activation_buffer_is_word(resolved.dtype, executes)
+        && !activation_buffer_is_word(
+            resolved.routed_activation_dtype.unwrap_or(resolved.dtype),
+            executes,
+        )
     {
         return Err(PackedRowBlockRejection::NarrowActivation);
     }

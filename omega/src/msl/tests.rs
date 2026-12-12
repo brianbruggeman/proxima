@@ -13724,6 +13724,11 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
                     oracle,
                     "{format:?} {fixture_name} {variant}"
                 );
+                assert_eq!(
+                    lowered_op.packed_row_block,
+                    packed_row_block(&lowered_op, &quantized, knobs),
+                    "{format:?} {fixture_name} {variant} packed-row block"
+                );
                 compared += 1;
                 if oracle {
                     admitted += 1;
@@ -13742,6 +13747,51 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
         declined > 0,
         "no case was declined, so the equality is vacuous for decline"
     );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lower_declines_the_packed_row_block_for_a_narrow_routed_activation() {
+    let fixture = gathered_matmul_op(1, 3, 4, 256);
+    let weight_node = fixture.operands()[0].0;
+    let wide_knobs = EmitKnobs::default();
+    let word = executes_for(&wide_knobs)
+        .word_layout
+        .expect("metal states a word layout");
+    let narrow_dtype = Codec::every()
+        .filter_map(|format| format.to_dtype())
+        .find(|dtype| {
+            matches!(dtype, DType::Layout(layout) if layout.width() < word.width())
+        })
+        .expect("a codec decodes to a layout narrower than the word");
+    let mut checked_wide = false;
+    for format in Codec::every() {
+        let bound = reading_packed(fixture.clone(), weight_node, format);
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
+        let wide = lowered(&bound, NumericPolicy::default(), &wide_knobs);
+        if wide.packed_row_block.is_none() {
+            continue;
+        }
+        assert_eq!(
+            wide.packed_row_block,
+            packed_row_block(&wide, &quantized, &wide_knobs)
+        );
+        let activation_slot = crate::bind_plan::routed_product_activation(&bound)
+            .expect("the gathered fixture is a routed product");
+        let activation_node = bound.operands()[activation_slot].0;
+        let narrow_knobs = knobs_reading(activation_node, narrow_dtype);
+        let narrow = lowered(&bound, NumericPolicy::default(), &narrow_knobs);
+        assert_eq!(narrow.routed_activation_dtype, Some(narrow_dtype));
+        assert_eq!(narrow.packed_row_rows, None);
+        assert_eq!(narrow.packed_row_block, None);
+        assert_eq!(
+            narrow.packed_row_block,
+            packed_row_block(&narrow, &quantized, &narrow_knobs)
+        );
+        checked_wide = true;
+        break;
+    }
+    assert!(checked_wide, "no format admits the wide routed activation");
 }
 
 #[cfg(feature = "metal")]

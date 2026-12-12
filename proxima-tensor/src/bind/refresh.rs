@@ -517,6 +517,7 @@ fn refresh_reduce(
         // the weight's dtype is a fact of the program, not of its shapes, so a refit keeps what
         // the bind recorded
         contraction_weight_dtype: bound_op.contraction_weight_dtype,
+        routed_activation_dtype: bound_op.routed_activation_dtype,
         ..rebuilt
     })
     .map_err(|source| RefreshRefusal::ShapeError {

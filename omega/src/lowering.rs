@@ -26,7 +26,7 @@ pub(crate) mod packed_row;
 pub(crate) mod token_split;
 
 use packed_row::{
-    NO_PACKED_ROWS_REFUSAL, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
+    NO_PACKED_ROWS_REFUSAL, PackedRowBlock, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
     classify_packed_row_block_facts, level_reads_per_lane, level_stage_words,
     packed_row_block_token_total, scalar_run_read, typed_field_planned,
 };
@@ -230,8 +230,9 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         let (k_split, k_split_rows, lane_run_bytes) = packed_row_schedule(op, policy, executes);
         op.packed_row_k_split = k_split;
         op.packed_row_lane_run_bytes = lane_run_bytes;
-        let (rows, refusal) = packed_row_admission(op, executes);
+        let (rows, block, refusal) = packed_row_admission(op, executes);
         op.packed_row_rows = rows;
+        op.packed_row_block = block;
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
@@ -632,22 +633,25 @@ fn packed_row_schedule(
 /// Whether the row-blocked packed matvec serves `op`, and the rows one simdgroup folds there:
 /// the shape checks of [`classify_packed_row_block_facts`] read against `executes`, so the verdict
 /// is the op's own and not a knob read at emit. An op with no packed operand gets no verdict and
-/// no log line; a declined op logs its reason once. `(None, None)` for a device that states no
+/// no log line; a declined op logs its reason once. `(None, None, None)` for a device that states no
 /// packed-row facts (`activation_rows_per_fold`). The second member is the refusal: the missing
 /// fit, written only when the op is a lone-packed `Keep::Reduce` no other lowered form serves
 /// ([`packed_row_unserved`]) and the row-blocked body declines it for a reason that names a fit
 /// it lacks ([`PackedRowBlockRejection::refusal`]) or the device lists no packed rows.
-fn packed_row_admission(op: &BoundOp, executes: &Executes) -> (Option<u32>, Option<&'static str>) {
+fn packed_row_admission(
+    op: &BoundOp,
+    executes: &Executes,
+) -> (Option<u32>, Option<PackedRowBlock>, Option<&'static str>) {
     if executes.activation_rows_per_fold.is_none() {
-        return (None, None);
+        return (None, None, None);
     }
     let formats: Vec<Option<Codec>> = op.operand_formats().collect();
     if formats.iter().all(Option::is_none) {
-        return (None, None);
+        return (None, None, None);
     }
     let missing_fit = match classify_packed_row_block_facts(op, &formats, executes) {
         Ok(block) => match packed_rows_for(&block.codec, executes) {
-            Some(rows) => return (Some(rows), None),
+            Some(rows) => return (Some(rows), Some(block), None),
             None => Some(NO_PACKED_ROWS_REFUSAL),
         },
         Err(reason) => {
@@ -659,7 +663,7 @@ fn packed_row_admission(op: &BoundOp, executes: &Executes) -> (Option<u32>, Opti
     if let Some(text) = refusal {
         debug_packed_row_refusal(op.node, text);
     }
-    (None, refusal)
+    (None, None, refusal)
 }
 
 /// Whether `op` is a lone-packed `Keep::Reduce` that no other lowered form serves: its
