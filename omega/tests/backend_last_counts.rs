@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const BACKEND_DECISIONS: usize = 27;
-const KERNEL_BODY_FILES: usize = 35;
+const KERNEL_BODY_FILES: usize = 34;
 const INFER_SITES: usize = 20;
 const BIND_SITES: usize = 5;
 
@@ -138,9 +138,10 @@ const KERNEL_TOKENS: [&str; 19] = [
 const FRAGMENT_PREFIX: &str = "simdgroup_";
 const FRAGMENT_SUFFIX: &str = "8x8";
 
-const KERNEL_BODY_EXCLUSIONS: [&str; 4] = [
+const KERNEL_BODY_EXCLUSIONS: [&str; 5] = [
     "omega/src/msl/dialect.rs",
     "omega/src/backend/cuda/dialect.rs",
+    "omega/src/backend/wgpu/dialect.rs",
     "omega/src/metal/dispatch_timed_and_classify.rs",
     "omega/src/metal/pipeline_buffers_upload.rs",
 ];
