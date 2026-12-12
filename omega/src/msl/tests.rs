@@ -2103,8 +2103,9 @@ fn routed_rows_at_the_tiled_minimum_gather_expert_base_once_per_token_when_tiled
     let rows = 4u32;
     let bound = gathered_matmul_op(selected, 3, rows, 256);
     let weight_node = bound.operands()[0].0;
-    let bound = reading_packed(bound, weight_node, Codec::Q4K);
-    let knobs = EmitKnobs::default().with_tiled_gemm_disable(vec![String::from("q4k")]);
+    let codec = Codec::Q4K;
+    let bound = reading_packed(bound, weight_node, codec);
+    let knobs = EmitKnobs::default().with_tiled_gemm_disable(vec![codec]);
 
     let block =
         classify_packed_row_block(&bound, &bound.operand_formats().collect::<Vec<_>>(), &knobs)
@@ -10861,23 +10862,21 @@ mod tiled_decode_description {
     }
 
     #[proxima::test]
-    #[case::q8_0(Codec::Q8_0, "q8_0")]
-    #[case::q5_0(Codec::Q5_0, "q5_0")]
-    #[case::q5_1(Codec::Q5_1, "q5_1")]
-    #[case::float16(Codec::Float16, "f16")]
-    #[case::q3k(Codec::Q3K, "q3k")]
-    #[case::q5k(Codec::Q5K, "q5k")]
-    #[case::q6k(Codec::Q6K, "q6k")]
+    #[case::q8_0(Codec::Q8_0)]
+    #[case::q5_0(Codec::Q5_0)]
+    #[case::q5_1(Codec::Q5_1)]
+    #[case::float16(Codec::Float16)]
+    #[case::q3k(Codec::Q3K)]
+    #[case::q5k(Codec::Q5K)]
+    #[case::q6k(Codec::Q6K)]
     async fn the_disable_list_keeps_exactly_the_named_codecs_on_the_row_blocked_or_generic_kernel(
         #[case] codec: Codec,
-        #[case] name: &str,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-        let classify = |disable: &[&str]| {
-            let knobs = EmitKnobs::default().with_tiled_gemm_disable(
-                disable.iter().map(|listed| (*listed).to_owned()).collect(),
-            );
+        let classify = |disable: &[Codec]| {
+            let knobs =
+                EmitKnobs::default().with_tiled_gemm_disable(disable.to_vec());
             let bound = lowered(&bound, NumericPolicy::default(), &knobs);
             classify_tiled_gemm(
                 &bound,
@@ -10887,7 +10886,11 @@ mod tiled_decode_description {
             )
             .err()
         };
-        let others = ["q4_0", "q4k", "not_a_codec"];
+        let other = Codec::ALL
+            .iter()
+            .copied()
+            .find(|format| *format != codec)
+            .expect("a format other than the case codec");
 
         assert_eq!(
             classify(&[]),
@@ -10895,14 +10898,14 @@ mod tiled_decode_description {
             "{codec:?}: nothing is disabled by default"
         );
         assert_eq!(
-            classify(&["q4_0", name, "q4k"]),
+            classify(&[other, codec]),
             Some(TiledGemmRejection::LoweredFormRowwise),
             "{codec:?}: a listed codec is kept off"
         );
         assert_eq!(
-            classify(&others),
+            classify(&[other]),
             None,
-            "{codec:?}: a list naming other codecs leaves it on"
+            "{codec:?}: a list naming another codec leaves it on"
         );
     }
 
@@ -13965,7 +13968,11 @@ fn super_block_tiled_fixtures_emit_the_lane_owned_block_walk_for_every_run_admit
             ("four super-blocks", tiled_gemm_op(1, 1024, 4)),
             (
                 "prefill tokens",
-                tiled_gemm_op(u32::try_from(below_tiled_minimum).expect("at most 16"), 512, 4),
+                tiled_gemm_op(
+                    u32::try_from(below_tiled_minimum).expect("at most 16"),
+                    512,
+                    4,
+                ),
             ),
         ];
         for (name, dense) in fixtures {

@@ -3407,13 +3407,6 @@ fn grouped_token_axes_fit(token_axes: &[u16]) -> Result<(), TiledGemmRejection> 
     Ok(())
 }
 
-/// Whether the operator keeps `codec` off the tiled and expert-grouped GEMM: its name is in
-/// [`EmitKnobs::tiled_gemm_disable`], or it is `Q4_0` while [`EmitKnobs::tiled_gemm_q4_0`] is
-/// off. The classifier and `executes_for`'s `tiled_gemm_disabled` fact read this one predicate.
-pub(super) fn tiled_gemm_format_switched_off(knobs: &EmitKnobs, codec: Codec) -> bool {
-    (codec == Codec::Q4_0 && !knobs.tiled_gemm_q4_0) || tiled_gemm_codec_disabled(knobs, codec)
-}
-
 /// `true` only when [`push_tiled_gemm_body`] actually renders its `Codec::
 /// Q4_0` decode arm for this op -- `EmitKnobs::tiled_gemm_q4_0` admits (default
 /// ON: unset admits, only explicit `"0"` disables) AND [`classify_tiled_gemm`]'s

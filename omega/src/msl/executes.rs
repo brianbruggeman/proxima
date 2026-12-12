@@ -9,7 +9,6 @@ use super::PACKED_ROWS_PER_GROUP;
 use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
-use super::emit_and_classify::tiled_gemm_format_switched_off;
 use super::layout_render::buffer_rows;
 use super::packed_row_nsg_factor;
 use crate::render::hardware_facts;
@@ -194,18 +193,25 @@ fn disabled_packed_row_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
         .copied()
         .filter(|format| {
             let key = codec_cache_key(*format);
-            knobs.packed_row_disable.iter().any(|name| name.as_str() == key)
+            knobs
+                .packed_row_disable
+                .iter()
+                .any(|name| name.as_str() == key)
         })
         .collect()
 }
 
-/// The formats [`tiled_gemm_format_switched_off`] refuses under `knobs`, resolved once here so
-/// lowering compares formats and never spellings.
+/// The formats kept off the tiled GEMM under `knobs`: the formats
+/// [`EmitKnobs::tiled_gemm_disable`] holds, resolved once where the environment is read,
+/// plus Q4_0 while [`EmitKnobs::tiled_gemm_q4_0`] is off.
 fn disabled_tiled_gemm_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
     NumericFormat::ALL
         .iter()
         .copied()
-        .filter(|format| tiled_gemm_format_switched_off(knobs, *format))
+        .filter(|format| {
+            knobs.tiled_gemm_disable.contains(format)
+                || (!knobs.tiled_gemm_q4_0 && format.block_layout() == Some(BlockLayout::Q4_0))
+        })
         .collect()
 }
 
@@ -217,8 +223,6 @@ pub fn executes() -> Executes {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
-
     use proxima_numeric::float_layout::HARDWARE;
     use proxima_tensor::AttentionSchedule;
 
@@ -300,7 +304,10 @@ mod tests {
 
         assert_eq!(executes().attention_schedule, AttentionSchedule::NEUTRAL);
         assert_eq!(granted.attention_schedule, asked);
-        assert_eq!(granted.with_attention_schedule(AttentionSchedule::NEUTRAL), executes());
+        assert_eq!(
+            granted.with_attention_schedule(AttentionSchedule::NEUTRAL),
+            executes()
+        );
     }
 
     #[test]
@@ -342,10 +349,6 @@ mod tests {
             .collect()
     }
 
-    fn named(format: NumericFormat) -> Vec<String> {
-        alloc::vec![codec_cache_key(format)]
-    }
-
     #[test]
     fn metal_tiled_gemm_fact_names_exactly_the_formats_the_classifier_refuses_per_knob_cell() {
         let own = NumericFormat::ALL[0];
@@ -355,14 +358,17 @@ mod tests {
         assert_eq!(switched.len(), 1, "the q4_0 knob names exactly one format");
         let knob_format = switched[0];
 
-        assert_eq!(tiled_disabled_formats(&EmitKnobs::default()), Vec::<NumericFormat>::new());
-        let own_off = EmitKnobs::default().with_tiled_gemm_disable(named(own));
+        assert_eq!(
+            tiled_disabled_formats(&EmitKnobs::default()),
+            Vec::<NumericFormat>::new()
+        );
+        let own_off = EmitKnobs::default().with_tiled_gemm_disable(alloc::vec![own]);
         assert_eq!(tiled_disabled_formats(&own_off), alloc::vec![own]);
-        let other_off = EmitKnobs::default().with_tiled_gemm_disable(named(other));
+        let other_off = EmitKnobs::default().with_tiled_gemm_disable(alloc::vec![other]);
         assert_eq!(tiled_disabled_formats(&other_off), alloc::vec![other]);
-        let knob_named = EmitKnobs::default().with_tiled_gemm_disable(named(knob_format));
+        let knob_named = EmitKnobs::default().with_tiled_gemm_disable(alloc::vec![knob_format]);
         assert_eq!(tiled_disabled_formats(&knob_named), switched);
-        let both = q4_0_off.with_tiled_gemm_disable(named(own));
+        let both = q4_0_off.with_tiled_gemm_disable(alloc::vec![own]);
         let expected: Vec<NumericFormat> = NumericFormat::ALL
             .iter()
             .copied()
@@ -419,7 +425,10 @@ mod tests {
                 .iter()
                 .all(|row| SCALAR_SPELLINGS[row.index()].is_some())
         );
-        assert_eq!(granted.buffer_row(&HARDWARE[WORD.index()]), granted.word_layout);
+        assert_eq!(
+            granted.buffer_row(&HARDWARE[WORD.index()]),
+            granted.word_layout
+        );
     }
 
     #[test]

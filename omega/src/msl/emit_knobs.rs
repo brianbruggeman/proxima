@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
+use proxima_numeric::NumericFormat;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::{AttentionSchedule, NodeId};
 
@@ -20,6 +21,9 @@ use crate::lowering::{OperandDtypes, operand_dtype};
 
 #[cfg(feature = "std")]
 use core::convert::Infallible;
+
+#[cfg(test)]
+use proxima_numeric::block_layout::BlockLayout;
 
 /// Which packed-row ops may bake their reduction length as a compiled literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,9 +90,13 @@ pub struct EmitKnobs {
     /// Codec spellings kept off the row-blocked matvec, such as `["q4_0", "q8_0"]`.
     #[cfg_attr(feature = "std", setting(default, resolve_with = "parse_codec_list"))]
     pub packed_row_disable: Vec<String>,
-    /// Codec spellings kept off the tiled and expert-grouped GEMM, such as `["q4k"]`.
-    #[cfg_attr(feature = "std", setting(default, resolve_with = "parse_codec_list"))]
-    pub tiled_gemm_disable: Vec<String>,
+    /// Formats kept off the tiled and expert-grouped GEMM, resolved from the
+    /// `PROXIMA_TILED_GEMM_DISABLE` spellings once where the environment is read.
+    #[cfg_attr(
+        feature = "std",
+        setting(default, resolve_with = "parse_tiled_gemm_disable")
+    )]
+    pub tiled_gemm_disable: Vec<NumericFormat>,
     /// Admit `Q4_0` onto the tiled GEMM.
     #[cfg_attr(
         feature = "std",
@@ -413,9 +421,9 @@ impl EmitKnobs {
         self
     }
 
-    /// Set the codec spellings kept off the tiled GEMM.
+    /// Set the formats kept off the tiled GEMM.
     #[must_use]
-    pub fn with_tiled_gemm_disable(mut self, value: Vec<String>) -> Self {
+    pub fn with_tiled_gemm_disable(mut self, value: Vec<NumericFormat>) -> Self {
         self.tiled_gemm_disable = value;
         self
     }
@@ -652,7 +660,7 @@ impl EmitKnobs {
             ),
             tiled_gemm_disable: read_env(
                 "PROXIMA_TILED_GEMM_DISABLE",
-                parse_codec_list,
+                parse_tiled_gemm_disable,
                 base.tiled_gemm_disable,
             ),
             tiled_gemm_q4_0: read_env(
@@ -857,6 +865,21 @@ fn parse_codec_list(raw: &str) -> Result<Vec<String>, Infallible> {
 }
 
 #[cfg(feature = "std")]
+fn parse_tiled_gemm_disable(raw: &str) -> Result<Vec<NumericFormat>, Infallible> {
+    Ok(raw
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            NumericFormat::ALL
+                .iter()
+                .copied()
+                .find(|format| super::codec_cache_key(*format) == name)
+        })
+        .collect())
+}
+
+#[cfg(feature = "std")]
 fn parse_staging_layout(raw: &str) -> Result<Option<FloatLayout>, Infallible> {
     Ok(FloatLayout::from_name(raw.trim())
         .filter(|layout| super::layout_render::hardware_type(layout).is_some()))
@@ -890,7 +913,7 @@ pub(crate) fn every_knob_moved_by_the_builder() -> EmitKnobs {
         .with_q4_0_multi_row_hoist(true)
         .with_q4_0_multi_row_pair_lane(false)
         .with_packed_row_disable(alloc::vec![String::from("q4_0"), String::from("q8_0")])
-        .with_tiled_gemm_disable(alloc::vec![String::from("q4k")])
+        .with_tiled_gemm_disable(alloc::vec![NumericFormat::Block(BlockLayout::Q4_K)])
         .with_tiled_gemm_q4_0(false)
         .with_tiled_gemm_dense(false)
         .with_tiled_gemm_wide_act_load(false)
@@ -1013,17 +1036,6 @@ mod tests {
                 "{name}={value:?}: from_env disagrees with the current read function"
             );
         }
-    }
-
-    #[cfg(feature = "metal-tiled-gemm")]
-    fn disabled_by(list: &[String]) -> Vec<bool> {
-        CODECS
-            .iter()
-            .map(|codec| {
-                list.iter()
-                    .any(|name| name.as_str() == codec_cache_key(*codec))
-            })
-            .collect()
     }
 
     #[test]
@@ -1193,18 +1205,13 @@ mod tests {
                 Some(value),
                 EmitKnobs::from_env,
             );
-            let disabled: Vec<bool> = CODECS
+            let expected: Vec<Codec> = CODECS
                 .iter()
-                .map(|codec| tiled_gemm_codec_disabled(&knobs, *codec))
+                .copied()
+                .filter(|codec| listed.contains(&codec_cache_key(*codec).as_ref()))
                 .collect();
-            let expected: Vec<bool> = CODECS
-                .iter()
-                .map(|codec| listed.contains(&codec_cache_key(*codec).as_ref()))
-                .collect();
-            assert_eq!(disabled, expected, "PROXIMA_TILED_GEMM_DISABLE={value:?}");
             assert_eq!(
-                disabled,
-                disabled_by(&knobs.tiled_gemm_disable),
+                knobs.tiled_gemm_disable, expected,
                 "PROXIMA_TILED_GEMM_DISABLE={value:?}"
             );
         }

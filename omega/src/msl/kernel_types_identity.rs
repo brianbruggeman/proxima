@@ -2006,7 +2006,7 @@ pub(crate) fn default_packed_rows(codec: &Codec) -> Option<usize> {
 }
 
 /// The packed-row disable knob: a comma-separated list of codec names
-/// ([`codec_cache_token`] spellings, as [`tiled_gemm_codec_disabled`]'s) kept off the row-blocked
+/// ([`codec_cache_token`] spellings) kept off the row-blocked
 /// matvec, so their ops render on the generic cooperative kernel instead
 /// (`PackedRowBlockRejection::RowBlockSwitchedOff`). The same-binary A/B control for a codec's
 /// rendered matvec, the way `EmitKnobs::tiled_gemm_disable` is for its tiled GEMM. Unset or empty
@@ -2016,20 +2016,6 @@ pub(crate) fn default_packed_rows(codec: &Codec) -> Option<usize> {
 pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool {
     knobs
         .packed_row_disable
-        .iter()
-        .any(|name| name.as_str() == codec_cache_key(codec))
-}
-
-/// The tiled-GEMM disable knob: a list of codec names ([`codec_cache_token`]
-/// spellings: `q8_0`, `q5_0`, `q5_1`, `f16`, `q3k`, `q4k`, `q5k`, `q6k`, ...) kept off the
-/// tiled and expert-grouped GEMM, so their ops render on the row-blocked or generic kernel
-/// instead (`executes_for`'s `tiled_gemm_disabled`). The same-binary A/B control
-/// [`EmitKnobs::tiled_gemm_q4_0`] is for `Q4_0`, for every codec with a [`tiled_decode`]
-/// description. Empty disables nothing (the default). Read from
-/// [`EmitKnobs::tiled_gemm_disable`], the one place the environment is parsed.
-pub(super) fn tiled_gemm_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool {
-    knobs
-        .tiled_gemm_disable
         .iter()
         .any(|name| name.as_str() == codec_cache_key(codec))
 }

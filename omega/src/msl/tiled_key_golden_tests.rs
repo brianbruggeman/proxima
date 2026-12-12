@@ -6,7 +6,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::emit_and_classify::tiled_gemm_format_switched_off;
 use super::tests::tiled_gemm_op;
 use super::*;
 use crate::fixture_format::reading_packed;
@@ -18,14 +17,17 @@ const FEATURES: u32 = 4;
 
 pub(super) fn switched_off_label() -> Option<String> {
     let off = EmitKnobs::default().with_tiled_gemm_q4_0(false);
-    Codec::every()
-        .find(|codec| tiled_gemm_format_switched_off(&off, *codec))
+    let granted = executes_for(&off);
+    Codec::ALL
+        .iter()
+        .copied()
+        .find(|codec| granted.tiled_gemm_disables(codec))
         .map(|switched| format!("{switched:?}").to_lowercase())
 }
 
 pub(super) fn knob_cells(codec: Codec, switched: &str) -> Vec<(String, EmitKnobs)> {
-    let own = alloc::vec![codec_cache_key(codec)];
-    let other = alloc::vec![String::from("not_a_codec")];
+    let own = alloc::vec![codec];
+    let other = alloc::vec![];
     alloc::vec![
         (String::from("default"), EmitKnobs::default()),
         (
