@@ -1396,7 +1396,11 @@ pub(super) fn packed_row_block_grouped_axes(
     else {
         return Ok(None);
     };
-    let rows = packed_row_geometry(resolved)?.rows_per_simdgroup as u64;
+    let rows = u64::from(resolved.packed_row_simdgroup_rows.ok_or(
+        EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        },
+    )?);
     Ok(resolved.extents[out_axis as usize]
         .is_multiple_of(rows)
         .then_some((selected_axis, out_axis)))
@@ -1901,8 +1905,14 @@ pub(super) fn metal_specialization(
     row_schedule: AttentionRowSchedule,
 ) -> Result<crate::identity::MetalOnlyExtras, EmitError> {
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    let packed_geometry = packed_row_block(resolved, &quantized, knobs)
-        .map(|_| packed_row_geometry(resolved))
+    let packed_rows = packed_row_block(resolved, &quantized, knobs)
+        .map(|_| {
+            resolved
+                .packed_row_simdgroup_rows
+                .ok_or(EmitError::PackedRowNotLowered {
+                    node: resolved.node,
+                })
+        })
         .transpose()?;
     let mma_operand_layout = executes_for(knobs)
         .contraction
@@ -1963,19 +1973,16 @@ pub(super) fn metal_specialization(
         merged_z: None,
         packed_row_block_rows_override: packed_row_block(resolved, &quantized, knobs).and_then(
             |block| {
-                let geometry = packed_geometry?;
-                let rows = geometry.rows_per_simdgroup;
+                let rows = usize::try_from(packed_rows?).ok()?;
                 // a split geometry's rows are its own default, never an override
-                (geometry.k_split == 1 && Some(rows) != default_packed_rows(&block.codec))
-                    .then_some(rows)
+                (resolved.packed_row_k_split.is_none()
+                    && Some(rows) != default_packed_rows(&block.codec))
+                .then_some(rows)
             },
         ),
         packed_row_k_split: packed_row_block(resolved, &quantized, knobs).and_then(|_| {
-            let geometry = packed_geometry?;
-            let split = u8::try_from(geometry.k_split)
-                .ok()
-                .filter(|&split| split > 1)?;
-            let rows = u8::try_from(geometry.rows_per_simdgroup).ok()?;
+            let split = u8::try_from(resolved.packed_row_k_split?).ok()?;
+            let rows = u8::try_from(packed_rows?).ok()?;
             Some((split, rows))
         }),
         packed_row_lane_run: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
@@ -2992,7 +2999,7 @@ pub(crate) fn require_packed_row_lowered(resolved: &BoundOp) -> Result<(), EmitE
     let rows_missing = resolved.activation_rows_per_fold.is_none()
         && (lone_packed_reduce || resolved.packed_row_rows.is_some());
     let split_rows_missing =
-        resolved.packed_row_k_split.is_some() && resolved.packed_row_k_split_rows.is_none();
+        resolved.packed_row_k_split.is_some() && resolved.packed_row_simdgroup_rows.is_none();
     if rows_missing || split_rows_missing {
         return Err(EmitError::PackedRowNotLowered {
             node: resolved.node,
@@ -4072,25 +4079,15 @@ pub(super) fn packed_row_dispatch(
         .map(|&axis| resolved.extents[axis as usize])
         .product();
     let token_total = packed_row_block_token_total(block, &resolved.extents);
-    let geometry = packed_row_geometry(resolved)?;
-    let base = feature_total.div_ceil(geometry.rows_per_simdgroup as u64);
-    let split = if geometry.k_split > 1 {
-        geometry.k_split as u64
-    } else {
-        1
-    };
+    let rows = resolved
+        .packed_row_simdgroup_rows
+        .ok_or(EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        })?;
+    let base = feature_total.div_ceil(u64::from(rows));
+    let split = resolved.packed_row_k_split.map_or(1, u64::from);
     let token_groups = token_total.div_ceil(recorded_activation_rows(resolved)?);
     Ok((base * token_groups, split))
-}
-
-/// Simdgroups' rows and K split for one packed matvec: the single pair the dispatch grid, the
-/// threadgroup width, the emitted body and the kernel identity all read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PackedRowGeometry {
-    /// output rows one simdgroup folds against a streamed activation
-    pub(crate) rows_per_simdgroup: usize,
-    /// simdgroups of one threadgroup that split the reduction of the same rows between them
-    pub(crate) k_split: usize,
 }
 
 /// The word count of the level table `resolved`'s packed matvec stages into threadgroup memory,
@@ -4116,43 +4113,6 @@ pub(super) fn lowered_level_stage_words(resolved: &BoundOp) -> Option<usize> {
     resolved
         .packed_row_level_stage_words
         .and_then(|words| usize::try_from(words).ok())
-}
-
-/// The geometry the body selected for this op needs. The K split and its rows per simdgroup are
-/// the ones `lower` wrote onto `resolved`
-/// (`packed_row_k_split`, `packed_row_k_split_rows`); an op without a split keeps the codec's
-/// rows and a split of 1.
-pub(crate) fn packed_row_geometry(resolved: &BoundOp) -> Result<PackedRowGeometry, EmitError> {
-    let rows_per_simdgroup = recorded_packed_rows(resolved)?;
-    let whole = PackedRowGeometry {
-        rows_per_simdgroup,
-        k_split: 1,
-    };
-    Ok(
-        match (
-            resolved.packed_row_k_split,
-            resolved.packed_row_k_split_rows,
-        ) {
-            (Some(split), Some(rows)) => match (usize::try_from(split), usize::try_from(rows)) {
-                (Ok(k_split), Ok(rows_per_simdgroup)) if k_split > 1 => PackedRowGeometry {
-                    rows_per_simdgroup,
-                    k_split,
-                },
-                (Ok(_), Ok(_)) => whole,
-                _ => {
-                    return Err(EmitError::PackedRowNotLowered {
-                        node: resolved.node,
-                    });
-                }
-            },
-            (Some(_), None) => {
-                return Err(EmitError::PackedRowNotLowered {
-                    node: resolved.node,
-                });
-            }
-            _ => whole,
-        },
-    )
 }
 
 /// The lane-run map the flat-block matvec renders, `None` for the lane-per-block map. The one

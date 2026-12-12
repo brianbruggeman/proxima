@@ -351,7 +351,7 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.contraction_weight_dtype = None;
         op.batched_contraction_form = None;
         op.packed_row_k_split = None;
-        op.packed_row_k_split_rows = None;
+        op.packed_row_simdgroup_rows = None;
         op.packed_row_lane_run_bytes = None;
         op.packed_row_refusal = None;
         op.packed_row_level_stage_words = None;

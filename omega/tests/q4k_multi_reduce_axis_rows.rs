@@ -534,7 +534,7 @@ fn describe_lowering(label: &str, ops: &[BoundOp], policy: NumericPolicy) {
         let formats: Vec<Option<Codec>> = op.operand_formats().collect();
         eprintln!(
             "LOWER {label} node={} kind={} extents={:?} formats={:?} packed_row_rows={:?} \
-             activation_rows_per_fold={:?} packed_row_k_split={:?} packed_row_k_split_rows={:?} \
+             activation_rows_per_fold={:?} packed_row_k_split={:?} packed_row_simdgroup_rows={:?} \
              packed_row_lane_run_bytes={:?} contraction_form={:?} reduce_lane_run={:?} \
              staged_matvec_rows={:?} reduce_folds_as_tree={} packed_row_refusal={:?}",
             op.node.0,
@@ -544,7 +544,7 @@ fn describe_lowering(label: &str, ops: &[BoundOp], policy: NumericPolicy) {
             op.packed_row_rows,
             op.activation_rows_per_fold,
             op.packed_row_k_split,
-            op.packed_row_k_split_rows,
+            op.packed_row_simdgroup_rows,
             op.packed_row_lane_run_bytes,
             op.contraction_form,
             op.reduce_lane_run,

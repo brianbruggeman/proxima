@@ -229,10 +229,10 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         }
         let (k_split, k_split_rows, lane_run_bytes) = packed_row_schedule(op, policy, executes);
         op.packed_row_k_split = k_split;
-        op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
         let (rows, refusal) = packed_row_admission(op, executes);
         op.packed_row_rows = rows;
+        op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
         write_elementwise_plan(op, executes);
@@ -686,8 +686,7 @@ fn packed_row_level_stage_words(op: &BoundOp, executes: &Executes) -> Option<u32
     let budget = usize::try_from(executes.stage_budget_bytes?).ok()?;
     let lanes = usize::try_from(executes.wave_width?).ok()?;
     let simdgroups = usize::try_from(executes.packed_row_simdgroups?).ok()?;
-    let split = op.packed_row_k_split.zip(op.packed_row_k_split_rows);
-    if split.is_some_and(|(k_split, _)| k_split > 1) {
+    if op.packed_row_k_split.is_some() {
         return None;
     }
     let formats: Vec<Option<Codec>> = op.operand_formats().collect();

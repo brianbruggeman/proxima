@@ -2493,7 +2493,11 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         }
         if let Some(block) = packed_row_block(resolved, quantized, knobs) {
             let (_base, split) = packed_row_dispatch(resolved, &block)?;
-            let geometry = packed_row_geometry(resolved)?;
+            resolved
+                .packed_row_simdgroup_rows
+                .ok_or(EmitError::PackedRowNotLowered {
+                    node: resolved.node,
+                })?;
             // `metal-packed-row-nsg2`'s own `nsg=2` geometry (ggml's
             // `N_SG_Q4_K`, `ggml-metal-impl.h:33`) has to be applied HERE,
             // not in the `#[cfg(feature = "metal-packed-row-nsg2")]` arm
@@ -2512,7 +2516,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
             // actually runs.
             // a K split already spends every simdgroup of the threadgroup on one row group, so
             // the nsg row-widening does not stack on it
-            let row_widening = if geometry.k_split > 1 {
+            let row_widening = if resolved.packed_row_k_split.is_some() {
                 1
             } else {
                 packed_row_nsg_factor()
@@ -2721,9 +2725,8 @@ pub(super) fn push_cooperative_reduce_body(
     // -- one preamble, since both branches dispatch the identical
     // `output_index`/`lane` pair at `SIMD_WIDTH`.
     if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        let geometry = packed_row_geometry(resolved)?;
-        if geometry.k_split > 1 {
-            push_packed_row_split_preamble(source, geometry.k_split);
+        if let Some(split) = resolved.packed_row_k_split {
+            push_packed_row_split_preamble(source, split as usize);
         } else {
             source.push_str(&format!(
                 "    long output_index = (long)gid / {SIMD_WIDTH};\n"
@@ -2744,7 +2747,6 @@ pub(super) fn push_cooperative_reduce_body(
             epilogue_operands,
             knobs,
             expert_source_mode,
-            geometry,
             metal,
         )?;
         return Ok(());

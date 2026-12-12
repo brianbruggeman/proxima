@@ -101,7 +101,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         contraction_form: first.contraction_form,
         batched_contraction_form: first.batched_contraction_form,
         packed_row_k_split: first.packed_row_k_split,
-        packed_row_k_split_rows: first.packed_row_k_split_rows,
+        packed_row_simdgroup_rows: first.packed_row_simdgroup_rows,
         packed_row_lane_run_bytes: first.packed_row_lane_run_bytes,
         packed_row_rows: first.packed_row_rows,
         packed_row_refusal: first.packed_row_refusal,

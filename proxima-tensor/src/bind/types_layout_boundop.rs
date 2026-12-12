@@ -360,9 +360,9 @@ pub struct BoundOp {
     /// with one packed operand, takes no split, or the device states no packed-row knobs (or
     /// `lower` has not run). Written by `lower`; stale if `extents` change after `lower` ran.
     pub packed_row_k_split: Option<u32>,
-    /// Rows one simdgroup folds when the reduction is split, e.g. `Some(2)`; `Some` only with a
-    /// `packed_row_k_split`. Written by `lower`; stale if `extents` change after `lower` ran.
-    pub packed_row_k_split_rows: Option<u32>,
+    /// Rows one simdgroup folds: the rows of the split when `packed_row_k_split` is `Some`, else
+    /// `packed_row_rows`. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub packed_row_simdgroup_rows: Option<u32>,
     /// Bytes of a block's low code plane one lane owns in a packed-row matvec, e.g. `Some(8)`;
     /// `Some` only when a lane run is chosen. `None` when none is, or `lower` has not run.
     /// Written by `lower`; stale if `extents` change after `lower` ran.
@@ -998,7 +998,7 @@ impl BoundOp {
             contraction_weight_dtype: None,
             batched_contraction_form: None,
             packed_row_k_split: None,
-            packed_row_k_split_rows: None,
+            packed_row_simdgroup_rows: None,
             packed_row_lane_run_bytes: None,
             packed_row_rows: None,
             packed_row_refusal: None,
@@ -1595,7 +1595,7 @@ impl BoundOp {
             contraction_weight_dtype: self.contraction_weight_dtype,
             batched_contraction_form: self.batched_contraction_form,
             packed_row_k_split: self.packed_row_k_split,
-            packed_row_k_split_rows: self.packed_row_k_split_rows,
+            packed_row_simdgroup_rows: self.packed_row_simdgroup_rows,
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
             packed_row_rows: self.packed_row_rows,
             packed_row_refusal: self.packed_row_refusal,

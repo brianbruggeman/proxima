@@ -169,7 +169,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         contraction_form: original.contraction_form,
         batched_contraction_form: original.batched_contraction_form,
         packed_row_k_split: original.packed_row_k_split,
-        packed_row_k_split_rows: original.packed_row_k_split_rows,
+        packed_row_simdgroup_rows: original.packed_row_simdgroup_rows,
         packed_row_lane_run_bytes: original.packed_row_lane_run_bytes,
         packed_row_rows: original.packed_row_rows,
         packed_row_refusal: original.packed_row_refusal,

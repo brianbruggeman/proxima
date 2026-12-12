@@ -4,7 +4,7 @@ use crate::render;
 use proxima_tensor::Executes;
 
 /// the float-only scale-deferred shape the K-quant pair-dot bodies need; shared by the emitter and
-/// [`packed_row_geometry`] so both select the body from the same inputs
+/// the body selection so both select the body from the same inputs
 pub(super) fn packed_row_plain_product(
     resolved: &BoundOp,
     reduce_op: ScalarOp,
@@ -123,13 +123,16 @@ pub(super) fn push_packed_row_blocked_body(
     epilogue_operands: &[BoundOperand],
     knobs: &EmitKnobs,
     expert_source_mode: bool,
-    geometry: PackedRowGeometry,
     metal: &MetalOnlyExtras,
 ) -> Result<(), EmitError> {
-    let PackedRowGeometry {
-        rows_per_simdgroup: rows,
-        k_split,
-    } = geometry;
+    let rows = resolved
+        .packed_row_simdgroup_rows
+        .ok_or(EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        })? as usize;
+    let k_split = resolved
+        .packed_row_k_split
+        .map_or(1, |split| split as usize);
     let level_stage_words = lowered_level_stage_words(resolved);
     let executes = executes_for(knobs);
     if packed_row_block_token_total(block, &resolved.extents) > 1 {

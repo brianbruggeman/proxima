@@ -212,7 +212,7 @@ pub(crate) struct MetalOnlyExtras {
     /// two distinct pipelines and coexist in the same binary.
     pub packed_row_block_rows_override: Option<usize>,
     /// simdgroups of one threadgroup that split one packed matvec's reduction between them,
-    /// `Some(k)` only when `lower` wrote a split `k > 1` that [`crate::msl::packed_row_geometry`] reads. The count is a
+    /// `Some(k)` only when `lower` wrote a split `k > 1`. The count is a
     /// literal in the kernel text, so two ops that differ only in it must not share a pipeline,
     /// and the default `k == 1` folds no token. Carries `(split, rows_per_simdgroup)`: a split
     /// geometry's rows come from `EmitKnobs::packed_rows_ksplit` and are a literal in the kernel

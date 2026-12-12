@@ -8603,7 +8603,7 @@ mod bound_graph_golden {
             .replace(", contraction_weight_dtype: None", "")
             .replace(", batched_contraction_form: None", "")
             .replace(", packed_row_k_split: None", "")
-            .replace(", packed_row_k_split_rows: None", "")
+            .replace(", packed_row_simdgroup_rows: None", "")
             .replace(", packed_row_lane_run_bytes: None", "")
             .replace(", packed_row_rows: None", "")
             .replace(", packed_row_refusal: None", "")

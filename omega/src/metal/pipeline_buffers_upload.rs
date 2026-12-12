@@ -495,28 +495,31 @@ pub(super) fn pipeline_for(
     #[cfg(feature = "instrument")]
     {
         let quantized = bound.operand_formats().collect::<Vec<_>>();
-        if let Some((block, geometry)) = crate::msl::packed_row_block(bound, &quantized, knobs)
-            .map(|block| crate::msl::packed_row_geometry(bound).map(|geometry| (block, geometry)))
+        if let Some((block, rows)) = crate::msl::packed_row_block(bound, &quantized, knobs)
+            .map(|block| {
+                bound
+                    .packed_row_simdgroup_rows
+                    .map(|rows| (block, rows))
+                    .ok_or(EmitError::PackedRowNotLowered { node: bound.node })
+            })
             .transpose()?
+            && let Ok((_, grid)) = crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs)
         {
-            let rows = geometry.rows_per_simdgroup;
-            if let Ok((_, grid)) = crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs) {
-                let feature_total: u64 = block
-                    .feature_axes
-                    .iter()
-                    .map(|&axis| bound.extents[axis as usize])
-                    .product();
-                let k_extent = bound.extents[block.reduce_dim];
-                debug!(
-                    entry = %kernel.entry,
-                    rows_per_simdgroup = rows as u64,
-                    grid_threads = grid.threads,
-                    threadgroup = ?grid.threadgroup_width,
-                    rows = feature_total,
-                    k_extent,
-                    "packed_rows_pipeline"
-                );
-            }
+            let feature_total: u64 = block
+                .feature_axes
+                .iter()
+                .map(|&axis| bound.extents[axis as usize])
+                .product();
+            let k_extent = bound.extents[block.reduce_dim];
+            debug!(
+                entry = %kernel.entry,
+                rows_per_simdgroup = rows as u64,
+                grid_threads = grid.threads,
+                threadgroup = ?grid.threadgroup_width,
+                rows = feature_total,
+                k_extent,
+                "packed_rows_pipeline"
+            );
         }
     }
     let pipeline = compile_pipeline(device, &kernel, math_mode)?;

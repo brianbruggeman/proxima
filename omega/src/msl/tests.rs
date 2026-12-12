@@ -6733,7 +6733,12 @@ fn the_cooperative_identities_of_the_bound_accumulator_keep_their_text() {
 /// not rejected here anymore.
 #[test]
 fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
-    let bound = matmul_op(4, 256, 3);
+    let mut bound = matmul_op(4, 256, 3);
+    bound.packed_row_simdgroup_rows = Some(
+        u32::try_from(default_packed_rows(&Codec::Float16).expect("metal states a base row count"))
+            .expect("packed rows fit u32"),
+    );
+    bound.packed_row_k_split = None;
     let block = PackedRowBlock {
         weight: 0,
         other: 1,
@@ -6757,11 +6762,6 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
         &[],
         &EmitKnobs::default(),
         true,
-        PackedRowGeometry {
-            rows_per_simdgroup: default_packed_rows(&Codec::Float16)
-                .expect("metal states a base row count"),
-            k_split: 1,
-        },
         &MetalOnlyExtras::default(),
     )
     .expect_err("F16 from an expert source has no row-blocked body: the scalar run body excludes expert sources");
@@ -6786,7 +6786,12 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
 /// dequantized-f32 CPU oracle, relative error ~2e-6).
 #[test]
 fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
-    let bound = matmul_op(4, 256, 3);
+    let mut bound = matmul_op(4, 256, 3);
+    bound.packed_row_simdgroup_rows = Some(
+        u32::try_from(default_packed_rows(&Codec::Q8_0).expect("metal states a base row count"))
+            .expect("packed rows fit u32"),
+    );
+    bound.packed_row_k_split = None;
     let block = PackedRowBlock {
         weight: 0,
         other: 1,
@@ -6810,11 +6815,6 @@ fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
         &[],
         &EmitKnobs::default(),
         false,
-        PackedRowGeometry {
-            rows_per_simdgroup: default_packed_rows(&Codec::Q8_0)
-                .expect("metal states a base row count"),
-            k_split: 1,
-        },
         &MetalOnlyExtras::default(),
     )
     .expect("Q8_0 now reaches the row-blocked path and renders a kernel body");
@@ -6834,7 +6834,12 @@ fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
 /// execution-level half.
 #[test]
 fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
-    let bound = matmul_op(4, 256, 3);
+    let mut bound = matmul_op(4, 256, 3);
+    bound.packed_row_simdgroup_rows = Some(
+        u32::try_from(default_packed_rows(&Codec::Q4_0).expect("metal states a base row count"))
+            .expect("packed rows fit u32"),
+    );
+    bound.packed_row_k_split = None;
     let block = PackedRowBlock {
         weight: 0,
         other: 1,
@@ -6858,11 +6863,6 @@ fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
         &[],
         &EmitKnobs::default(),
         false,
-        PackedRowGeometry {
-            rows_per_simdgroup: default_packed_rows(&Codec::Q4_0)
-                .expect("metal states a base row count"),
-            k_split: 1,
-        },
         &MetalOnlyExtras::default(),
     )
     .expect("Q4_0 now reaches the row-blocked path and renders a kernel body");
@@ -7012,19 +7012,17 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default())
             .expect("fixture takes the row-blocked path");
 
-        let geometry =
-            packed_row_geometry(&bound).expect("a lowered packed-row op records its rows");
         let key = kernel_cache_key(&bound, NumericPolicy::default()).expect("key");
 
         assert_eq!(
-            geometry,
-            PackedRowGeometry {
-                rows_per_simdgroup: default_packed_rows(&codec)
-                    .expect("metal states a base row count"),
-                k_split: 1,
-            },
+            bound.packed_row_simdgroup_rows,
+            Some(
+                u32::try_from(default_packed_rows(&codec).expect("metal states a base row count"))
+                    .expect("packed rows fit u32")
+            ),
             "{codec:?}"
         );
+        assert_eq!(bound.packed_row_k_split, None, "{codec:?}");
         assert!(!key.contains("_ks"), "{codec:?}: {key}");
         assert!(!key.contains("_pr"), "{codec:?}: {key}");
     }
@@ -14088,7 +14086,7 @@ fn packed_row_check_refuses_admitted_rows_with_no_activation_rows() {
 fn packed_row_check_refuses_a_k_split_with_no_k_split_rows() {
     let mut op = lone_packed_lowered_op();
     op.packed_row_k_split = Some(2);
-    op.packed_row_k_split_rows = None;
+    op.packed_row_simdgroup_rows = None;
 
     assert_eq!(
         require_packed_row_lowered(&op),
