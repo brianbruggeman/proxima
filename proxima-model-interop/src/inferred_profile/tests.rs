@@ -3,9 +3,9 @@ use std::fs;
 use proxima_gguf::value::MetadataValue;
 use proxima_tensor::spec::{Activation, RopeLayout};
 
-use super::{ProfileSourceSettings, inferred_profile, resolved_profile};
+use super::{ProfileSourceSettings, inferred_profile, inferred_profile_from_hf, resolved_profile};
 use crate::error::InteropError;
-use crate::families::FactsError;
+use crate::families::{FactsError, InferError};
 use crate::profiles::family_profile;
 use crate::test_support::{
     hyper_connection_gguf_path, parsed_gguf_header, parsed_header_with_extra_tensors,
@@ -258,4 +258,130 @@ fn a_name_that_is_not_a_plain_file_stem_is_refused_as_before() {
             }
         },
     );
+}
+
+#[test]
+fn unclaimed_whole_model_tensor_refuses_the_gguf_load() {
+    let family = "unclaimed_shape";
+    let metadata = vec![(
+        "general.architecture",
+        MetadataValue::String(family.to_string()),
+    )];
+    let parsed = parsed_header_with_extra_tensors(
+        metadata,
+        4,
+        4,
+        &[("blk.0.attn_q.weight", 1), ("unclaimed_head.weight", 1)],
+    );
+    let result = inferred_profile(&parsed, family, &ProfileSourceSettings::default());
+
+    match &result {
+        Err(
+            error @ InteropError::TemplateRefused {
+                family: refused_family,
+                refusal,
+            },
+        ) => {
+            assert_eq!(*refused_family, family);
+            let text = error.to_string();
+            match refusal {
+                InferError::UnclaimedTensors { names, .. } => {
+                    assert_eq!(names, &vec!["unclaimed_head.weight".to_string()]);
+                }
+                other => panic!("expected the unclaimed tensors refusal, got {other:?}"),
+            }
+            assert!(
+                text.contains(family) && text.contains("unclaimed_head.weight"),
+                "expected the family and the tensor named, got {text}"
+            );
+        }
+        other => panic!("expected TemplateRefused, got {other:?}"),
+    }
+}
+
+#[test]
+fn unclaimed_whole_model_tensor_refuses_the_hf_load() {
+    let family = "unclaimed_shape";
+    let config = serde_json::json!({});
+    let names = [
+        "model.embed_tokens.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.unclaimed_head.weight",
+    ];
+    let directory = tempfile::tempdir().expect("facts directory");
+    let facts_path = directory.path().join("facts.toml");
+    fs::write(&facts_path, format!("[{family}]\nactivation = \"Silu\"\n"))
+        .expect("facts file must write");
+    let facts_text = facts_path
+        .to_str()
+        .expect("tempdir path is utf-8")
+        .to_string();
+    let settings = ProfileSourceSettings::builder()
+        .facts_file(facts_text)
+        .build();
+    let result = inferred_profile_from_hf(&config, family, &names, &settings);
+
+    match &result {
+        Err(
+            error @ InteropError::TemplateRefused {
+                family: refused_family,
+                refusal,
+            },
+        ) => {
+            assert_eq!(*refused_family, family);
+            let text = error.to_string();
+            match refusal {
+                InferError::UnclaimedTensors { names, .. } => {
+                    assert_eq!(names, &vec!["model.unclaimed_head.weight".to_string()]);
+                }
+                other => panic!("expected the unclaimed tensors refusal, got {other:?}"),
+            }
+            assert!(
+                text.contains(family) && text.contains("model.unclaimed_head.weight"),
+                "expected the family and the tensor named, got {text}"
+            );
+        }
+        other => panic!("expected TemplateRefused, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_template_match_keeps_the_gguf_row() {
+    let family = "unmatched_shape";
+    let metadata = vec![(
+        "general.architecture",
+        MetadataValue::String(family.to_string()),
+    )];
+    let parsed = parsed_header_with_extra_tensors(metadata, 4, 4, &[("blk.0.ffn_norm.weight", 1)]);
+
+    match inferred_profile(&parsed, family, &ProfileSourceSettings::default()) {
+        Ok(None) => {}
+        other => panic!("expected no template match, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_template_match_keeps_the_hf_row() {
+    let family = "unmatched_shape";
+    let config = serde_json::json!({});
+    let names = [
+        "model.embed_tokens.weight",
+        "model.layers.0.post_attention_layernorm.weight",
+    ];
+    let directory = tempfile::tempdir().expect("facts directory");
+    let facts_path = directory.path().join("facts.toml");
+    fs::write(&facts_path, format!("[{family}]\nactivation = \"Silu\"\n"))
+        .expect("facts file must write");
+    let facts_text = facts_path
+        .to_str()
+        .expect("tempdir path is utf-8")
+        .to_string();
+    let settings = ProfileSourceSettings::builder()
+        .facts_file(facts_text)
+        .build();
+
+    match inferred_profile_from_hf(&config, family, &names, &settings) {
+        Ok(None) => {}
+        other => panic!("expected no template match, got {other:?}"),
+    }
 }

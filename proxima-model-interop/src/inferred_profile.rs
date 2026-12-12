@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::InteropError;
 use crate::families::{
-    ArchFacts, CheckpointSha, DecoderFamily, FactsTable, TensorShape, gguf_config, infer,
-    infer_profile,
+    ArchFacts, CheckpointSha, DecoderFamily, FactsTable, InferError, TensorShape, gguf_config,
+    infer, infer_profile,
 };
 use crate::profiles::{family_profile, has_row};
 
@@ -80,7 +80,9 @@ impl ProfileSourceSettings {
 /// [`InteropError::FamilyFacts`] when a fact contradicts the file or a field is
 /// still open after the facts; [`InteropError::InvalidFamilyProfile`] when the
 /// family, the settings or the facts file cannot be read, or when the header's
-/// gating code names no routing function.
+/// gating code names no routing function; [`InteropError::TemplateRefused`] when
+/// the decoder template refuses the checkpoint for a reason other than no family
+/// matching.
 pub fn inferred_profile(
     parsed: &ParsedGguf,
     architecture: &str,
@@ -102,8 +104,18 @@ pub fn inferred_profile(
         .collect();
     let config = gguf_config(parsed);
     let sha = CheckpointSha::parse(UNHASHED).map_err(|error| invalid(error.to_string()))?;
-    let Ok(inferred) = infer(&tensors, &config, &templates, sha) else {
-        return Ok(None);
+    let inferred = match infer(&tensors, &config, &templates, sha) {
+        Ok(inferred) => inferred,
+        Err(InferError::NoFamily { unmet }) => {
+            warn!(family = ?architecture, unmet = ?unmet, "no decoder template matches the checkpoint; no profile is inferred");
+            return Ok(None);
+        }
+        Err(refusal) => {
+            return Err(InteropError::TemplateRefused {
+                family: architecture.into(),
+                refusal,
+            });
+        }
     };
     let table = settings.facts(architecture)?;
     let empty_facts = ArchFacts::default();
@@ -126,7 +138,9 @@ pub fn inferred_profile(
 /// templates, the facts file or a row cannot be read, when the gating code
 /// names no routing function, or when the family is not a plain file stem;
 /// [`InteropError::MissingArchField`] when the family's arch-config file is
-/// absent or lacks a field on the row path.
+/// absent or lacks a field on the row path; [`InteropError::TemplateRefused`] when
+/// the decoder template refuses the checkpoint for a reason other than no family
+/// matching.
 pub(crate) fn resolved_profile(parsed: &ParsedGguf, family: &str) -> Result<FamilyProfile, InteropError> {
     let settings = ProfileSourceSettings::from_env().map_err(|error| InteropError::InvalidFamilyProfile {
         family: family.into(),
@@ -172,8 +186,18 @@ pub(crate) fn inferred_profile_from_hf(
         })
         .collect();
     let sha = CheckpointSha::parse(UNHASHED).map_err(|error| invalid(error.to_string()))?;
-    let Ok(inferred) = infer(&tensors, config, &templates, sha) else {
-        return Ok(None);
+    let inferred = match infer(&tensors, config, &templates, sha) {
+        Ok(inferred) => inferred,
+        Err(InferError::NoFamily { unmet }) => {
+            warn!(family = ?family, unmet = ?unmet, "no decoder template matches the checkpoint; no profile is inferred");
+            return Ok(None);
+        }
+        Err(refusal) => {
+            return Err(InteropError::TemplateRefused {
+                family: family.into(),
+                refusal,
+            });
+        }
     };
     let read = infer_profile(&decoder, &inferred, config).map_err(|error| invalid(error.to_string()))?;
     Ok(Some(read.settle(facts, family)?.into_profile(family)?))
@@ -189,9 +213,11 @@ pub(crate) fn inferred_profile_from_hf(
 /// templates, the facts file or a row cannot be read, when the gating code
 /// names no routing function, or when the family is not a plain file stem;
 /// [`InteropError::MissingArchField`] when the family's arch-config file is
-/// absent or lacks a field. A FamilyFacts error (a facts file that does not
-/// parse, a contradiction or an open field) is never returned: the row serves
-/// instead.
+/// absent or lacks a field; [`InteropError::TemplateRefused`] when the decoder
+/// template refuses the checkpoint for a reason other than no family matching.
+/// A FamilyFacts error (a facts file that does not parse, a contradiction or an
+/// open field) is never returned: the family row path runs instead, and the
+/// template refusal is returned.
 pub(crate) fn resolved_profile_from_hf(
     config: &serde_json::Value,
     family: &str,

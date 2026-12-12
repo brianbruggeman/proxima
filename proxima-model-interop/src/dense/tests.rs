@@ -427,10 +427,24 @@ fn a_zero_kv_layer_whose_tensors_say_attention_is_refused() {
 
 #[test]
 fn a_zero_kv_layer_with_no_mixer_tensor_is_refused() {
-    let outcome = hybrid_descriptor(&[0, 2], &["blk.1.attn_q.weight"]);
+    let default_outcome =
+        temp_env::with_vars([("PROXIMA_FAMILY_PROFILE_INFERRED", None::<&str>)], || {
+            hybrid_descriptor(&[0, 2], &["blk.1.attn_q.weight"])
+        });
+    let row_outcome =
+        temp_env::with_vars([("PROXIMA_FAMILY_PROFILE_INFERRED", Some("false"))], || {
+            hybrid_descriptor(&[0, 2], &["blk.1.attn_q.weight"])
+        });
 
     assert!(matches!(
-        outcome,
+        default_outcome,
+        Err(InteropError::TemplateRefused {
+            refusal: crate::families::InferError::StackGap { missing: 0, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        row_outcome,
         Err(InteropError::Tensor(
             proxima_tensor::TensorError::UndeterminedLayerKind { layer: 0 }
         ))

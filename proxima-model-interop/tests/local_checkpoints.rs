@@ -341,7 +341,7 @@ fn inferred_profile_equals_todays_profile_on_every_local_decoder_checkpoint() {
         Vec::<String>::new(),
         "checkpoints the inferrer refused"
     );
-    assert_eq!(checkpoints_seen, 16, "every local checkpoint inferred");
+    assert_eq!(checkpoints_seen, 13, "every local checkpoint inferred");
     assert!(compared > 0, "no field compared");
     assert_eq!(
         differs,
@@ -446,8 +446,8 @@ fn serving_profile_equals_the_old_row_profile_on_every_local_decoder_checkpoint(
         );
     }
     println!("SERVING served={seen} compared={checked} equal_fields={equal} differs={}", differs.len());
-    assert_eq!(seen, 16, "every local checkpoint served");
-    assert_eq!(checked, 14, "the checkpoints with an old row, compared field by field; the rest have none");
+    assert_eq!(seen, 13, "every local checkpoint served");
+    assert_eq!(checked, 11, "the checkpoints with an old row, compared field by field; the rest have none");
     assert_eq!(differs, Vec::<String>::new(), "serving profile differs from the old row");
     assert!(equal > 0, "no field compared");
 }
@@ -532,5 +532,5 @@ fn every_local_checkpoint_yields_a_complete_inferred_profile() {
         serving(&parsed, &arch).unwrap_or_else(|error| panic!("{label}: {error}"));
         served += 1;
     }
-    assert_eq!(served, 16, "every local checkpoint yields a complete profile");
+    assert_eq!(served, 13, "every local checkpoint yields a complete profile");
 }

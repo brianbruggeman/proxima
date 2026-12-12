@@ -1083,6 +1083,15 @@ pub enum InteropError {
         row_elements: u64,
         block_elements: usize,
     },
+
+    /// The decoder template refused the checkpoint for a reason other than no family matching
+    /// (an unclaimed tensor, a stack gap, a shape, dim or config disagreement): the checkpoint
+    /// is the family's but disagrees with it: the profile inferrer returns this, not `Ok(None)`.
+    #[error("family {family:?}: the decoder template refused the checkpoint: {refusal}")]
+    TemplateRefused {
+        family: String,
+        refusal: crate::families::InferError,
+    },
 }
 
 /// The name an [`interop`](crate) error carries for a codec it cannot serve. Every caller is
