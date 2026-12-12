@@ -20,7 +20,7 @@ use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 #[cfg(feature = "metal-attn-variants")]
-use proxima_tensor::{AttentionSchedule, FlashSchedule, KvReuse};
+use proxima_tensor::{AttentionRowDecision, AttentionSchedule, FlashSchedule, KvReuse};
 
 pub(super) const SELECTION_THREADGROUP_WIDTH: u64 = 1024;
 
@@ -1925,6 +1925,32 @@ impl AttentionRowSchedule {
             self.kv_reuse,
             AttentionKvReuseMode::SharedK | AttentionKvReuseMode::SharedKv
         )
+    }
+
+    /// The schedule an op runs: the request with the flash and key/value reuse axes `lower` decided
+    /// for the op ([`AttentionRowDecision`]); every other axis passes through.
+    #[cfg(feature = "metal-attn-variants")]
+    pub(crate) const fn with_lowered(self, decision: AttentionRowDecision) -> Self {
+        #[cfg(feature = "metal-attn-split-rows")]
+        let decomposition = if decision.flash {
+            AttentionDecomposition::Flash
+        } else {
+            AttentionDecomposition::Legacy
+        };
+        #[cfg(not(feature = "metal-attn-split-rows"))]
+        let decomposition = self.decomposition;
+        let kv_reuse = match decision.kv_reuse {
+            #[cfg(feature = "metal-attn-split-rows")]
+            KvReuse::SharedK => AttentionKvReuseMode::SharedK,
+            #[cfg(feature = "metal-attn-split-rows")]
+            KvReuse::SharedKv => AttentionKvReuseMode::SharedKv,
+            _ => AttentionKvReuseMode::Legacy,
+        };
+        Self {
+            kv_reuse,
+            decomposition,
+            ..self
+        }
     }
 
     #[cfg(feature = "metal-attn-variants")]

@@ -34,27 +34,23 @@ pub(crate) fn default_dense_mma_input_layout(
     }
 }
 
+/// The schedule `resolved` runs: the request with the axes `lower` decided for it. A cached
+/// attention op `lower` never decided is refused, not run under the request.
 #[cfg(feature = "metal-attn-variants")]
-pub(super) fn effective_attention_row_schedule(
+fn lowered_attention_row_schedule(
     resolved: &BoundOp,
-    numeric_policy: NumericPolicy,
     row_schedule: AttentionRowSchedule,
-) -> AttentionRowSchedule {
-    #[cfg(feature = "metal-attn-split-rows")]
-    let row_schedule = row_schedule.for_op(&resolved.kind);
-    if !row_schedule.has_shared_k() {
-        return row_schedule;
+) -> Result<AttentionRowSchedule, EmitError> {
+    match (resolved.attention_row_decision, &resolved.kind) {
+        (Some(decision), _) => Ok(row_schedule.with_lowered(decision)),
+        (None, BoundOpKind::CachedAttention { .. }) => Err(
+            crate::attention_geometry::attention_form_not_lowered(resolved),
+        ),
+        #[cfg(feature = "metal-attn-split-rows")]
+        (None, kind) => Ok(row_schedule.for_op(kind).without_kv_reuse()),
+        #[cfg(not(feature = "metal-attn-split-rows"))]
+        (None, _) => Ok(row_schedule.without_kv_reuse()),
     }
-    #[cfg(feature = "metal-attn-split-rows")]
-    if matches!(
-        cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule),
-        Some(CachedAttentionForm::TwoRangeRowTiled { .. })
-    ) {
-        return row_schedule;
-    }
-    #[cfg(not(feature = "metal-attn-split-rows"))]
-    let _ = (resolved, numeric_policy);
-    row_schedule.without_kv_reuse()
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
@@ -153,7 +149,7 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
         .clone()
         .with_attention_schedule(row_schedule.attention_schedule());
     let resolved = &lowered(resolved, numeric_policy, knobs);
-    let row_schedule = effective_attention_row_schedule(resolved, numeric_policy, row_schedule);
+    let row_schedule = lowered_attention_row_schedule(resolved, row_schedule)?;
     #[cfg(feature = "metal-attn-split-rows")]
     validate_tile_height_selection(resolved, numeric_policy, row_schedule)?;
     #[cfg(feature = "metal-attn-split-rows")]
@@ -205,8 +201,7 @@ pub(crate) fn inspect_attention_variant_and_knobs(
     let resolved = &lowered(resolved, numeric_policy, knobs);
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let cache_codec = cached_attention_kv_codec(resolved.node, &quantized)?;
-    let row_schedule =
-        effective_attention_row_schedule(resolved, numeric_policy, selected_schedule);
+    let row_schedule = lowered_attention_row_schedule(resolved, selected_schedule)?;
     let form = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule).ok_or(
         match resolved.kind {
             BoundOpKind::CachedAttention { .. } => {
@@ -353,7 +348,7 @@ pub(crate) fn emit_with_unresolved_splices(
     validate(resolved)?;
     require_packed_row_lowered(resolved)?;
     #[cfg(feature = "metal-attn-variants")]
-    let row_schedule = effective_attention_row_schedule(resolved, numeric_policy, row_schedule);
+    let row_schedule = lowered_attention_row_schedule(resolved, row_schedule)?;
     let mut entry = entry_name_with_schedule(resolved, numeric_policy, knobs, row_schedule);
     if matches!(resolved.kind, BoundOpKind::CachedAttention { .. }) {
         entry.push_str(mma_selection.cache_token());
@@ -2113,7 +2108,7 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
     type_token(resolved.node, resolved.dtype)?;
     require_packed_row_lowered(resolved)?;
     #[cfg(feature = "metal-attn-variants")]
-    let row_schedule = effective_attention_row_schedule(resolved, numeric_policy, row_schedule);
+    let row_schedule = lowered_attention_row_schedule(resolved, row_schedule)?;
     let mut identity = crate::identity::kernel_identity(
         crate::identity::KernelLanguage::Metal,
         resolved,
