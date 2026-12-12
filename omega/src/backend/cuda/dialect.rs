@@ -533,6 +533,10 @@ impl Dialect for Cuda {
     fn kernel_keyword(&self) -> &'static str {
         "__global__ void "
     }
+
+    fn function_lead(&self) -> Option<&'static str> {
+        Some("__device__")
+    }
 }
 
 /// The kernel head from `extern "C"` through `gid`, each input buffer `in{index}` declared in

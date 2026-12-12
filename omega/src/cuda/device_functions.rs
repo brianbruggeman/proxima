@@ -1,7 +1,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const DEFINITION_LEAD: &str = "__device__";
+use super::target::Target;
+use crate::backend::cuda::dialect::Cuda;
+use crate::error::EmitError;
+use crate::render::Dialect;
 
 /// One top-level `__device__` definition (a function through its closing `}` at column 0, or a one-line
 /// table) and the name it declares.
@@ -35,7 +38,7 @@ fn mentions(text: &str, name: &str) -> bool {
 
 /// Splits `source` into definitions and the text between them. A definition's trailing blank line
 /// travels with it, so dropping one leaves no gap.
-fn segments(source: &str) -> Vec<Segment<'_>> {
+fn segments<'text>(source: &'text str, lead: &str) -> Vec<Segment<'text>> {
     let mut found = Vec::new();
     let mut body_start = 0;
     let mut cursor = 0;
@@ -43,7 +46,7 @@ fn segments(source: &str) -> Vec<Segment<'_>> {
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        let name = line.starts_with(DEFINITION_LEAD).then(|| declared_name(line)).flatten();
+        let name = line.starts_with(lead).then(|| declared_name(line)).flatten();
         let Some(name) = name else {
             cursor += line.len();
             index += 1;
@@ -78,8 +81,11 @@ fn segments(source: &str) -> Vec<Segment<'_>> {
 /// another kept definition. The text outside the definitions (kernels, defines, includes) is the
 /// root; each definition it names joins the reachable text, so a run's `_lane` pulls in its
 /// `_level`, which pulls in its `_codes_*`. No format is named: the rendered text decides.
-pub(crate) fn resolve_device_functions(source: String) -> String {
-    let parts = segments(&source);
+pub(crate) fn resolve_device_functions(target: Target, source: String) -> Result<String, EmitError> {
+    let lead = Cuda { target }
+        .function_lead()
+        .ok_or(EmitError::CudaDeviceFunctionLeadMissing)?;
+    let parts = segments(&source, lead);
     let mut reachable: String = parts
         .iter()
         .filter_map(|part| match part {
@@ -110,5 +116,5 @@ pub(crate) fn resolve_device_functions(source: String) -> String {
             Segment::Definition(_) => {}
         }
     }
-    resolved
+    Ok(resolved)
 }

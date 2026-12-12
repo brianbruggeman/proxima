@@ -273,7 +273,7 @@ pub(crate) fn render_attention(
         ),
     ));
     source.push_str(tail);
-    Ok(finish_translation_unit(crate::cuda::target::Target::CUDA, source))
+    finish_translation_unit(crate::cuda::target::Target::CUDA, source)
 }
 
 fn per_row_body(planes: ScorePlanes) -> String {

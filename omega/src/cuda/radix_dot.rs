@@ -7,6 +7,8 @@ use proxima_numeric::int8_dot::radix_digit_source;
 
 use super::block_dot::{BlockDot, DOT_ELEMENTS, layout_name, rows_per_warp, scale_helpers};
 use super::target::Target;
+use crate::backend::cuda::dialect::Cuda;
+use crate::render::Dialect;
 
 /// Codes one int8x4 word covers.
 const WORD_ELEMENTS: usize = 4;
@@ -25,9 +27,12 @@ pub(super) fn radix_block_dot(target: Target, layout: &BlockLayout, radix: u32) 
     let words = (0..DOT_ELEMENTS / WORD_ELEMENTS)
         .map(|word| word_text(layout, &sources, radix, word))
         .collect::<Option<String>>()?;
-    helpers.push_str(&format!(
-        "__device__ __forceinline__ void {name}_i8x32(const unsigned char *block, unsigned int chunk, int *words) {{\n{words}}}\n"
-    ));
+    let head = Cuda { target }.function(
+        "void",
+        &format!("{name}_i8x32"),
+        "const unsigned char *block, unsigned int chunk, int *words",
+    );
+    helpers.push_str(&format!("{head} {{\n{words}}}\n"));
     Some(BlockDot {
         name,
         helpers,

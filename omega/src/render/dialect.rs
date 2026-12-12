@@ -445,4 +445,8 @@ pub trait Dialect {
     fn barrier(&self) -> String;
     /// The keyword or attribute that opens a kernel entry, as the head of its signature.
     fn kernel_keyword(&self) -> &'static str;
+    /// The lead every device-function definition starts with, or `None` when the dialect spells none.
+    fn function_lead(&self) -> Option<&'static str> {
+        None
+    }
 }

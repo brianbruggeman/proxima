@@ -5,6 +5,8 @@ use proxima_numeric::block_layout::BlockLayout;
 
 use super::block_dot::{BlockDot, affine, layout_name, rows_per_warp, scale_helpers};
 use super::target::Target;
+use crate::backend::cuda::dialect::Cuda;
+use crate::render::Dialect;
 
 const NIBBLE_BITS: usize = 4;
 
@@ -16,7 +18,7 @@ pub(super) fn split_block_dot(target: Target, layout: &BlockLayout, low_base_byt
     let elements = usize::from(layout.elements);
     let name = format!("{}_ns{}", layout_name(layout), high_base_byte.map_or_else(String::new, |byte| format!("h{}", byte * 8)));
     let mut helpers = scale_helpers(target, layout, &name)?;
-    helpers.push_str(&words_helper(&name, layout, low_base_byte, high_base_byte)?);
+    helpers.push_str(&words_helper(target, &name, layout, low_base_byte, high_base_byte)?);
     Some(BlockDot {
         name,
         helpers,
@@ -31,7 +33,7 @@ pub(super) fn split_block_dot(target: Target, layout: &BlockLayout, low_base_byt
 const HIGH_LOAD: &str = "    const unsigned int high_bits = (unsigned int)high_halves[0] | ((unsigned int)high_halves[1] << 16);\n";
 const HIGH_MERGE: &str = "        code_low |= ((((high_bits >> (4 * quad)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4u;\n        code_high |= ((((high_bits >> (16 + 4 * quad)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4u;\n";
 
-fn words_helper(name: &str, layout: &BlockLayout, low_bytes: usize, high_bytes: Option<usize>) -> Option<String> {
+fn words_helper(target: Target, name: &str, layout: &BlockLayout, low_bytes: usize, high_bytes: Option<usize>) -> Option<String> {
     let code_bits = NIBBLE_BITS + usize::from(high_bytes.is_some());
     let (multiplier, bias) = (layout.multiplier, layout.element.bias);
     let low_word = affine("code_low", multiplier, bias, code_bits)?;
@@ -40,8 +42,13 @@ fn words_helper(name: &str, layout: &BlockLayout, low_bytes: usize, high_bytes: 
         format!("    const unsigned short *high_halves = (const unsigned short *)(block + {bytes}u + chunk * 4u);\n{HIGH_LOAD}")
     });
     let merge = if high_bytes.is_some() { HIGH_MERGE } else { "" };
+    let head = Cuda { target }.function(
+        "void",
+        &format!("{name}_i8x32"),
+        "const unsigned char *block, unsigned int chunk, int *words",
+    );
     Some(format!(
-        "__device__ __forceinline__ void {name}_i8x32(const unsigned char *block, unsigned int chunk, int *words) {{\n    const unsigned short *low_halves = (const unsigned short *)(block + {low_bytes}u + chunk * 16u);\n{high_pointer}    #pragma unroll\n    for (int quad = 0; quad < 4; quad++) {{\n        unsigned int packed = (unsigned int)low_halves[2 * quad] | ((unsigned int)low_halves[2 * quad + 1] << 16);\n        unsigned int code_low = packed & 0x0F0F0F0Fu;\n        unsigned int code_high = (packed >> 4u) & 0x0F0F0F0Fu;\n{merge}        words[quad] = {low_word};\n        words[4 + quad] = {high_word};\n    }}\n}}\n"
+        "{head} {{\n    const unsigned short *low_halves = (const unsigned short *)(block + {low_bytes}u + chunk * 16u);\n{high_pointer}    #pragma unroll\n    for (int quad = 0; quad < 4; quad++) {{\n        unsigned int packed = (unsigned int)low_halves[2 * quad] | ((unsigned int)low_halves[2 * quad + 1] << 16);\n        unsigned int code_low = packed & 0x0F0F0F0Fu;\n        unsigned int code_high = (packed >> 4u) & 0x0F0F0F0Fu;\n{merge}        words[quad] = {low_word};\n        words[4 + quad] = {high_word};\n    }}\n}}\n"
     ))
 }
 

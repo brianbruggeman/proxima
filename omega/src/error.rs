@@ -484,4 +484,10 @@ pub enum EmitError {
         base: i64,
         block_elements: usize,
     },
+
+    /// The CUDA dialect spells no lead for a device-function definition, so the finished
+    /// translation unit's definitions cannot be resolved to the ones its kernels call.
+    #[cfg(feature = "cuda")]
+    #[error("the cuda dialect spells no device-function lead, so device functions cannot be resolved")]
+    CudaDeviceFunctionLeadMissing,
 }

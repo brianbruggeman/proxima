@@ -9,7 +9,9 @@ use super::plane_dot::split_block_dot;
 use super::sub_block_dot::sub_block_dot;
 use super::radix_dot::radix_block_dot;
 use super::target::Target;
+use crate::backend::cuda::dialect::Cuda;
 use crate::cuda_layout::layout_load_cuda;
+use crate::render::Dialect;
 
 /// Elements one int8 dot step covers: eight `dp4a` words.
 pub(super) const DOT_ELEMENTS: usize = INT8_DOT_ELEMENTS;
@@ -57,7 +59,7 @@ fn contiguous_block_dot(target: Target, layout: &BlockLayout, bits: usize, base_
     let elements = usize::from(layout.elements);
     let name = layout_name(layout);
     let mut helpers = scale_helpers(target, layout, &name)?;
-    helpers.push_str(&words_helper(&name, layout, bits, base_byte)?);
+    helpers.push_str(&words_helper(target, &name, layout, bits, base_byte)?);
     Some(BlockDot {
         name,
         helpers,
@@ -83,9 +85,8 @@ pub(super) fn rows_per_warp(radix: bool) -> usize {
 pub(super) fn scale_helpers(target: Target, layout: &BlockLayout, name: &str) -> Option<String> {
     let scale_read = scale_read(&layout.scale)?;
     let mut helpers = layout_load_cuda(target, layout.scale.layout, &format!("{name}_scale_code")).ok()?;
-    helpers.push_str(&format!(
-        "__device__ __forceinline__ float {name}_scale(const unsigned char *block) {{\n    return {name}_scale_code({scale_read});\n}}\n"
-    ));
+    let head = Cuda { target }.function("float", &format!("{name}_scale"), "const unsigned char *block");
+    helpers.push_str(&format!("{head} {{\n    return {name}_scale_code({scale_read});\n}}\n"));
     Some(helpers)
 }
 
@@ -148,7 +149,7 @@ fn table_byte(layout: &BlockLayout, code: i32) -> u32 {
     u32::from(value.to_le_bytes()[0])
 }
 
-fn words_helper(name: &str, layout: &BlockLayout, bits: usize, base_bytes: usize) -> Option<String> {
+fn words_helper(target: Target, name: &str, layout: &BlockLayout, bits: usize, base_bytes: usize) -> Option<String> {
     let multiplier = layout.multiplier;
     let bias = layout.element.bias;
     let chunk_bytes = DOT_ELEMENTS * bits / 8;
@@ -174,8 +175,13 @@ fn words_helper(name: &str, layout: &BlockLayout, bits: usize, base_bytes: usize
         ),
         _ => return None,
     };
+    let head = Cuda { target }.function(
+        "void",
+        &format!("{name}_i8x32"),
+        "const unsigned char *block, unsigned int chunk, int *words",
+    );
     Some(format!(
-        "__device__ __forceinline__ void {name}_i8x32(const unsigned char *block, unsigned int chunk, int *words) {{\n    const unsigned short *halves = (const unsigned short *)(block + {base_bytes}u + chunk * {chunk_bytes}u);\n{body}}}\n"
+        "{head} {{\n    const unsigned short *halves = (const unsigned short *)(block + {base_bytes}u + chunk * {chunk_bytes}u);\n{body}}}\n"
     ))
 }
 

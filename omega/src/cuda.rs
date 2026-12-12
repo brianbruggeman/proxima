@@ -405,7 +405,7 @@ pub(crate) fn emit_on_target(
             )
             .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
             source.push_str(&kernel);
-            finish_translation_unit(target, source)
+            finish_translation_unit(target, source)?
         }
         BoundOpKind::Iota | BoundOpKind::Constant { .. } => render_leaf(target, resolved, &entry)?,
         // no CUDA or HIP kernel draws the sink term; rendering the op without it would normalize
@@ -1614,7 +1614,7 @@ fn render_leaf(target: Target, resolved: &BoundOp, entry: &str) -> Result<String
     let kernel = render::leaf(&Cuda { target }, resolved, entry, element_type)
         .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     source.push_str(&kernel);
-    Ok(finish_translation_unit(target, source))
+    finish_translation_unit(target, source)
 }
 
 /// Most threads one block holds: `maxThreadsPerBlock` is 1024 on both every
@@ -1771,7 +1771,7 @@ fn render_moe_topk(target: Target, resolved: &BoundOp, entry: &str) -> Result<St
          }}\n",
         extras = extra_params.join(", ")
     ));
-    Ok(finish_translation_unit(target, source))
+    finish_translation_unit(target, source)
 }
 
 /// Which scalar a kernel holds one element of a dtype in.
@@ -2471,8 +2471,9 @@ fn names_stem(text: &str, stem: &str) -> bool {
 /// Resolves a finished kernel text: drops every `__device__` definition no call reaches
 /// ([`device_functions::resolve_device_functions`]), then includes the conversion headers the rest
 /// names. Every kernel emitter ends here, so no schedule tracks which functions it used.
-pub(crate) fn finish_translation_unit(target: Target, source: String) -> String {
-    resolve_conversion_includes(target, device_functions::resolve_device_functions(source))
+pub(crate) fn finish_translation_unit(target: Target, source: String) -> Result<String, EmitError> {
+    let resolved = device_functions::resolve_device_functions(target, source)?;
+    Ok(resolve_conversion_includes(target, resolved))
 }
 
 pub(crate) fn resolve_conversion_includes(target: Target, source: String) -> String {
@@ -2702,7 +2703,7 @@ fn render_elementwise(
     )
     .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     source.push_str(&kernel);
-    Ok(finish_translation_unit(target, source))
+    finish_translation_unit(target, source)
 }
 
 /// Whether every packed operand's row holds the reduction in flat iteration order, the
@@ -3887,7 +3888,7 @@ fn render_reduce(
         )
         .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
         source.push_str(&kernel);
-        return Ok((finish_translation_unit(target, source), "serial-reduce"));
+        return Ok((finish_translation_unit(target, source)?, "serial-reduce"));
     }
     if let Some(plan) = gemm {
         source.push_str(MMA_INSTRUCTION);
@@ -4018,7 +4019,7 @@ fn render_reduce(
         "serial-reduce"
     };
     source.push_str("}\n");
-    Ok((finish_translation_unit(target, source), reduce_path))
+    Ok((finish_translation_unit(target, source)?, reduce_path))
 }
 
 pub const Q4K_BLOCK_BYTES: usize = proxima_gguf::quant::q4_k::BLOCK_BYTES;
@@ -6309,13 +6310,14 @@ mod tests {
         let source = String::from(
             "__device__ int outer_lane(int x) {\n    return middle_level(x);\n}\n\n__device__ int middle_level(int x) {\n    return inner_codes(x);\n}\n\n__device__ int inner_codes(int x) {\n    return x;\n}\n\n__device__ const int unused_table[2] = { 1, 2 };\n\n__global__ void entry() {\n    int v = outer_lane(1);\n}\n",
         );
-        let kept = device_functions::resolve_device_functions(source.clone());
+        let kept = device_functions::resolve_device_functions(Target::CUDA, source.clone())
+            .expect("the cuda dialect spells a device-function lead");
         assert_eq!(
             defined_device_names(&kept),
             ["outer_lane", "middle_level", "inner_codes"]
         );
-        let dropped =
-            device_functions::resolve_device_functions(source.replace("outer_lane(1)", "1"));
+        let dropped = device_functions::resolve_device_functions(Target::CUDA, source.replace("outer_lane(1)", "1"))
+            .expect("the cuda dialect spells a device-function lead");
         assert_eq!(defined_device_names(&dropped), Vec::<&str>::new());
     }
 
