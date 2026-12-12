@@ -387,6 +387,7 @@ fn run_reduce_quantized_honors_a_weight_whose_contraction_strides_oppose_iterati
     resolved.cpu_packed_dot = Some(crate::PackedDotSchedule {
         activation: None,
         fused_decode: true,
+        positions: crate::PositionFold { tiled: false, wide: false },
     });
     let buffers: Vec<Option<Cow<'_, [f32]>>> =
         alloc::vec![None, Some(Cow::Borrowed(activation.as_slice()))];
@@ -461,6 +462,7 @@ fn build_matmul_stage_plan_declines_a_weight_whose_contraction_strides_oppose_it
                 proxima_numeric::block_layout::BlockLayout::Q8_K,
             )),
             fused_decode: false,
+            positions: crate::PositionFold { tiled: false, wide: false },
         });
         build_matmul_stage_plan(
             &resolved,
@@ -12446,6 +12448,7 @@ fn resolve_gathered_reduce_for_expert_source_test<'a>(
     bound.cpu_packed_dot = Some(crate::PackedDotSchedule {
         activation: None,
         fused_decode: true,
+        positions: crate::PositionFold { tiled: false, wide: false },
     });
     (bound, buffers, weight_node)
 }

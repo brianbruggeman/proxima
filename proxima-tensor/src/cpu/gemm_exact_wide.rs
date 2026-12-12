@@ -1,5 +1,9 @@
 use super::*;
 
+use alloc::boxed::Box;
+use proxima_numeric::NumericFormat;
+use proxima_numeric::block_layout::BlockLayout;
+
 use super::dequant_x86::{
     dequantize_block_q4_k, dequantize_block_q5_0, dequantize_block_q6_k, dequantize_block_q8_0,
 };
@@ -134,17 +138,21 @@ unsafe fn unit(
 
 /// Fills `output` (`[position][row]`) with `rows` quantized weight rows against `positions`
 /// f32 activation rows, bit-identical to calling the codec's per-position
-/// `dot_*_f32` kernel for every output. `None` when the codec has no decoder here or the
-/// host lacks avx2 or fma.
+/// `dot_*_f32` kernel for every output. `None` when the host lacks avx2 or fma; a codec with
+/// no decoder is [`TensorError::PositionTileUnregistered`].
 pub(super) fn matmul_exact_into_positions(
     weights: &[u8],
     rows: usize,
     activation: &[f32],
     positions: usize,
     session: Option<&MatmulSession<'_>>,
-    (codec, output): (Codec, &mut [f32]),
+    (node, codec, output): (NodeId, Codec, &mut [f32]),
 ) -> Option<Result<(), TensorError>> {
-    let (block_bytes, block_elements, decode) = codec_shape(codec)?;
+    let TileRow { block_bytes, block_elements, decode, .. } = match tile_row(node, &codec) {
+        Ok(row) => row,
+        Err(error) => return Some(Err(error)),
+    };
+    let (block_bytes, block_elements, decode) = (*block_bytes, *block_elements, *decode);
     if !fma_runtime_available() {
         return None;
     }
@@ -171,14 +179,33 @@ pub(super) fn matmul_exact_into_positions(
     Some(matmul_units_to_positions(rows, positions, unit_rows, k, (workers, session), output, run_unit))
 }
 
-pub(super) fn codec_shape(codec: Codec) -> Option<(usize, usize, DecodeBlock)> {
-    match codec {
-        Codec::Q4K => Some((Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, dequantize_block_q4_k)),
-        Codec::Q6K => Some((Q6K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, dequantize_block_q6_k)),
-        Codec::Q5_0 => Some((Q5_0_BLOCK_BYTES, Q5_0_BLOCK_ELEMENTS, dequantize_block_q5_0)),
-        Codec::Q8_0 => Some((Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, dequantize_block_q8_0)),
-        _ => None,
-    }
+/// One weight layout's exact-tile decoder; the host side of [`Executes::position_tiled_by_layout`].
+pub(super) struct TileRow {
+    layout: BlockLayout,
+    block_bytes: usize,
+    block_elements: usize,
+    decode: DecodeBlock,
+}
+
+const TILE_ROWS_BY_LAYOUT: &[TileRow] = &[
+    TileRow { layout: BlockLayout::Q4_K, block_bytes: Q4K_BLOCK_BYTES, block_elements: Q4K_BLOCK_ELEMENTS, decode: dequantize_block_q4_k },
+    TileRow { layout: BlockLayout::Q6_K, block_bytes: Q6K_BLOCK_BYTES, block_elements: Q4K_BLOCK_ELEMENTS, decode: dequantize_block_q6_k },
+    TileRow { layout: BlockLayout::Q5_0, block_bytes: Q5_0_BLOCK_BYTES, block_elements: Q5_0_BLOCK_ELEMENTS, decode: dequantize_block_q5_0 },
+    TileRow { layout: BlockLayout::Q8_0, block_bytes: Q8_0_BLOCK_BYTES, block_elements: Q8_0_BLOCK_ELEMENTS, decode: dequantize_block_q8_0 },
+];
+
+/// The tile row for a lowered position tile's weight format; a format with none is
+/// [`TensorError::PositionTileUnregistered`], which `lower` never writes for a layout the
+/// device's table omits.
+pub(super) fn tile_row(node: NodeId, codec: &NumericFormat) -> Result<&'static TileRow, TensorError> {
+    let layout = codec.block_layout().ok_or(TensorError::NotLowerable {
+        node,
+        reason: "a lowered position tile names a non-block layout",
+    })?;
+    TILE_ROWS_BY_LAYOUT
+        .iter()
+        .find(|row| row.layout == layout)
+        .ok_or_else(|| TensorError::PositionTileUnregistered { node, layout: Box::new(layout) })
 }
 
 #[cfg(test)]
@@ -196,7 +223,9 @@ mod tests {
     }
 
     fn weight_rows(codec: Codec, rows: usize, blocks: usize, seed: u64) -> Vec<u8> {
-        let (block_bytes, _, _) = codec_shape(codec).expect("codec has an exact wide shape");
+        let block_bytes = tile_row(NodeId(0), &codec)
+            .expect("codec has an exact wide shape")
+            .block_bytes;
         let mut bytes = lcg_bytes(seed, rows * blocks * block_bytes);
         for (index, block) in bytes.chunks_exact_mut(block_bytes).enumerate() {
             let scale = half::f16::from_f32((seed + index as u64) as f32 % 97.0 / 211.0 + 0.003).to_le_bytes();
@@ -228,7 +257,7 @@ mod tests {
                     .collect();
                 
                 let mut transposed = vec![0.0f32; rows * positions];
-                matmul_exact_into_positions(&weights, rows, &activation, positions, None, (codec, &mut transposed))
+                matmul_exact_into_positions(&weights, rows, &activation, positions, None, (NodeId(0), codec, &mut transposed))
                     .expect("avx2 and fma are present on the test host")
                     .expect("exact matmul runs");
                 let row_bytes = weights.len() / rows;
@@ -261,7 +290,7 @@ mod tests {
         let activation = vec![0.5f32; 2 * (3 * 32 + 1)];
         
         let mut sink = vec![0.0f32; 4];
-        let result = matmul_exact_into_positions(&weights, 2, &activation, 2, None, (Codec::Q8_0, &mut sink))
+        let result = matmul_exact_into_positions(&weights, 2, &activation, 2, None, (NodeId(0), Codec::Q8_0, &mut sink))
             .expect("avx2 and fma are present on the test host");
         assert!(result.is_err());
     }

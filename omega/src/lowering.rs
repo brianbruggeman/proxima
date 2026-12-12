@@ -3055,7 +3055,8 @@ pub(crate) mod tests {
         use proxima_numeric::run_plan::run_admits;
         use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
         use proxima_tensor::{
-            BoundOp, BoundOpKind, Executes, NodeId, PackedDotSchedule, ReduceLimits, ScalarOp,
+            BoundOp, BoundOpKind, Executes, NodeId, PackedDotSchedule, PositionFold, ReduceLimits,
+            ScalarOp,
         };
 
         use crate::fixture_format::reading_packed;
@@ -3556,6 +3557,12 @@ pub(crate) mod tests {
                 Some(PackedDotSchedule {
                     activation: None,
                     fused_decode: true,
+                    positions: PositionFold {
+                        tiled: format
+                            .block_layout()
+                            .is_some_and(|layout| Executes::CPU.position_tiled_by_layout.contains(&layout)),
+                        wide: true,
+                    },
                 })
             );
             #[cfg(feature = "cuda")]

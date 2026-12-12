@@ -1,3 +1,4 @@
+use crate::PositionFold;
 use proxima_numeric::NumericFormat;
 use proxima_numeric::block_layout::BlockLayout;
 
@@ -596,6 +597,16 @@ pub(super) fn lowered_activation_dot(resolved: &BoundOp) -> Result<Option<Numeri
         })
 }
 
+fn lowered_position_fold(resolved: &BoundOp) -> Result<PositionFold, TensorError> {
+    resolved
+        .cpu_packed_dot
+        .map(|schedule| schedule.positions)
+        .ok_or(TensorError::NotLowerable {
+            node: resolved.node,
+            reason: "cpu packed dot not lowered: bind through omega cpu_step_binder",
+        })
+}
+
 fn fused_decode_dot(resolved: &BoundOp) -> Result<bool, TensorError> {
     resolved
         .cpu_packed_dot
@@ -615,7 +626,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     weight_node: NodeId,
     expert_source: Option<ExpertSource<'_>>,
     session: Option<&MatmulSession<'_>>,
-    executes: Executes,
+    _executes: Executes,
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     // proxima-debugger diagnostic: whole-function timer, once per matmul
@@ -939,10 +950,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
 
     #[cfg(feature = "instrument")]
     counter!(instrument::MATMUL_REDUCE_QUANTIZED_CALLS, 1);
-    let quantized_dot = executes.forms.contains(Form::ActivationQuantizedDot);
+    let fold = lowered_position_fold(resolved)?;
     let fused_dot = fused_decode_dot(resolved)?;
-    #[cfg(target_arch = "x86_64")]
-    let tiled_packed = executes.forms.contains(Form::PositionTiledPacked);
 
     // One wide fold for every ungathered weight whose lowered activation dot has a registered
     // row: each weight row's bytes are streamed once and its dot reused across `leading_total`
@@ -969,8 +978,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     }
 
     #[cfg(target_arch = "x86_64")]
-    if !quantized_dot
-        && tiled_packed
+    if fold.tiled
         && leading_total > 1
         && weight_gather.is_none()
         && let QuantizedBlock::Packed { codec, bytes: _ } = weight_block
@@ -980,7 +988,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             activation,
             leading_total,
             session,
-            (codec, &mut *output),
+            (resolved.node, codec, &mut *output),
         )
     {
         filled?;
@@ -1013,8 +1021,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     let wide_positions = weight_gather.is_none()
         && leading_total > 1
         && selection_total == 1
-        && fused_dot
-        && !quantized_dot
+        && fold.wide
         && activation.len() == leading_total * k
         && matches!(weight_block, QuantizedBlock::Packed { .. });
     let mut wide = None;

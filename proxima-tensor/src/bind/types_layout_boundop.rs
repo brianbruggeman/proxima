@@ -420,7 +420,7 @@ pub struct BoundOp {
     /// `extents` change after `lower` ran.
     pub packed_row_body: Option<PackedRowBody>,
     /// The CPU packed-dot schedule for a two-operand packed reduce, e.g.
-    /// `Some(PackedDotSchedule { activation: None, fused_decode: true })`. `None` when the
+    /// `Some(PackedDotSchedule { activation: None, fused_decode: true, .. })`. `None` when the
     /// op is not such a reduce, the device reads no decoded operands, or `lower` has not
     /// run. Written by `lower`; stale if `extents` change after `lower` ran.
     pub cpu_packed_dot: Option<PackedDotSchedule>,
@@ -541,6 +541,19 @@ pub struct PackedDotSchedule {
     pub activation: Option<NumericFormat>,
     /// whether one packed weight row decodes block by block inside the dot kernel
     pub fused_decode: bool,
+    /// how a packed weight shared by every position folds across them
+    pub positions: PositionFold,
+}
+
+/// How one ungathered packed weight folds across a reduce's positions, decided by `lower` from
+/// the device grant and the numeric policy. Both are denied whenever the activation stages
+/// quantized, because that dot already shares the weight row across positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionFold {
+    /// the weight decodes once into exact f32 tiles that every position folds against
+    pub tiled: bool,
+    /// the first position's fused decode folds against every position and later positions read it
+    pub wide: bool,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —

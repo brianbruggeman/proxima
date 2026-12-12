@@ -83,6 +83,13 @@ pub enum TensorError {
         layouts: alloc::boxed::Box<(BlockLayout, BlockLayout)>,
     },
 
+    #[error("node {node} lowered a position tile for weight layout {layout:?}, which has no registered decoder")]
+    PositionTileUnregistered {
+        node: NodeId,
+        // boxed for the same reason as `ActivationDotUnregistered`
+        layout: alloc::boxed::Box<BlockLayout>,
+    },
+
     #[error("bound f32 node {node} cannot read packed operand {operand}")]
     BoundF32PackedOperand { node: NodeId, operand: NodeId },
 

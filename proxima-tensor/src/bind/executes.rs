@@ -878,6 +878,10 @@ pub struct Executes {
     /// the weight layout, e.g. one entry per weight layout with an integer dot kernel; empty
     /// when the device quantizes no activation for a dot.
     pub activation_dot_by_layout: &'static [(BlockLayout, BlockLayout)],
+    /// The weight layouts whose rows decode once into exact tiles that every position folds
+    /// against ([`Form::PositionTiledPacked`] on a host that decodes packed operands); empty
+    /// when the device tiles no packed layout.
+    pub position_tiled_by_layout: &'static [BlockLayout],
     /// Simdgroups that cooperate on one threadgroup of the row-blocked packed matvec, e.g.
     /// `Some(2)`; `None` when the device states no packed-row launch.
     pub packed_row_simdgroups: Option<u32>,
@@ -965,6 +969,13 @@ const CPU_ACTIVATION_DOTS: &[(BlockLayout, BlockLayout)] = &[
     (BlockLayout::Q5_0, BlockLayout::Q8_0),
 ];
 
+const CPU_POSITION_TILED: &[BlockLayout] = &[
+    BlockLayout::Q4_K,
+    BlockLayout::Q6_K,
+    BlockLayout::Q5_0,
+    BlockLayout::Q8_0,
+];
+
 impl Executes {
     /// The reference executor: every form.
     pub const CPU: Self = Self {
@@ -1001,6 +1012,7 @@ impl Executes {
         packed_rows_by_layout: &[],
         packed_row_references: &[],
         activation_dot_by_layout: CPU_ACTIVATION_DOTS,
+        position_tiled_by_layout: CPU_POSITION_TILED,
         packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
@@ -1044,6 +1056,7 @@ impl Executes {
         packed_rows_by_layout: &[],
         packed_row_references: &[],
         activation_dot_by_layout: &[],
+        position_tiled_by_layout: &[],
         packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
@@ -1088,6 +1101,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1133,6 +1147,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1179,6 +1194,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1226,6 +1242,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1272,6 +1289,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1694,6 +1712,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1781,6 +1800,7 @@ impl Executes {
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
             activation_dot_by_layout: self.activation_dot_by_layout,
+            position_tiled_by_layout: self.position_tiled_by_layout,
             packed_row_simdgroups: match (self.packed_row_simdgroups, other.packed_row_simdgroups) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,

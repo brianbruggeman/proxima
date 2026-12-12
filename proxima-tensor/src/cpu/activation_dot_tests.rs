@@ -102,6 +102,7 @@ fn the_staged_batch_equals_the_registered_wide_fold_kernel_for_every_super_block
         resolved.cpu_packed_dot = Some(crate::PackedDotSchedule {
             activation: Some(NumericFormat::Block(row.activation)),
             fused_decode: false,
+            positions: crate::PositionFold { tiled: false, wide: false },
         });
         let buffers: Vec<Option<Cow<'_, [_]>>> =
             vec![None, Some(Cow::Borrowed(activation.as_slice()))];
@@ -144,6 +145,7 @@ fn a_lowered_activation_with_no_registered_row_is_refused_by_the_staged_batch() 
     resolved.cpu_packed_dot = Some(crate::PackedDotSchedule {
         activation: Some(NumericFormat::Block(BlockLayout::Q8_0)),
         fused_decode: false,
+        positions: crate::PositionFold { tiled: false, wide: false },
     });
     let weights = [0u8; 4];
     let refused = staged_dot_fn(
