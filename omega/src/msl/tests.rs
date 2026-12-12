@@ -8,7 +8,7 @@ use crate::fixture_format::reading_packed;
 #[cfg(feature = "metal")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 #[cfg(feature = "metal-tiled-gemm")]
-use crate::lowering::tiled_tile::tiled_contraction_tile_for;
+use crate::lowering::tiled_tile::{dense_batched_contraction_tile_for, tiled_contraction_tile_for};
 #[cfg(feature = "metal")]
 use crate::lowering::{lone_packed_weight, packed_row_unserved};
 use crate::render::{Dialect, HardwareScalar};
@@ -83,6 +83,22 @@ pub(super) fn tiled_block_with_reason(
     let low = lowered(bound, NumericPolicy::default(), knobs);
     tiled_contraction_tile_for(&low, &executes_for(knobs))?;
     lowered_tiled_block(&low, quantized, output_axes, knobs)
+}
+
+/// The dense batched block the renderer reads for `bound` lowered under `policy` and `knobs`,
+/// with the shared admission's own reason when it declines; the dense counterpart of
+/// [`tiled_block_with_reason`].
+#[cfg(feature = "metal-tiled-gemm")]
+pub(super) fn dense_block_with_reason(
+    bound: &BoundOp,
+    quantized: &[Option<Codec>],
+    policy: NumericPolicy,
+    output_axes: &[u16],
+    knobs: &EmitKnobs,
+) -> Result<DenseBatchedGemmBlock, DenseBatchedGemmRejection> {
+    let low = lowered(bound, policy, knobs);
+    dense_batched_contraction_tile_for(&low, policy, &executes_for(knobs))?;
+    lowered_dense_batched_block(&low, quantized, output_axes)
 }
 
 /// The last node `program` builds -- what every fixture in this module
@@ -2625,7 +2641,7 @@ fn multi_head_matmul_op(seq: u32, heads: u32, head_dim: u32, embed: u32) -> Boun
 /// reduce] -> [token, feature, batch]`, weight (operand 0) reading
 /// `(feature, batch, reduce)`, other (operand 1) reading `(token, batch,
 /// reduce)` -- a real stride on `batch` for BOTH operands (no broadcast),
-/// the exact shape `classify_dense_batched_gemm` classifies as one row
+/// the exact shape `lowered_dense_batched_block` reads as one row
 /// axis, one column axis, one batch axis.
 #[cfg(feature = "metal-tiled-gemm")]
 pub(super) fn dense_batched_score_shaped_op(
@@ -2976,7 +2992,7 @@ fn dense_batched_gemm_admission_is_switch_gated() {
                 else {
                     panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
                 };
-                classify_dense_batched_gemm(
+                dense_block_with_reason(
                     &bound,
                     &codecs,
                     NumericPolicy::llama_relaxed(),
@@ -3014,10 +3030,10 @@ fn dense_batched_gemm_admission_is_switch_gated() {
 }
 
 /// Regression: `grid_threads`' own `Reduce` arm lost its
-/// `classify_dense_batched_gemm` check somewhere between the design session
+/// `lowered_dense_batched_block` check somewhere between the design session
 /// that added it and the commit that landed the feature on main -- it
 /// stayed in `tiled_gemm_threadgroup_width` (that function's own
-/// `classify_dense_batched_gemm` arm, just above), so a dense-admitted op fell
+/// `lowered_dense_batched_block` arm, just above), so a dense-admitted op fell
 /// through to the `reduce_is_cooperative_dispatch` branch below and
 /// dispatched `output_total * cooperative_reduce_width` threads (`feature *
 /// token * batch * SIMD_WIDTH`) while the body still rendered
@@ -3045,7 +3061,7 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
             else {
                 panic!("dense_batched_score_shaped_op always builds a Keep::Reduce fold")
             };
-            let block = classify_dense_batched_gemm(
+            let block = dense_block_with_reason(
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
@@ -3055,6 +3071,7 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
             .ok()
             .unwrap_or_else(|| panic!("{name} must admit to the dense-batched-gemm path"));
             let _ = block;
+            let bound = lowered(&bound, NumericPolicy::llama_relaxed(), &knobs);
 
             let row_tiles = u64::from(feature).div_ceil(crate::sized::TILED_GEMM_BLOCK_M);
             let col_tiles = u64::from(token).div_ceil(crate::sized::TILED_GEMM_BLOCK_N);
@@ -3126,7 +3143,7 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
         [Some(Codec::Float16), None],
         [None, Some(Codec::BFloat16)],
     ] {
-        let block = classify_dense_batched_gemm(
+        let block = dense_block_with_reason(
             &bound,
             &codecs,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
@@ -3150,7 +3167,7 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
         panic!("dense fixture reduces")
     };
     assert!(matches!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &single_token,
             &[None, Some(Codec::BFloat16)],
             NumericPolicy::llama_relaxed().with_input_rounding(true),
@@ -3220,7 +3237,7 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
             &EmitKnobs::default(),
         );
         assert!(matches!(
-            classify_dense_batched_gemm(
+            dense_block_with_reason(
                 &packed,
                 &[Some(codec), None],
                 NumericPolicy::llama_relaxed(),
@@ -3303,14 +3320,14 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
     ];
     for (policy, rewrite) in cases {
         assert!(matches!(
-            classify_dense_batched_gemm(&bound, &[None, None], policy, output_axes, &EmitKnobs::default()),
+            dense_block_with_reason(&bound, &[None, None], policy, output_axes, &EmitKnobs::default()),
             Err(DenseBatchedGemmRejection::NumericPolicyDenied(denied)) if denied == rewrite
         ));
         let kernel = emit(&bound, policy).expect("policy fallback emits");
         assert!(!kernel.source.contains("weight_tile"));
     }
     assert!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &bound,
             &[None, None],
             NumericPolicy::llama_relaxed(),
@@ -3322,7 +3339,7 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
 
     let packed = [Some(Codec::BFloat16), None];
     assert!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &bound,
             &packed,
             NumericPolicy::llama_relaxed(),
@@ -3332,7 +3349,7 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
         .is_ok()
     );
     assert!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &bound,
             &packed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
@@ -3344,7 +3361,7 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
 
     let mixed = [Some(Codec::BFloat16), Some(Codec::Float16)];
     assert!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &bound,
             &mixed,
             NumericPolicy::llama_relaxed(),
@@ -3354,7 +3371,7 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
         .is_ok()
     );
     assert!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &bound,
             &mixed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
@@ -3383,7 +3400,7 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
     assert!(!admitted.source.contains("bf16_element(in"));
     assert_eq!(admitted.grid.depth, u64::from(TILED_ADMITTED_BATCH));
     let admitted_extras = metal_specialization(
-        &bound,
+        &lowered(&bound, admitted_policy, &ambient_knobs()),
         admitted_policy,
         &ambient_knobs(),
         &admitted.grid,
@@ -3418,7 +3435,7 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
             .is_some_and(|grid| grid.form == Grid2DForm::TileCoordinates)
     );
     let denied_extras = metal_specialization(
-        &bound,
+        &lowered(&bound, NumericPolicy::bit_exact(), &ambient_knobs()),
         NumericPolicy::bit_exact(),
         &ambient_knobs(),
         &denied.grid,
@@ -3455,7 +3472,7 @@ fn programmable_tiled_classifier_follows_ownership_for_reversed_operand_order() 
             [Some(Codec::BFloat16), Some(Codec::Float16)],
             [Some(Codec::Float16), Some(Codec::BFloat16)],
         ] {
-            let block = classify_dense_batched_gemm(
+            let block = dense_block_with_reason(
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed().with_input_rounding(true),
@@ -3558,7 +3575,7 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
     };
     for codecs in [[Some(Codec::Float16), None], [None, Some(Codec::Float16)]] {
         assert!(
-            classify_dense_batched_gemm(
+            dense_block_with_reason(
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
@@ -3570,7 +3587,7 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
     }
     for codecs in [[Some(Codec::BFloat16), None], [None, Some(Codec::BFloat16)]] {
         assert!(
-            classify_dense_batched_gemm(
+            dense_block_with_reason(
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
@@ -3581,7 +3598,7 @@ fn programmable_tiled_float_storage_does_not_depend_on_build_gate() {
         );
     }
     assert!(
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &bound,
             &[None, None],
             NumericPolicy::llama_relaxed(),
@@ -3612,7 +3629,7 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
             NumericPolicy::llama_relaxed(),
             &EmitKnobs::default(),
         );
-        classify_dense_batched_gemm(
+        dense_block_with_reason(
             &packed,
             &[None, Some(codec)],
             NumericPolicy::llama_relaxed(),
@@ -12518,7 +12535,7 @@ fn a_dense_product_whose_tile_grid_cannot_occupy_the_device_stays_on_the_coopera
         panic!("dense fixture reduces")
     };
 
-    let rejection = classify_dense_batched_gemm(
+    let rejection = dense_block_with_reason(
         &decode_scores,
         &[None, None],
         NumericPolicy::llama_relaxed(),
@@ -13241,7 +13258,7 @@ fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma
     );
 
     for codecs in [[Some(Codec::BFloat16), None], [None, Some(Codec::BFloat16)]] {
-        let block = classify_dense_batched_gemm(
+        let block = dense_block_with_reason(
             &bound,
             &codecs,
             serving_policy,

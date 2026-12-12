@@ -1015,7 +1015,6 @@ pub fn execute_plan_with_placements_dispatch_timed(
             crate::msl::debug_tiled_gemm_classification(
                 bound,
                 &bound.operand_formats().collect::<Vec<_>>(),
-                plan.numeric_policy,
                 *reduce_op,
                 *init,
                 output_axes,

@@ -29,14 +29,9 @@ pub(super) fn index_family(
             if lowered_tiled_block(resolved, quantized, output_axes, knobs)
                 .ok()
                 .is_some()
-                || classify_dense_batched_gemm(
-                    resolved,
-                    quantized,
-                    numeric_policy,
-                    output_axes,
-                    knobs,)
-                .ok()
-                .is_some()
+                || lowered_dense_batched_block(resolved, quantized, output_axes)
+                    .ok()
+                    .is_some()
             {
                 return Ok(Some(IndexFamily::TiledGemm));
             }
@@ -134,7 +129,7 @@ fn tiled_gemm_reach_fits(
         .all(|extent| (1..=INDEX32_REACH_LIMIT).contains(extent));
     let launch_fits = grid_threads(resolved, quantized, numeric_policy, false, knobs)
         .is_ok_and(index32_reach_fits)
-        && index32_reach_fits(grid_depth_for(resolved, quantized, numeric_policy, knobs));
+        && index32_reach_fits(grid_depth_for(resolved, quantized, knobs));
     element_reach_fits
         && extents_fit
         && launch_fits

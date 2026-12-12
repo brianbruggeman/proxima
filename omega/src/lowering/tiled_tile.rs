@@ -212,6 +212,9 @@ fn scalar_widens(
 pub enum DenseBatchedGemmRejection {
     /// The device states no dense tile extents, so it renders no dense tile.
     FeatureDisabled,
+    /// `lower` wrote no plain-weight contraction tile onto the op; the renderer never re-checks
+    /// admission.
+    NotLowered,
     /// The device states the dense tile but its dense switch is off.
     EnvDisabled,
     /// Numeric policy does not grant a rewrite required by matrix accumulation.

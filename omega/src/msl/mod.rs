@@ -101,7 +101,7 @@ use proxima_tensor::{
 };
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_tensor::{
-    ContractionForm, ProductContraction, dense_batched_contraction, product_contraction,
+    ProductContraction, dense_batched_contraction, product_contraction,
 };
 #[cfg(test)]
 use proxima_tensor::{Layout, Lookup};
@@ -158,7 +158,7 @@ pub(crate) use contraction_grant::with_contraction_grants_for;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use emit_and_classify::emit_inner_with_mma_selection_and_layout;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) use emit_and_classify::has_dense_bf16_mma_candidate;
+pub(crate) use emit_and_classify::has_dense_widening_mma_candidate;
 #[cfg(any(
     all(test, feature = "metal-tiled-gemm"),
     all(feature = "metal", target_os = "macos")
@@ -322,6 +322,7 @@ mod contraction_pin_tests;
 #[cfg(all(test, feature = "metal-tiled-gemm"))]
 mod tiled_key_golden_tests;
 #[cfg(all(test, feature = "metal-tiled-gemm"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod dense_tile_equivalence_tests;
 #[cfg(all(test, feature = "metal-tiled-gemm"))]
 mod tiled_tile_equivalence_tests;

@@ -2633,7 +2633,7 @@ fn git_commit_at_startup() -> String {
 /// per run (never assumed from a prior run -- SPEC's own "a result can
 /// never be read without its config"), and refuses outright when
 /// `PROXIMA_TILED_GEMM_DENSE=1` is set: on this branch's base (`df3766dd`)
-/// `classify_dense_batched_gemm`'s `grid_threads` arm has no dense-batched
+/// `lowered_dense_batched_block`'s `grid_threads` arm has no dense-batched
 /// dispatch shape yet, so admitting a dense op onto the tiled-GEMM path
 /// over-dispatches by roughly 4080x and a 510-token prefill hangs past
 /// 180s -- the fix for that gap is not on this branch.

@@ -146,7 +146,7 @@ pub(crate) fn plan_configured_lowered(
         },
     );
     let has_dense_bf16_candidate = plan.prepared.resolved.iter().any(|bound| {
-        crate::msl::has_dense_bf16_mma_candidate(
+        crate::msl::has_dense_widening_mma_candidate(
             bound,
             plan.numeric_policy,
             &plan.emit_knobs,

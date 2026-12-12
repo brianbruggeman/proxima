@@ -1108,7 +1108,6 @@ pub(super) fn resolve_step(
         crate::msl::debug_tiled_gemm_classification(
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
-            numeric_policy,
             *reduce_op,
             *init,
             output_axes,

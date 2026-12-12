@@ -1780,7 +1780,7 @@ fn push_wide_activation_stage(
 /// `weight_tile` is `float` here, not `half`, and both `simdgroup_load`s
 /// build `simdgroup_float8x8` fragments) -- the sliding-pattern family's GQA attention score
 /// (`Q.K^T`) and value (`P.V`) folds, ported behind `EmitKnobs::tiled_gemm_dense`
-/// (`classify_dense_batched_gemm`'s own doc).
+/// (`lowered_dense_batched_block`'s own doc).
 ///
 /// Adds ONE thing [`push_tiled_gemm_body`] has no shape for: `block.batch_axes`,
 /// dispatched over `[[thread_position_in_grid]]`'s `z` component
@@ -2312,7 +2312,7 @@ pub(super) fn push_dense_batched_gemm_body(
     Ok(())
 }
 
-/// Never actually invoked: [`classify_dense_batched_gemm`]'s own `#[cfg(not(feature
+/// Never actually invoked: [`lowered_dense_batched_block`]'s own `#[cfg(not(feature
 /// = "metal-tiled-gemm"))]` arm always returns `Err`, so no caller ever holds
 /// a `&DenseBatchedGemmBlock` to pass here without the feature -- mirrors
 /// [`push_tiled_gemm_body`]'s own non-feature stub.
@@ -2500,7 +2500,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
-        if classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+        if lowered_dense_batched_block(resolved, quantized, output_axes)
             .ok()
             .is_some()
         {
@@ -2704,11 +2704,11 @@ pub(super) fn push_cooperative_reduce_body(
     }
 
     // The dense (unquantized) counterpart, mutually exclusive with the arm
-    // above by construction: `classify_dense_batched_gemm` requires BOTH
+    // above by construction: `lowered_dense_batched_block` requires BOTH
     // operands unquantized, `lowered_tiled_block` requires exactly ONE
     // packed. Same preamble ownership as the arm above.
     if let Ok(block) =
-        classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+        lowered_dense_batched_block(resolved, quantized, output_axes)
     {
         let operand_types = elementwise_operand_types(resolved, knobs)?;
         let weight_binding =

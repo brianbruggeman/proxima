@@ -166,7 +166,6 @@ pub(super) fn render_reduce(
             || !reduce_is_cooperative_dispatch(
                 resolved,
                 quantized,
-                numeric_policy,
                 expert_source_mode,
                 knobs,
             )
@@ -221,13 +220,8 @@ pub(super) fn render_reduce(
             })?;
         operand_types[slot] = activation.scalar;
     }
-    let cooperative = reduce_is_cooperative_dispatch(
-        resolved,
-        quantized,
-        numeric_policy,
-        expert_source_mode,
-        knobs,
-    );
+    let cooperative =
+        reduce_is_cooperative_dispatch(resolved, quantized, expert_source_mode, knobs);
     // a staged level table needs a packed-row block, which needs `reduce_admits_tree`, which
     // `reduce_is_cooperative_dispatch` reads for that shape: no staged reduce is ever serial
     if !cooperative {

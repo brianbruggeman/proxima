@@ -185,13 +185,12 @@ pub(super) fn grid_threads_with_schedule(
                     }),
                     block.tile,
                 )?
-            } else if let Ok(block) =
-                classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
+            } else if let Ok(block) = lowered_dense_batched_block(resolved, quantized, output_axes)
             {
                 // Same tile-grid shape as the arm above -- the batch axes
                 // dispatch over `GridSpec::depth` (z), never widen this `x`
                 // thread count. Must stay in lock-step with
-                // `tiled_gemm_threadgroup_width`'s own `classify_dense_batched_gemm`
+                // `tiled_gemm_threadgroup_width`'s own `lowered_dense_batched_block`
                 // arm: losing this arm (as opposed to that one) silently
                 // routes a dense-admitted op to the `reduce_is_cooperative_
                 // dispatch` branch below instead, dispatching `output_total
@@ -225,13 +224,8 @@ pub(super) fn grid_threads_with_schedule(
                 // factor to `1`, the byte-identical single-row shape.
                 let (base, split) = packed_row_dispatch(resolved, block)?;
                 checked_product(resolved.node, [base, SIMD_WIDTH, split])?
-            } else if reduce_is_cooperative_dispatch(
-                resolved,
-                quantized,
-                numeric_policy,
-                expert_source_mode,
-                knobs,
-            ) {
+            } else if reduce_is_cooperative_dispatch(resolved, quantized, expert_source_mode, knobs)
+            {
                 // one cooperative-reduce threadgroup per output element,
                 // `cooperative_reduce_width` lanes wide (SIMD_WIDTH when the
                 // facts grant no widening) — see that function's own doc
