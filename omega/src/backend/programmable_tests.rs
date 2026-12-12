@@ -128,6 +128,44 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
 }
 
 #[cfg(feature = "cpu")]
+#[test]
+fn lowered_ops_on_a_seeded_cpu_plan_adds_no_infer_and_binds_once() {
+    let (program, outputs) = fixture();
+    let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
+    let (mut plan, _report) =
+        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
+            .expect("configured CPU fixture must plan");
+    let expected = cpu_plan(&plan)
+        .bind_memo
+        .as_ref()
+        .expect("the configured plan is seeded at plan time")
+        .4
+        .clone();
+    assert!(!expected.is_empty(), "the seeded lowering holds ops");
+    let cpu = cpu_plan_mut(&mut plan);
+    #[cfg(feature = "instrument")]
+    let (lowered, infers) =
+        proxima_tensor::instrument::SHAPE_INFER_CALLS.scoped(|| cpu.lowered_ops(&named));
+    #[cfg(not(feature = "instrument"))]
+    let lowered = cpu.lowered_ops(&named);
+    let actual = lowered.expect("lowers").expect("configured plan");
+    assert_eq!(actual, expected, "the seeded ops are the lowered ops");
+    #[cfg(feature = "instrument")]
+    assert_eq!(
+        infers, 0,
+        "lowered_ops reads the plan's shapes, never infers"
+    );
+    #[cfg(feature = "instrument")]
+    assert_ne!(infers, 1, "control: one infer would fail the count above");
+    let mut altered_expected = expected.clone();
+    altered_expected.pop();
+    assert_ne!(
+        actual, altered_expected,
+        "control: a shortened expected value must not match"
+    );
+}
+
+#[cfg(feature = "cpu")]
 fn packed_contraction(dtype: DType, block: u32) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let extents = || vec![Extent::Static(2), Extent::Static(block)];

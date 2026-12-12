@@ -722,22 +722,23 @@ pub(super) fn effective_step_outputs(
 
 /// The shapes, planning outputs and leaf formats `prepare_step` hands its binder for these
 /// blocks: the key a memoizing binder sees on every configured evaluation, derived once here.
+/// `shapes` are the plan's own shapes for `program` at its symbols, already inferred when the
+/// plan was seeded; this request never infers.
 ///
 /// # Errors
-/// Whatever shape inference, block binding or output validation rejects.
+/// Whatever block binding or output validation rejects.
 pub fn step_bind_request(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &shape::Shapes,
     blocks: &[QuantizedBlock<'_>],
     outputs: &[NodeId],
 ) -> Result<(shape::Shapes, Vec<NodeId>, bind::LeafFormats), TensorError> {
-    let shapes = shape::infer(program, symbols)?;
-    let inputs = bind_step_blocks(program, &shapes, blocks, &mut Vec::new())?;
+    let inputs = bind_step_blocks(program, shapes, blocks, &mut Vec::new())?;
     let (_, effective_outputs) = effective_step_outputs(program, outputs)?;
     let planning_outputs =
         quantized_gather_planning_outputs(program, &inputs.quantized_weights, &effective_outputs);
     let formats = bind::LeafFormats::from_blocks(program, blocks);
-    Ok((shapes, planning_outputs, formats))
+    Ok((shapes.clone(), planning_outputs, formats))
 }
 
 /// [`bind_step_ops`] at the options every evaluator without a plan binds under: cached-attention and

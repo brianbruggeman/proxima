@@ -16624,7 +16624,7 @@ fn packed_arena_and_step_binds(
         &bind::LeafFormats::from_block_map(&weights),
     )
     .expect("the arena's packed bind accepts the fixture");
-    let (step_shapes, planning, formats) = step_bind_request(program, &[], blocks, outputs)
+    let (step_shapes, planning, formats) = step_bind_request(program, &shapes, blocks, outputs)
         .expect("the step request derives for the fixture");
     assert_eq!(
         formats,

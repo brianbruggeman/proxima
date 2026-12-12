@@ -2758,9 +2758,13 @@ impl CpuPlan {
             return Ok(None);
         };
         let blocks = resolve_named_blocks(&self.program, named)?;
+        let plan_shapes = match &self.bind_memo {
+            Some((memo_shapes, ..)) => memo_shapes.clone(),
+            None => crate::bind_plan::shapes_at(&self.program, &self.symbols, None)?,
+        };
         let (shapes, outputs, formats) = proxima_tensor::cpu::step_bind_request(
             &self.program,
-            &self.symbols,
+            &plan_shapes,
             &blocks,
             &self.outputs,
         )?;
