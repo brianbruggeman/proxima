@@ -136,7 +136,9 @@ impl CpuStepPlan {
 
     /// The policy the binder sees: a rewrite the kernel policy permits must not change which ops bind.
     fn bind_policy(&self) -> NumericPolicy {
-        NumericPolicy::bit_exact().with_flash_narrowing(self.numeric_policy.flash_narrowing)
+        NumericPolicy::bit_exact()
+            .with_flash_narrowing(self.numeric_policy.flash_narrowing)
+            .with_activation_quantization(self.numeric_policy.activation_quantization)
     }
 
     /// Full binds performed so far: the first call of a class, and every refused patch.

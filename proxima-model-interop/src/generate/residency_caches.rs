@@ -6449,6 +6449,7 @@ impl BackendRuntime {
             validated_weight_nodes: None,
             exact_activations: _config.exact_activations,
             cpu_numeric_policy: proxima_numeric::NumericPolicy::bit_exact()
+                .with_activation_quantization(!_config.exact_activations)
                 .with_flash_narrowing(_config.numeric_policy.flash_narrowing)
                 .with_reassociation(_config.numeric_policy.reassociation)
                 .with_approx_functions(_config.numeric_policy.approx_functions),

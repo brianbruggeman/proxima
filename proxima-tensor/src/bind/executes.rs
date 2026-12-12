@@ -736,6 +736,10 @@ pub struct Executes {
     /// transcribed or geometry port for; empty when the device states none, which leaves
     /// every packed-row block on the layout-rendered or generic bodies.
     pub packed_row_references: &'static [(BlockLayout, PackedRowReference)],
+    /// The activation layout a weight layout's host dot quantizes its activation to, keyed by
+    /// the weight layout, e.g. one entry per weight layout with an integer dot kernel; empty
+    /// when the device quantizes no activation for a dot.
+    pub activation_dot_by_layout: &'static [(BlockLayout, BlockLayout)],
     /// Simdgroups that cooperate on one threadgroup of the row-blocked packed matvec, e.g.
     /// `Some(2)`; `None` when the device states no packed-row launch.
     pub packed_row_simdgroups: Option<u32>,
@@ -812,6 +816,17 @@ const _: () = assert!(HARDWARE_COUNT > 0 && HARDWARE_COUNT <= u32::BITS as usize
 /// Bit `index` set for every row of the shared hardware table; the CPU computes and buffers each.
 const ALL_HARDWARE_ROWS: u32 = u32::MAX >> (u32::BITS as usize - HARDWARE_COUNT);
 
+const CPU_ACTIVATION_DOTS: &[(BlockLayout, BlockLayout)] = &[
+    #[cfg(feature = "q4k-int8-dot")]
+    (BlockLayout::Q4_K, BlockLayout::Q8_K),
+    #[cfg(feature = "q5k-int8-dot")]
+    (BlockLayout::Q5_K, BlockLayout::Q8_K),
+    #[cfg(feature = "q6k-int8-dot")]
+    (BlockLayout::Q6_K, BlockLayout::Q8_K),
+    (BlockLayout::Q8_0, BlockLayout::Q8_0),
+    (BlockLayout::Q5_0, BlockLayout::Q8_0),
+];
+
 impl Executes {
     /// The reference executor: every form.
     pub const CPU: Self = Self {
@@ -847,6 +862,7 @@ impl Executes {
         packed_rows: None,
         packed_rows_by_layout: &[],
         packed_row_references: &[],
+        activation_dot_by_layout: CPU_ACTIVATION_DOTS,
         packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
@@ -889,6 +905,7 @@ impl Executes {
         packed_rows: None,
         packed_rows_by_layout: &[],
         packed_row_references: &[],
+        activation_dot_by_layout: &[],
         packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
@@ -932,6 +949,7 @@ impl Executes {
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -976,6 +994,7 @@ impl Executes {
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1021,6 +1040,7 @@ impl Executes {
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1067,6 +1087,7 @@ impl Executes {
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1112,6 +1133,7 @@ impl Executes {
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1234,6 +1256,18 @@ impl Executes {
     ) -> Self {
         Self {
             packed_row_references: references,
+            ..self
+        }
+    }
+
+    /// Sets the activation layout each weight layout's host dot quantizes to, keyed by weight layout.
+    #[must_use]
+    pub const fn with_activation_dots(
+        self,
+        by_layout: &'static [(BlockLayout, BlockLayout)],
+    ) -> Self {
+        Self {
+            activation_dot_by_layout: by_layout,
             ..self
         }
     }
@@ -1521,6 +1555,7 @@ impl Executes {
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1607,6 +1642,7 @@ impl Executes {
             // a const fn cannot compare two tables, so the receiver's table stands
             packed_rows_by_layout: self.packed_rows_by_layout,
             packed_row_references: self.packed_row_references,
+            activation_dot_by_layout: self.activation_dot_by_layout,
             packed_row_simdgroups: match (self.packed_row_simdgroups, other.packed_row_simdgroups) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,

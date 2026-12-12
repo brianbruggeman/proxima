@@ -1093,7 +1093,7 @@ fn plan_driver_configured(
             symbols,
             &blocks,
             outputs,
-            (config.numeric, true),
+            (driver.for_config(config), true),
             (None, &[]),
         );
         (blocks, front)
@@ -1172,7 +1172,9 @@ fn plan_cpu_configured(
             outputs: outputs.to_vec(),
             free_buffers: BufferPools::default(),
             validated_weight_nodes: None,
-            step: cpu_step_plan(NumericPolicy::bit_exact()),
+            step: cpu_step_plan(
+                NumericPolicy::bit_exact().with_activation_quantization(!config.exact_activations),
+            ),
             exact_activations: config.exact_activations,
             execution_config: Some(execution),
             input_contract,
@@ -1729,8 +1731,8 @@ pub(crate) type Front<'program> = (
 fn plan_driver_named(
     driver: Driver,
     (program, symbols, named, outputs): PlanInputs<'_>,
-    numeric_policy: NumericPolicy,
-    exact_activations: bool,
+    policy: NumericPolicy,
+    exact: bool,
 ) -> Result<Plan, BackendError> {
     let staged = resolve_named_blocks(program, named).map(|blocks| {
         let front = lower_front(
@@ -1740,7 +1742,7 @@ fn plan_driver_named(
             symbols,
             &blocks,
             outputs,
-            (numeric_policy, NAMED_FUSES_CACHED_ATTENTION),
+            (driver.under(policy, exact), NAMED_FUSES_CACHED_ATTENTION),
             (None, &[]),
         );
         (blocks, front)
@@ -1748,12 +1750,12 @@ fn plan_driver_named(
     match driver {
         Driver::Cpu => plan_cpu_named(
             (program, symbols, named, outputs),
-            (numeric_policy, exact_activations),
+            (policy, exact),
             staged.ok().and_then(|(_, front)| front.ok()),
         ),
         Driver::Gpu(gpu) => {
             let (blocks, front) = staged?;
-            plan_gpu_named(gpu, (program, symbols), numeric_policy, &blocks, front?)
+            plan_gpu_named(gpu, (program, symbols), policy, &blocks, front?)
         }
     }
 }
@@ -2606,7 +2608,7 @@ fn plan_named_cpu(
         outputs: outputs.to_vec(),
         free_buffers: BufferPools::default(),
         validated_weight_nodes: None,
-        step: cpu_step_plan(NumericPolicy::bit_exact()),
+        step: cpu_step_plan(NumericPolicy::bit_exact().with_activation_quantization(true)),
         exact_activations: false,
         execution_config: (numeric_policy != NumericPolicy::default()).then(|| {
             TensorExecutionConfig::builder()
@@ -2729,7 +2731,7 @@ impl CpuPlan {
             let options = StepOptions {
                 fuse_cached_attention: true,
                 allow_fusion: true,
-                numeric_policy,
+                numeric_policy: Driver::Cpu.under(numeric_policy, self.exact_activations),
             };
             let step = self.step;
             self.step = step.with_bound(
@@ -2741,7 +2743,7 @@ impl CpuPlan {
         let options = StepOptions {
             fuse_cached_attention: true,
             allow_fusion: config.allow_fusion,
-            numeric_policy: config.numeric,
+            numeric_policy: Driver::Cpu.under(config.numeric, config.exact_activations),
         };
         self.bind_memo = Some((shapes, outputs, options, formats, bound.resolved));
         self
@@ -2771,7 +2773,7 @@ impl CpuPlan {
         let options = StepOptions {
             fuse_cached_attention: true,
             allow_fusion: config.allow_fusion,
-            numeric_policy: config.numeric,
+            numeric_policy: Driver::Cpu.under(config.numeric, config.exact_activations),
         };
         let ops = memoized_cpu_bind(
             &mut self.bind_memo,

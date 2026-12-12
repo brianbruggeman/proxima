@@ -244,7 +244,8 @@ fn the_lowered_fused_decode_equals_the_grant_read_for_every_format() {
             .find(|op| matches!(op.kind, BoundOpKind::Reduce { .. }))
             .expect("the matmul program binds one packed reduce");
         for executes in [fused, declined] {
-            let schedule = crate::bind::packed_dot_schedule(packed_reduce, &executes)
+            let policy = NumericPolicy::bit_exact();
+            let schedule = crate::bind::packed_dot_schedule(packed_reduce, policy, &executes)
                 .unwrap_or_else(|| panic!("{format:?} under {executes:?} earns a schedule"));
             assert_eq!(
                 schedule.fused_decode,

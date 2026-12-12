@@ -18,6 +18,7 @@ use proxima_tensor::{
 
 use crate::bind_plan::{BindConfig, bind_and_lower, binding_policy};
 
+mod activation_dot;
 mod axis_classifier;
 
 struct Fixture {

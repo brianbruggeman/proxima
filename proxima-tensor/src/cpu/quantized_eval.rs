@@ -412,7 +412,7 @@ pub fn evaluate_quantized_with_scratch_impl_with_fusion(
             cpu_executes(exact_activations),
             fuse_cached_attention,
             true,
-            NumericPolicy::bit_exact(),
+            NumericPolicy::bit_exact().with_activation_quantization(!exact_activations),
             None,
             None,
         ),
@@ -446,7 +446,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
             cpu_executes(exact_activations),
             true,
             true,
-            NumericPolicy::bit_exact(),
+            NumericPolicy::bit_exact().with_activation_quantization(!exact_activations),
             None,
             Some(kernel_policy),
         ),
@@ -521,7 +521,7 @@ pub fn evaluate_quantized_named_with_shapes<'block>(
             cpu_executes(config.exact_activations),
             true,
             config.allow_fusion,
-            config.numeric,
+            config.numeric.with_activation_quantization(!config.exact_activations),
             config.max_host_tensor_bytes,
             None,
         ),
@@ -892,7 +892,7 @@ pub fn bind_step_ops(
     }?;
     bind::correct_packed_matmul_layouts(&mut bound)?;
     for op in &mut bound {
-        op.cpu_packed_dot = bind::packed_dot_schedule(op, &Executes::CPU);
+        op.cpu_packed_dot = bind::packed_dot_schedule(op, options.numeric_policy, &Executes::CPU);
     }
     Ok(bound)
 }

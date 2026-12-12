@@ -252,7 +252,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
-        op.cpu_packed_dot = packed_dot_schedule(op, executes);
+        op.cpu_packed_dot = packed_dot_schedule(op, policy, executes);
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
