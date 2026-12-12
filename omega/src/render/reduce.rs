@@ -787,7 +787,7 @@ pub(super) fn kernel_head<D: Dialect>(
         .collect::<Vec<String>>();
     source.push_str(
         &dialect
-            .kernel_entry(entry, element_type, &inputs, epilogues, gathers, 0)
+            .kernel_entry(entry, element_type, &inputs, epilogues, gathers, 0, None)
             .ok_or(Refusal::NoSpelling("kernel entry"))?,
     );
     Ok(source)

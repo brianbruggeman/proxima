@@ -21,9 +21,13 @@ use crate::lowering::Codec;
 pub enum Intrinsic {
     LeadingZeros,
     RoundEven,
+    /// round half away from zero, not [`Intrinsic::RoundEven`].
+    RoundHalfAway,
     Clamp,
     Min,
     Abs,
+    /// the single-precision absolute value ([`Intrinsic::Abs`] is the double spelling).
+    FloatAbs,
     /// `a * b + c` with one rounding.
     Fma,
 }
@@ -82,6 +86,50 @@ pub trait Dialect {
     /// every function after it; each entry is already a literal of `element`.
     fn table(&self, element: &str, name: &str, entries: &[String]) -> String;
 
+    /// A pointer parameter of type `ty` named `name`, `const` when `constant` holds.
+    fn pointer_parameter(&self, _constant: bool, _ty: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// The value every lane of `width` lanes holds xor-swapped with the lane `offset` away, or
+    /// `None` when the dialect spells no lane xor shuffle.
+    fn lane_xor(&self, _value: &str, _offset: &str) -> Option<String> {
+        None
+    }
+    /// The loop halving an int counter from `start` down to one, stepping `counter >>= 1`, over
+    /// the single statement `body`.
+    fn halving_loop(&self, _counter: &str, _start: u32, _body: &str) -> Option<String> {
+        None
+    }
+    /// A constant declaration statement, or `None` when the dialect spells none.
+    fn constant(&self, _ty: &str, _name: &str, _value: &str) -> Option<String> {
+        None
+    }
+    /// A byte pointer named `name` at `base` plus `offset`, reinterpreting `base` as a byte
+    /// pointer first when `reinterpret` holds.
+    fn byte_pointer(
+        &self,
+        _name: &str,
+        _base: &str,
+        _offset: &str,
+        _reinterpret: bool,
+    ) -> Option<String> {
+        None
+    }
+    /// `value` rounded to the hardware row `row`, or `None` when the dialect does not spell that
+    /// row's conversion.
+    fn round_to(&self, _row: HardwareScalar, _value: &str) -> Option<String> {
+        None
+    }
+    /// The module preamble for kernels computing in `rows`: the width includes it needs and the
+    /// lane-mask binding its shuffles read.
+    fn preamble(&self, _rows: &[HardwareScalar]) -> Option<String> {
+        None
+    }
+    /// The expression of this lane's flat thread index, or `None` when the dialect spells none.
+    fn thread_index(&self) -> Option<String> {
+        None
+    }
+
     /// The signed integer type coordinates, offsets and uniform words are held in, or `None` when
     /// the dialect has not moved to the shared elementwise body ([`crate::render::elementwise`]).
     /// The methods below carry the same default: each is `None` until a dialect spells it.
@@ -116,7 +164,9 @@ pub trait Dialect {
     /// `inputs[index]` is the element type of the buffer bound at `index`, `gathers` the number of
     /// gather index buffers, `epilogues` the reduce epilogue operand buffers bound after the inputs
     /// (plain `element_type` buffers), `extra_outputs` the output buffers bound after the first (a
-    /// twin's).
+    /// twin's). A given `launch_bounds` is spelled before the entry name and the text stops before
+    /// the `gid` declaration, which the caller then declares itself.
+    #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
     fn kernel_entry(
         &self,
         _entry: &str,
@@ -125,6 +175,7 @@ pub trait Dialect {
         _epilogues: usize,
         _gathers: usize,
         _extra_outputs: usize,
+        _launch_bounds: Option<u32>,
     ) -> Option<String> {
         None
     }

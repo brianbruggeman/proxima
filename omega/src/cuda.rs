@@ -2593,6 +2593,7 @@ fn kernel_signature_with_operand_types(
         gather_count,
         entry,
         element_type,
+        None,
     );
 }
 
@@ -5745,6 +5746,57 @@ mod tests {
             assert!(
                 kernel.source.contains("live ? group : u.groups - 1"),
                 "{target}: dead lanes still run the shuffles"
+            );
+        }
+    }
+
+    #[test]
+    fn block_quantize_emitted_text_matches_the_captured_fixtures_on_every_target() {
+        let bound = q8_1_quantize_op();
+        let cuda = emit_cuda_with_policy(&bound, NumericPolicy::default()).expect("cuda emits");
+        let hip32 = emit_hip_at_wave(
+            HipWave::Wave32,
+            &bound,
+            NumericPolicy::default(),
+            EmitDevice::default(),
+            &OperandDtypes::new(),
+        )
+        .expect("a 32-lane hip target renders block quantize under the one lowering");
+        let hip64 = emit_hip_at_wave(
+            HipWave::Wave64,
+            &bound,
+            NumericPolicy::default(),
+            EmitDevice::default(),
+            &OperandDtypes::new(),
+        )
+        .expect("a 64-lane hip target renders block quantize under the one lowering");
+        let cases: [(&str, CudaKernel, &str); 3] = [
+            (
+                "cuda",
+                cuda,
+                include_str!("../tests/fixtures/block_quantize/cuda.cu"),
+            ),
+            (
+                "hip32",
+                hip32,
+                include_str!("../tests/fixtures/block_quantize/hip32.cu"),
+            ),
+            (
+                "hip64",
+                hip64,
+                include_str!("../tests/fixtures/block_quantize/hip64.cu"),
+            ),
+        ];
+        for (name, kernel, expected) in cases {
+            let prologue: String = kernel
+                .prologue
+                .iter()
+                .map(|stage| stage.source.as_str())
+                .collect();
+            assert_eq!(
+                format!("{prologue}{}", kernel.source),
+                expected,
+                "{name} block-quantize text drifted from its fixture"
             );
         }
     }

@@ -83,9 +83,11 @@ impl Dialect for Msl {
         let name = match op {
             Intrinsic::LeadingZeros => "clz",
             Intrinsic::RoundEven => "rint",
+            Intrinsic::RoundHalfAway => "round",
             Intrinsic::Clamp => "clamp",
             Intrinsic::Min => "min",
             Intrinsic::Abs => "fabs",
+            Intrinsic::FloatAbs => "fabs",
             Intrinsic::Fma => "fma",
         };
         format!("{name}({})", args.join(", "))
@@ -188,6 +190,7 @@ impl Dialect for Msl {
         epilogues: usize,
         gathers: usize,
         extra_outputs: usize,
+        _launch_bounds: Option<u32>,
     ) -> Option<String> {
         Some(kernel_entry_with_bindings(
             inputs,
@@ -842,6 +845,15 @@ mod bitwise_tests {
             source,
             "((b < sizeof(a) * 8) ? (a >> b) : ((a >> (sizeof(a) * 8 - 1)) >> 1))"
         );
+    }
+
+    #[test]
+    fn the_float_intrinsics_spell_round_and_fabs_on_metal() {
+        assert_eq!(
+            Msl.intrinsic(Intrinsic::RoundHalfAway, &["x * d_inv"]),
+            "round(x * d_inv)"
+        );
+        assert_eq!(Msl.intrinsic(Intrinsic::FloatAbs, &["x"]), "fabs(x)");
     }
 
     #[test]

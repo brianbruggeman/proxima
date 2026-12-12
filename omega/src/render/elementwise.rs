@@ -96,6 +96,7 @@ pub fn elementwise<D: Dialect>(
                 0,
                 gathers,
                 usize::from(twin_body.is_some()),
+                None,
             )
             .ok_or(Refusal::NoSpelling("kernel entry"))?,
     );
@@ -442,6 +443,7 @@ mod tests {
             _epilogues: usize,
             _gathers: usize,
             extra_outputs: usize,
+            _launch_bounds: Option<u32>,
         ) -> Option<String> {
             Some(format!(
                 "kernel {entry} in={} extra={extra_outputs}\n",

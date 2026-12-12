@@ -224,12 +224,17 @@ impl Dialect for Wgsl {
     }
 
     fn intrinsic(&self, op: Intrinsic, args: &[&str]) -> String {
+        if let (Intrinsic::RoundHalfAway, [value]) = (op, args) {
+            return format!("sign({value}) * floor(abs({value}) + 0.5)");
+        }
         let name = match op {
             Intrinsic::LeadingZeros => "countLeadingZeros",
             Intrinsic::RoundEven => "round",
+            Intrinsic::RoundHalfAway => "round",
             Intrinsic::Clamp => "clamp",
             Intrinsic::Min => "min",
             Intrinsic::Abs => "abs",
+            Intrinsic::FloatAbs => "abs",
             Intrinsic::Fma => "fma",
         };
         format!("{name}({})", args.join(", "))
@@ -351,6 +356,7 @@ impl Dialect for Wgsl {
         epilogues: usize,
         gathers: usize,
         _extra_outputs: usize,
+        _launch_bounds: Option<u32>,
     ) -> Option<String> {
         let mut source = String::new();
         self.push_bindings(&mut source, inputs, epilogues, gathers);
@@ -743,6 +749,17 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "the dialect spells at least one row");
+    }
+
+    #[test]
+    fn the_float_intrinsics_spell_half_away_and_abs_on_wgsl() {
+        let dialect = Wgsl::default();
+
+        assert_eq!(
+            dialect.intrinsic(Intrinsic::RoundHalfAway, &["x * d_inv"]),
+            "sign(x * d_inv) * floor(abs(x * d_inv) + 0.5)"
+        );
+        assert_eq!(dialect.intrinsic(Intrinsic::FloatAbs, &["x"]), "abs(x)");
     }
 
     #[test]

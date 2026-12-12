@@ -251,9 +251,11 @@ impl Dialect for Cuda {
         let name = match op {
             Intrinsic::LeadingZeros => "__clz",
             Intrinsic::RoundEven => "rint",
+            Intrinsic::RoundHalfAway => "roundf",
             Intrinsic::Clamp => "clamp",
             Intrinsic::Min => "min",
             Intrinsic::Abs => "fabs",
+            Intrinsic::FloatAbs => "fabsf",
             Intrinsic::Fma => "fma",
         };
         format!("{name}({})", args.join(", "))
@@ -305,6 +307,61 @@ impl Dialect for Cuda {
         )
     }
 
+    fn pointer_parameter(&self, constant: bool, ty: &str, name: &str) -> Option<String> {
+        let qualifier = if constant { "const " } else { "" };
+        Some(format!("{qualifier}{ty} *{name}"))
+    }
+
+    fn lane_xor(&self, value: &str, offset: &str) -> Option<String> {
+        Some(format!(
+            "__shfl_xor_sync({}, {value}, {offset})",
+            self.target.lane_mask()
+        ))
+    }
+
+    fn halving_loop(&self, counter: &str, start: u32, body: &str) -> Option<String> {
+        Some(format!(
+            "for (int {counter} = {start}; {counter} > 0; {counter} >>= 1) {{ {body} }}"
+        ))
+    }
+
+    fn constant(&self, ty: &str, name: &str, value: &str) -> Option<String> {
+        Some(format!("const {ty} {name} = {value};"))
+    }
+
+    fn byte_pointer(
+        &self,
+        name: &str,
+        base: &str,
+        offset: &str,
+        reinterpret: bool,
+    ) -> Option<String> {
+        let cast = if reinterpret { "(unsigned char *)" } else { "" };
+        Some(format!("unsigned char *{name} = {cast}{base} + {offset};"))
+    }
+
+    fn round_to(&self, row: HardwareScalar, value: &str) -> Option<String> {
+        match Self::class(row)? {
+            Class::Wide => Some(String::from(value)),
+            Class::Brain => Some(format!("__float2bfloat16({value})")),
+            Class::Half => Some(format!("__float2half({value})")),
+        }
+    }
+
+    fn preamble(&self, _rows: &[HardwareScalar]) -> Option<String> {
+        Some(format!(
+            "#include <{}>\n{}",
+            self.target.fp16_header,
+            self.target.lane_mask_define()
+        ))
+    }
+
+    fn thread_index(&self) -> Option<String> {
+        Some(String::from(
+            "(long long)blockIdx.x * blockDim.x + threadIdx.x",
+        ))
+    }
+
     fn index(&self) -> Option<Cow<'static, str>> {
         self.signed(8)
     }
@@ -348,6 +405,7 @@ impl Dialect for Cuda {
         epilogues: usize,
         gathers: usize,
         _extra_outputs: usize,
+        launch_bounds: Option<u32>,
     ) -> Option<String> {
         let mut source = String::new();
         push_kernel_entry(
@@ -358,6 +416,7 @@ impl Dialect for Cuda {
             gathers,
             entry,
             element_type,
+            launch_bounds,
         );
         Some(source)
     }
@@ -554,6 +613,7 @@ impl Dialect for Cuda {
 
 /// The kernel head from `extern "C"` through `gid`, each input buffer `in{index}` declared in
 /// `binding_types[index]`.
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
     target: Target,
     source: &mut String,
@@ -562,8 +622,12 @@ pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
     gather_count: usize,
     entry: &str,
     element_type: &str,
+    launch_bounds: Option<u32>,
 ) {
-    source.push_str(&format!("extern \"C\" __global__ void {entry}(\n"));
+    let bounds = launch_bounds
+        .map(|bound| format!("__launch_bounds__({bound}) "))
+        .unwrap_or_default();
+    source.push_str(&format!("extern \"C\" __global__ void {bounds}{entry}(\n"));
     for (index, binding_type) in binding_types.iter().enumerate() {
         let binding_type = binding_type.as_ref();
         source.push_str(&format!(
@@ -598,7 +662,9 @@ pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
     source.push_str(") {\n");
     source.push_str("    const Uniforms u = *u_ptr;\n");
     source.push_str(&target.entry_wave_guard());
-    source.push_str("    long long gid = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n");
+    if launch_bounds.is_none() {
+        source.push_str("    long long gid = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n");
+    }
 }
 
 /// Emits the out-of-range check for one just-fetched, not-yet-clamped
@@ -801,6 +867,147 @@ mod tests {
         let source = scalar_op_expr(ScalarOp::Equal, &["a", "b"]);
 
         assert_eq!(source, "((a == b) ? 1.0f : 0.0f)");
+    }
+
+    #[test]
+    fn the_block_quantize_tokens_spell_the_cuda_text() {
+        let dialect = Cuda {
+            target: Target::CUDA,
+        };
+        let word_type = dialect
+            .scalar(dialect.word())
+            .expect("cuda spells its word row");
+
+        assert_eq!(
+            dialect.pointer_parameter(true, &word_type, "in"),
+            Some(format!("const {word_type} *in"))
+        );
+        assert_eq!(
+            dialect.pointer_parameter(false, &word_type, "out"),
+            Some(format!("{word_type} *out"))
+        );
+        assert_eq!(
+            dialect.lane_xor("amax", "offset"),
+            Some(String::from(
+                "__shfl_xor_sync(PROXIMA_ALL_LANES, amax, offset)"
+            ))
+        );
+        assert_eq!(
+            dialect.halving_loop("offset", 16, "amax = fmaxf(amax, shuffled);"),
+            Some(String::from(
+                "for (int offset = 16; offset > 0; offset >>= 1) { amax = fmaxf(amax, shuffled); }"
+            ))
+        );
+        assert_eq!(
+            dialect.constant("long long", "run", "group % 1"),
+            Some(String::from("const long long run = group % 1;"))
+        );
+        assert_eq!(
+            dialect.byte_pointer("bytes", "out", "(group / 1) * 36", true),
+            Some(String::from(
+                "unsigned char *bytes = (unsigned char *)out + (group / 1) * 36;"
+            ))
+        );
+        assert_eq!(
+            dialect.byte_pointer("header", "bytes", "0 + run * 0", false),
+            Some(String::from(
+                "unsigned char *header = bytes + 0 + run * 0;"
+            ))
+        );
+        assert_eq!(
+            dialect.thread_index(),
+            Some(String::from(
+                "(long long)blockIdx.x * blockDim.x + threadIdx.x"
+            ))
+        );
+        assert_eq!(
+            dialect.intrinsic(Intrinsic::RoundHalfAway, &["x * d_inv"]),
+            "roundf(x * d_inv)"
+        );
+        assert_eq!(
+            dialect.intrinsic(Intrinsic::FloatAbs, &["x"]),
+            "fabsf(x)"
+        );
+    }
+
+    #[test]
+    fn round_to_spells_each_cuda_row_and_refuses_the_rest() {
+        let dialect = Cuda {
+            target: Target::CUDA,
+        };
+        let half = HardwareScalar::all(&dialect)
+            .find(|row| dialect.token(*row) == Some(HALF_TYPE))
+            .expect("cuda spells the narrow-exponent row");
+        let brain = HardwareScalar::all(&dialect)
+            .find(|row| dialect.token(*row) == Some(dialect.target.bfloat_type))
+            .expect("cuda spells the wide-exponent row");
+
+        assert_eq!(
+            dialect.round_to(half, "d"),
+            Some(String::from("__float2half(d)"))
+        );
+        assert_eq!(
+            dialect.round_to(brain, "d"),
+            Some(String::from("__float2bfloat16(d)"))
+        );
+        assert_eq!(
+            dialect.round_to(dialect.word(), "d"),
+            Some(String::from("d"))
+        );
+    }
+
+    #[test]
+    fn preamble_spells_the_include_and_lane_mask_define_of_each_target() {
+        let cuda = Cuda {
+            target: Target::CUDA,
+        };
+        let hip32 = Cuda {
+            target: Target::hip_wave(32),
+        };
+
+        assert_eq!(
+            cuda.preamble(&[cuda.word()]),
+            Some(String::from(
+                "#include <cuda_fp16.h>\n#define PROXIMA_ALL_LANES 0xffffffffu\n"
+            ))
+        );
+        assert_eq!(
+            hip32.preamble(&[hip32.word()]),
+            Some(String::from(
+                "#include <hip/hip_fp16.h>\n\
+                 #if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32\n\
+                 #error \"omega HIP text built for 32-lane waves\"\n\
+                 #endif\n\
+                 #define PROXIMA_ALL_LANES 0xffffffffull\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn kernel_entry_with_launch_bounds_spells_them_and_stops_before_gid() {
+        let dialect = Cuda {
+            target: Target::CUDA,
+        };
+        let word_type = dialect
+            .scalar(dialect.word())
+            .expect("cuda spells its word row");
+        let inputs = vec![word_type.clone().into_owned()];
+
+        let plain = dialect
+            .kernel_entry("entry", &word_type, &inputs, 0, 0, 0, None)
+            .expect("cuda spells a kernel entry");
+        assert!(plain.contains("extern \"C\" __global__ void entry(\n"));
+        assert!(plain.contains(
+            "    long long gid = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n"
+        ));
+        assert!(!plain.contains("__launch_bounds__"));
+
+        let bounded = dialect
+            .kernel_entry("entry", &word_type, &inputs, 0, 0, 0, Some(256))
+            .expect("cuda spells a bounded kernel entry");
+        assert!(bounded.contains("extern \"C\" __global__ void __launch_bounds__(256) entry(\n"));
+        assert!(!bounded.contains("gid"));
+        assert!(bounded.ends_with("    const Uniforms u = *u_ptr;\n"));
     }
 
     #[test]
