@@ -282,8 +282,8 @@ fn pair_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
     steps
 }
 
-fn rename(from: &str, to: &str) -> BodyStep {
-    BodyStep::new("Identity", &[from], &[to])
+fn rename(from: &str, target: &str) -> BodyStep {
+    BodyStep::new("Identity", &[from], &[target])
 }
 
 fn narrow_step(node: &NodeProto<'_>, wide: bool) -> BodyStep {
