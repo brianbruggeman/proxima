@@ -2765,6 +2765,7 @@ fn an_out_of_range_gathered_matvec_index_faults_on_cuda_cooperative_path() {
 mod moe_topk {
     use super::*;
     use moe_test_json as serde_json;
+    use proxima_tensor::TypedBuffer;
     use proxima_tensor::spec::{
         Activation, ExpertGatingFunc, MoeFfnSpec, MoeProjectionStrategy, MoeRouter, append_moe_ffn,
         input_leaf, scalar_constant,
@@ -2865,7 +2866,7 @@ mod moe_topk {
         engine: Engine,
         driver: Option<GpuDriver>,
         fixture: &MoeRoutingFixture,
-    ) -> Vec<Vec<f32>> {
+    ) -> Vec<Vec<f64>> {
         let named: Vec<(&str, QuantizedBlock<'_>)> = fixture
             .named
             .iter()
@@ -2887,11 +2888,23 @@ mod moe_topk {
             .outputs
             .iter()
             .map(|node| {
-                evaluated
-                    .get(*node)
-                    .expect("every requested output is materialized")
-                    .0
-                    .to_vec()
+                let (buffer, _) = evaluated
+                    .get_typed(*node)
+                    .expect("every requested output is materialized");
+                match buffer {
+                    TypedBuffer::Int32(values) => {
+                        values.iter().map(|&value| value.into()).collect()
+                    }
+                    other => evaluated
+                        .get(*node)
+                        .map(|(values, _)| values.iter().map(|&value| value.into()).collect())
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "moe routing output dtype {:?} is not comparable",
+                                other.dtype()
+                            )
+                        }),
+                }
             })
             .collect()
     }
@@ -2918,7 +2931,7 @@ mod moe_topk {
                 "{label}: route of round {slot} differs between cuda and cpu"
             );
         }
-        let mut max_weight_diff = 0.0f32;
+        let mut max_weight_diff = 0.0f64;
         for slot in routes..cpu.len() {
             for (&got, &want) in cuda[slot].iter().zip(cpu[slot].iter()) {
                 max_weight_diff = max_weight_diff.max((got - want).abs());
@@ -2992,7 +3005,7 @@ mod moe_topk {
                 slot
             );
             assert!(
-                cuda[slot][0] < GRANITE_EXPERT_COUNT as f32,
+                cuda[slot][0] < GRANITE_EXPERT_COUNT.into(),
                 "all -inf row selected padding lane {}",
                 cuda[slot][0]
             );
