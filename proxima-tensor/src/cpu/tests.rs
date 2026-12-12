@@ -383,7 +383,11 @@ fn run_reduce_quantized_honors_a_weight_whose_contraction_strides_oppose_iterati
         .collect();
 
     let weight_node = NodeId(0);
-    let resolved = two_dim_contraction_reduce(ROWS, UNITS, JOINTS, true);
+    let mut resolved = two_dim_contraction_reduce(ROWS, UNITS, JOINTS, true);
+    resolved.cpu_packed_dot = Some(crate::PackedDotSchedule {
+        activation: None,
+        fused_decode: true,
+    });
     let buffers: Vec<Option<Cow<'_, [f32]>>> =
         alloc::vec![None, Some(Cow::Borrowed(activation.as_slice()))];
     let mut output = vec![0.0f32; ROWS];
@@ -12428,10 +12432,14 @@ fn resolve_gathered_reduce_for_expert_source_test<'a>(
     let activation_node = block_nodes[2];
     buffers[route_node.0 as usize] = Some(Cow::Borrowed(route_data));
     buffers[activation_node.0 as usize] = Some(Cow::Borrowed(activation));
-    let bound = resolved
+    let mut bound = resolved
         .into_iter()
         .find(|op| op.node == sum)
         .expect("the gathered reduce node is present in the bound program");
+    bound.cpu_packed_dot = Some(crate::PackedDotSchedule {
+        activation: None,
+        fused_decode: true,
+    });
     (bound, buffers, weight_node)
 }
 

@@ -360,6 +360,16 @@ pub(super) fn packed_reduce_activation_operand(
 // it into a params struct here would cost every existing positional call
 // site (there is exactly one) more churn than the eight arguments cost a
 // reader.
+fn fused_decode_dot(resolved: &BoundOp) -> Result<bool, TensorError> {
+    resolved
+        .cpu_packed_dot
+        .map(|schedule| schedule.fused_decode)
+        .ok_or(TensorError::NotLowerable {
+            node: resolved.node,
+            reason: "cpu packed dot not lowered: bind through omega cpu_step_binder",
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
@@ -694,7 +704,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     #[cfg(feature = "instrument")]
     counter!(instrument::MATMUL_REDUCE_QUANTIZED_CALLS, 1);
     let quantized_dot = executes.forms.contains(Form::ActivationQuantizedDot);
-    let fused_dot = executes.forms.contains(Form::FusedDecodeDot);
+    let fused_dot = fused_decode_dot(resolved)?;
     #[cfg(target_arch = "x86_64")]
     let tiled_packed = executes.forms.contains(Form::PositionTiledPacked);
 

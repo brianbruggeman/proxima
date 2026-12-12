@@ -891,6 +891,9 @@ pub fn bind_step_ops(
         )
     }?;
     bind::correct_packed_matmul_layouts(&mut bound)?;
+    for op in &mut bound {
+        op.cpu_packed_dot = bind::packed_dot_schedule(op, &Executes::CPU);
+    }
     Ok(bound)
 }
 

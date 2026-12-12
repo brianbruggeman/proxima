@@ -300,8 +300,8 @@ pub use bind::{
 pub use bind::{
     ContractionForm, ContractionTile, ProductContraction, Staging, axis_ownership, changed_nodes,
     contraction_form, contraction_form_cause, dense_batched_contraction,
-    gathered_operand_count, is_product_of, product_contraction, refit_cached_attention_at,
-    touched_positions, unit_batched_product_contraction,
+    gathered_operand_count, is_product_of, packed_dot_schedule, product_contraction,
+    refit_cached_attention_at, touched_positions, unit_batched_product_contraction,
 };
 #[cfg(feature = "instrument")]
 #[cfg(any(feature = "std", feature = "alloc"))]

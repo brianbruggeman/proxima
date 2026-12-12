@@ -109,6 +109,7 @@ mod executes;
 #[cfg(feature = "identity-copy-alias")]
 mod identity_copy_alias;
 mod leaf_formats;
+mod packed_dot;
 mod product_contraction;
 mod refit_cached_attention;
 mod refresh;
@@ -143,6 +144,7 @@ pub use gdn_moe_fusion_apply::*;
 use identity_copy_alias::apply_identity_copy_alias;
 pub use leaf_formats::LeafFormats;
 use leaf_formats::stamp_formats;
+pub use packed_dot::packed_dot_schedule;
 pub use product_contraction::{
     ContractionForm, ProductContraction, axis_ownership, contraction_form, contraction_form_cause,
     dense_batched_contraction, gathered_operand_count, is_product_of, product_contraction,

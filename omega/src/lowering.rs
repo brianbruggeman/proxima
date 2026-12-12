@@ -19,7 +19,8 @@ use proxima_tensor::{
     Keep, Layout, Missing, NodeId, ProductContraction, ReduceInit, ReduceLimits, ScalarOp,
     StageGeometry, StagedMatvecOperands,
     Staging, StepArg, axis_ownership, contraction_form, dense_batched_contraction,
-    gathered_operand_count, granted_limits, is_int8_run_layout, is_product_of, product_contraction,
+    gathered_operand_count, granted_limits, is_int8_run_layout, is_product_of,
+    packed_dot_schedule, product_contraction,
     quantize_rule_is_served, unit_batched_product_contraction,
 };
 
@@ -251,7 +252,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
-        op.cpu_packed_dot = None;
+        op.cpu_packed_dot = packed_dot_schedule(op, executes);
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
@@ -3045,7 +3046,9 @@ pub(crate) mod tests {
     mod reduce_schedule {
         use proxima_numeric::run_plan::run_admits;
         use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
-        use proxima_tensor::{BoundOp, BoundOpKind, Executes, NodeId, ReduceLimits, ScalarOp};
+        use proxima_tensor::{
+            BoundOp, BoundOpKind, Executes, NodeId, PackedDotSchedule, ReduceLimits, ScalarOp,
+        };
 
         use crate::fixture_format::reading_packed;
         use crate::lowering::{Codec, lower, reduce_shape_is_cooperative};
@@ -3535,18 +3538,25 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn lower_writes_no_packed_dot_schedule_for_a_packed_reduce_under_any_facts() {
+        fn lower_writes_the_packed_dot_schedule_for_a_packed_reduce_only_under_cpu_facts() {
             let format = *super_block_formats()
                 .first()
                 .expect("a 256-element format exists");
+            let bound = lowered_packed_row(format, 256, &Executes::CPU);
+            assert_eq!(
+                bound.cpu_packed_dot,
+                Some(PackedDotSchedule {
+                    activation: None,
+                    fused_decode: true,
+                })
+            );
             #[cfg(feature = "cuda")]
             let fact_sets = vec![
-                Executes::CPU,
                 crate::msl::executes(),
                 crate::cuda::executes(&crate::cuda::target::Target::CUDA),
             ];
             #[cfg(not(feature = "cuda"))]
-            let fact_sets = vec![Executes::CPU, crate::msl::executes()];
+            let fact_sets = vec![crate::msl::executes()];
             for facts in &fact_sets {
                 let bound = lowered_packed_row(format, 256, facts);
                 assert_eq!(bound.cpu_packed_dot, None, "{facts:?}");

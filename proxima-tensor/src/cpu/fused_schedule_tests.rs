@@ -60,7 +60,7 @@ fn every_format_fuses_decode_then_fold_bit_equal_to_the_reference() {
     let fused = Executes::CPU
         .without(Form::ActivationQuantizedDot)
         .without(Form::PositionTiledPacked);
-    let declined = Executes::BASE;
+    let declined = fused.without(Form::FusedDecodeDot);
     let (program, output) =
         matmul_program_rhs_transposed(TOKENS as u32, REDUCTION as u32, FEATURES as u32);
     let mut compared = 0usize;
@@ -150,5 +150,119 @@ fn every_format_fuses_decode_then_fold_bit_equal_to_the_reference() {
         compared,
         NumericFormat::ALL.len(),
         "every format is compared"
+    );
+}
+
+#[test]
+fn a_packed_reduce_bound_without_lowering_refuses_with_the_not_lowered_reason() {
+    let format = NumericFormat::ALL[0];
+    let weights = weight_bytes(format);
+    let mut decoded = vec![0.0; ELEMENTS];
+    decode_blocks(&format, &weights, &mut decoded).expect("fixture weights decode");
+    let activation: Vec<_> = decoded
+        .iter()
+        .rev()
+        .cycle()
+        .take(TOKENS * REDUCTION)
+        .copied()
+        .collect();
+    let (program, output) =
+        matmul_program_rhs_transposed(TOKENS as u32, REDUCTION as u32, FEATURES as u32);
+    let blocks = [
+        QuantizedBlock::from(activation.as_slice()),
+        QuantizedBlock::Packed {
+            codec: format,
+            bytes: &weights,
+        },
+    ];
+    let executes = Executes::CPU
+        .without(Form::ActivationQuantizedDot)
+        .without(Form::PositionTiledPacked);
+    let evaluated = evaluate_quantized_with_policy(
+        (&program, &[], &blocks, &[output]),
+        (&mut BufferPools::default(), &mut None),
+        None,
+        (executes, true, true, NumericPolicy::bit_exact(), None, None),
+        |program, shapes, outputs, options, formats| {
+            let mut bound = bind_step_ops(program, shapes, outputs, options, formats)?;
+            for op in bound
+                .iter_mut()
+                .filter(|op| matches!(op.kind, BoundOpKind::Reduce { .. }))
+            {
+                op.cpu_packed_dot = None;
+            }
+            Ok(bound)
+        },
+    );
+    match evaluated {
+        Err(TensorError::NotLowerable { node, reason }) => {
+            assert_eq!(node, output, "the refused op is the packed reduce");
+            assert_eq!(
+                reason,
+                "cpu packed dot not lowered: bind through omega cpu_step_binder"
+            );
+        }
+        Ok(_) => panic!("an unlowered packed reduce must refuse, not evaluate"),
+        Err(error) => panic!("expected the not-lowered refusal, got {error:?}"),
+    }
+}
+
+#[test]
+fn the_lowered_fused_decode_equals_the_grant_read_for_every_format() {
+    let fused = Executes::CPU
+        .without(Form::ActivationQuantizedDot)
+        .without(Form::PositionTiledPacked);
+    let declined = fused.without(Form::FusedDecodeDot);
+    let (program, output) =
+        matmul_program_rhs_transposed(TOKENS as u32, REDUCTION as u32, FEATURES as u32);
+    let shapes = crate::shape::infer(&program, &[]).expect("the matmul program infers");
+    let activation = vec![0.0; TOKENS * REDUCTION];
+    let options = StepOptions {
+        fuse_cached_attention: true,
+        allow_fusion: true,
+        numeric_policy: NumericPolicy::bit_exact(),
+    };
+    let mut compared = 0usize;
+    let mut admitted = 0usize;
+    let mut declined_count = 0usize;
+    for format in NumericFormat::ALL {
+        let weights = weight_bytes(format);
+        let blocks = [
+            QuantizedBlock::from(activation.as_slice()),
+            QuantizedBlock::Packed {
+                codec: format,
+                bytes: &weights,
+            },
+        ];
+        let (shapes, planning, formats) =
+            step_bind_request(&program, &shapes, &blocks, &[output])
+                .expect("the step request derives for the format");
+        let bound = bind_step_ops(&program, &shapes, &planning, options, &formats)
+            .expect("the matmul program binds for the format");
+        let packed_reduce = bound
+            .iter()
+            .find(|op| matches!(op.kind, BoundOpKind::Reduce { .. }))
+            .expect("the matmul program binds one packed reduce");
+        for executes in [fused, declined] {
+            let schedule = crate::bind::packed_dot_schedule(packed_reduce, &executes)
+                .unwrap_or_else(|| panic!("{format:?} under {executes:?} earns a schedule"));
+            assert_eq!(
+                schedule.fused_decode,
+                executes.forms.contains(Form::FusedDecodeDot),
+                "{format:?} lowered fused_decode equals the old grant read"
+            );
+            assert_eq!(schedule.activation, None, "{format:?} activation stays open");
+            if schedule.fused_decode {
+                admitted += 1;
+            } else {
+                declined_count += 1;
+            }
+        }
+        compared += 1;
+    }
+    assert_eq!(
+        (compared, admitted, declined_count),
+        (36, 36, 36),
+        "compared/admitted/declined pin"
     );
 }
