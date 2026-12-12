@@ -16,7 +16,7 @@ use proxima_tensor::{Executes, NodeId, Op, QuantizedBlock};
 
 use crate::bind_plan::Lowered;
 use crate::block_contract::BlockContractError;
-use crate::config::{DenseMmaInputLayout, RuntimeConfig};
+use crate::config::DenseMmaInputLayout;
 use crate::sized::LOWERED_CACHE_ENTRIES;
 
 /// Everything `lower_for` reads: the program, symbols, requested outputs, each block's format
@@ -119,22 +119,4 @@ fn remember(key: LoweredKey, narrowed: Option<Vec<Op>>, lowered: &Lowered) {
         }
         entries.push(entry);
     });
-}
-
-impl crate::backend::Driver {
-    /// The policy this driver's executes bind under: a CPU plan quantizes activations unless the
-    /// plan is exact, as the evaluators state it, and a GPU driver binds under `numeric` as given.
-    /// The entry lowers and seeds under this one policy, so the first execute's bind key equals
-    /// the entry's and takes the lowering.
-    pub(crate) fn under(self, numeric: NumericPolicy, exact: bool) -> NumericPolicy {
-        match self {
-            Self::Cpu => numeric.with_activation_quantization(!exact),
-            Self::Gpu(_) => numeric,
-        }
-    }
-
-    /// [`Self::under`] for a configured plan's numeric policy and exactness.
-    pub(crate) fn for_config(self, config: &RuntimeConfig) -> NumericPolicy {
-        self.under(config.numeric, config.exact_activations)
-    }
 }
