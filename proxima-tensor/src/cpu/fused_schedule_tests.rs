@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use proxima_numeric::{NumericFormat, NumericPolicy, decode_blocks, encode_blocks};
 
-const TOKENS: usize = 3;
-const FEATURES: usize = 4;
-const REDUCTION: usize = 256;
-const ELEMENTS: usize = FEATURES * REDUCTION;
+pub(super) const TOKENS: usize = 3;
+pub(super) const FEATURES: usize = 4;
+pub(super) const REDUCTION: usize = 256;
+pub(super) const ELEMENTS: usize = FEATURES * REDUCTION;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -32,7 +32,7 @@ fn fixture_named(format: NumericFormat) -> Option<Vec<u8>> {
 /// Real llama.cpp block bytes when a fixture exists for the format, else the values of the
 /// first scalar-layout fixture that decodes to a whole `ELEMENTS` run, encoded by the format's
 /// own encoder.
-fn weight_bytes(format: NumericFormat) -> Vec<u8> {
+pub(super) fn weight_bytes(format: NumericFormat) -> Vec<u8> {
     if let Some(bytes) = fixture_named(format) {
         return bytes;
     }

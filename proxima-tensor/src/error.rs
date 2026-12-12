@@ -1,5 +1,6 @@
 use crate::op::{NodeId, ScalarOp};
 use proxima_numeric::DType;
+use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::{NumericError, NumericPolicy, NumericRewrite};
 
 /// Every fault [`shape::infer`](crate::shape::infer) and the rest of the
@@ -74,6 +75,13 @@ pub enum TensorError {
 
     #[error("node {node} cannot be bound to an executable op: {reason}")]
     NotLowerable { node: NodeId, reason: &'static str },
+
+    #[error("node {node} lowered an activation dot with no registered kernel for (weight, activation) layouts {layouts:?}")]
+    ActivationDotUnregistered {
+        node: NodeId,
+        // boxed: two inline layouts would grow every `TensorError` past the size clippy allows an `Err`
+        layouts: alloc::boxed::Box<(BlockLayout, BlockLayout)>,
+    },
 
     #[error("bound f32 node {node} cannot read packed operand {operand}")]
     BoundF32PackedOperand { node: NodeId, operand: NodeId },

@@ -1,3 +1,10 @@
+use proxima_numeric::NumericFormat;
+use proxima_numeric::block_layout::BlockLayout;
+
+use super::gemm_q8_0_act::{
+    ActivationKernels, dot_q5_0_q8_0, dot_q8_0_q8_0, rows_q5_0_q8_0, rows_q8_0_q8_0,
+    units_q5_0_q8_0, units_q8_0_q8_0,
+};
 use super::*;
 use crate::bind::{BodyStep, BoundOperand, Layout, axis_ownership};
 
@@ -331,6 +338,179 @@ pub(super) fn packed_reduce_activation_operand(
         })
 }
 
+// The layout-keyed registry of host activation-quantized dots: each row names the kernels the
+// evaluator runs for a (weight layout, activation layout) pair `lower` wrote into
+// `PackedDotSchedule::activation`. The evaluator looks a row up and refuses a missing one; it
+// never matches on a codec. The device-side table is `Executes::activation_dot_by_layout`.
+
+/// The wide-matmul kernel of a row whose activation block spans a whole weight super-block; each
+/// variant records its own counters inside [`run_wide_fold`].
+#[derive(Clone, Copy)]
+pub(super) enum SuperBlockDot {
+    #[cfg(feature = "q4k-int8-dot")]
+    First,
+    #[cfg(feature = "q5k-int8-dot")]
+    Second,
+    #[cfg(feature = "q6k-int8-dot")]
+    Third,
+}
+
+pub(super) enum ActivationDotKernels {
+    /// A wide matmul that quantizes the activation itself.
+    SuperBlock(SuperBlockDot),
+    /// The staged block-dot kernel set shared by the block-sized activation family.
+    Staged(ActivationKernels),
+}
+
+pub(super) struct ActivationDotRow {
+    pub weight: BlockLayout,
+    pub activation: BlockLayout,
+    pub kernels: ActivationDotKernels,
+}
+
+pub(super) const ACTIVATION_DOT_ROWS: &[ActivationDotRow] = &[
+    #[cfg(feature = "q4k-int8-dot")]
+    ActivationDotRow {
+        weight: BlockLayout::Q4_K,
+        activation: BlockLayout::Q8_K,
+        kernels: ActivationDotKernels::SuperBlock(SuperBlockDot::First),
+    },
+    #[cfg(feature = "q5k-int8-dot")]
+    ActivationDotRow {
+        weight: BlockLayout::Q5_K,
+        activation: BlockLayout::Q8_K,
+        kernels: ActivationDotKernels::SuperBlock(SuperBlockDot::Second),
+    },
+    #[cfg(feature = "q6k-int8-dot")]
+    ActivationDotRow {
+        weight: BlockLayout::Q6_K,
+        activation: BlockLayout::Q8_K,
+        kernels: ActivationDotKernels::SuperBlock(SuperBlockDot::Third),
+    },
+    ActivationDotRow {
+        weight: BlockLayout::Q8_0,
+        activation: BlockLayout::Q8_0,
+        kernels: ActivationDotKernels::Staged((dot_q8_0_q8_0, rows_q8_0_q8_0, units_q8_0_q8_0)),
+    },
+    ActivationDotRow {
+        weight: BlockLayout::Q5_0,
+        activation: BlockLayout::Q8_0,
+        kernels: ActivationDotKernels::Staged((dot_q5_0_q8_0, rows_q5_0_q8_0, units_q5_0_q8_0)),
+    },
+];
+
+/// The registered row for a lowered (weight, activation) pair, or
+/// [`TensorError::ActivationDotUnregistered`] naming the pair.
+pub(super) fn activation_dot_row(
+    node: NodeId,
+    weight: &NumericFormat,
+    activation: &NumericFormat,
+) -> Result<&'static ActivationDotRow, TensorError> {
+    let (Some(weight), Some(activation)) = (weight.block_layout(), activation.block_layout())
+    else {
+        return Err(TensorError::NotLowerable {
+            node,
+            reason: "a lowered activation dot names a non-block layout",
+        });
+    };
+    ACTIVATION_DOT_ROWS
+        .iter()
+        .find(|row| row.weight == weight && row.activation == activation)
+        .ok_or_else(|| TensorError::ActivationDotUnregistered {
+            node,
+            layouts: alloc::boxed::Box::new((weight, activation)),
+        })
+}
+
+/// Runs `row`'s wide fold over every position of one ungathered weight, writing the
+/// position-major `output`; evaluates to `Result<(), TensorError>`. A macro so the element type
+/// of the activation and output slices is read from the caller's own bindings.
+macro_rules! run_wide_fold {
+    ($row:expr, ($weights:expr, $rows:expr), ($activation:expr, $leading_total:expr), $session:expr, $output:expr $(,)?) => {
+        (|| -> Result<(), TensorError> {
+            let (weights, rows, activation) = ($weights, $rows, $activation);
+            let (leading_total, session) = ($leading_total, $session);
+            match &$row.kernels {
+                ActivationDotKernels::SuperBlock(kind) => {
+                    #[cfg(feature = "instrument")]
+                    let diag_call_started = instrument::read_ticks();
+                    let wide = match kind {
+                        #[cfg(feature = "q4k-int8-dot")]
+                        SuperBlockDot::First => {
+                            matmul_q4k_q8k_f32_impl(weights, rows, activation, leading_total, session)?
+                        }
+                        #[cfg(feature = "q5k-int8-dot")]
+                        SuperBlockDot::Second => {
+                            matmul_q5k_q8k_f32_impl(weights, rows, activation, leading_total, session)?
+                        }
+                        #[cfg(feature = "q6k-int8-dot")]
+                        SuperBlockDot::Third => {
+                            matmul_q6k_q8k_f32_impl(weights, rows, activation, leading_total, session)?
+                        }
+                    };
+                    #[cfg(feature = "instrument")]
+                    {
+                        let diag_call_ticks = instrument::elapsed_ticks(diag_call_started);
+                        let diag_call_macs = (rows as u64) * (activation.len() as u64);
+                        match kind {
+                            #[cfg(feature = "q4k-int8-dot")]
+                            SuperBlockDot::First => {
+                                counter!(instrument::MATMUL_Q4K_MACS, diag_call_macs);
+                                counter!(instrument::MATMUL_Q4K_CALL_TICKS, diag_call_ticks);
+                                instrument::record_q4k_shape_call(
+                                    rows as u64,
+                                    activation.len() as u64,
+                                    diag_call_macs,
+                                    diag_call_ticks,
+                                );
+                            }
+                            #[cfg(feature = "q5k-int8-dot")]
+                            SuperBlockDot::Second => {
+                                counter!(instrument::MATMUL_Q5K_MACS, diag_call_macs);
+                                counter!(instrument::MATMUL_Q5K_CALL_TICKS, diag_call_ticks);
+                            }
+                            #[cfg(feature = "q6k-int8-dot")]
+                            SuperBlockDot::Third => {
+                                counter!(instrument::MATMUL_Q6K_MACS, diag_call_macs);
+                                counter!(instrument::MATMUL_Q6K_CALL_TICKS, diag_call_ticks);
+                            }
+                        }
+                    }
+                    #[cfg(feature = "instrument")]
+                    let diag_transpose_started = instrument::read_ticks();
+                    transpose_wide_to_output(&wide, rows, leading_total, session, $output)?;
+                    #[cfg(all(feature = "instrument", feature = "q4k-int8-dot"))]
+                    if matches!(kind, SuperBlockDot::First) {
+                        counter!(
+                            instrument::MATMUL_Q4K_TRANSPOSE_TICKS,
+                            instrument::elapsed_ticks(diag_transpose_started)
+                        );
+                    }
+                    Ok(())
+                }
+                ActivationDotKernels::Staged(kernels) => {
+                    let direct = (leading_total > 1).then_some(&mut *$output);
+                    let wide = matmul_q8_0_activation_impl(
+                        weights,
+                        rows,
+                        activation,
+                        leading_total,
+                        session,
+                        *kernels,
+                        direct,
+                    )?;
+                    if leading_total > 1 {
+                        return Ok(());
+                    }
+                    transpose_wide_to_output(&wide, rows, leading_total, session, $output)
+                }
+            }
+        })()
+    };
+}
+
+
+
 /// [`run_reduce`]'s quantized-weight branch: `resolved` is the fused
 /// `Reduce(Elementwise(Multiply))` matmul shape, `weight_node` one of its two
 /// operands, packed `Q4_K` bytes rather than a bound `f32` buffer. The other
@@ -360,6 +540,16 @@ pub(super) fn packed_reduce_activation_operand(
 // it into a params struct here would cost every existing positional call
 // site (there is exactly one) more churn than the eight arguments cost a
 // reader.
+fn lowered_activation_dot(resolved: &BoundOp) -> Result<Option<NumericFormat>, TensorError> {
+    resolved
+        .cpu_packed_dot
+        .map(|schedule| schedule.activation)
+        .ok_or(TensorError::NotLowerable {
+            node: resolved.node,
+            reason: "cpu packed dot not lowered: bind through omega cpu_step_binder",
+        })
+}
+
 fn fused_decode_dot(resolved: &BoundOp) -> Result<bool, TensorError> {
     resolved
         .cpu_packed_dot
@@ -708,150 +898,27 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     #[cfg(target_arch = "x86_64")]
     let tiled_packed = executes.forms.contains(Form::PositionTiledPacked);
 
-    // `Q4_K` (216 of 225 matmul weights in a real forward, 40.37e9 of
-    // 42.66e9 macs) folds every position into one `matmul_q4k_q8k_f32_impl`
-    // call so each weight row's bytes are streamed once and its dot reused
-    // across `leading_total` positions, instead of the per-position loop
-    // below re-streaming the whole weight matrix once per position.
-    // `Q5_K`/`Q6_K` (9 of 225 weights) use the identically-shaped
-    // `matmul_q5k_q8k_f32_impl`/`matmul_q6k_q8k_f32_impl` wide calls below.
-    // A gathered weight varies its whole slab per position -- the wide fold
-    // below streams `weights` once and reuses it across every position in
-    // `leading_total`, which only holds when every position dots against the
-    // SAME weight. Skipping it here (rather than teaching it a per-position
-    // slab swap) routes a gathered node into the per-position loop below,
-    // which resolves the gather itself.
-    #[cfg(feature = "q4k-int8-dot")]
-    if quantized_dot
-        && weight_gather.is_none()
-        && let QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: _,
-        } = weight_block
+    // One wide fold for every ungathered weight whose lowered activation dot has a registered
+    // row: each weight row's bytes are streamed once and its dot reused across `leading_total`
+    // positions. A gathered weight varies its slab per position, so it routes into the
+    // per-position loop below, which resolves the gather itself.
+    if weight_gather.is_none()
+        && let Some(activation_format) = lowered_activation_dot(resolved)?
+        && let QuantizedBlock::Packed { codec, bytes: _ } = weight_block
     {
-        #[cfg(feature = "instrument")]
-        let diag_call_started = instrument::read_ticks();
-        let wide = matmul_q4k_q8k_f32_impl(weights, rows, activation, leading_total, session)?;
-        #[cfg(feature = "instrument")]
-        {
-            let diag_call_ticks = instrument::elapsed_ticks(diag_call_started);
-            let diag_call_macs = (rows as u64) * (k as u64) * (leading_total as u64);
-            counter!(instrument::MATMUL_Q4K_MACS, diag_call_macs);
-            counter!(instrument::MATMUL_Q4K_CALL_TICKS, diag_call_ticks);
-            instrument::record_q4k_shape_call(
-                rows as u64,
-                (k as u64) * leading_total as u64,
-                diag_call_macs,
-                diag_call_ticks,
-            );
-        }
-        // `wide` is row-major `[row][position]` — `matmul_rows_threaded`'s
-        // natural shape, weight row as the parallel axis. `output` here is
-        // position-major `[position][row]` (the layout the per-position
-        // loop below writes, and what downstream consumes unchanged) — this
-        // copy is the transpose back, `O(rows * leading_total)`, far
-        // cheaper than the weight stream it replaces.
-        #[cfg(feature = "instrument")]
-        let diag_transpose_started = instrument::read_ticks();
-        transpose_wide_to_output(&wide, rows, leading_total, session, output)?;
-        #[cfg(feature = "instrument")]
-        counter!(
-            instrument::MATMUL_Q4K_TRANSPOSE_TICKS,
-            instrument::elapsed_ticks(diag_transpose_started)
-        );
-        #[cfg(feature = "instrument")]
-        counter!(
-            instrument::MATMUL_REDUCE_QUANTIZED_TICKS,
-            instrument::elapsed_ticks(diag_reduce_quantized_started)
-        );
-        return Ok(());
-    }
-
-    // `Q5_K`'s wide-fold arm -- same mechanism as the `Q4_K` arm above,
-    // `matmul_q5k_q8k_f32_impl` in place of `matmul_q4k_q8k_f32_impl`. No
-    // per-codec transpose-tick counter exists for `Q5_K` (only
-    // `MATMUL_Q4K_TRANSPOSE_TICKS` does); the transpose's cost is still
-    // captured inside `MATMUL_REDUCE_QUANTIZED_TICKS` below, which is not
-    // codec-specific. Gated the same way the `Q4_K` arm above is -- a
-    // gathered weight cannot use this single-flat-matrix wide fold.
-    #[cfg(feature = "q5k-int8-dot")]
-    if quantized_dot
-        && weight_gather.is_none()
-        && let QuantizedBlock::Packed {
-            codec: Codec::Q5K,
-            bytes: _,
-        } = weight_block
-    {
-        #[cfg(feature = "instrument")]
-        let diag_call_started = instrument::read_ticks();
-        let wide = matmul_q5k_q8k_f32_impl(weights, rows, activation, leading_total, session)?;
-        #[cfg(feature = "instrument")]
-        {
-            let diag_call_ticks = instrument::elapsed_ticks(diag_call_started);
-            let diag_call_macs = (rows as u64) * (k as u64) * (leading_total as u64);
-            counter!(instrument::MATMUL_Q5K_MACS, diag_call_macs);
-            counter!(instrument::MATMUL_Q5K_CALL_TICKS, diag_call_ticks);
-        }
-        transpose_wide_to_output(&wide, rows, leading_total, session, output)?;
-        #[cfg(feature = "instrument")]
-        counter!(
-            instrument::MATMUL_REDUCE_QUANTIZED_TICKS,
-            instrument::elapsed_ticks(diag_reduce_quantized_started)
-        );
-        return Ok(());
-    }
-
-    // `Q6_K`'s wide-fold arm -- same mechanism as the `Q4_K` arm above,
-    // `matmul_q6k_q8k_f32_impl` in place of `matmul_q4k_q8k_f32_impl`. Gated
-    // the same way the `Q4_K` arm above is.
-    #[cfg(feature = "q6k-int8-dot")]
-    if quantized_dot
-        && weight_gather.is_none()
-        && let QuantizedBlock::Packed {
-            codec: Codec::Q6K,
-            bytes: _,
-        } = weight_block
-    {
-        #[cfg(feature = "instrument")]
-        let diag_call_started = instrument::read_ticks();
-        let wide = matmul_q6k_q8k_f32_impl(weights, rows, activation, leading_total, session)?;
-        #[cfg(feature = "instrument")]
-        {
-            let diag_call_ticks = instrument::elapsed_ticks(diag_call_started);
-            let diag_call_macs = (rows as u64) * (k as u64) * (leading_total as u64);
-            counter!(instrument::MATMUL_Q6K_MACS, diag_call_macs);
-            counter!(instrument::MATMUL_Q6K_CALL_TICKS, diag_call_ticks);
-        }
-        transpose_wide_to_output(&wide, rows, leading_total, session, output)?;
-        #[cfg(feature = "instrument")]
-        counter!(
-            instrument::MATMUL_REDUCE_QUANTIZED_TICKS,
-            instrument::elapsed_ticks(diag_reduce_quantized_started)
-        );
-        return Ok(());
-    }
-
-    if quantized_dot
-        && weight_gather.is_none()
-        && let QuantizedBlock::Packed {
-            codec: codec @ (Codec::Q8_0 | Codec::Q5_0),
-            bytes: _,
-        } = weight_block
-    {
-        let direct = (leading_total > 1).then_some(&mut *output);
-        let wide = matmul_q8_0_activation_impl(
-            weights,
-            rows,
-            activation,
-            leading_total,
+        let row = activation_dot_row(resolved.node, &codec, &activation_format)?;
+        run_wide_fold!(
+            row,
+            (weights, rows),
+            (activation, leading_total),
             session,
-            activation_dot_for(codec),
-            direct,
+            output,
         )?;
-        if leading_total > 1 {
-            return Ok(());
-        }
-        transpose_wide_to_output(&wide, rows, leading_total, session, output)?;
+        #[cfg(feature = "instrument")]
+        counter!(
+            instrument::MATMUL_REDUCE_QUANTIZED_TICKS,
+            instrument::elapsed_ticks(diag_reduce_quantized_started)
+        );
         return Ok(());
     }
 
@@ -3907,3 +3974,4 @@ pub(super) fn reduce_width_binary_scalar_dispatch(
         *slot = combine_reduction(reduce_op, *slot, value, seeded);
     }
 }
+

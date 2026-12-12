@@ -313,6 +313,10 @@ mod exact_feed_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+mod activation_dot_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fused_schedule_tests;
 
 #[cfg(test)]

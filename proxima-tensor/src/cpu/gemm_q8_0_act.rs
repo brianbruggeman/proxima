@@ -701,22 +701,22 @@ fn units_of<const WEIGHT_BLOCK_BYTES: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn units_q8_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
+pub(super) fn units_q8_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
     units_of::<{ q8_0::BLOCK_BYTES }>(operands, out, dot_q8_0_q8_0, units_avx2::<false>)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn units_q8_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
+pub(super) fn units_q8_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
     units_of::<{ q8_0::BLOCK_BYTES }>(operands, out, dot_q8_0_q8_0)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn units_q5_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
+pub(super) fn units_q5_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
     units_of::<{ q5_0::BLOCK_BYTES }>(operands, out, dot_q5_0_q8_0, units_avx2::<true>)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn units_q5_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
+pub(super) fn units_q5_0_q8_0(operands: &UnitOperands<'_>, out: &mut [f32]) -> Result<(), TensorError> {
     units_of::<{ q5_0::BLOCK_BYTES }>(operands, out, dot_q5_0_q8_0)
 }
 
@@ -751,7 +751,7 @@ fn block_dot_rows<const WEIGHT_BLOCK_BYTES: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn rows_q8_0_q8_0(
+pub(super) fn rows_q8_0_q8_0(
     weights: &[u8],
     row_bytes: usize,
     activation_q8_0: &[u8],
@@ -768,7 +768,7 @@ fn rows_q8_0_q8_0(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn rows_q8_0_q8_0(
+pub(super) fn rows_q8_0_q8_0(
     weights: &[u8],
     row_bytes: usize,
     activation_q8_0: &[u8],
@@ -778,7 +778,7 @@ fn rows_q8_0_q8_0(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn rows_q5_0_q8_0(
+pub(super) fn rows_q5_0_q8_0(
     weights: &[u8],
     row_bytes: usize,
     activation_q8_0: &[u8],
@@ -795,7 +795,7 @@ fn rows_q5_0_q8_0(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn rows_q5_0_q8_0(
+pub(super) fn rows_q5_0_q8_0(
     weights: &[u8],
     row_bytes: usize,
     activation_q8_0: &[u8],
