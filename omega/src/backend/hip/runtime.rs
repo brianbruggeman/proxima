@@ -6,7 +6,9 @@ use core::time::Duration;
 
 use std::sync::Arc;
 
+use crate::backend::cuda::dialect::Cuda;
 use crate::config::RuntimeConfig;
+use crate::cuda::target::Target;
 use crate::cuda::{CudaKernel, EmitDevice, HipKernel, HipWave};
 use crate::cuda_driver::{
     CompileCounters, CudaDriver, DevicePlan, kernel_disk_store, stored_or_compiled,
@@ -15,6 +17,7 @@ use crate::ffi::hip::DevicePointer;
 use crate::gpu_runtime::{DeviceElement, GpuRuntime, LaunchArguments, LaunchShape};
 use crate::kernel_params::KernelParams;
 use crate::lowering::Binding;
+use crate::render::Dialect;
 
 use super::buffer::{HipBuffer, HipView, offset_pointer};
 use super::code_object::{FunctionCache, HIPRTC_OPTIONS, cached_by_source, code_object_key};
@@ -31,11 +34,13 @@ pub type HipPlan = DevicePlan<HipRuntime>;
 /// Probe kernel: writes the device's `warpSize`, so the wave width the
 /// emitter is built for comes from the hardware, never from a card table.
 fn warp_size_kernel() -> Result<HipKernel, HipDriverError> {
+    let dialect = Cuda {
+        target: Target::HIP,
+    };
     Ok(HipKernel {
-        source: String::from(
-            "extern \"C\" __global__ void proxima_warp_size(unsigned int *out, const unsigned int *u) {\n\
-             \x20   if (threadIdx.x == 0) out[0] = warpSize;\n\
-             }\n",
+        source: format!(
+            "extern \"C\" {}proxima_warp_size(unsigned int *out, const unsigned int *u) {{\n    if (threadIdx.x == 0) out[0] = warpSize;\n}}\n",
+            dialect.kernel_keyword()
         ),
         entry: String::from("proxima_warp_size"),
         bindings: vec![
@@ -503,5 +508,19 @@ impl GpuRuntime for HipRuntime {
 
     fn compile_counters(&self) -> &CompileCounters {
         &self.compile_counters
+    }
+}
+
+#[cfg(test)]
+mod warp_size_kernel_tests {
+    use super::warp_size_kernel;
+
+    #[test]
+    fn warp_size_kernel_source_matches_the_former_literal() {
+        let kernel = warp_size_kernel().expect("warp size probe kernel builds without a device");
+        assert_eq!(
+            kernel.source,
+            "extern \"C\" __global__ void proxima_warp_size(unsigned int *out, const unsigned int *u) {\n    if (threadIdx.x == 0) out[0] = warpSize;\n}\n"
+        );
     }
 }

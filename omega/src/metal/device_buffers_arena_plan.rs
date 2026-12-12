@@ -1,4 +1,6 @@
 use super::*;
+use crate::msl::dialect::Msl;
+use crate::render::Dialect;
 use proxima_numeric::float_layout::FloatLayout;
 
 /// A live Metal buffer handle — the shape every device-buffer table and
@@ -814,7 +816,8 @@ fn thread_device_and_queue() -> Result<DeviceAndQueue, MetalError> {
 /// message when the probe kernel or the empty command buffer is refused.
 pub fn warm() -> Result<(), MetalError> {
     let (device, queue) = device_and_queue()?;
-    let source = NSString::from_str(WARM_PROBE_SOURCE);
+    let source_text = warm_probe_source();
+    let source = NSString::from_str(&source_text);
     let library = device
         .newLibraryWithSource_options_error(&source, Some(&MTLCompileOptions::new()))
         .map_err(|error| MetalError::CompileFailed { log: error.to_string() })?;
@@ -830,8 +833,12 @@ pub fn warm() -> Result<(), MetalError> {
     Ok(())
 }
 
-/// The smallest compilable kernel: it exists only to start the compiler service.
-const WARM_PROBE_SOURCE: &str = "#include <metal_stdlib>\nkernel void warm_probe() {}\n";
+fn warm_probe_source() -> String {
+    format!(
+        "#include <metal_stdlib>\n{}warm_probe() {{}}\n",
+        Msl.kernel_keyword()
+    )
+}
 
 /// Runs a tensor program on the system's default Metal device.
 ///
@@ -3082,4 +3089,17 @@ pub fn pack_expert_payload_descriptors(
         bytes.extend_from_slice(&0_u32.to_ne_bytes());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod warm_probe_source_tests {
+    use super::warm_probe_source;
+
+    #[test]
+    fn warm_probe_source_matches_the_former_literal() {
+        assert_eq!(
+            warm_probe_source(),
+            "#include <metal_stdlib>\nkernel void warm_probe() {}\n"
+        );
+    }
 }
