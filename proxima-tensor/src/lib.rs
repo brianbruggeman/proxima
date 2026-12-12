@@ -306,12 +306,6 @@ pub use bind::{
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use bind::{RepeatNodeRefusal, apply_repeat_nodes};
 pub use convert::{Convert, SimdConvert};
-#[cfg(any(
-    feature = "q4k-int8-dot",
-    feature = "q5k-int8-dot",
-    feature = "q6k-int8-dot"
-))]
-pub use cpu::QuantDot;
 #[cfg(feature = "std")]
 pub use cpu::{
     Evaluated, Interpreter, QuantizedBlock, TypedBuffer, evaluate, evaluate_bound_f32_into,

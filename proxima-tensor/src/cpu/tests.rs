@@ -10847,19 +10847,13 @@ fn dot_q4k_q8k_portable_rejects_a_weight_row_length_not_a_block_multiple() {
     );
 }
 
-/// [`QuantDot::Fused`] vs [`QuantDot::Unfused`] on identical random
-/// `Q4_K` blocks: both consume the exact same already-quantized bytes
-/// (weight and activation), so the only remaining disagreement is
-/// floating-point accumulation order (an integer-factored int8 fold vs
-/// a linear `f32` sum) -- a MUCH tighter bound than
-/// `matmul_q4k_q8k_f32_agrees_with_dequantize_then_matmul_within_a_measured_tolerance`,
-/// which compares against the ORIGINAL unquantized activation and so
-/// also absorbs the activation's own Q8_K quantization error. Also
-/// checks `Fused` against [`dot_q4k_q8k`] directly (bit-exact): the
-/// pipe wrapper introduces no deviation from the kernel it delegates to.
+/// Packed kernel vs decode-then-fold on identical random blocks: both
+/// consume the exact same already-quantized bytes (weight and
+/// activation), so the only remaining disagreement is floating-point
+/// accumulation order (an integer-factored int8 fold vs a linear sum).
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
-fn quant_dot_fused_and_unfused_agree_for_q4k_within_int8_quantization_tolerance() {
+fn quant_dot_kernel_agrees_with_decode_then_fold_seed21_within_int8_quantization_tolerance() {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, quantize};
 
     let blocks_per_row = 3;
@@ -10876,31 +10870,23 @@ fn quant_dot_fused_and_unfused_agree_for_q4k_within_int8_quantization_tolerance(
     quantize_row_q8k(&activation_f32, &mut activation_q8k)
         .expect("k is a whole number of q8_k super-blocks");
 
-    let fused = block_on(
-        QuantDot::Fused(QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: &weight_bytes,
-        })
-        .call(&activation_q8k),
-    )
-    .expect("fused int8 dot evaluates");
-    let unfused = block_on(
-        QuantDot::Unfused(QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: &weight_bytes,
-        })
-        .call(&activation_q8k),
-    )
-    .expect("unfused dequantize-then-fold evaluates");
-    let kernel_ground_truth = dot_q4k_q8k(&weight_bytes, &activation_q8k)
-        .expect("the underlying kernel evaluates directly");
-
-    assert_eq!(
-        fused, kernel_ground_truth,
-        "QuantDot::Fused must be a bit-exact wrapper over dot_q4k_q8k"
+    let kernel_dot =
+        dot_q4k_q8k(&weight_bytes, &activation_q8k).expect("packed kernel evaluates");
+    let mut weight_decoded = vec![0.0; k];
+    proxima_gguf::quant::q4_k::dequantize(&weight_bytes, &mut weight_decoded)
+        .expect("weight row dequantizes");
+    let mut activation_decoded = vec![0.0; k];
+    proxima_gguf::quant::q8_k::dequantize(&activation_q8k, &mut activation_decoded)
+        .expect("activation row dequantizes");
+    let decoded_dot = weight_decoded.iter().zip(&activation_decoded).fold(
+        kernel_dot * 0.0,
+        |accumulator, (weight, value)| accumulator + weight * value,
     );
-    let relative_error = (fused - unfused).abs() / fused.abs().max(1.0);
-    eprintln!("q4_k QuantDot fused={fused} unfused={unfused} relative_error={relative_error}");
+
+    let relative_error = (kernel_dot - decoded_dot).abs() / kernel_dot.abs().max(1.0);
+    eprintln!(
+        "seed21 packed={kernel_dot} decoded={decoded_dot} relative_error={relative_error}"
+    );
     assert!(
         relative_error < 1e-3,
         "relative_error={relative_error} exceeds parity tolerance"
@@ -10909,7 +10895,7 @@ fn quant_dot_fused_and_unfused_agree_for_q4k_within_int8_quantization_tolerance(
 
 #[cfg(feature = "q5k-int8-dot")]
 #[test]
-fn quant_dot_fused_and_unfused_agree_for_q5k_within_int8_quantization_tolerance() {
+fn quant_dot_kernel_agrees_with_decode_then_fold_seed23_within_int8_quantization_tolerance() {
     use proxima_gguf::quant::q5_k::{BLOCK_BYTES, QK_K, quantize};
 
     let blocks_per_row = 3;
@@ -10926,31 +10912,23 @@ fn quant_dot_fused_and_unfused_agree_for_q5k_within_int8_quantization_tolerance(
     quantize_row_q8k(&activation_f32, &mut activation_q8k)
         .expect("k is a whole number of q8_k super-blocks");
 
-    let fused = block_on(
-        QuantDot::Fused(QuantizedBlock::Packed {
-            codec: Codec::Q5K,
-            bytes: &weight_bytes,
-        })
-        .call(&activation_q8k),
-    )
-    .expect("fused int8 dot evaluates");
-    let unfused = block_on(
-        QuantDot::Unfused(QuantizedBlock::Packed {
-            codec: Codec::Q5K,
-            bytes: &weight_bytes,
-        })
-        .call(&activation_q8k),
-    )
-    .expect("unfused dequantize-then-fold evaluates");
-    let kernel_ground_truth = dot_q5k_q8k(&weight_bytes, &activation_q8k)
-        .expect("the underlying kernel evaluates directly");
-
-    assert_eq!(
-        fused, kernel_ground_truth,
-        "QuantDot::Fused must be a bit-exact wrapper over dot_q5k_q8k"
+    let kernel_dot =
+        dot_q5k_q8k(&weight_bytes, &activation_q8k).expect("packed kernel evaluates");
+    let mut weight_decoded = vec![0.0; k];
+    proxima_gguf::quant::q5_k::dequantize(&weight_bytes, &mut weight_decoded)
+        .expect("weight row dequantizes");
+    let mut activation_decoded = vec![0.0; k];
+    proxima_gguf::quant::q8_k::dequantize(&activation_q8k, &mut activation_decoded)
+        .expect("activation row dequantizes");
+    let decoded_dot = weight_decoded.iter().zip(&activation_decoded).fold(
+        kernel_dot * 0.0,
+        |accumulator, (weight, value)| accumulator + weight * value,
     );
-    let relative_error = (fused - unfused).abs() / fused.abs().max(1.0);
-    eprintln!("q5_k QuantDot fused={fused} unfused={unfused} relative_error={relative_error}");
+
+    let relative_error = (kernel_dot - decoded_dot).abs() / kernel_dot.abs().max(1.0);
+    eprintln!(
+        "seed23 packed={kernel_dot} decoded={decoded_dot} relative_error={relative_error}"
+    );
     assert!(
         relative_error < 1e-3,
         "relative_error={relative_error} exceeds parity tolerance"
@@ -10959,7 +10937,7 @@ fn quant_dot_fused_and_unfused_agree_for_q5k_within_int8_quantization_tolerance(
 
 #[cfg(feature = "q6k-int8-dot")]
 #[test]
-fn quant_dot_fused_and_unfused_agree_for_q6k_within_int8_quantization_tolerance() {
+fn quant_dot_kernel_agrees_with_decode_then_fold_seed25_within_int8_quantization_tolerance() {
     use proxima_gguf::quant::q6_k::{BLOCK_BYTES, QK_K, quantize};
 
     let blocks_per_row = 3;
@@ -10976,115 +10954,53 @@ fn quant_dot_fused_and_unfused_agree_for_q6k_within_int8_quantization_tolerance(
     quantize_row_q8k(&activation_f32, &mut activation_q8k)
         .expect("k is a whole number of q8_k super-blocks");
 
-    let fused = block_on(
-        QuantDot::Fused(QuantizedBlock::Packed {
-            codec: Codec::Q6K,
-            bytes: &weight_bytes,
-        })
-        .call(&activation_q8k),
-    )
-    .expect("fused int8 dot evaluates");
-    let unfused = block_on(
-        QuantDot::Unfused(QuantizedBlock::Packed {
-            codec: Codec::Q6K,
-            bytes: &weight_bytes,
-        })
-        .call(&activation_q8k),
-    )
-    .expect("unfused dequantize-then-fold evaluates");
-    let kernel_ground_truth = dot_q6k_q8k(&weight_bytes, &activation_q8k)
-        .expect("the underlying kernel evaluates directly");
-
-    assert_eq!(
-        fused, kernel_ground_truth,
-        "QuantDot::Fused must be a bit-exact wrapper over dot_q6k_q8k"
+    let kernel_dot =
+        dot_q6k_q8k(&weight_bytes, &activation_q8k).expect("packed kernel evaluates");
+    let mut weight_decoded = vec![0.0; k];
+    proxima_gguf::quant::q6_k::dequantize(&weight_bytes, &mut weight_decoded)
+        .expect("weight row dequantizes");
+    let mut activation_decoded = vec![0.0; k];
+    proxima_gguf::quant::q8_k::dequantize(&activation_q8k, &mut activation_decoded)
+        .expect("activation row dequantizes");
+    let decoded_dot = weight_decoded.iter().zip(&activation_decoded).fold(
+        kernel_dot * 0.0,
+        |accumulator, (weight, value)| accumulator + weight * value,
     );
-    let relative_error = (fused - unfused).abs() / fused.abs().max(1.0);
-    eprintln!("q6_k QuantDot fused={fused} unfused={unfused} relative_error={relative_error}");
+
+    let relative_error = (kernel_dot - decoded_dot).abs() / kernel_dot.abs().max(1.0);
+    eprintln!(
+        "seed25 packed={kernel_dot} decoded={decoded_dot} relative_error={relative_error}"
+    );
     assert!(
         relative_error < 1e-3,
         "relative_error={relative_error} exceeds parity tolerance"
     );
 }
 
-/// Both arms of [`QuantDot`] take the identical `In` shape
-/// (`dot_q4k_q8k`'s own malformed-shape guards), so both must reject the
-/// identical malformed shapes rather than only one of them.
+/// The packed kernel and the decode path take the identical weight-row
+/// shape, so both must reject the identical malformed shapes rather
+/// than only one of them.
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
-fn quant_dot_rejects_a_malformed_weight_row_on_both_fused_and_unfused() {
+fn quant_dot_kernel_rejects_a_malformed_weight_row_on_kernel_and_decode_paths() {
     let weight_row = vec![0u8; Q4K_BLOCK_BYTES - 1];
     let activation_q8k = vec![0u8; Q8K_BLOCK_BYTES];
 
-    let fused_error = block_on(
-        QuantDot::Fused(QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: &weight_row,
-        })
-        .call(&activation_q8k),
-    )
-    .unwrap_err();
+    let kernel_error = dot_q4k_q8k(&weight_row, &activation_q8k).unwrap_err();
     assert!(
-        matches!(fused_error, TensorError::QuantizedShapeMismatch { .. }),
-        "got {fused_error:?}"
+        matches!(kernel_error, TensorError::QuantizedShapeMismatch { .. }),
+        "got {kernel_error:?}"
     );
 
-    let unfused_error = block_on(
-        QuantDot::Unfused(QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: &weight_row,
-        })
-        .call(&activation_q8k),
-    )
-    .unwrap_err();
+    let mut decoded_weight = vec![0.0; Q4K_BLOCK_ELEMENTS];
+    let decode_error =
+        proxima_gguf::quant::q4_k::dequantize(&weight_row, &mut decoded_weight).unwrap_err();
     assert!(
-        matches!(unfused_error, TensorError::QuantizedShapeMismatch { .. }),
-        "got {unfused_error:?}"
-    );
-}
-
-/// A codec `QuantDot` does not support (`Q8_0` has no `Q8_K`-activation
-/// int8-dot path -- [`dot_fn_for`]'s own doc names this) is an honest
-/// `NotLowerable`, never a silent misroute to a different codec's
-/// kernel.
-#[cfg(feature = "q4k-int8-dot")]
-#[test]
-fn quant_dot_rejects_a_codec_with_no_int8_dot_kernel() {
-    let rejected = Codec::ALL
-        .into_iter()
-        .find(|format| {
-            format
-                .block_layout()
-                .is_some_and(|layout| proxima_numeric::int8_dot_shape(&layout).is_none())
-        })
-        .expect("a block codec with no int8-dot shape exists");
-    let weight_row = vec![0u8; usize::from(rejected.packed_bytes())];
-    let activation_q8k = vec![0u8; Q8K_BLOCK_BYTES];
-
-    let fused_error = block_on(
-        QuantDot::Fused(QuantizedBlock::Packed {
-            codec: rejected,
-            bytes: &weight_row,
-        })
-        .call(&activation_q8k),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(fused_error, TensorError::NotLowerable { .. }),
-        "got {fused_error:?}"
-    );
-
-    let unfused_error = block_on(
-        QuantDot::Unfused(QuantizedBlock::Packed {
-            codec: rejected,
-            bytes: &weight_row,
-        })
-        .call(&activation_q8k),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(unfused_error, TensorError::NotLowerable { .. }),
-        "got {unfused_error:?}"
+        matches!(
+            decode_error,
+            proxima_gguf::quant::QuantError::InputNotBlockMultiple { .. }
+        ),
+        "got {decode_error:?}"
     );
 }
 
