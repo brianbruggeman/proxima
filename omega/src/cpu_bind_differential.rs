@@ -650,7 +650,8 @@ mod step_plan {
     use proxima_numeric::DType;
     use proxima_numeric::NumericPolicy;
     use proxima_tensor::bind::{
-        LeafFormats, correct_packed_matmul_layouts, refresh_bound_ops, touches_changed,
+        LeafFormats, correct_packed_matmul_layouts, narrow_accumulations, refresh_bound_ops,
+        touches_changed,
     };
     use proxima_tensor::config::TensorExecutionConfig;
     use proxima_tensor::cpu::{
@@ -659,10 +660,11 @@ mod step_plan {
     };
     use proxima_tensor::spec::{elementwise, reduce_like};
     use proxima_tensor::{
-        Evaluated, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, append, infer,
+        Evaluated, Executes, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, append,
+        infer,
     };
 
-    use super::{Fixture, all_fixtures, leaf_formats, model_fixtures};
+    use super::{Fixture, all_fixtures, binding_policy, leaf_formats, model_fixtures};
     use crate::cpu_step::{cpu_step_binder, cpu_step_finish, cpu_step_plan};
 
     const INNER: u32 = 8;
@@ -898,19 +900,103 @@ mod step_plan {
             ("lhs", QuantizedBlock::from(lhs.as_slice())),
             ("rhs", QuantizedBlock::from(rhs.as_slice())),
         ];
+        let shapes = infer(&program, &[5]).expect("the program infers");
         let mut checked = 0;
         for allow_fusion in [true, false] {
             let config = TensorExecutionConfig::builder()
                 .allow_fusion(allow_fusion)
                 .build();
             let [expected, actual] = [bind_step_ops, cpu_step_binder].map(|binder| {
-                cpu_tensor_reserved_bytes(&program, &[5], &named, &[sum], &[], &config, binder)
+                cpu_tensor_reserved_bytes(&program, &shapes, &named, &[sum], &[], &config, binder)
                     .expect("the envelope binds")
             });
             assert!(expected > 0, "the envelope reserves the owned payload");
             assert_eq!(
                 actual, expected,
                 "reserved bytes, allow_fusion {allow_fusion}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn the_reserved_bytes_from_the_entry_shapes_match_the_bytes_from_infer() {
+        let policy = binding_policy(
+            NumericPolicy::bit_exact().with_accumulator_narrowing(),
+            &Executes::CPU,
+        );
+        let mut narrowed_checked = 0;
+        for fixture in &all_fixtures() {
+            let narrowed = narrow_accumulations(&fixture.program, policy);
+            assert_eq!(
+                infer(&narrowed, &fixture.symbols).expect("the narrowed fixture infers"),
+                infer(&fixture.program, &fixture.symbols).expect("the fixture infers"),
+                "{}: narrowing moves no extent",
+                fixture.name
+            );
+            narrowed_checked += 1;
+        }
+        assert!(
+            narrowed_checked > 0,
+            "the fixtures were narrowed and compared"
+        );
+
+        let mut checked = 0;
+        for allow_fusion in [true, false] {
+            let (program, sum) = product(model_dtype(&model_fixtures()));
+            let lhs: Vec<_> = (0..5 * INNER as usize)
+                .map(|index| (index * 5 % 11) as _)
+                .collect();
+            let rhs: Vec<_> = (0..(INNER * COLUMNS) as usize)
+                .map(|index| (index * 3 % 7) as _)
+                .collect();
+            let named = [
+                ("lhs", QuantizedBlock::from(lhs.as_slice())),
+                ("rhs", QuantizedBlock::from(rhs.as_slice())),
+            ];
+            let config = TensorExecutionConfig::builder()
+                .allow_fusion(allow_fusion)
+                .build();
+            let narrowed = narrow_accumulations(&program, policy);
+            let entry_shapes = infer(&narrowed, &[5]).expect("the narrowed program infers");
+            let inferred_shapes = infer(&program, &[5]).expect("the program infers");
+            assert_eq!(
+                entry_shapes, inferred_shapes,
+                "the entry shapes are infer's shapes, allow_fusion {allow_fusion}"
+            );
+            let from_entry = cpu_tensor_reserved_bytes(
+                &program,
+                &entry_shapes,
+                &named,
+                &[sum],
+                &[],
+                &config,
+                cpu_step_binder,
+            )
+            .expect("the envelope binds from the entry shapes");
+            let from_infer = cpu_tensor_reserved_bytes(
+                &program,
+                &inferred_shapes,
+                &named,
+                &[sum],
+                &[],
+                &config,
+                cpu_step_binder,
+            )
+            .expect("the envelope binds from infer's shapes");
+            assert!(
+                from_entry > 0,
+                "the envelope reserves the owned payload, allow_fusion {allow_fusion}"
+            );
+            assert_eq!(
+                from_entry, from_infer,
+                "reserved bytes from the entry shapes match infer's, allow_fusion {allow_fusion}"
+            );
+            assert_ne!(
+                from_entry,
+                from_infer + 1,
+                "altered expected must differ, allow_fusion {allow_fusion}"
             );
             checked += 1;
         }

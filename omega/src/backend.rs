@@ -98,15 +98,15 @@ use crate::bind_plan::{Lowered, lower_for};
 use crate::block_contract::BlockContractError;
 #[cfg(proxima_lower_front)]
 use crate::lowered_cache::{self, LoweredKey, block_shapes};
-#[cfg(proxima_lower_front)]
-use alloc::borrow::Cow;
-#[cfg(proxima_lower_front)]
-use proxima_tensor::Form;
 #[cfg(feature = "cpu")]
 use crate::{
     cpu_step::{cpu_step_binder, cpu_step_plan},
     lowering::Codec,
 };
+#[cfg(proxima_lower_front)]
+use alloc::borrow::Cow;
+#[cfg(proxima_lower_front)]
+use proxima_tensor::Form;
 #[cfg(feature = "cpu")]
 use proxima_tensor::bind::LeafFormats;
 #[cfg(feature = "cpu")]
@@ -126,9 +126,7 @@ use proxima_tensor::resolve_named_blocks;
 use proxima_tensor::{BoundOp, Shapes};
 
 #[cfg(feature = "cuda-driver")]
-use crate::cuda_driver::{
-    CudaDriver, CudaDriverError, PlanPolicy,
-};
+use crate::cuda_driver::{CudaDriver, CudaDriverError, PlanPolicy};
 #[cfg(feature = "cuda-driver")]
 use crate::derived_quantize::validate_storage;
 #[cfg(feature = "cuda-driver")]
@@ -379,11 +377,8 @@ impl GpuDriver {
     /// renders nothing, so it answers `false`.
     #[must_use]
     pub fn renders_fused_cached_attention(self) -> bool {
-        device_facts(self, None).is_ok_and(|facts| {
-            facts
-                .forms
-                .contains(proxima_tensor::Form::CachedAttention)
-        })
+        device_facts(self, None)
+            .is_ok_and(|facts| facts.forms.contains(proxima_tensor::Form::CachedAttention))
     }
 
     /// Whether this driver's cached attention reads a K cache stored as `key` and a V cache
@@ -456,12 +451,9 @@ impl Driver {
     pub(crate) fn strict(engine: Engine, driver: Option<GpuDriver>) -> Result<Self, BackendError> {
         match engine {
             Engine::Cpu => Ok(Driver::Cpu),
-            Engine::Gpu => driver
-                .map(Driver::Gpu)
-                .ok_or(BackendError::NoGpuDriver),
+            Engine::Gpu => driver.map(Driver::Gpu).ok_or(BackendError::NoGpuDriver),
         }
     }
-
 }
 
 /// The cached-attention fusion permission a named plan binds with and the plan's rebind keeps:
@@ -1157,7 +1149,7 @@ fn plan_cpu_configured(
     if let Some(limit) = execution.max_host_tensor_bytes {
         let requested = cpu_tensor_reserved_bytes(
             program,
-            symbols,
+            &narrowed.1.1,
             named,
             outputs,
             &[],
@@ -1419,9 +1411,20 @@ fn fill_candidate_identity(
             if let Some(execution) = &cpu.execution_config
                 && execution.max_host_tensor_bytes.is_some()
             {
+                let shapes = cpu
+                    .bind_memo
+                    .as_ref()
+                    .map(|(memo_shapes, ..)| memo_shapes)
+                    .ok_or_else(|| {
+                        TensorError::InvalidPlan(
+                            "cpu bind memo is empty after lowered_ops filled it: a configured \
+                             plan has no shapes to budget"
+                                .into(),
+                        )
+                    })?;
                 measurement.host_tensor_reserved_bytes = Some(cpu_tensor_reserved_bytes(
                     program,
-                    symbols,
+                    shapes,
                     named,
                     outputs,
                     &cpu.free_buffers.0,
@@ -1682,8 +1685,8 @@ pub(crate) fn lower_under<'program>(
         config.is_none_or(|value| value.allow_fusion),
         caller_knobs.then_some(fuse_cached_attention),
     );
-    let checked = (config.is_some() || facts.forms.contains(Form::BlocksPairedAtBind))
-        .then_some(placed);
+    let checked =
+        (config.is_some() || facts.forms.contains(Form::BlocksPairedAtBind)).then_some(placed);
     let key = block_shapes(blocks).map(|shapes| LoweredKey {
         program: program.to_vec(),
         symbols: symbols.to_vec(),
@@ -2960,7 +2963,9 @@ where
             node: NodeId(0),
             reason: "named input resolution failed",
         })?;
-    let numeric = policy.config.map_or(policy.numeric_policy, |value| value.numeric);
+    let numeric = policy
+        .config
+        .map_or(policy.numeric_policy, |value| value.numeric);
     let (_, lowered) = lower_under(
         facts,
         policy.config,
@@ -3136,7 +3141,9 @@ pub fn execute_plan_named_op_timed(
             if let Some(names) = _resident_names {
                 metal_plan.mark_resident(names);
             }
-            Ok(metal::execute_plan_named_op_timed(metal_plan, _named, None)?)
+            Ok(metal::execute_plan_named_op_timed(
+                metal_plan, _named, None,
+            )?)
         }
         #[cfg(feature = "cuda-driver")]
         Plan::Cuda(cuda_plan) => Ok(cuda_plan
@@ -3427,12 +3434,13 @@ mod tests {
     #[test]
     fn renders_fused_cached_attention_follows_the_grant_of_every_driver() {
         let follows_grant = |driver: GpuDriver| {
-            let granted = super::device_facts(driver, None).is_ok_and(|facts| {
-                facts
-                    .forms
-                    .contains(proxima_tensor::Form::CachedAttention)
-            });
-            assert_eq!(driver.renders_fused_cached_attention(), granted, "{driver:?}");
+            let granted = super::device_facts(driver, None)
+                .is_ok_and(|facts| facts.forms.contains(proxima_tensor::Form::CachedAttention));
+            assert_eq!(
+                driver.renders_fused_cached_attention(),
+                granted,
+                "{driver:?}"
+            );
         };
         follows_grant(GpuDriver::Metal);
         follows_grant(GpuDriver::Wgpu);
@@ -3506,7 +3514,11 @@ mod tests {
                     let opened = crate::backend::hip::shared::shared_driver(&config, None)
                         .expect("hip opened for the facts");
                     use crate::gpu_runtime::GpuRuntime;
-                    assert_eq!(facts, opened.runtime().executes(), "hip under the opened runtime");
+                    assert_eq!(
+                        facts,
+                        opened.runtime().executes(),
+                        "hip under the opened runtime"
+                    );
                     compared += 1;
                 }
                 Err(_) => skipped.push("hip: no runtime on this host"),
@@ -3674,7 +3686,10 @@ mod tests {
             cpu.execution_config.is_some(),
             "the configured path binds per execute"
         );
-        assert!(cpu.bind_memo.is_some(), "every block was present at plan time");
+        assert!(
+            cpu.bind_memo.is_some(),
+            "every block was present at plan time"
+        );
 
         let (first, first_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
             .scoped(|| super::execute_plan_named(&mut plan, &named));
@@ -3687,7 +3702,10 @@ mod tests {
             plan_binds, 1,
             "the entry's one lowering is the only bind: {plan_binds}"
         );
-        assert_eq!(first_binds, 0, "the first execute takes the lowered program");
+        assert_eq!(
+            first_binds, 0,
+            "the first execute takes the lowered program"
+        );
         assert_eq!(
             second_binds, 0,
             "the second execute with the same inputs reuses the plan's memo"
@@ -3726,8 +3744,14 @@ mod tests {
         let ((second, second_binds), second_infers) =
             infers_during(|| execute_rows(&mut plan, &named));
 
-        assert_eq!(plan_binds, 1, "the entry's one lowering is the plan's only bind");
-        assert_eq!(plan_infers, 1, "the entry's one inference is the plan's only infer");
+        assert_eq!(
+            plan_binds, 1,
+            "the entry's one lowering is the plan's only bind"
+        );
+        assert_eq!(
+            plan_infers, 1,
+            "the entry's one inference is the plan's only infer"
+        );
         assert_eq!(
             (first_binds, first_infers),
             (0, 0),
@@ -3739,7 +3763,11 @@ mod tests {
             "the second execute reuses the retained step"
         );
         assert_eq!(first.root(), second.root());
-        assert_eq!(cpu_plan(&mut plan).step.binds(), 0, "the step never ran its own binder");
+        assert_eq!(
+            cpu_plan(&mut plan).step.binds(),
+            0,
+            "the step never ran its own binder"
+        );
     }
 
     #[cfg(all(feature = "cpu", feature = "instrument"))]
@@ -3833,8 +3861,14 @@ mod tests {
         )
         .expect("plans the rows program at three rows");
         let (expected, _) = execute_rows(&mut fresh, &named_three);
-        assert!(binds >= 1, "the seed was lowered at two rows and must not serve three: {binds}");
-        assert!(infers >= 1, "the seed's shapes are two rows' shapes: {infers}");
+        assert!(
+            binds >= 1,
+            "the seed was lowered at two rows and must not serve three: {binds}"
+        );
+        assert!(
+            infers >= 1,
+            "the seed's shapes are two rows' shapes: {infers}"
+        );
         assert_eq!(moved.root(), expected.root());
     }
 
@@ -4305,7 +4339,9 @@ mod entry_order_tests {
             let lowered = body.and_then(|text| text.find("lower_front("));
             let matched = body.and_then(|text| text.find("match driver"));
             assert!(
-                lowered.zip(matched).is_some_and(|(front, arms)| front < arms),
+                lowered
+                    .zip(matched)
+                    .is_some_and(|(front, arms)| front < arms),
                 "{signature}: lower_front at {lowered:?}, match driver at {matched:?}"
             );
         }

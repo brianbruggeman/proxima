@@ -1577,9 +1577,11 @@ pub(super) fn run_prepared_step(
 /// Reserve owned float payload plus conservative sequential float workspace.
 /// Borrowed inputs and shape/index metadata are excluded. Pool capacity is
 /// included so callers can preflight a reused plan before its next execution.
+/// The shapes are the plan's own, inferred once by the entry that lowered
+/// the program; this budget never infers again.
 pub fn cpu_tensor_reserved_bytes(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &shape::Shapes,
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
     free_buffers: &[Vec<f32>],
@@ -1592,7 +1594,6 @@ pub fn cpu_tensor_reserved_bytes(
         &bind::LeafFormats,
     ) -> Result<Vec<BoundOp>, TensorError>,
 ) -> Result<u64, TensorError> {
-    let shapes = shape::infer(program, symbols)?;
     let blocks = resolve_named_blocks(program, named)?;
     let root = program.len().checked_sub(1).ok_or(TensorError::Empty)?;
     let effective_outputs = if outputs.is_empty() {
@@ -1606,10 +1607,10 @@ pub fn cpu_tensor_reserved_bytes(
         allow_fusion: config.allow_fusion,
         numeric_policy: config.numeric,
     };
-    let resolved = binder(program, &shapes, &effective_outputs, options, &leaf_formats)?;
+    let resolved = binder(program, shapes, &effective_outputs, options, &leaf_formats)?;
     cpu_tensor_envelope(
         program,
-        &shapes,
+        shapes,
         &blocks,
         &effective_outputs,
         &resolved,

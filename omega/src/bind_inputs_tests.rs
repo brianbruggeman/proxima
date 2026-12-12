@@ -105,7 +105,11 @@ fn fixtures(dtype: DType) -> Result<Vec<Fixture>, TensorError> {
         plain("dense", contraction_program(dtype, 16, 16, 16)?, false),
         plain("reduce", long_sum_program(dtype)?, false),
         plain("attention", attention_program(dtype)?, false),
-        plain("widened island", widened_sum_of_squares(4, 16).program, true),
+        plain(
+            "widened island",
+            widened_sum_of_squares(4, 16).program,
+            true,
+        ),
     ];
     let packed_program = contraction_program(dtype, 4, 4, PACKED_WEIGHT_ELEMENTS as u32)?;
     fixtures.extend(
@@ -416,7 +420,10 @@ fn expected_elements_of(shape: &[u64]) -> Option<usize> {
 
 // the sequence `plan_metal_blocks` ran before the shared front, with its own block checks
 #[cfg(all(feature = "metal", target_os = "macos"))]
-fn old_metal(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+fn old_metal(
+    case: &FrontCase<'_>,
+    facts: &Executes,
+) -> Result<Vec<proxima_tensor::BoundOp>, String> {
     use crate::metal::MetalError;
     let no_formats = LeafFormats::none();
     let (narrowed, config) = bind_inputs(
@@ -440,11 +447,10 @@ fn old_metal(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tenso
             if case.placed.contains(node) {
                 continue;
             }
-            let expected = expected_elements_of(shapes.of(*node)).ok_or(
-                MetalError::ResourceOverflow {
+            let expected =
+                expected_elements_of(shapes.of(*node)).ok_or(MetalError::ResourceOverflow {
                     field: "input_elements",
-                },
-            )?;
+                })?;
             let found = block.element_count()?;
             let partial_group = match block {
                 QuantizedBlock::Packed {
@@ -487,7 +493,10 @@ fn old_metal(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tenso
 
 // the sequence `plan_wgpu_blocks` ran before the shared front, with its own block check
 #[cfg(feature = "wgpu-backend")]
-fn old_wgsl(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+fn old_wgsl(
+    case: &FrontCase<'_>,
+    facts: &Executes,
+) -> Result<Vec<proxima_tensor::BoundOp>, String> {
     use crate::wgpu_driver::WgpuError;
     let no_formats = LeafFormats::none();
     let (narrowed, config) = bind_inputs(
@@ -537,7 +546,10 @@ fn old_wgsl(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor
 
 // the sequence `plan_cuda_blocks` ran before the shared front, for a configured plan
 #[cfg(feature = "cuda-driver")]
-fn old_cuda(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+fn old_cuda(
+    case: &FrontCase<'_>,
+    facts: &Executes,
+) -> Result<Vec<proxima_tensor::BoundOp>, String> {
     use crate::cuda_driver::CudaDriverError;
     let no_formats = LeafFormats::none();
     let (narrowed, config) = bind_inputs(
@@ -551,14 +563,15 @@ fn old_cuda(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor
     let contract = |shapes: &proxima_tensor::Shapes| -> Result<(), CudaDriverError> {
         let block_nodes = proxima_tensor::block_node_ids(&narrowed);
         for (node, block) in block_nodes.iter().zip(&case.blocks) {
-            let expected = expected_elements_of(shapes.of(*node))
-                .ok_or(CudaDriverError::ResourceOverflow)?;
-            let found = block
-                .element_count()
-                .map_err(|_| CudaDriverError::InputContractChanged {
-                    node: NodeId(0),
-                    reason: "malformed packed input",
-                })?;
+            let expected =
+                expected_elements_of(shapes.of(*node)).ok_or(CudaDriverError::ResourceOverflow)?;
+            let found =
+                block
+                    .element_count()
+                    .map_err(|_| CudaDriverError::InputContractChanged {
+                        node: NodeId(0),
+                        reason: "malformed packed input",
+                    })?;
             if found != expected {
                 return Err(CudaDriverError::InputContractChanged {
                     node: *node,
@@ -612,7 +625,9 @@ fn new_front(
             crate::metal::refuse_unrenderable(error.into(), case.program, &case.blocks).to_string()
         }),
         #[cfg(feature = "wgpu-backend")]
-        Planner::Wgsl => ops.map_err(|error| crate::wgpu_driver::WgpuError::from(error).to_string()),
+        Planner::Wgsl => {
+            ops.map_err(|error| crate::wgpu_driver::WgpuError::from(error).to_string())
+        }
         #[cfg(feature = "cuda-driver")]
         Planner::Cuda => {
             ops.map_err(|error| crate::cuda_driver::CudaDriverError::from(error).to_string())
@@ -705,11 +720,21 @@ fn the_shared_front_lowers_exactly_as_each_planner_did() {
         };
         let whole = blocks_with_packed_last(&inputs, fixture.packed, &packed);
         let clipped = blocks_with_packed_last(&truncated, fixture.packed, &packed);
-        let mut cases = vec![case_of("well formed", whole.clone(), Vec::new(), Vec::new())];
+        let mut cases = vec![case_of(
+            "well formed",
+            whole.clone(),
+            Vec::new(),
+            Vec::new(),
+        )];
         if fixture.name == "dense" {
             let mut short = whole.clone();
             short.pop();
-            cases.push(case_of("block count mismatch", short, Vec::new(), Vec::new()));
+            cases.push(case_of(
+                "block count mismatch",
+                short,
+                Vec::new(),
+                Vec::new(),
+            ));
             cases.push(case_of(
                 "wrong element count",
                 clipped.clone(),
@@ -740,7 +765,8 @@ fn the_shared_front_lowers_exactly_as_each_planner_did() {
                         #[cfg(all(feature = "metal", target_os = "macos"))]
                         Planner::Metal => case.placed.clone(),
                         #[cfg(any(feature = "wgpu-backend", feature = "cuda-driver"))]
-                        #[allow(unreachable_patterns)] // the arms present depend on the compiled drivers
+                        #[allow(unreachable_patterns)]
+                        // the arms present depend on the compiled drivers
                         _ => Vec::new(),
                     },
                 };
@@ -785,12 +811,12 @@ mod inverted_entry {
     use proxima_tensor::{BoundOp, resolve_named_blocks};
 
     use super::*;
+    #[cfg(feature = "cpu")]
+    use crate::backend::{BackendError, execute_plan_named};
     use crate::backend::{
         Engine, GpuDriver, Plan, device_facts, lower_under, plan_named, plan_named_with_config,
     };
     use crate::config::RuntimeConfig;
-    #[cfg(feature = "cpu")]
-    use crate::backend::{BackendError, execute_plan_named};
     #[cfg(feature = "cpu")]
     use crate::cpu_step::cpu_step_binder;
     #[cfg(feature = "cpu")]
@@ -803,7 +829,10 @@ mod inverted_entry {
     type Identity = (Vec<BoundOp>, Vec<String>);
 
     #[cfg(feature = "cpu")]
-    fn cpu_execution(config: Option<&RuntimeConfig>, numeric: NumericPolicy) -> TensorExecutionConfig {
+    fn cpu_execution(
+        config: Option<&RuntimeConfig>,
+        numeric: NumericPolicy,
+    ) -> TensorExecutionConfig {
         match config {
             Some(value) => TensorExecutionConfig::builder()
                 .numeric(value.numeric)
@@ -832,7 +861,13 @@ mod inverted_entry {
             execution,
             cpu_step_binder,
         )
-        .map(|evaluated| evaluated.root().iter().map(|value| value.to_bits()).collect())
+        .map(|evaluated| {
+            evaluated
+                .root()
+                .iter()
+                .map(|value| value.to_bits())
+                .collect()
+        })
         .map_err(|error| error.to_string())
     }
 
@@ -846,13 +881,20 @@ mod inverted_entry {
     ) -> bool {
         let old = old_cpu_root(program, named, &cpu_execution(config, numeric));
         let planned = match config {
-            Some(value) => plan_named_with_config(value, program, &[], named, &[])
-                .map(|(plan, _)| plan),
+            Some(value) => {
+                plan_named_with_config(value, program, &[], named, &[]).map(|(plan, _)| plan)
+            }
             None => plan_named(Engine::Cpu, None, program, &[], named, &[], numeric),
         };
         let new = planned
             .and_then(|mut plan| execute_plan_named(&mut plan, named))
-            .map(|evaluated| evaluated.root().iter().map(|value| value.to_bits()).collect::<Vec<u32>>())
+            .map(|evaluated| {
+                evaluated
+                    .root()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<u32>>()
+            })
             .map_err(|error| error.to_string());
         match (old, new) {
             (Ok(old_bits), Ok(new_bits)) => {
@@ -870,11 +912,7 @@ mod inverted_entry {
 
     // the admission refusals the CPU plan kept when the lowering moved ahead of it
     #[cfg(feature = "cpu")]
-    fn cpu_refusals(
-        label: &str,
-        program: &[Op],
-        named: &[(&str, QuantizedBlock<'_>)],
-    ) -> usize {
+    fn cpu_refusals(label: &str, program: &[Op], named: &[(&str, QuantizedBlock<'_>)]) -> usize {
         let mut refused = 0;
         for field in ["max_device_buffer_bytes", "max_single_device_buffer_bytes"] {
             let mut config = RuntimeConfig {
@@ -899,9 +937,18 @@ mod inverted_entry {
             refused += 1;
         }
         let execution = cpu_execution(None, NumericPolicy::default());
-        let Ok(reserved) =
-            cpu_tensor_reserved_bytes(program, &[], named, &[], &[], &execution, cpu_step_binder)
-        else {
+        let Ok(shapes) = infer(program, &[]) else {
+            return refused;
+        };
+        let Ok(reserved) = cpu_tensor_reserved_bytes(
+            program,
+            &shapes,
+            named,
+            &[],
+            &[],
+            &execution,
+            cpu_step_binder,
+        ) else {
             return refused;
         };
         let mut config = RuntimeConfig {
@@ -1044,7 +1091,9 @@ mod inverted_entry {
         let plan =
             crate::wgpu_driver::plan_lowered(&narrowed, &blocks, config, &adapter, caps, lowered)
                 .map_err(|error| error.to_string())?;
-        let keys = plan.kernel_identities().map_err(|error| error.to_string())?;
+        let keys = plan
+            .kernel_identities()
+            .map_err(|error| error.to_string())?;
         Ok((plan.resolved_ops().to_vec(), keys))
     }
 
@@ -1058,7 +1107,8 @@ mod inverted_entry {
             #[cfg(feature = "wgpu-backend")]
             Plan::Wgpu(wgpu) => Ok((
                 wgpu.resolved_ops().to_vec(),
-                wgpu.kernel_identities().map_err(|error| error.to_string())?,
+                wgpu.kernel_identities()
+                    .map_err(|error| error.to_string())?,
             )),
             #[allow(unreachable_patterns)] // the arms present depend on the compiled drivers
             _ => Err("no identity for this plan".to_owned()),
@@ -1311,7 +1361,11 @@ mod inverted_entry {
             let first = first.unwrap_or_else(|error| panic!("{label}: configured: {error}"));
             let (second, second_binds) = planned(*driver, Some(&configured), &negate, 2);
             assert_eq!(second_binds, 0, "{label}: the second configured plan");
-            assert_eq!(second.as_ref(), Ok(&first), "{label}: configured identities");
+            assert_eq!(
+                second.as_ref(),
+                Ok(&first),
+                "{label}: configured identities"
+            );
 
             let (_, other_program) = planned(*driver, None, &exponential, 2);
             assert_eq!(other_program, 1, "{label}: a different program lowers");
@@ -1340,7 +1394,10 @@ mod inverted_entry {
             let (cold, cold_binds) = under(&device);
             let cold = cold.expect("the program lowers under the device facts");
             let (warm, warm_binds) = under(&device);
-            let toggled = if device.forms.contains(proxima_tensor::Form::PartialScalarUnit) {
+            let toggled = if device
+                .forms
+                .contains(proxima_tensor::Form::PartialScalarUnit)
+            {
                 device.without(proxima_tensor::Form::PartialScalarUnit)
             } else {
                 device.with(proxima_tensor::Form::PartialScalarUnit)
