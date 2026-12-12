@@ -251,6 +251,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
+        op.cpu_packed_dot = None;
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
@@ -3530,6 +3531,25 @@ pub(crate) mod tests {
                         "{format:?} {k}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn lower_writes_no_packed_dot_schedule_for_a_packed_reduce_under_any_facts() {
+            let format = *super_block_formats()
+                .first()
+                .expect("a 256-element format exists");
+            #[cfg(feature = "cuda")]
+            let fact_sets = vec![
+                Executes::CPU,
+                crate::msl::executes(),
+                crate::cuda::executes(&crate::cuda::target::Target::CUDA),
+            ];
+            #[cfg(not(feature = "cuda"))]
+            let fact_sets = vec![Executes::CPU, crate::msl::executes()];
+            for facts in &fact_sets {
+                let bound = lowered_packed_row(format, 256, facts);
+                assert_eq!(bound.cpu_packed_dot, None, "{facts:?}");
             }
         }
 

@@ -413,6 +413,11 @@ pub struct BoundOp {
     /// `packed_row_block` and `Some` exactly when it is. Written by `lower`; stale if
     /// `extents` change after `lower` ran.
     pub packed_row_body: Option<PackedRowBody>,
+    /// The CPU packed-dot schedule for a two-operand packed reduce, e.g.
+    /// `Some(PackedDotSchedule { activation: None, fused_decode: true })`. `None` when the
+    /// op is not such a reduce, the device reads no decoded operands, or `lower` has not
+    /// run. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub cpu_packed_dot: Option<PackedDotSchedule>,
     /// Why the row-blocked packed matvec cannot serve this op and nothing else does, e.g.
     /// `Some("a reduce extent that is a whole number of codec blocks")`: the missing fit.
     /// `Some` only when `lower` ran on a device that states packed-row facts, the op is a
@@ -520,6 +525,16 @@ pub struct StagedMatvecOperands {
     /// block layout of an activation a `BlockQuantize` already produced, read in place;
     /// `None` when the activation is plain and staged or pre-passed instead
     pub external: Option<BlockLayout>,
+}
+
+/// The CPU packed-dot schedule for a two-operand packed reduce: how its activation is
+/// staged and whether decode folds into the dot, decided by `lower` from the device facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedDotSchedule {
+    /// the format the activation stages at for the dot; `None` until a lowering stages it
+    pub activation: Option<NumericFormat>,
+    /// whether one packed weight row decodes block by block inside the dot kernel
+    pub fused_decode: bool,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -1121,6 +1136,7 @@ impl BoundOp {
             packed_row_block: None,
             packed_row_header_hoist: false,
             packed_row_body: None,
+            cpu_packed_dot: None,
             packed_row_refusal: None,
             packed_row_level_stage_words: None,
             elementwise_decoded_axes: None,
@@ -1729,6 +1745,7 @@ impl BoundOp {
             packed_row_block: self.packed_row_block.clone(),
             packed_row_header_hoist: self.packed_row_header_hoist,
             packed_row_body: self.packed_row_body,
+            cpu_packed_dot: self.cpu_packed_dot,
             packed_row_refusal: self.packed_row_refusal,
             packed_row_level_stage_words: self.packed_row_level_stage_words,
             reduce_static_extents: self.reduce_static_extents.clone(),

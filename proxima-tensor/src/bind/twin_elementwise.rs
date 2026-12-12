@@ -114,6 +114,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         packed_row_block: first.packed_row_block.clone(),
         packed_row_header_hoist: first.packed_row_header_hoist,
         packed_row_body: first.packed_row_body,
+        cpu_packed_dot: first.cpu_packed_dot,
         packed_row_refusal: first.packed_row_refusal,
         packed_row_level_stage_words: first.packed_row_level_stage_words,
         elementwise_decoded_axes: first.elementwise_decoded_axes.clone(),

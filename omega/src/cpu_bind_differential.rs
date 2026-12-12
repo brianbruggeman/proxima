@@ -363,6 +363,7 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.packed_row_refusal = None;
         op.packed_row_level_stage_words = None;
         op.packed_row_header_hoist = false;
+        op.cpu_packed_dot = None;
         op.elementwise_decoded_axes = None;
         op.elementwise_dense_operands = Vec::new();
         op.elementwise_coordinate_bytes = None;

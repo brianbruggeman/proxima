@@ -182,6 +182,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         packed_row_block: original.packed_row_block.clone(),
         packed_row_header_hoist: original.packed_row_header_hoist,
         packed_row_body: original.packed_row_body,
+        cpu_packed_dot: original.cpu_packed_dot,
         packed_row_refusal: original.packed_row_refusal,
         packed_row_level_stage_words: original.packed_row_level_stage_words,
         elementwise_decoded_axes: original.elementwise_decoded_axes.clone(),
