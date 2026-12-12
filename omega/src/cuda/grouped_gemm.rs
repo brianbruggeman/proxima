@@ -10,15 +10,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_numeric::NumericPolicy;
-use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, Executes, product_contraction};
+use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, unit_batched_product_contraction};
 
-use super::mma_gemm::{GEMM_THREADS, MmaGemm, gemm_tiles, mma_gemm_plan_for};
+use super::mma_gemm::{GEMM_THREADS, MmaGemm, gemm_from_tile, gemm_tiles};
 use super::target::Target;
-use super::{Codec, CudaGridSpec, CudaKernel, EmitError, gather_slots};
+use super::{CudaGridSpec, CudaKernel, EmitError, gather_slots};
 use crate::backend::cuda::dialect::{Cuda, push_gather_fault_check};
 use crate::lowering::Binding;
-use crate::lowering::weight_slot;
 use crate::render::Dialect;
 use crate::route_compaction::{
     COUNT_HEADER_WORDS, ROUTE_COMPACTION_MISMATCH_FAULT, compaction_words, device_bases, tile_upper_bound,
@@ -45,29 +43,43 @@ pub(super) fn prepass_entry(entry: &str) -> String {
     format!("{entry}_route_prepass")
 }
 
-/// `Some` when the grouped emitter plans this op: a gathered weight whose route follows the token
-/// axes, at least `grouped_min_tokens` expected routed rows per expert, and a codec the tensor-core body decodes.
-pub(super) fn grouped_gemm_plan(
+/// The grouped plan `lower` admitted on `resolved`, when the tile's form is grouped: the gemm from
+/// the tile, the route slot from the shared gather slots, and the token total from the shared
+/// unit-batched reading.
+pub(super) fn grouped_from_tile(
     target: Target,
     resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
-) -> Option<GroupedGemm> {
-    let [first, second] = quantized else {
-        return None;
+) -> Result<Option<GroupedGemm>, EmitError> {
+    let Some(tile) = resolved
+        .contraction_tile
+        .filter(|tile| tile.form == ContractionForm::Grouped)
+    else {
+        return Ok(None);
     };
-    let (weight, _, _) = weight_slot(*first, *second)?;
-    let contraction = product_contraction(resolved, weight)?;
-    let gemm = mma_gemm_plan_for(target, resolved, quantized, numeric_policy, grant, ContractionForm::Grouped)?;
-    let lookup = resolved.operands()[weight].2.as_ref()?;
-    let slot = gather_slots(resolved)[weight]?;
-    Some(GroupedGemm {
+    let not_spelled = || EmitError::CudaUnsupportedOpKind {
+        node: resolved.node,
+        kind: "contraction_tile_not_spelled",
+    };
+    let weight = tile.weight_slot;
+    let Some(contraction) = unit_batched_product_contraction(resolved, weight) else {
+        return Err(not_spelled());
+    };
+    let Some(gemm) = gemm_from_tile(target, resolved, ContractionForm::Grouped)? else {
+        return Err(not_spelled());
+    };
+    let Some(lookup) = resolved.operands().get(weight).and_then(|operand| operand.2.as_ref())
+    else {
+        return Err(not_spelled());
+    };
+    let Some(slot) = gather_slots(resolved).get(weight).copied().flatten() else {
+        return Err(not_spelled());
+    };
+    Ok(Some(GroupedGemm {
         gemm,
         route: GroupedRoute { slot },
         experts: lookup.extent.max(1),
         tokens: contraction.token_total,
-    })
+    }))
 }
 
 /// The tile lookup at the head of the grouped kernel: which expert this block's token tile

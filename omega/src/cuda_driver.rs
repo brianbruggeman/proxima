@@ -3347,7 +3347,6 @@ where
         numeric_policy: NumericPolicy,
     ) -> Result<bool, CudaDriverError> {
         let target = self.driver.runtime.emit_target();
-        let grant = self.driver.runtime.executes();
         if between.len() != previous.len() || previous.len() != self.resolved.len() {
             return Ok(false);
         }
@@ -3359,8 +3358,6 @@ where
                         target,
                         other,
                         current,
-                        numeric_policy,
-                        &grant,
                     )
             };
             let first = same_plan(&previous[position]);

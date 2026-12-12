@@ -17,20 +17,18 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use proxima_numeric::NumericFormat::{self, Scalar};
-use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
-    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Form, Keep,
-    ProductContraction, ReduceInit, ScalarOp, StageGeometry, Staging, granted_limits,
-    unit_batched_product_contraction,
+    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Form,
+    ProductContraction, StageGeometry, Staging, unit_batched_product_contraction,
 };
 
 use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
 use super::int8_gemm::{
-    INT8_FEATURE_TILE, INT8_TOKEN_TILE, Int8Gemm, int8_gemm_plan, push_int8_gemm_body,
+    INT8_FEATURE_TILE, INT8_TOKEN_TILE, Int8Gemm, int8_for_tile, push_int8_gemm_body,
 };
-use super::{Codec, EmitError, Target, flat_packed_rows, reduction_dims};
+use super::{Codec, EmitError, Target, reduction_dims};
 use crate::backend::cuda::dialect::{Cuda, packed_accessor_name};
-use crate::lowering::{plain_weight_slot, staging_for, weight_alignment, weight_slot};
+use crate::lowering::weight_slot;
 
 pub use crate::lowering::mma_admits;
 use crate::render::{self, HardwareScalar, RunLevelOutputs};
@@ -80,12 +78,7 @@ fn bytes_per_element(format: &NumericFormat) -> u16 {
     format.packed_bytes() / format.packed_elements().max(1)
 }
 
-/// The format a plain float operand is split into for the tensor-core tile, read from the grant's fact.
-fn operand_codec(grant: &Executes) -> Option<Codec> {
-    grant.contraction.and_then(|limits| limits.mma_operand)
-}
-
-/// The contraction grant of the tensor-core path, shared by `mma_gemm_plan` and `crate::cuda::executes`.
+/// The contraction grant of the tensor-core path, shared with `crate::cuda::executes`.
 /// The grouped form rides with it: the driver launches the route prepass ahead of the grouped kernel.
 pub(super) fn mma_contraction_grant(target: Target, base: Executes) -> Executes {
     grouped_contraction_grant(target, base)
@@ -112,136 +105,49 @@ pub(super) fn grouped_contraction_grant(target: Target, base: Executes) -> Execu
         )
 }
 
-/// `Some` when this reduce is a plain `weight * activation` sum with more than
-/// one token row. A single token row keeps the matvec body.
-pub(super) fn mma_gemm_plan(
+/// The tensor-core plan for `form` that `lower` admitted on `resolved`, projected onto the emit
+/// structures: the weight, staging and flags from the tile, the axes from the shared unit-batched
+/// reading, and the int8 dot from the tile's slab chunks. An absent tile is the cooperative body.
+pub(super) fn gemm_from_tile(
     target: Target,
     resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
-) -> Option<MmaGemm> {
-    mma_gemm_plan_for(
-        target,
-        resolved,
-        quantized,
-        numeric_policy,
-        grant,
-        ContractionForm::Tiled,
-    )
-}
-
-/// [`mma_gemm_plan`] for the contraction `form` that `grant` decides for this op.
-pub(super) fn mma_gemm_plan_for(
-    target: Target,
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
     form: ContractionForm,
-) -> Option<MmaGemm> {
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        reduce_op: ScalarOp::Add,
-        init: ReduceInit::Zero,
-        output_axes,
-        epilogue_broadcast_axes,
-        ..
-    } = &resolved.kind
+) -> Result<Option<MmaGemm>, EmitError> {
+    let Some(tile) = resolved
+        .contraction_tile
+        .filter(|tile| tile.form == form)
     else {
-        return None;
+        return Ok(None);
     };
-    let [first, second] = quantized else {
-        return None;
+    let not_spelled = || EmitError::CudaUnsupportedOpKind {
+        node: resolved.node,
+        kind: "contraction_tile_not_spelled",
     };
-    let operands = resolved.operands();
-    let (weight, codec, prequantized, plain_weight) = match weight_slot(*first, *second) {
-        Some((weight, codec, prequantized)) => (weight, codec, prequantized, false),
-        None if form == ContractionForm::Tiled && first.is_none() && second.is_none() => {
-            let weight = plain_weight_slot(resolved, output_axes)?;
-            (weight, operand_codec(grant)?, None, true)
-        }
-        None => return None,
+    let Some(contraction) = unit_batched_product_contraction(resolved, tile.weight_slot) else {
+        return Err(not_spelled());
     };
-    let mut weights_only = [*first, *second];
-    weights_only[1 - weight] = None;
-    let quantized = &weights_only[..];
-    if !plain_weight && !mma_admits(&codec, grant) {
-        return None;
-    }
-    let operand = operand_codec(grant);
-    let staging = if plain_weight {
-        Staging::Values
-    } else {
-        staging_for(
-            &codec,
-            operand.as_ref(),
-            grant.contraction.and_then(|limits| limits.stage),
-        )
+    let activation = match tile.weight_slot {
+        0 => 1,
+        1 => 0,
+        _ => return Err(not_spelled()),
     };
-    let activation = 1 - weight;
-    let contraction = unit_batched_product_contraction(resolved, weight)?;
-    let weight_layout = &operands[weight].1;
-    let reduction_granule = if codec.packed_elements() == 1 {
-        WHOLE_SEGMENT
-    } else {
-        STAGE_K as u64
-    };
-    let eligible = resolved.dtype == DType::FLOAT32
-        && epilogue_broadcast_axes.is_empty()
-        && (contraction.gathered_operands == 0) == (form == ContractionForm::Tiled)
-        && (form == ContractionForm::Tiled
-            || (contraction.gathered_operands == 1 && contraction.weight_gathered))
-        && flat_packed_rows(resolved, quantized)
-        && resolved.reduce_folds_as_tree
-        && !reduction_dims(resolved, output_axes).is_empty()
-        && contraction
-            .reduction_extent
-            .is_multiple_of(reduction_granule)
-        && weight_layout
-            .base
-            .rem_euclid(weight_alignment(
-                &codec,
-                grant.contraction.and_then(|limits| limits.stage),
-            ))
-            == 0;
-    if !eligible {
-        return None;
-    }
-    let activation_layout = &operands[activation].1;
-    let tiled = resolved.contraction_form == Some(form);
     let ProductContraction {
         feature_positions,
         token_positions,
         ..
     } = contraction;
-    let int8 = granted_limits(numeric_policy, grant).and_then(|_| {
-        int8_gemm_plan(
-            target,
-            resolved,
-            codec,
-            activation_layout,
-            output_axes,
-            prequantized,
-        )
-    });
-    let served = prequantized.is_none() || int8.is_some();
-    let tiled_form = form == ContractionForm::Tiled;
-    let several_tokens = tiled || (tiled_form && prequantized.is_some());
-    (served && !feature_positions.is_empty() && !token_positions.is_empty() && several_tokens)
-        .then_some(MmaGemm {
-            target,
-            weight,
-            activation,
-            codec,
-            staging,
-            plain_weight,
-            single_activation: tiled_form
-                && admit(numeric_policy, NumericRewrite::InputRounding).is_ok(),
-            int8,
-            feature_positions,
-            token_positions,
-        })
+    Ok(Some(MmaGemm {
+        target,
+        weight: tile.weight_slot,
+        activation,
+        codec: tile.weight_format,
+        staging: tile.staging,
+        plain_weight: tile.plain_weight,
+        single_activation: tile.single_activation,
+        int8: int8_for_tile(target, resolved, &tile)?,
+        feature_positions,
+        token_positions,
+    }))
 }
 
 /// Whether the operand slots pair a packed weight with a pre-quantized activation, which only

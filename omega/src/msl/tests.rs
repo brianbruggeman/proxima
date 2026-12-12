@@ -28,7 +28,9 @@ use proxima_tensor::{
 #[cfg(feature = "metal")]
 use proxima_tensor::{ContractionForm, Executes};
 
-use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
+use proxima_numeric::float_layout::FloatLayout;
+#[cfg(feature = "metal")]
+use proxima_numeric::float_layout::HARDWARE;
 
 use super::dialect::{Msl, operand_read};
 use super::*;

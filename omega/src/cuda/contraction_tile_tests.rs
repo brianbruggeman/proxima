@@ -1,8 +1,8 @@
-//! The contraction tile `lower` writes agrees with the tensor-core plans the CUDA emitter
-//! still decides by: the tiled and grouped plans, and the entry token they select.
+//! The contraction tile `lower` writes is the admission the CUDA emitter reads: a tiled tile
+//! selects the mma entry token for its staging and flags, a grouped or absent tile selects none.
 
-use proxima_numeric::NumericPolicy;
-use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, Form};
+use proxima_numeric::{DType, NumericFormat, NumericPolicy};
+use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, ContractionTile, Form, Staging};
 
 use super::block_dot::block_dot_i8;
 use super::tests::{dense_expert_free_op, llama_scale_policy, stacked_expert_op};
@@ -74,27 +74,17 @@ fn check_case(
     let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
     let lowered_op = lowered(bound, binding_policy(policy, grant), grant);
     let tile = lowered_op.contraction_tile;
-    let old_tiled = mma_gemm_plan(Target::CUDA, &lowered_op, &quantized, policy, grant);
-    let old_grouped = grouped_gemm_plan(Target::CUDA, &lowered_op, &quantized, policy, grant);
-    let token = text_plan_token(Target::CUDA, &lowered_op, &quantized, policy, grant);
-    match (&old_tiled, &old_grouped, tile) {
-        (Some(plan), None, Some(tile)) => {
-            assert_eq!(tile.form, ContractionForm::Tiled, "{label}");
-            assert_eq!(tile.weight_slot, plan.weight, "{label} weight slot");
-            assert_eq!(tile.weight_format, plan.codec, "{label} weight format");
-            assert_eq!(tile.staging, plan.staging, "{label} staging");
-            assert_eq!(tile.plain_weight, plan.plain_weight, "{label} plain weight");
-            assert_eq!(
-                tile.single_activation, plan.single_activation,
-                "{label} single activation"
-            );
-            assert_eq!(
-                tile.int8_slab_chunks,
-                plan.int8
-                    .as_ref()
-                    .map(|int8| u32::try_from(int8.chunks).unwrap_or(0)),
-                "{label} int8 slab chunks"
-            );
+    let row_tile = lowered_row_tile(&lowered_op).expect("the lowered op carries a whole row tile");
+    let token = text_plan_token(Target::CUDA, &lowered_op, &quantized, row_tile);
+    match tile {
+        Some(tile) if tile.form == ContractionForm::Tiled => {
+            if !tile.plain_weight {
+                assert_eq!(
+                    quantized.get(tile.weight_slot).copied().flatten(),
+                    Some(tile.weight_format),
+                    "{label} weight format"
+                );
+            }
             if staged_matvec_plan(Target::CUDA, &lowered_op, &quantized).is_none() {
                 let int8_expected = tile
                     .int8_slab_chunks
@@ -113,36 +103,22 @@ fn check_case(
             }
             counts.admitted += 1;
         }
-        (None, Some(plan), Some(tile)) => {
-            let gemm = &plan.gemm;
-            assert_eq!(tile.form, ContractionForm::Grouped, "{label}");
-            assert_eq!(tile.weight_slot, gemm.weight, "{label} weight slot");
-            assert_eq!(tile.weight_format, gemm.codec, "{label} weight format");
-            assert_eq!(tile.staging, gemm.staging, "{label} staging");
-            assert_eq!(tile.plain_weight, gemm.plain_weight, "{label} plain weight");
-            assert_eq!(
-                tile.single_activation, gemm.single_activation,
-                "{label} single activation"
-            );
-            assert_eq!(
-                tile.int8_slab_chunks,
-                gemm.int8
-                    .as_ref()
-                    .map(|int8| u32::try_from(int8.chunks).unwrap_or(0)),
-                "{label} int8 slab chunks"
-            );
+        Some(tile) if tile.form == ContractionForm::Grouped => {
+            if !tile.plain_weight {
+                assert_eq!(
+                    quantized.get(tile.weight_slot).copied().flatten(),
+                    Some(tile.weight_format),
+                    "{label} weight format"
+                );
+            }
             assert!(!token.contains("_mma"), "{label}: token {token}");
             counts.admitted += 1;
         }
-        (None, None, None) => {
+        None => {
             assert!(!token.contains("_mma"), "{label}: token {token}");
             counts.declined += 1;
         }
-        _ => panic!(
-            "{label}: tiled={} grouped={} tile={tile:?} token={token}",
-            old_tiled.is_some(),
-            old_grouped.is_some()
-        ),
+        Some(tile) => panic!("{label}: tile={tile:?} token={token}"),
     }
 }
 
@@ -331,9 +307,9 @@ fn contraction_tile_agrees_with_the_plans_over_codecs_slots_shapes_policies_and_
         "contraction_tile compared={} admitted={} declined={}",
         counts.compared, counts.admitted, counts.declined
     );
-    assert!(counts.compared > 0, "no cases compared");
-    assert!(counts.admitted > 0, "no tile admitted");
-    assert!(counts.declined > 0, "no case declined");
+    assert_eq!(counts.compared, 3096, "contraction tile cases compared");
+    assert_eq!(counts.admitted, 1126, "contraction tiles admitted");
+    assert_eq!(counts.declined, 1970, "contraction tile cases declined");
 }
 
 #[test]
@@ -381,4 +357,49 @@ fn contraction_tile_int8_admission_implies_a_block_lowering() {
     println!("contraction_tile_int8 compared={compared} admitted={admitted}");
     assert!(compared > 0, "no cases compared");
     assert!(admitted > 0, "no int8 tile admitted");
+}
+
+fn refusal_tile(bound: &BoundOp, form: ContractionForm, weight_slot: usize) -> ContractionTile {
+    let DType::Layout(layout) = bound.dtype else {
+        panic!("the refusal cases carry a numeric dtype");
+    };
+    ContractionTile {
+        form,
+        weight_slot,
+        weight_format: NumericFormat::Scalar(layout),
+        staging: Staging::Raw,
+        plain_weight: false,
+        single_activation: false,
+        int8_slab_chunks: None,
+    }
+}
+
+#[test]
+fn contraction_tile_tiled_with_an_out_of_range_weight_slot_refuses() {
+    let mut bound = dense_expert_free_op(128, 512, 200);
+    bound.contraction_tile = Some(refusal_tile(&bound, ContractionForm::Tiled, 2));
+    let error = match gemm_from_tile(Target::CUDA, &bound, ContractionForm::Tiled) {
+        Ok(_) => panic!("an out-of-range weight slot rendered a gemm plan"),
+        Err(error) => error,
+    };
+    let EmitError::CudaUnsupportedOpKind { node, kind } = error else {
+        panic!("expected a cuda unsupported op kind refusal, got {error:?}");
+    };
+    assert_eq!(node, bound.node, "the refusal names the op");
+    assert_eq!(kind, "contraction_tile_not_spelled");
+}
+
+#[test]
+fn contraction_tile_grouped_without_a_gather_slot_refuses() {
+    let mut bound = dense_expert_free_op(128, 512, 200);
+    bound.contraction_tile = Some(refusal_tile(&bound, ContractionForm::Grouped, 0));
+    let error = match grouped_from_tile(Target::CUDA, &bound) {
+        Ok(_) => panic!("a grouped tile with no gather slot rendered a grouped plan"),
+        Err(error) => error,
+    };
+    let EmitError::CudaUnsupportedOpKind { node, kind } = error else {
+        panic!("expected a cuda unsupported op kind refusal, got {error:?}");
+    };
+    assert_eq!(node, bound.node, "the refusal names the op");
+    assert_eq!(kind, "contraction_tile_not_spelled");
 }

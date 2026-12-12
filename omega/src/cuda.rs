@@ -65,8 +65,8 @@ use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::{DType, FloatLayout, NumericPolicy, ScaleArithmetic};
 use proxima_tensor::{
     ACTIVATION_GROUP_ELEMENTS, ActivationLimits, BoundOp, BoundOpKind, BoundOperand,
-    ComposedBody, DeviceMemory, Executes, Form, Keep, Layout, Lookup, NodeId, Op, ReduceInit,
-    Refusal, ScalarOp, ScorePlanes,
+    ComposedBody, ContractionForm, DeviceMemory, Executes, Form, Keep, Layout, Lookup, NodeId,
+    Op, ReduceInit, Refusal, ScalarOp, ScorePlanes,
 };
 
 use crate::backend::cuda::dialect::{
@@ -110,14 +110,14 @@ pub(crate) use block_quantize::consumer_missing;
 #[cfg(feature = "cuda-driver")]
 pub(crate) use crate::lowering::producer_missing;
 use grouped_gemm::{
-    GroupedGemm, compaction_buffer_words, grouped_entry, grouped_gemm_plan, pair, prepass_entry,
+    GroupedGemm, compaction_buffer_words, grouped_entry, grouped_from_tile, pair, prepass_entry,
     prepass_source,
 };
 use int8_gemm::INT8_MMA_INSTRUCTION;
 pub use int8_gemm::is_int8_weight;
 pub use mma_gemm::mma_admits;
 use mma_gemm::{
-    GEMM_THREADS, MMA_INSTRUCTION, mma_contraction_grant, mma_gemm_plan, mma_gemm_threads,
+    GEMM_THREADS, MMA_INSTRUCTION, gemm_from_tile, mma_contraction_grant, mma_gemm_threads,
     push_mma_gemm_body, push_mma_runs, reads_prequantized_activation,
 };
 use row_tile::{ROW_TILE, lowered_row_tile, push_row_tiled_cooperative_body};
@@ -345,7 +345,7 @@ pub(crate) fn emit_on_target(
         return Ok(grouped);
     }
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    reject_unserved_prequantized(target, resolved, &quantized, numeric_policy, grant)?;
+    reject_unserved_prequantized(target, resolved, &quantized)?;
     let form_refusal = grant.admit(resolved).err().map(refusal_kind);
     let attention_chunks = if target.card_asm {
         split_chunks(&resolved.kind, device)
@@ -365,7 +365,7 @@ pub(crate) fn emit_on_target(
             numeric_policy,
             &quantized,
         )?,
-        _ => entry_name(target, resolved, &quantized, numeric_policy, grant, row_tile),
+        _ => entry_name(target, resolved, &quantized, row_tile),
     };
     let operand_types = plain_operand_types(target, resolved, operand_dtypes)?;
     let entry = format!(
@@ -385,8 +385,6 @@ pub(crate) fn emit_on_target(
                 resolved,
                 &entry,
                 &quantized,
-                numeric_policy,
-                grant,
                 None,
                 &operand_types,
             )?;
@@ -464,7 +462,7 @@ pub(crate) fn emit_on_target(
         }
     };
     let (grid, extra_outputs) =
-        extent_fields(target, resolved, &quantized, numeric_policy, device, grant)?;
+        extent_fields(target, resolved, &quantized, numeric_policy, device)?;
     let prologue = prologue_kernels(target, resolved, &quantized, device, &entry, &source)?;
     Ok(CudaKernel {
         source,
@@ -542,7 +540,7 @@ pub(crate) fn emit_grouped_on_target(
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let input =
         crate::bind_plan::routed_contraction_input(resolved, operand_dtypes, numeric_policy);
-    let Some(plan) = grouped_gemm_plan(target, resolved, &quantized, numeric_policy, grant) else {
+    let Some(plan) = grouped_from_tile(target, resolved)? else {
         return Ok(None);
     };
     if let Some((_, input)) = input {
@@ -568,15 +566,13 @@ pub(crate) fn emit_grouped_on_target(
     } else {
         None
     };
-    let base = entry_name(target, resolved, &quantized, numeric_policy, grant, row_tile);
+    let base = entry_name(target, resolved, &quantized, row_tile);
     let entry = grouped_entry(&base);
     let (mut source, reduce_path) = render_reduce(
         target,
         resolved,
         &entry,
         &quantized,
-        numeric_policy,
-        grant,
         Some(&plan),
         &[],
     )?;
@@ -607,16 +603,16 @@ fn reject_unserved_prequantized(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
 ) -> Result<(), EmitError> {
     let staged = target.card_asm
         && staged_matvec_plan(target, resolved, quantized)
             .is_some_and(|plan| plan.external.is_some());
-    let served = staged
-        || (target.card_asm
-            && mma_gemm_plan(target, resolved, quantized, numeric_policy, grant)
-                .is_some_and(|plan| plan.int8.is_some()));
+    let tiled = if target.card_asm {
+        gemm_from_tile(target, resolved, ContractionForm::Tiled)?
+    } else {
+        None
+    };
+    let served = staged || tiled.is_some_and(|plan| plan.int8.is_some());
     if reads_prequantized_activation(quantized) && !served {
         return Err(EmitError::CudaUnsupportedOpKind {
             node: resolved.node,
@@ -661,7 +657,6 @@ fn extent_fields(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
-    grant: &Executes,
 ) -> Result<(CudaGridSpec, Vec<(NodeId, usize)>), EmitError> {
     // the bound-op layer owns whether an op dispatches at all; an empty tensor
     // is an idle grid here, never a zero-thread launch the driver would reject
@@ -674,10 +669,11 @@ fn extent_fields(
     } else {
         None
     };
-    let gemm = target
-        .card_asm
-        .then(|| mma_gemm_plan(target, resolved, quantized, numeric_policy, grant))
-        .flatten();
+    let gemm = if target.card_asm {
+        gemm_from_tile(target, resolved, ContractionForm::Tiled)?
+    } else {
+        None
+    };
     let reduce_width = cooperative_width(target, resolved, quantized);
     let staged = target
         .card_asm
@@ -914,7 +910,7 @@ pub(crate) fn emit_reusing_on_target(
     for bound in resolved {
         let unchanged = previous
             .get_mut(&bound.node)
-            .filter(|(old, _)| same_emitted_text(target, old, bound, numeric_policy, grant))
+            .filter(|(old, _)| same_emitted_text(target, old, bound))
             .and_then(|(_, kernel)| kernel.take());
         kernels.push(match unchanged {
             Some(kernel) => {
@@ -999,7 +995,7 @@ pub(crate) fn refit_kernel_on_target(
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<bool, EmitError> {
-    if !same_emitted_text(target, old, new, numeric_policy, grant) {
+    if !same_emitted_text(target, old, new) {
         *kernel = emit_on_target(target, new, numeric_policy, device, operand_dtypes, grant)?;
         return Ok(false);
     }
@@ -1064,7 +1060,7 @@ pub(crate) fn refit_grid_on_target(
     match (staged, kernel.prologue.as_mut_slice()) {
         (Some(plan), [prepass]) => {
             let (grid, extra_outputs) =
-                extent_fields(target, new, &quantized, numeric_policy, device, grant)?;
+                extent_fields(target, new, &quantized, numeric_policy, device)?;
             prepass.grid = staged_prepass_grid(&plan, new.node)?;
             kernel.grid = grid;
             kernel.extra_outputs = extra_outputs;
@@ -1095,8 +1091,6 @@ pub fn same_text_modulo_extents(
         Target::CUDA,
         &lowered(old, numeric_policy, &grant_on(grant, device)),
         &lowered(new, numeric_policy, &grant_on(grant, device)),
-        numeric_policy,
-        grant,
     )
 }
 
@@ -1105,12 +1099,10 @@ pub(crate) fn same_text_modulo_extents_on_target(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
 ) -> bool {
     old.dtype == new.dtype
         && project_text_kind(&old.kind) == project_text_kind(&new.kind)
-        && same_text_plan(target, old, new, numeric_policy, grant)
+        && same_text_plan(target, old, new)
 }
 
 /// Whether two ops emit the same CUDA C text. Layout stride and base values go
@@ -1121,21 +1113,17 @@ fn same_emitted_text(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
 ) -> bool {
     old.dtype == new.dtype
         && project_text_kind(&old.kind) == project_text_kind(&new.kind)
         && (old.extents == new.extents || !(reads_packed(old) || reads_packed(new)))
-        && same_text_plan(target, old, new, numeric_policy, grant)
+        && same_text_plan(target, old, new)
 }
 
 fn same_text_plan(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
 ) -> bool {
     let old_tile = if target.card_asm {
         match lowered_row_tile(old) {
@@ -1155,8 +1143,8 @@ fn same_text_plan(
     };
     let old_codecs = old.operand_formats().collect::<Vec<_>>();
     let new_codecs = new.operand_formats().collect::<Vec<_>>();
-    text_plan_token(target, old, &old_codecs, numeric_policy, grant, old_tile)
-        == text_plan_token(target, new, &new_codecs, numeric_policy, grant, new_tile)
+    text_plan_token(target, old, &old_codecs, old_tile)
+        == text_plan_token(target, new, &new_codecs, new_tile)
 }
 
 fn reads_packed(resolved: &BoundOp) -> bool {
@@ -1288,7 +1276,7 @@ fn refit_extent_fields_in_place(
     }
     let quantized = bound.operand_formats().collect::<Vec<_>>();
     let (grid, extra_outputs) =
-        extent_fields(target, bound, &quantized, numeric_policy, device, grant)?;
+        extent_fields(target, bound, &quantized, numeric_policy, device)?;
     let prologue = prologue_kernels(
         target,
         bound,
@@ -2267,8 +2255,6 @@ fn entry_name(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
     row_tile: Option<(usize, usize)>,
 ) -> String {
     let identity = crate::identity::kernel_identity(
@@ -2282,7 +2268,7 @@ fn entry_name(
     format!(
         "{identity}{}{}",
         target.entry_token(),
-        text_plan_token(target, resolved, quantized, numeric_policy, grant, row_tile)
+        text_plan_token(target, resolved, quantized, row_tile)
     )
 }
 
@@ -2292,8 +2278,6 @@ fn text_plan_token(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
     row_tile: Option<(usize, usize)>,
 ) -> String {
     let revision = if let Some(plan) = target
@@ -2321,16 +2305,20 @@ fn text_plan_token(
             staged_matvec::STAGED_WARPS,
             plan.rows
         )
-    } else if let Some(plan) = target
+    } else if let Some(tile) = target
         .card_asm
-        .then(|| mma_gemm_plan(target, resolved, quantized, numeric_policy, grant))
+        .then(|| {
+            resolved
+                .contraction_tile
+                .filter(|candidate| candidate.form == ContractionForm::Tiled)
+        })
         .flatten()
     {
-        match &plan.int8 {
-            Some(int8) => format!("_mma8x8x16s8c{}_gid64c9", int8.chunks),
+        match tile.int8_slab_chunks {
+            Some(chunks) => format!("_mma8x8x16s8c{chunks}_gid64c9"),
             None => {
-                let single = if plan.single_activation { "h" } else { "" };
-                let plain = if plan.plain_weight { "p" } else { "" };
+                let single = if tile.single_activation { "h" } else { "" };
+                let plain = if tile.plain_weight { "p" } else { "" };
                 format!("_mma16x8x8{single}{plain}_gid64c9")
             }
         }
@@ -3889,8 +3877,6 @@ fn render_reduce(
     resolved: &BoundOp,
     entry: &str,
     quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    grant: &Executes,
     grouped: Option<&GroupedGemm>,
     operand_types: &[&str],
 ) -> Result<(String, &'static str), EmitError> {
@@ -3936,10 +3922,12 @@ fn render_reduce(
         .then(|| staged_matvec_plan(target, resolved, quantized))
         .flatten()
         .filter(|_| grouped.is_none());
-    let planned = (target.card_asm && uniform_inputs)
-        .then(|| mma_gemm_plan(target, resolved, quantized, numeric_policy, grant))
-        .flatten()
-        .filter(|_| staged.is_none() && grouped.is_none());
+    let planned = if target.card_asm && uniform_inputs && staged.is_none() && grouped.is_none()
+    {
+        gemm_from_tile(target, resolved, ContractionForm::Tiled)?
+    } else {
+        None
+    };
     let gemm = grouped.map(|plan| &plan.gemm).or(planned.as_ref());
     let route = grouped.map(|plan| &plan.route);
     let row_tile = if target.card_asm && uniform_inputs {
@@ -5926,8 +5914,6 @@ mod tests {
             Target::CUDA,
             &flag_off_op,
             &quantized,
-            NumericPolicy::default(),
-            &grant,
             flag_off_tile,
         );
         let flag_on_op = lowered(
@@ -5941,8 +5927,6 @@ mod tests {
             Target::CUDA,
             &flag_on_op,
             &quantized,
-            NumericPolicy::default().with_activation_quantization(true),
-            &grant,
             flag_on_tile,
         );
 
@@ -6282,19 +6266,15 @@ mod tests {
         let (mut planned, mut declined) = (0usize, 0usize);
         for format in Codec::ALL {
             let bound = reading_packed(bound.clone(), bound.operands()[0].0, format);
-            let quantized = bound.operand_formats().collect::<Vec<_>>();
-            let plan = mma_gemm_plan(
-                Target::CUDA,
-                &lowered(&bound, policy, &grant),
-                &quantized,
-                policy,
-                &grant,
-            );
-            let Some(plan) = plan else {
+            let lowered_bound = lowered(&bound, policy, &grant);
+            let Some(tile) = lowered_bound
+                .contraction_tile
+                .filter(|candidate| candidate.form == ContractionForm::Tiled)
+            else {
                 declined += 1;
                 continue;
             };
-            println!("mma route {format:?}: {:?}", plan.staging);
+            println!("mma route {format:?}: {:?}", tile.staging);
             assert!(
                 mma_admits(&format, &grant),
                 "{format:?} took the mma plan without the predicate admitting it"
@@ -6416,15 +6396,11 @@ mod tests {
                 definitions += defined_device_names(source).len();
             }
             let staged = reading_packed(mma_op.clone(), mma_op.operands()[0].0, format);
-            let quantized = staged.operand_formats().collect::<Vec<_>>();
-            if mma_gemm_plan(
-                Target::CUDA,
-                &lowered(&staged, policy, &grant),
-                &quantized,
-                policy,
-                &grant,
-            )
-            .is_none()
+            let lowered_staged = lowered(&staged, policy, &grant);
+            if lowered_staged
+                .contraction_tile
+                .filter(|candidate| candidate.form == ContractionForm::Tiled)
+                .is_none()
             {
                 continue;
             }
@@ -7072,17 +7048,12 @@ mod tests {
             .mma_operand_codec()
             .expect("the cuda target names its mma operand");
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-        let quantized = bound.operand_formats().collect::<Vec<_>>();
         let single = |policy: NumericPolicy| {
-            mma_gemm_plan(
-                Target::CUDA,
-                &lowered(&bound, policy, &executes(&Target::CUDA)),
-                &quantized,
-                policy,
-                &executes(&Target::CUDA),
-            )
-            .expect("several-token gemm takes the mma plan")
-            .single_activation
+            lowered(&bound, policy, &executes(&Target::CUDA))
+                .contraction_tile
+                .filter(|candidate| candidate.form == ContractionForm::Tiled)
+                .expect("several-token gemm takes the mma tile")
+                .single_activation
         };
 
         assert!(single(
@@ -7101,15 +7072,10 @@ mod tests {
         let (mut planned, mut by_rounding, mut by_quantization) = (0usize, 0usize, 0usize);
         for format in Codec::ALL {
             let bound = reading_packed(base.clone(), base.operands()[0].0, format);
-            let quantized = bound.operand_formats().collect::<Vec<_>>();
             let plan_under = |policy: NumericPolicy| {
-                mma_gemm_plan(
-                    Target::CUDA,
-                    &lowered(&bound, policy, &grant),
-                    &quantized,
-                    policy,
-                    &grant,
-                )
+                lowered(&bound, policy, &grant)
+                    .contraction_tile
+                    .filter(|candidate| candidate.form == ContractionForm::Tiled)
             };
             let rounding = NumericPolicy::llama_relaxed().with_input_rounding(true);
             let quantization = NumericPolicy::llama_relaxed().with_activation_quantization(true);
@@ -7170,16 +7136,13 @@ mod tests {
             })
             .filter_map(|codec| {
                 let bound = reading_packed(base.clone(), base.operands()[0].0, codec);
-                let quantized = bound.operand_formats().collect::<Vec<_>>();
-                let plan = mma_gemm_plan(
-                    Target::CUDA,
-                    &lowered(&bound, policy, &grant),
-                    &quantized,
-                    policy,
-                    &grant,
-                )
-                .filter(|plan| plan.int8.is_none())?;
-                Some((codec, plan.single_activation))
+                let tile = lowered(&bound, policy, &grant)
+                    .contraction_tile
+                    .filter(|candidate| {
+                        candidate.form == ContractionForm::Tiled
+                            && candidate.int8_slab_chunks.is_none()
+                    })?;
+                Some((codec, tile.single_activation))
             })
             .collect()
     }
@@ -7226,19 +7189,16 @@ mod tests {
         let mut checked = 0usize;
         for codec in int8_grouped_codecs() {
             let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-            let quantized = bound.operand_formats().collect::<Vec<_>>();
-            let Some(plan) = grouped_gemm_plan(
-                Target::CUDA,
-                &lowered(&bound, policy, &grant),
-                &quantized,
-                policy,
-                &grant,
-            ) else {
+            let lowered_bound = lowered(&bound, policy, &grant);
+            let Some(tile) = lowered_bound
+                .contraction_tile
+                .filter(|candidate| candidate.form == ContractionForm::Grouped)
+            else {
                 continue;
             };
             checked += 1;
             assert!(
-                !plan.gemm.single_activation,
+                !tile.single_activation,
                 "{codec:?}: the grouped tile keeps the activation split under input rounding"
             );
         }
@@ -7975,8 +7935,6 @@ mod tests {
             &bound,
             "entry",
             &[None],
-            NumericPolicy::bit_exact(),
-            &executes(&Target::CUDA),
             None,
             &[],
         )
@@ -8017,8 +7975,6 @@ mod tests {
             ),
             "entry",
             &[None],
-            NumericPolicy::llama_relaxed(),
-            &executes(&Target::CUDA),
             None,
             &[],
         )
@@ -8042,8 +7998,6 @@ mod tests {
             ),
             "entry",
             &[None],
-            NumericPolicy::llama_relaxed(),
-            &executes(&Target::HIP),
             None,
             &[],
         )
@@ -8317,13 +8271,11 @@ mod tests {
     fn a_fused_reduce_epilogue_gives_a_distinct_entry_name_from_the_bare_reduce() {
         let fused = row_sum_plus_bias_op(4, 8);
         let bare = matmul_reduce_op(4, 8, ScalarOp::Add);
-        let policy = NumericPolicy::default();
-        let grant = executes(&Target::CUDA);
         let fused_tile = lowered_row_tile(&fused).expect("the fused op carries a whole row tile");
         let bare_tile = lowered_row_tile(&bare).expect("the bare op carries a whole row tile");
         assert_ne!(
-            entry_name(Target::CUDA, &fused, &[], policy, &grant, fused_tile),
-            entry_name(Target::CUDA, &bare, &[], policy, &grant, bare_tile),
+            entry_name(Target::CUDA, &fused, &[], fused_tile),
+            entry_name(Target::CUDA, &bare, &[], bare_tile),
             "a fused epilogue must never collide with the bare reduce's cache key \
              (crate::wgpu_driver::pipeline_for's own caching-by-name hazard)"
         );

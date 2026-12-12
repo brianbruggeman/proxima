@@ -139,8 +139,6 @@ fn a_row_tile_position_without_rows_refuses_the_reduce_and_no_tile_renders_until
         &refused_op,
         "entry",
         &quantized,
-        policy,
-        &cuda_facts,
         None,
         &[],
     )
@@ -164,8 +162,6 @@ fn a_row_tile_position_without_rows_refuses_the_reduce_and_no_tile_renders_until
         &untiled_op,
         "entry",
         &quantized,
-        policy,
-        &cuda_facts,
         None,
         &[],
     )

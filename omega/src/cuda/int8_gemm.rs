@@ -10,14 +10,13 @@ use alloc::format;
 use alloc::string::String;
 
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_tensor::{BoundOp, BoundOpKind, Layout};
+use proxima_tensor::{BoundOp, BoundOpKind, ContractionTile};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
-use super::block_quantize::consumer_missing;
 use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
 use super::mma_gemm::{MmaGemm, push_output_write, push_tile_origin};
 use super::target::Target;
-use super::{Codec, EmitError, reduction_dims};
+use super::{Codec, EmitError};
 
 pub(super) const INT8_FEATURE_TILE: usize = 128;
 pub(super) const INT8_TOKEN_TILE: usize = 64;
@@ -42,34 +41,46 @@ pub(super) struct Int8Gemm {
     pub(super) activation: BlockLayout,
 }
 
-use crate::lowering::chunks_per_slab;
-
-/// The int8 gemm serves only an activation some `BlockQuantize` already produced (`prequantized`,
-/// held as `block_q8_1` bytes from the start of its buffer); any other activation takes the
-/// fp16 gemm.
-pub(super) fn int8_gemm_plan(
+/// The int8 gemm `lower` admitted on `resolved`: the slab chunks and weight format from the tile,
+/// the activation layout from the other operand's format, and the dot rendered for the weight.
+pub(super) fn int8_for_tile(
     target: Target,
     resolved: &BoundOp,
-    codec: Codec,
-    activation_layout: &Layout,
-    output_axes: &[u16],
-    prequantized: Option<Codec>,
-) -> Option<Int8Gemm> {
-    if activation_layout.base != 0 {
-        return None;
-    }
-    let activation = prequantized?.block_layout()?;
-    consumer_missing(&activation).ok()?;
-    let dot = int8_dot(target, codec)?;
-    let reduction: u64 = reduction_dims(resolved, output_axes)
-        .iter()
-        .map(|&dim| resolved.extents[usize::from(dim)])
-        .product();
-    Some(Int8Gemm {
-        chunks: usize::try_from(chunks_per_slab(reduction, None)).unwrap_or(1),
+    tile: &ContractionTile,
+) -> Result<Option<Int8Gemm>, EmitError> {
+    let Some(chunks) = tile.int8_slab_chunks else {
+        return Ok(None);
+    };
+    let not_spelled = || EmitError::CudaUnsupportedOpKind {
+        node: resolved.node,
+        kind: "contraction_tile_not_spelled",
+    };
+    let activation_slot = match tile.weight_slot {
+        0 => 1,
+        1 => 0,
+        _ => return Err(not_spelled()),
+    };
+    let not_rendered = || EmitError::CudaUnsupportedOpKind {
+        node: resolved.node,
+        kind: "int8_gemm_dot_not_rendered",
+    };
+    let activation = resolved
+        .operand_formats()
+        .nth(activation_slot)
+        .flatten()
+        .and_then(|codec| codec.block_layout())
+        .ok_or_else(not_rendered)?;
+    let dot = tile
+        .weight_format
+        .block_layout()
+        .and_then(|layout| block_dot_i8(target, &layout))
+        .ok_or_else(not_rendered)?;
+    let chunk_count = usize::try_from(chunks).map_err(|_| not_spelled())?;
+    Ok(Some(Int8Gemm {
+        chunks: chunk_count,
         dot,
         activation,
-    })
+    }))
 }
 
 fn int8_dot(target: Target, codec: Codec) -> Option<BlockDot> {
