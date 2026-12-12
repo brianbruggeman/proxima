@@ -2,7 +2,9 @@ use alloc::vec::Vec;
 
 use proxima_numeric::NumericFormat;
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_tensor::{AttentionLimits, Executes, FlashLimits, Form, ReduceLimits};
+use proxima_tensor::{
+    AttentionLimits, Executes, FlashLimits, Form, PackedRowReference, ReduceLimits,
+};
 
 use super::EmitKnobs;
 use super::PACKED_ROWS_PER_GROUP;
@@ -21,6 +23,26 @@ use super::with_contraction_grants;
 /// `EmitKnobs::packed_rows` override does not move them.
 const PACKED_ROWS_BY_LAYOUT: &[(BlockLayout, usize)] =
     &[(BlockLayout::Q6_K, crate::sized::PACKED_ROWS_PER_GROUP_Q6K)];
+
+/// Reference bodies for the super-block layouts, behind the feature that renders them; the
+/// paired-lane flat block joins under its own feature.
+#[cfg(all(feature = "metal", not(feature = "metal-q4_0-native")))]
+const PACKED_ROW_REFERENCES: &[(BlockLayout, PackedRowReference)] = &[
+    (BlockLayout::Q4_K, PackedRowReference::SubBlock),
+    (BlockLayout::Q5_K, PackedRowReference::HighPlanePort),
+    (BlockLayout::Q6_K, PackedRowReference::SubBlock),
+];
+
+#[cfg(all(feature = "metal", feature = "metal-q4_0-native"))]
+const PACKED_ROW_REFERENCES: &[(BlockLayout, PackedRowReference)] = &[
+    (BlockLayout::Q4_K, PackedRowReference::SubBlock),
+    (BlockLayout::Q5_K, PackedRowReference::HighPlanePort),
+    (BlockLayout::Q6_K, PackedRowReference::SubBlock),
+    (BlockLayout::Q4_0, PackedRowReference::FlatPair),
+];
+
+#[cfg(not(feature = "metal"))]
+const PACKED_ROW_REFERENCES: &[(BlockLayout, PackedRowReference)] = &[];
 
 pub(crate) fn stated_activation_rows_per_fold() -> Option<u32> {
     u32::try_from(crate::sized::PACKED_ROW_ACTIVATION_GROUP).ok()
@@ -139,6 +161,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_k_split_max(Some(knobs.packed_k_split))
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
         .with_packed_rows(stated_packed_rows(knobs.packed_rows), PACKED_ROWS_BY_LAYOUT)
+        .with_packed_row_references(PACKED_ROW_REFERENCES)
         .with_packed_row_simdgroups(u32::try_from(packed_row_nsg_factor()).ok())
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())

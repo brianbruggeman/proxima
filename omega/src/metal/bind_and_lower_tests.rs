@@ -357,6 +357,11 @@ fn a_packed_projection_reaches_emit_with_the_block_of_its_coalesced_axes() {
                 op.packed_row_block, expected,
                 "{codec:?}: the block names the axes of the op emit renders, not of the op `lower` first saw"
             );
+            assert_eq!(
+                op.packed_row_body.is_some(),
+                expected.is_some(),
+                "{codec:?}: the body is present exactly when the block of the coalesced axes is"
+            );
             assert_eq!(op.extents.len(), 2, "{codec:?}: the unit token axis coalesces away");
             admitted += usize::from(expected.is_some());
         }

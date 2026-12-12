@@ -2,7 +2,7 @@ use proxima_numeric::NumericFormat;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::{FloatLayout, HARDWARE, HARDWARE_COUNT};
 
-use super::{BoundOp, BoundOpKind};
+use super::{BoundOp, BoundOpKind, PackedRowReference};
 use crate::op::Keep;
 
 /// One shape of bound op a backend may or may not render. A variant names a
@@ -732,6 +732,10 @@ pub struct Executes {
     /// registers than the base count allows, keyed by the bound layout, e.g. one entry of `2`;
     /// empty when every format takes [`Self::packed_rows`].
     pub packed_rows_by_layout: &'static [(BlockLayout, usize)],
+    /// Reference packed-row bodies the device states, one per bound layout it renders a
+    /// transcribed or geometry port for; empty when the device states none, which leaves
+    /// every packed-row block on the layout-rendered or generic bodies.
+    pub packed_row_references: &'static [(BlockLayout, PackedRowReference)],
     /// Simdgroups that cooperate on one threadgroup of the row-blocked packed matvec, e.g.
     /// `Some(2)`; `None` when the device states no packed-row launch.
     pub packed_row_simdgroups: Option<u32>,
@@ -842,6 +846,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_rows: None,
         packed_rows_by_layout: &[],
+        packed_row_references: &[],
         packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
@@ -883,6 +888,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_rows: None,
         packed_rows_by_layout: &[],
+        packed_row_references: &[],
         packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
@@ -925,6 +931,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -968,6 +975,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1012,6 +1020,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1057,6 +1066,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1101,6 +1111,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1211,6 +1222,18 @@ impl Executes {
         Self {
             packed_rows: rows,
             packed_rows_by_layout: by_layout,
+            ..self
+        }
+    }
+
+    /// Sets the reference packed-row bodies the device states, keyed by bound layout.
+    #[must_use]
+    pub const fn with_packed_row_references(
+        self,
+        references: &'static [(BlockLayout, PackedRowReference)],
+    ) -> Self {
+        Self {
+            packed_row_references: references,
             ..self
         }
     }
@@ -1497,6 +1520,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
@@ -1582,6 +1606,7 @@ impl Executes {
             },
             // a const fn cannot compare two tables, so the receiver's table stands
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_references: self.packed_row_references,
             packed_row_simdgroups: match (self.packed_row_simdgroups, other.packed_row_simdgroups) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,

@@ -405,6 +405,10 @@ pub struct BoundOp {
     /// and `Some` exactly when it is. Written by `lower`; stale if `extents` change after
     /// `lower` ran.
     pub packed_row_block: Option<PackedRowBlock>,
+    /// The single-row packed-row body `lower` selected for this op, written beside
+    /// `packed_row_block` and `Some` exactly when it is. Written by `lower`; stale if
+    /// `extents` change after `lower` ran.
+    pub packed_row_body: Option<PackedRowBody>,
     /// Why the row-blocked packed matvec cannot serve this op and nothing else does, e.g.
     /// `Some("a reduce extent that is a whole number of codec blocks")`: the missing fit.
     /// `Some` only when `lower` ran on a device that states packed-row facts, the op is a
@@ -469,6 +473,36 @@ pub struct PackedRowBlock {
     /// output axes the weight owns exclusively, outermost first -- every
     /// output axis when `token_axes` is empty.
     pub feature_axes: Vec<u16>,
+}
+
+/// A reference packed-row body a device states for one bound layout, keyed by that layout in
+/// [`Executes::packed_row_references`][super::Executes::packed_row_references]. Named by the
+/// shape the body reads, never by a format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackedRowReference {
+    /// sub-blocks carry their own scales; the body is rendered from the layout's sub-blocks
+    SubBlock,
+    /// a transcribed port whose codes carry a high bit plane beside the low codes
+    HighPlanePort,
+    /// a flat block read in paired lanes, one word holding paired nibbles
+    FlatPair,
+}
+
+/// The single-row packed-row body `lower` selected for a packed-row block: which matvec shape a
+/// backend renders for the block, decided once in `lower` from the op and the device's
+/// [`Executes::packed_row_references`][super::Executes::packed_row_references] table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackedRowBody {
+    /// a device-stated reference body for the block's layout
+    Reference(PackedRowReference),
+    /// a level-set matvec rendered from the format's block layout and level table
+    Levels,
+    /// a flat block whose codes are one whole byte each under one scale, one block per lane
+    FlatByteRun,
+    /// a unit-scale block whose codes are read through the layout's coded planes
+    Planes,
+    /// the generic lane-spread preamble plus its per-layout decode arms
+    GenericLaneSpread,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -1068,6 +1102,7 @@ impl BoundOp {
             packed_row_rows: None,
             packed_row_block: None,
             packed_row_header_hoist: false,
+            packed_row_body: None,
             packed_row_refusal: None,
             packed_row_level_stage_words: None,
             elementwise_decoded_axes: None,
@@ -1674,6 +1709,7 @@ impl BoundOp {
             packed_row_rows: self.packed_row_rows,
             packed_row_block: self.packed_row_block.clone(),
             packed_row_header_hoist: self.packed_row_header_hoist,
+            packed_row_body: self.packed_row_body,
             packed_row_refusal: self.packed_row_refusal,
             packed_row_level_stage_words: self.packed_row_level_stage_words,
             reduce_static_extents: self.reduce_static_extents.clone(),

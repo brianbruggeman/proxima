@@ -8615,6 +8615,7 @@ mod bound_graph_golden {
             .replace(", packed_row_rows: None", "")
             .replace(", packed_row_block: None", "")
             .replace(", packed_row_header_hoist: false", "")
+            .replace(", packed_row_body: None", "")
             .replace(", packed_row_refusal: None", "")
             .replace(", packed_row_level_stage_words: None", "")
             .replace(", elementwise_decoded_axes: None", "")

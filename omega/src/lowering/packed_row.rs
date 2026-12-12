@@ -3,9 +3,12 @@ use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::{BlockLayout, Field};
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_numeric::row_block::{native_field_admitted, plane_read_admitted};
+use proxima_numeric::row_block::{native_field_admitted, one_byte_codes, plane_read_admitted};
 use proxima_numeric::{DType, LevelFormat, LevelTable, RowBlockShape, row_block_shape};
-use proxima_tensor::{BoundOp, BoundOpKind, ContractionLimits, Executes, Form, Keep};
+use proxima_tensor::{
+    BoundOp, BoundOpKind, ContractionLimits, Executes, Form, Keep, PackedRowBody,
+    PackedRowReference,
+};
 pub use proxima_tensor::PackedRowBlock;
 
 use super::token_split::{
@@ -406,6 +409,95 @@ pub(crate) const fn block_codec_row_body_rendered(
     real_float: bool,
 ) -> bool {
     plain_product_reduce && real_float
+}
+
+/// The reference body the device states for `codec`'s bound layout, matched by layout value.
+fn reference_for(codec: Codec, executes: &Executes) -> Option<PackedRowReference> {
+    codec.block_layout().and_then(|layout| {
+        executes
+            .packed_row_references
+            .iter()
+            .find(|(keyed, _reference)| *keyed == layout)
+            .map(|(_keyed, reference)| *reference)
+    })
+}
+
+/// Whether the flat byte-run body renders the op: a plain-product reduce over real f32
+/// activations, not in expert source mode, whose layout is the whole-byte run the flat form
+/// plans (one byte per code under one scale, the scale read as one planned native field).
+fn flat_byte_run_rendered(
+    codec: Codec,
+    executes: &Executes,
+    plain_product_reduce: bool,
+    real_float: bool,
+    expert_source_mode: bool,
+) -> bool {
+    codec
+        .block_layout()
+        .is_some_and(|layout| {
+            one_byte_codes(&layout).is_ok() && typed_field_planned(&layout.scale, executes)
+        })
+        && plain_product_reduce
+        && real_float
+        && !expert_source_mode
+}
+
+/// The single-row body for a packed-row block: the reference kinds win on a plain product over
+/// real f32 activations (the paired flat block keeps no expert veto), then the flat byte-run,
+/// then the plane and level bodies, else the generic lane spread.
+pub(crate) fn packed_row_body(
+    resolved: &BoundOp,
+    block: &PackedRowBlock,
+    executes: &Executes,
+) -> PackedRowBody {
+    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
+        return PackedRowBody::GenericLaneSpread;
+    };
+    let plain_product_reduce =
+        is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other);
+    let real_float = resolved.dtype == DType::FLOAT32;
+    let expert_source_mode = executes.unsafe_expert_sources;
+    let reference = reference_for(block.codec, executes);
+    let plain_reference = plain_product_reduce && real_float && !expert_source_mode;
+    if plain_reference
+        && let Some(kind) = reference
+        && matches!(
+            kind,
+            PackedRowReference::SubBlock | PackedRowReference::HighPlanePort
+        )
+    {
+        return PackedRowBody::Reference(kind);
+    }
+    let flat_pair = reference == Some(PackedRowReference::FlatPair)
+        && plain_product_reduce
+        && real_float;
+    if !flat_pair
+        && flat_byte_run_rendered(
+            block.codec,
+            executes,
+            plain_product_reduce,
+            real_float,
+            expert_source_mode,
+        )
+    {
+        return PackedRowBody::FlatByteRun;
+    }
+    if flat_pair {
+        return PackedRowBody::Reference(PackedRowReference::FlatPair);
+    }
+    if block_rendered_elements(block.codec, executes).is_some()
+        && block_codec_row_body_rendered(plain_product_reduce, real_float)
+        && !expert_source_mode
+    {
+        return PackedRowBody::Planes;
+    }
+    if matches!(block.codec, Codec::Levels(_))
+        && !expert_source_mode
+        && level_codec_row_body_rendered(plain_product_reduce, real_float, executes)
+    {
+        return PackedRowBody::Levels;
+    }
+    PackedRowBody::GenericLaneSpread
 }
 
 /// The reduce-extent multiple of a level-set format the row-blocked kernel renders: one block of

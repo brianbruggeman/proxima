@@ -31,7 +31,7 @@ pub(crate) mod token_split;
 
 use packed_row::{
     NO_PACKED_ROWS_REFUSAL, PackedRowBlock, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
-    classify_packed_row_block_facts, level_reads_per_lane, level_stage_words,
+    classify_packed_row_block_facts, level_reads_per_lane, level_stage_words, packed_row_body,
     packed_row_block_token_total, packed_row_header_hoist, scalar_run_read, typed_field_planned,
 };
 
@@ -241,6 +241,10 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_rows = rows;
         op.packed_row_block = block;
         op.packed_row_header_hoist = packed_row_header_hoist(op, executes);
+        op.packed_row_body = op
+            .packed_row_block
+            .as_ref()
+            .map(|block| packed_row_body(op, block, executes));
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);

@@ -26,7 +26,9 @@ use proxima_tensor::{
     map,
 };
 #[cfg(feature = "metal")]
-use proxima_tensor::{ContractionForm, Executes};
+use proxima_numeric::float_layout::NAMED_LAYOUTS;
+#[cfg(feature = "metal")]
+use proxima_tensor::{ContractionForm, Executes, PackedRowBody, PackedRowReference};
 
 use proxima_numeric::float_layout::FloatLayout;
 #[cfg(feature = "metal")]
@@ -13893,6 +13895,185 @@ fn lower_declines_the_packed_row_block_for_a_narrow_routed_activation() {
         break;
     }
     assert!(checked_wide, "no format admits the wide routed activation");
+}
+
+#[cfg(feature = "metal")]
+fn reshape_packed_row_for_body_selection(bound: &mut BoundOp, shape: usize) {
+    match shape {
+        1 => {
+            if let BoundOpKind::Reduce { element_body, .. } = &mut bound.kind {
+                element_body.steps.push(proxima_tensor::BodyStep {
+                    op: ScalarOp::Negate,
+                    args: vec![StepArg::Step(0)],
+                });
+            }
+        }
+        2 => {
+            if let BoundOpKind::Reduce { reduce_op, .. } = &mut bound.kind {
+                *reduce_op = ScalarOp::Maximum;
+            }
+        }
+        3 => {
+            if let BoundOpKind::Reduce { epilogue_body, .. } = &mut bound.kind {
+                *epilogue_body = ComposedBody {
+                    steps: vec![proxima_tensor::BodyStep {
+                        op: ScalarOp::Add,
+                        args: vec![StepArg::Operand(0), StepArg::Operand(0)],
+                    }],
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lowered_packed_row_body_equals_metals_select_over_every_format() {
+    let fixture = packed_row_multi_token_op(1, 256, 64);
+    let weight_node = fixture.operands()[0].0;
+    let metal_facts = executes();
+    let word_layout = metal_facts
+        .word_layout
+        .expect("metal states its word layout");
+    let half_dtype = Codec::every()
+        .filter_map(|format| format.to_dtype())
+        .find(|dtype| {
+            matches!(dtype, DType::Layout(layout) if !layout.is_integer() && layout.width() < word_layout.width())
+        })
+        .expect("a codec decodes to a float layout narrower than the word");
+    let integer_dtype = NAMED_LAYOUTS
+        .iter()
+        .find(|(layout, _name)| layout.is_integer())
+        .map(|(layout, _name)| DType::Layout(*layout))
+        .expect("a named layout is an integer layout");
+    let dtypes: [(&str, DType); 3] = [
+        ("word", DType::Layout(word_layout)),
+        ("half", half_dtype),
+        ("integer", integer_dtype),
+    ];
+    let shapes: [&str; 4] = [
+        "plain product",
+        "negated product",
+        "non-add reduce",
+        "with epilogue",
+    ];
+    let facts_cells: [(&str, Executes, bool); 3] = [
+        ("metal default", metal_facts, false),
+        (
+            "metal without references",
+            executes().with_packed_row_references(&[]),
+            true,
+        ),
+        ("cpu", Executes::CPU, false),
+    ];
+    let (mut compared, mut admitted, mut declined) = (0, 0, 0);
+    let (mut reference_count, mut levels_count, mut flat_count) = (0, 0, 0);
+    let (mut planes_count, mut generic_count, mut expert_with_block) = (0, 0, 0);
+    for format in Codec::every() {
+        for (dtype_name, dtype) in &dtypes {
+            for (shape_index, shape_name) in shapes.iter().enumerate() {
+                let mut bound = reading_packed(fixture.clone(), weight_node, format);
+                bound.dtype = *dtype;
+                reshape_packed_row_for_body_selection(&mut bound, shape_index);
+                for expert_source_mode in [false, true] {
+                    for (facts_name, cell_facts, references_removed) in &facts_cells {
+                        let facts = cell_facts.with_unsafe_expert_sources(expert_source_mode);
+                        let mut ops = [bound.clone()];
+                        lower(&mut ops, NumericPolicy::default(), &facts);
+                        let lowered_op = &ops[0];
+                        let case = format!(
+                            "{format:?} {dtype_name} {shape_name} expert {expert_source_mode} {facts_name}"
+                        );
+                        assert_eq!(
+                            lowered_op.packed_row_body.is_some(),
+                            lowered_op.packed_row_block.is_some(),
+                            "{case}"
+                        );
+                        compared += 1;
+                        if expert_source_mode && lowered_op.packed_row_block.is_some() {
+                            expert_with_block += 1;
+                        }
+                        match lowered_op.packed_row_body {
+                            Some(PackedRowBody::Reference(_)) => reference_count += 1,
+                            Some(PackedRowBody::Levels) => levels_count += 1,
+                            Some(PackedRowBody::FlatByteRun) => flat_count += 1,
+                            Some(PackedRowBody::Planes) => planes_count += 1,
+                            Some(PackedRowBody::GenericLaneSpread) => generic_count += 1,
+                            None => {}
+                        }
+                        if lowered_op.packed_row_body.is_some() {
+                            admitted += 1;
+                        } else {
+                            declined += 1;
+                        }
+                        if let Some(block) = &lowered_op.packed_row_block {
+                            let BoundOpKind::Reduce { reduce_op, .. } = &lowered_op.kind else {
+                                panic!("{case}: a packed-row block is always a reduce");
+                            };
+                            let selected = PackedBodySelect::for_op(
+                                lowered_op,
+                                *reduce_op,
+                                block,
+                                expert_source_mode,
+                                &metal_facts,
+                            );
+                            let mut expected = match selected {
+                                PackedBodySelect::Q5KGgmlPort => {
+                                    PackedRowBody::Reference(PackedRowReference::HighPlanePort)
+                                }
+                                PackedBodySelect::SubBlockRendered => {
+                                    PackedRowBody::Reference(PackedRowReference::SubBlock)
+                                }
+                                PackedBodySelect::Q4_0Reference => {
+                                    PackedRowBody::Reference(PackedRowReference::FlatPair)
+                                }
+                                PackedBodySelect::FlatRendered => PackedRowBody::FlatByteRun,
+                                PackedBodySelect::BlockRendered => PackedRowBody::Planes,
+                                PackedBodySelect::LevelsRendered => PackedRowBody::Levels,
+                                PackedBodySelect::Generic => PackedRowBody::GenericLaneSpread,
+                            };
+                            if *references_removed
+                                && matches!(expected, PackedRowBody::Reference(_))
+                            {
+                                expected = PackedRowBody::GenericLaneSpread;
+                            }
+                            assert_eq!(
+                                lowered_op.packed_row_body,
+                                Some(expected),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 0, "no case was compared");
+    assert!(admitted > 0, "no case was admitted, so the equality is vacuous");
+    assert!(declined > 0, "no case was declined, so the equality is vacuous");
+    assert!(reference_count > 0, "no reference body was selected");
+    assert!(levels_count > 0, "no level body was selected");
+    assert!(flat_count > 0, "no flat byte-run body was selected");
+    assert!(planes_count > 0, "no plane body was selected");
+    assert!(generic_count > 0, "no generic body was selected");
+    assert_eq!(expert_with_block, 0, "expert source mode admitted a block");
+    assert_eq!(
+        (
+            compared,
+            admitted,
+            declined,
+            reference_count,
+            levels_count,
+            flat_count,
+            planes_count,
+            generic_count,
+            expert_with_block
+        ),
+        (2736, 220, 2516, 6, 8, 4, 20, 182, 0),
+        "compared, admitted, declined, reference, levels, flat byte-run, planes, generic, \
+         expert with a block; recorded from the oracle comparison"
+    );
 }
 
 #[cfg(feature = "metal")]
