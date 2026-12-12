@@ -268,6 +268,13 @@ pub struct TiledContractionFacts {
     pub block_k: Option<u64>,
     /// Whether a dense batched matmul with no packed weight may take the tile.
     pub dense_admitted: bool,
+    /// Output features one tile covers, e.g. `64`; `None` when the device states no dense tile.
+    pub tile_feature_extent: Option<u64>,
+    /// Output tokens one tile covers, e.g. `32`; `None` when the device states no dense tile.
+    pub tile_token_extent: Option<u64>,
+    /// Tiles (times batch depth) a dense dispatch needs to occupy the device; `None` when the
+    /// device states no dense tile.
+    pub dense_min_threadgroups: Option<u64>,
     /// Block layouts the device keeps off the tile, the same-binary A/B control for one layout;
     /// empty keeps none off.
     pub excluded_layouts: &'static [BlockLayout],
@@ -282,6 +289,9 @@ impl TiledContractionFacts {
         max_grouped_token_axes: None,
         block_k: None,
         dense_admitted: false,
+        tile_feature_extent: None,
+        tile_token_extent: None,
+        dense_min_threadgroups: None,
         excluded_layouts: &[],
     };
 
@@ -329,6 +339,21 @@ impl TiledContractionFacts {
                 _ => None,
             },
             dense_admitted: self.dense_admitted && other.dense_admitted,
+            tile_feature_extent: match (self.tile_feature_extent, other.tile_feature_extent) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            tile_token_extent: match (self.tile_token_extent, other.tile_token_extent) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            dense_min_threadgroups: match (
+                self.dense_min_threadgroups,
+                other.dense_min_threadgroups,
+            ) {
+                (Some(left), Some(right)) => Some(if left > right { left } else { right }),
+                _ => None,
+            },
             excluded_layouts: if self.excluded_layouts.is_empty() {
                 other.excluded_layouts
             } else {

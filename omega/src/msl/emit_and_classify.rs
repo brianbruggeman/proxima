@@ -3011,6 +3011,7 @@ pub(super) fn lowered_tiled_block(
     {
         let tile = resolved
             .contraction_tile
+            .filter(|tile| !tile.plain_weight)
             .ok_or(TiledGemmRejection::NotLowered)?;
         let (weight, codec) = (tile.weight_slot, tile.weight_format);
         let other = 1 - weight;
@@ -3818,56 +3819,6 @@ pub(super) fn flat_lane_run(resolved: &BoundOp, block: &PackedRowBlock) -> Optio
     let flat = resolved.packed_row_body == Some(PackedRowBody::FlatByteRun);
     let run_bytes = usize::try_from(resolved.packed_row_lane_run_bytes.filter(|_| flat)?).ok()?;
     LaneRun::derive(&block.codec.block_layout()?, run_bytes)
-}
-
-/// Public diagnostic seam for `classify_dense_batched_gemm` -- same shape
-/// as [`TiledGemmRejection`], one variant per `return` site in that
-/// function's own condition order, so a caller printing `{rejection:?}`
-/// sees exactly which condition gave up instead of an inferred guess.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DenseBatchedGemmRejection {
-    /// The `metal-tiled-gemm` feature is not compiled in.
-    FeatureDisabled,
-    /// `EmitKnobs::tiled_gemm_dense` is explicitly off -- default ON, so
-    /// unset admits and only this explicit disable falls back to the
-    /// cooperative-reduce path this switch's existence used to be a no-op
-    /// for.
-    EnvDisabled,
-    /// Numeric policy does not grant a rewrite required by matrix accumulation.
-    NumericPolicyDenied(NumericRewrite),
-    /// Not a `Reduce { keep: Keep::Reduce, .. }` at all.
-    NotReduceKeepReduce,
-    /// Every axis in `resolved.extents` is an output axis -- there is no
-    /// reduction axis at all.
-    NoReduceDim,
-    /// More than one reduce dim, but they do NOT nest contiguously for both
-    /// operands -- see `axes_fold_contiguously`.
-    ReduceDimsNotContiguous { reduce_dims: Vec<u16> },
-    /// `epilogue_broadcast_axes` is non-empty -- the broadcast-reduce
-    /// epilogue has no renderer on this tail; see
-    /// [`TiledGemmRejection::BroadcastEpilogueNotSupported`]'s own doc.
-    BroadcastEpilogueNotSupported,
-    /// Neither operand exclusively owns a "row" (feature) axis, or neither
-    /// exclusively owns a "column" (token) axis -- an output axis is
-    /// exclusively owned when exactly one of the two operands reads a
-    /// nonzero stride on it; every other axis (both real, or both zero) is a
-    /// batch axis instead. A plain matmul needs at least one of each of the
-    /// first two categories.
-    AxisOwnershipAmbiguous,
-    /// The token or feature group has more than one axis, but they do NOT
-    /// nest contiguously (for the owning operand, or for the op's own
-    /// output layout).
-    AxisGroupNotContiguous,
-    /// `lower` decided the batched contraction form is not `Tiled`; its
-    /// logged cause says why.
-    LoweredFormRowwise,
-    /// The tile grid (row tiles x column tiles x batch depth) holds fewer threadgroups than
-    /// `crate::sized::DENSE_TILED_MIN_THREADGROUPS`: too few to occupy the device.
-    GridBelowMinimum {
-        threadgroups: u64,
-        min_threadgroups: u64,
-    },
 }
 
 /// The dense (unquantized) counterpart to [`TiledGemmBlock`]: two DENSE

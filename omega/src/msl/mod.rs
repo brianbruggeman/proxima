@@ -171,7 +171,7 @@ pub(crate) use emit_and_classify::kernel_cache_key_for_grid_with_layout;
 ))]
 pub(crate) use emit_and_classify::validate_attention_variant_storage;
 pub use emit_and_classify::*;
-pub use crate::lowering::tiled_tile::TiledGemmRejection;
+pub use crate::lowering::tiled_tile::{DenseBatchedGemmRejection, TiledGemmRejection};
 pub use emit_knobs::{EmitKnobs, ReductionLiteral};
 pub(crate) use executes::{
     METAL_ATTENTION, default_packed_row_executes, stated_activation_rows_per_fold,
@@ -321,6 +321,8 @@ pub(crate) mod tests;
 mod contraction_pin_tests;
 #[cfg(all(test, feature = "metal-tiled-gemm"))]
 mod tiled_key_golden_tests;
+#[cfg(all(test, feature = "metal-tiled-gemm"))]
+mod dense_tile_equivalence_tests;
 #[cfg(all(test, feature = "metal-tiled-gemm"))]
 mod tiled_tile_equivalence_tests;
 #[cfg(test)]

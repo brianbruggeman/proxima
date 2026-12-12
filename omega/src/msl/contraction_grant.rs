@@ -74,6 +74,9 @@ const fn staged_table<const COUNT: usize>() -> [(NumericFormat, u32); COUNT] {
 
 static DECODE_BLOCK_EXTENT: [(NumericFormat, u32); staged_count()] = staged_table();
 
+/// Whether the dense batched tile is compiled in; without it the device states no tile extents.
+const DENSE_TILE: bool = cfg!(feature = "metal-tiled-gemm");
+
 /// The tiled-contraction inputs `tiled_contraction_tile_for` reads today, from the same knobs, feature
 /// gates and constants, so the supplied values equal its inputs by construction.
 fn tiled_facts(knobs: &EmitKnobs) -> TiledContractionFacts {
@@ -85,6 +88,9 @@ fn tiled_facts(knobs: &EmitKnobs) -> TiledContractionFacts {
         max_grouped_token_axes: u32::try_from(GROUPED_MAX_TOKEN_AXES).ok(),
         block_k: Some(crate::sized::TILED_GEMM_BLOCK_K),
         dense_admitted: knobs.tiled_gemm_dense,
+        tile_feature_extent: DENSE_TILE.then_some(crate::sized::TILED_GEMM_BLOCK_M),
+        tile_token_extent: DENSE_TILE.then_some(crate::sized::TILED_GEMM_BLOCK_N),
+        dense_min_threadgroups: DENSE_TILE.then_some(crate::sized::DENSE_TILED_MIN_THREADGROUPS),
         excluded_layouts: if knobs.tiled_gemm_q4_0 {
             &[]
         } else {

@@ -33,7 +33,7 @@ pub(crate) mod packed_row;
 pub(crate) mod token_split;
 pub(crate) mod tiled_tile;
 
-use tiled_tile::tiled_contraction_tile_for;
+use tiled_tile::{dense_batched_contraction_tile_for, tiled_contraction_tile_for};
 
 use packed_row::{
     NO_PACKED_ROWS_REFUSAL, PackedRowBlock, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
@@ -234,13 +234,13 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             .map(|facts| contraction_form(facts, executes));
         op.contraction_weight_stage =
             slot.and_then(|slot| contraction_weight_stage(op, slot, policy, executes));
-        write_contraction_tile(op, policy, executes);
-        debug_rowwise_contraction(op, "contraction_form", product.as_ref(), executes);
-        write_row_tile(op, executes);
         let batched = dense_batched_tile(op);
         op.batched_contraction_form = batched
             .as_ref()
             .map(|tile| contraction_form(tile, executes));
+        write_contraction_tile(op, policy, executes);
+        debug_rowwise_contraction(op, "contraction_form", product.as_ref(), executes);
+        write_row_tile(op, executes);
         if batched.is_some() {
             debug_rowwise_contraction(op, "batched_contraction_form", batched.as_ref(), executes);
         }
@@ -1296,7 +1296,9 @@ fn contraction_tile_for(
 fn write_contraction_tile(op: &mut BoundOp, policy: NumericPolicy, grant: &Executes) {
     op.contraction_tile = None;
     let Some(stage) = grant.contraction.and_then(|limits| limits.stage) else {
-        op.contraction_tile = tiled_contraction_tile_for(op, grant).ok();
+        op.contraction_tile = tiled_contraction_tile_for(op, grant)
+            .ok()
+            .or_else(|| dense_batched_contraction_tile_for(op, policy, grant).ok());
         return;
     };
     op.contraction_tile = contraction_tile_for(op, policy, grant, ContractionForm::Tiled, stage)
