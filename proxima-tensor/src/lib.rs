@@ -287,7 +287,7 @@ pub use bind::{
     BoundOpKind, BoundOperand, CachedAttentionArithmetic, CachedAttentionForm, ComposedBody,
     ContractionLimits, DeviceLimits, DeviceMemory, Executes, FlashLimits, FlashSchedule, Form,
     FormSet, INDEX32_REACH_LIMIT, Layout, Lookup, MoeWeighting, PackedRowBlock, PackedRowBody,
-    PackedRowReference, ReduceLimits, Refusal, ScorePlanes, StageGeometry,
+    PackedRowReference, ReduceLimits, Refusal, ScorePlanes, StageGeometry, StagedMatvecOperands,
     StepArg, bind, bind_unfused, bind_with_fusion, bind_with_fusion_for,
     bind_without_reduce_epilogue_fusion, block_node_ids, cached_attention_base_operands,
     correct_packed_matmul_layouts, dead_resolved_nodes, decode_split_shape_fits,

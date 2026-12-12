@@ -97,6 +97,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         staged_matvec_rows: first.staged_matvec_rows,
         staged_matvec_in_group_memory: first.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: first.staged_matvec_per_gather_slot,
+        staged_matvec_operands: first.staged_matvec_operands.clone(),
         activation_rows_per_fold: first.activation_rows_per_fold,
         quantize_groups: first.quantize_groups,
         quantize_block_width: first.quantize_block_width,

@@ -165,6 +165,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         staged_matvec_rows: original.staged_matvec_rows,
         staged_matvec_in_group_memory: original.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: original.staged_matvec_per_gather_slot,
+        staged_matvec_operands: original.staged_matvec_operands.clone(),
         activation_rows_per_fold: original.activation_rows_per_fold,
         quantize_groups: original.quantize_groups,
         quantize_block_width: original.quantize_block_width,

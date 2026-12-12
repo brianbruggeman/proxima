@@ -17,7 +17,7 @@ use proxima_tensor::contraction_form_cause;
 use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionForm, ContractionLimits, ContractionTile, Executes, Form,
     Keep, Layout, Missing, NodeId, ProductContraction, ReduceInit, ReduceLimits, ScalarOp,
-    StageGeometry,
+    StageGeometry, StagedMatvecOperands,
     Staging, StepArg, axis_ownership, contraction_form, dense_batched_contraction,
     gathered_operand_count, granted_limits, is_int8_run_layout, is_product_of, product_contraction,
     quantize_rule_is_served, unit_batched_product_contraction,
@@ -207,9 +207,12 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_lane_run = reduce_lane_run(op, executes);
         op.reduce_width = lane_run_width(op, executes);
         let staged = staged_matvec_schedule(op, policy, executes);
-        op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
-        op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
-        op.staged_matvec_per_gather_slot = staged.is_some_and(|(_, _, per_slot)| per_slot);
+        op.staged_matvec_rows = staged.as_ref().map(|(rows, _, _, _)| *rows);
+        op.staged_matvec_in_group_memory =
+            staged.as_ref().is_some_and(|(_, in_group, _, _)| *in_group);
+        op.staged_matvec_per_gather_slot =
+            staged.as_ref().is_some_and(|(_, _, per_slot, _)| *per_slot);
+        op.staged_matvec_operands = staged.map(|(_, _, _, operands)| operands);
         op.activation_rows_per_fold = executes
             .activation_rows_per_fold
             .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
@@ -1447,14 +1450,14 @@ fn lean_gather_admits(
 
 /// The packed int8 staged matvec's schedule for `op`, when the op, the numeric policy and the
 /// device's facts admit it: `(rows per warp, activation staged in group memory, activation per
-/// gather slot)`. The activation stages in group memory when its int8 codes and scales fit
+/// gather slot, operand slots)`. The activation stages in group memory when its int8 codes and scales fit
 /// `executes.stage_budget_bytes`; a longer one is quantized by a pre-pass into global scratch,
 /// and an activation a `BlockQuantize` already produced is read in place.
 fn staged_matvec_schedule(
     op: &BoundOp,
     policy: NumericPolicy,
     executes: &Executes,
-) -> Option<(u32, bool, bool)> {
+) -> Option<(u32, bool, bool, StagedMatvecOperands)> {
     let limits = granted_limits(policy, executes)?;
     let budget = executes.stage_budget_bytes?;
     if !op.dtype.is_float() || op.dtype.bits() != ACTIVATION_FLOAT_BITS {
@@ -1566,7 +1569,12 @@ fn staged_matvec_schedule(
                 output_total,
                 executes.multiprocessors.unwrap_or(0),
             );
-            (rows, in_group, per_slot)
+            let operands = StagedMatvecOperands {
+                weight: weight_slot,
+                activation: activation_slot,
+                external,
+            };
+            (rows, in_group, per_slot, operands)
         })
 }
 

@@ -307,6 +307,10 @@ pub struct BoundOp {
     /// activation shared by every row. Meaningless while `staged_matvec_rows` is `None`. Written
     /// by `lower`; `false` until then.
     pub staged_matvec_per_gather_slot: bool,
+    /// The operand slots and external activation layout the staged matvec reads, e.g. weight 0,
+    /// activation 1, no external layout for a plain f32 activation. `None` with
+    /// `staged_matvec_rows`. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub staged_matvec_operands: Option<StagedMatvecOperands>,
     /// Activation (token) rows one fold of the packed-row matvec reads against a single streamed
     /// weight row, e.g. `Some(2)` for a two-row verify step: the smallest power of two holding the
     /// op's token rows, capped at the device's `activation_rows_per_fold`. `None` when the op is
@@ -503,6 +507,19 @@ pub enum PackedRowBody {
     Planes,
     /// the generic lane-spread preamble plus its per-layout decode arms
     GenericLaneSpread,
+}
+
+/// The operand slots the packed int8 staged matvec reads, decided by `lower` from the
+/// operands' own formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedMatvecOperands {
+    /// operand index of the packed weight
+    pub weight: usize,
+    /// operand index of the activation
+    pub activation: usize,
+    /// block layout of an activation a `BlockQuantize` already produced, read in place;
+    /// `None` when the activation is plain and staged or pre-passed instead
+    pub external: Option<BlockLayout>,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -1081,6 +1098,7 @@ impl BoundOp {
             staged_matvec_rows: None,
             staged_matvec_in_group_memory: false,
             staged_matvec_per_gather_slot: false,
+            staged_matvec_operands: None,
             activation_rows_per_fold: None,
             attention_per_query_head_grid: false,
             attention_splits: None,
@@ -1688,6 +1706,7 @@ impl BoundOp {
             staged_matvec_rows: self.staged_matvec_rows,
             staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,
+            staged_matvec_operands: self.staged_matvec_operands.clone(),
             activation_rows_per_fold: self.activation_rows_per_fold,
             attention_per_query_head_grid: self.attention_per_query_head_grid,
             attention_splits: self.attention_splits,

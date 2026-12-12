@@ -895,32 +895,66 @@ mod tests {
         let policy = NumericPolicy::default().with_activation_quantization(true);
         let (mut admitted, mut declined, mut in_group, mut scratch, mut per_slot) = (0, 0, 0, 0, 0);
         let mut compared = 0;
-        for device in [
-            EmitDevice {
-                multiprocessors: MULTIPROCESSORS,
-            },
-            EmitDevice::default(),
+        for (target, device) in [
+            (
+                Target::CUDA,
+                EmitDevice {
+                    multiprocessors: MULTIPROCESSORS,
+                },
+            ),
+            (Target::CUDA, EmitDevice::default()),
+            (
+                Target::HIP,
+                EmitDevice {
+                    multiprocessors: MULTIPROCESSORS,
+                },
+            ),
         ] {
-            let grant = executes_on(&Target::CUDA, device);
+            let grant = executes_on(&target, device);
             for op in cases(&Numerics::default()) {
                 let mut lowered = [op.clone()];
                 lower(&mut lowered, policy, &grant);
                 let [lowered] = lowered;
                 let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
-                let plan = staged_matvec_plan(Target::CUDA, &lowered, &quantized);
+                let plan = staged_matvec_plan(target, &lowered, &quantized);
                 compared += 1;
+                if target == Target::HIP {
+                    assert_eq!(
+                        lowered.staged_matvec_rows, None,
+                        "HIP grants no int8 dot, so lower declines every staged matvec: {:?}",
+                        op.operands()
+                    );
+                }
                 match plan {
                     Some(plan) => {
                         admitted += 1;
                         in_group += usize::from(plan.rows_in_shared());
                         scratch += usize::from(plan.scratch);
                         per_slot += usize::from(plan.activation_per_slot);
+                        let operands = lowered.staged_matvec_operands.as_ref().expect(
+                            "an admitted staged matvec carries the operand slots lower decided",
+                        );
+                        assert_eq!(
+                            operands.weight, plan.weight_slot,
+                            "lowered weight slot is the plan's: {:?}",
+                            op.operands()
+                        );
+                        assert_eq!(
+                            operands.activation, plan.activation_slot,
+                            "lowered activation slot is the plan's: {:?}",
+                            op.operands()
+                        );
+                        assert_eq!(
+                            operands.external, plan.external,
+                            "lowered external layout is the plan's: {:?}",
+                            op.operands()
+                        );
                         assert!(
                             plan.rows >= 1 && plan.rows <= plan.dot.rows_per_warp,
                             "lowered rows stay within the codec's own dot rows: {:?}",
                             op.operands()
                         );
-                        if device == EmitDevice::default() {
+                        if target == Target::CUDA && device == EmitDevice::default() {
                             assert_eq!(
                                 plan.rows, plan.dot.rows_per_warp,
                                 "with no device count the lowered rows are the dot's preferred rows: {:?}",
@@ -935,6 +969,11 @@ mod tests {
                             "an op lowered as staged is a render refusal on CUDA: {:?}",
                             op.operands()
                         );
+                        assert_eq!(
+                            lowered.staged_matvec_operands, None,
+                            "a declined staged matvec carries no operand slots: {:?}",
+                            op.operands()
+                        );
                     }
                 }
             }
@@ -944,6 +983,11 @@ mod tests {
             "{admitted} {declined} {in_group} {scratch} {per_slot}"
         );
         assert_eq!(compared, admitted + declined);
+        assert_eq!(
+            (compared, admitted, declined, in_group, scratch, per_slot),
+            (1944, 648, 1296, 136, 48, 96),
+            "staged schedule counters over every packed format on CUDA and HIP"
+        );
         std::eprintln!(
             "staged schedule cases compared: {compared} admitted {admitted} declined {declined} in_group {in_group} scratch {scratch} per_slot {per_slot}"
         );
