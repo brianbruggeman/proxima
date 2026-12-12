@@ -408,6 +408,24 @@ pub enum InteropError {
         found: usize,
     },
 
+    /// A `{family}.ple.*` constant cannot produce an `i32` row index: an
+    /// n-gram size below 2, a zero head count, a zero head vocabulary, or a
+    /// head offset plus vocabulary past `i32::MAX`.
+    #[error("gguf metadata key {key:?} cannot produce a row index: {detail}")]
+    HashedNgramConstant { key: String, detail: String },
+
+    /// A hashed n-gram row was asked for at a position the committed token
+    /// history does not reach.
+    #[error("token history has {history} entries but position {position} was asked for")]
+    TokenHistoryTooShort { position: usize, history: usize },
+
+    /// A position is fed by an embedding input rather than a token; the
+    /// hashed n-gram rows hash token ids and have no embedding to hash.
+    #[error(
+        "position {position} is fed by an embedding, not a token; hashed n-gram rows need a token history"
+    )]
+    EmbeddingFedPosition { position: usize },
+
     /// The checkpoint family was recognized from its header, but its
     /// architecture-specific forward program has not been supplied yet.
     /// This is deliberately distinct from an unknown architecture or a

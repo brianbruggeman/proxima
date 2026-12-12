@@ -1003,6 +1003,8 @@ impl<'file> LoadedModel<'file> {
         kv_pad_scratch: &'call mut [KvPadScratch],
         dense_attention_pad_scratch: &'call mut [DenseAttentionPadScratch],
         step_input_scratch: &'call mut Vec<StepInput>,
+        token_history: &[u32],
+        ple_rows_scratch: &'call mut Vec<i32>,
         device_resident: &[bool],
         device_codec: (Option<Codec>, Option<Codec>),
         named_blocks: &mut Vec<(&'call str, QuantizedBlock<'call>)>,
@@ -1012,6 +1014,23 @@ impl<'file> LoadedModel<'file> {
             "ids",
             QuantizedBlock::Int32(position_inputs.ids_i32.as_slice()),
         ));
+        if self.program.iter().any(|op| op.name() == Some("ple_rows")) {
+            let hashed =
+                self.ple_rows
+                    .as_ref()
+                    .ok_or_else(|| InteropError::MissingMetadataKey {
+                        key: alloc::format!("{}.ple.ngram_size", self.architecture.family),
+                    })?;
+            hashed.rows(
+                token_history,
+                new_start..new_start + new_count,
+                ple_rows_scratch,
+            )?;
+            named_blocks.push((
+                "ple_rows",
+                QuantizedBlock::Int32(ple_rows_scratch.as_slice()),
+            ));
+        }
         named_blocks.push((
             "eps",
             QuantizedBlock::Float32(position_inputs.epsilon.as_slice()),
@@ -3085,6 +3104,7 @@ impl<'file> LoadedModel<'file> {
         // output) -- cleared, never reallocated from scratch, at the top of
         // each closure invocation below.
         let mut step_input_scratch: Vec<StepInput> = Vec::new();
+        let mut ple_rows_scratch: Vec<i32> = Vec::new();
         let gdn_prefill_names: Vec<String> = (0..self.architecture.block_count as usize)
             .map(|layer| alloc::format!("gdn_prefill.{layer}.delta_out"))
             .collect();
@@ -4135,6 +4155,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &mut kv_pad_scratch,
                         &mut dense_attention_pad_scratch,
                         &mut step_input_scratch,
+                        &token_history,
+                        &mut ple_rows_scratch,
                         device_resident_view,
                         device_cache_codec,
                         &mut named_blocks,
@@ -7507,6 +7529,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             .map(|_| DenseAttentionPadScratch::new())
             .collect();
         let mut step_input_scratch: Vec<StepInput> = Vec::new();
+        let mut ple_rows_scratch: Vec<i32> = Vec::new();
 
         let mut named_blocks: Vec<(&str, QuantizedBlock)> = Vec::with_capacity(
             self.weights.owned.len()
@@ -7554,6 +7577,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
             &mut kv_pad_scratch,
             &mut dense_attention_pad_scratch,
             &mut step_input_scratch,
+            ids,
+            &mut ple_rows_scratch,
             &[],
             (None, None),
             &mut named_blocks,

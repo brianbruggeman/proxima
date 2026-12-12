@@ -491,6 +491,7 @@ pub(crate) fn step_input_names(descriptor: &ModelDescriptor, program: &[Op]) -> 
                     | "eps"
                     | "cached_len"
                     | "lm_head_row"
+                    | "ple_rows"
                     | proxima_tensor::op::SLIDING_CACHED_LEN_INPUT
             ) || name.starts_with("kv_cache.")
                 || name.starts_with("ssm_cache.")

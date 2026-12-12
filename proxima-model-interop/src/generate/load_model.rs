@@ -954,6 +954,10 @@ pub struct LoadedModel<'file> {
     pub(super) recurrent_readouts: Option<proxima_tensor::spec::RecurrentReadoutRoots>,
     pub(super) recurrent_routed_interval_hparams:
         Option<crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams>,
+    /// The header's `{family}.ple.*` hashed n-gram constants
+    /// (`super::hashed_ngram_rows::HashedNgramRows`) -- `None` for every
+    /// checkpoint that declares no `ple.ngram_size`.
+    pub(super) ple_rows: Option<super::hashed_ngram_rows::HashedNgramRows>,
     /// The single-range, device-resident-KV counterpart of `program`/
     /// `logits_root`/`layer_roots` above -- `None` unless this build was
     /// compiled with `metal-output-placement` AND this checkpoint took the

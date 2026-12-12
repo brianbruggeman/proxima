@@ -3145,6 +3145,7 @@ impl<'file> LoadedModel<'file> {
             recurrent_routed_interval_hparams: has_experts
                 .then(|| crate::recurrent_routed_interval::hparams::from_metadata(parsed).ok())
                 .flatten(),
+            ple_rows: super::hashed_ngram_rows::HashedNgramRows::from_header(parsed)?,
             model_name: crate::bind::metadata_str_opt(parsed, "general.name").map(String::from),
             checkpoint_bytes,
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -3441,6 +3442,7 @@ impl<'file> LoadedModel<'file> {
             recurrent,
             recurrent_readouts: readouts,
             recurrent_routed_interval_hparams: None,
+            ple_rows: None,
             // safetensors carries no `general.name`-equivalent key this
             // crate reads (`Self::model_name`'s own doc).
             model_name: None,
