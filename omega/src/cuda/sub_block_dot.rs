@@ -8,7 +8,9 @@ use proxima_numeric::int8_dot::chunk_byte_run;
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, affine, layout_name, rows_per_warp, scale_helpers, scale_read};
 use super::target::Target;
+use crate::backend::cuda::dialect::Cuda;
 use crate::cuda_layout::layout_load_cuda;
+use crate::render::Dialect;
 
 const NIBBLE_BITS: u8 = 4;
 const BYTE_BITS: usize = 8;
@@ -40,8 +42,8 @@ pub(super) fn sub_block_dot(target: Target, layout: &BlockLayout, parts: usize) 
     let code_bits = usize::from(NIBBLE_BITS) + high.as_ref().map_or(0, |plane| usize::from(plane.bits));
     let name = format!("{}_sb{}{}h{}", layout_name(layout), parts, if min.is_some() { "m" } else { "n" }, code_bits - 4);
     let mut helpers = scale_helpers(target, layout, &name)?;
-    helpers.push_str(&words_helper(&name, layout, &low, high.as_ref(), code_bits)?);
-    helpers.push_str(&scale_chunk_helpers(&name, sub.scale, usize::from(sub.count), parts)?);
+    helpers.push_str(&words_helper(target, &name, layout, &low, high.as_ref(), code_bits)?);
+    helpers.push_str(&scale_chunk_helpers(target, &name, sub.scale, usize::from(sub.count), parts)?);
     if let Some((field, coded)) = min {
         helpers.push_str(&min_chunk_helpers(target, &name, layout, *field, *coded, usize::from(sub.count))?);
     }
@@ -95,7 +97,7 @@ fn plane_word(tag: &str, mask: u32) -> String {
     )
 }
 
-fn words_helper(name: &str, layout: &BlockLayout, low: &ChunkPlane, high: Option<&ChunkPlane>, code_bits: usize) -> Option<String> {
+fn words_helper(target: Target, name: &str, layout: &BlockLayout, low: &ChunkPlane, high: Option<&ChunkPlane>, code_bits: usize) -> Option<String> {
     let mut pointers = plane_pointer("low", low)?;
     let mut code = format!("        unsigned int code = {};\n", plane_word("low", 0x0F0F_0F0F));
     if let Some(plane) = high {
@@ -104,8 +106,13 @@ fn words_helper(name: &str, layout: &BlockLayout, low: &ChunkPlane, high: Option
         code.push_str(&format!("        code |= ({}) << 4u;\n", plane_word("high", mask)));
     }
     let word = affine("code", layout.multiplier, layout.element.bias, code_bits)?;
+    let head = Cuda { target }.function(
+        "void",
+        &format!("{name}_i8x32"),
+        "const unsigned char *block, unsigned int chunk, int *words",
+    );
     Some(format!(
-        "__device__ __forceinline__ void {name}_i8x32(const unsigned char *block, unsigned int chunk, int *words) {{\n{pointers}    #pragma unroll\n    for (int word = 0; word < 8; word++) {{\n{code}        words[word] = {word};\n    }}\n}}\n"
+        "{head} {{\n{pointers}    #pragma unroll\n    for (int word = 0; word < 8; word++) {{\n{code}        words[word] = {word};\n    }}\n}}\n"
     ))
 }
 
@@ -127,7 +134,7 @@ fn field_read(tag: &str, plane: &Plane, count: usize) -> Option<String> {
     ))
 }
 
-fn sub_code_helper(function: &str, coded: &Coded, count: usize) -> Option<String> {
+fn sub_code_helper(target: Target, function: &str, coded: &Coded, count: usize) -> Option<String> {
     let low_bits = usize::from(coded.low.bits);
     let high_bits = coded.high.as_ref().map_or(0, |plane| usize::from(plane.bits));
     let total = low_bits + high_bits;
@@ -142,26 +149,29 @@ fn sub_code_helper(function: &str, coded: &Coded, count: usize) -> Option<String
         SignEncoding::TwosComplement => format!("((int)({value} << {}u)) >> {}", 32 - total, 32 - total),
         SignEncoding::Magnitude => return None,
     };
+    let head = Cuda { target }.function("int", function, "const unsigned char *block, unsigned int sub");
     Some(format!(
-        "__device__ __forceinline__ int {function}(const unsigned char *block, unsigned int sub) {{\n{reads}    return {signed} - ({});\n}}\n",
+        "{head} {{\n{reads}    return {signed} - ({});\n}}\n",
         coded.bias
     ))
 }
 
-fn scale_chunk_helpers(name: &str, coded: Coded, count: usize, parts: usize) -> Option<String> {
-    let mut helpers = sub_code_helper(&format!("{name}_sub_scale"), &coded, count)?;
+fn scale_chunk_helpers(target: Target, name: &str, coded: Coded, count: usize, parts: usize) -> Option<String> {
+    let mut helpers = sub_code_helper(target, &format!("{name}_sub_scale"), &coded, count)?;
+    let head = Cuda { target }.function("float", &format!("{name}_chunk_scale"), "const unsigned char *block, unsigned int chunk, unsigned int part");
     helpers.push_str(&format!(
-        "__device__ __forceinline__ float {name}_chunk_scale(const unsigned char *block, unsigned int chunk, unsigned int part) {{\n    return {name}_scale(block) * (float){name}_sub_scale(block, chunk * {parts}u + part);\n}}\n"
+        "{head} {{\n    return {name}_scale(block) * (float){name}_sub_scale(block, chunk * {parts}u + part);\n}}\n"
     ));
     Some(helpers)
 }
 
 fn min_chunk_helpers(target: Target, name: &str, layout: &BlockLayout, field: Field, coded: Coded, count: usize) -> Option<String> {
     let read = scale_read(&field)?;
-    let mut helpers = sub_code_helper(&format!("{name}_sub_min"), &coded, count)?;
+    let mut helpers = sub_code_helper(target, &format!("{name}_sub_min"), &coded, count)?;
     helpers.push_str(&layout_load_cuda(target, field.layout, &format!("{name}_min_code")).ok()?);
+    let head = Cuda { target }.function("float", &format!("{name}_chunk_min"), "const unsigned char *block, unsigned int chunk");
     helpers.push_str(&format!(
-        "__device__ __forceinline__ float {name}_chunk_min(const unsigned char *block, unsigned int chunk) {{\n    return {}.0f * {name}_min_code({read}) * (float){name}_sub_min(block, chunk);\n}}\n",
+        "{head} {{\n    return {}.0f * {name}_min_code({read}) * (float){name}_sub_min(block, chunk);\n}}\n",
         layout.min_multiplier
     ));
     Some(helpers)
