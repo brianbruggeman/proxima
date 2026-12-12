@@ -13796,15 +13796,26 @@ fn lower_writes_the_packed_header_hoist_as_the_classifier_decided_over_every_pac
             let weight_node = fixture.operands()[0].0;
             let bound = reading_packed(fixture.clone(), weight_node, format);
             for (variant, knobs) in &variants {
+                let expected_of = |op: &BoundOp| -> bool {
+                    let Some(block) = &op.packed_row_block else {
+                        return false;
+                    };
+                    let BoundOpKind::Reduce { reduce_op, .. } = &op.kind else {
+                        return false;
+                    };
+                    let quantized = op.operand_formats().collect::<Vec<_>>();
+                    fast_q4_0_admitted(op, &quantized, block, *reduce_op, false)
+                        && packed_row_block_token_total(block, &op.extents) > 1
+                        && executes_for(knobs).header_hoists(&block.codec)
+                };
                 let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
-                let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
-                let oracle = q4_0_multi_row_hoist_active(&lowered_op, &quantized, knobs);
+                let expected = expected_of(&lowered_op);
                 assert_eq!(
-                    lowered_op.packed_row_header_hoist, oracle,
+                    lowered_op.packed_row_header_hoist, expected,
                     "{format:?} {fixture_name} {variant}"
                 );
                 compared += 1;
-                if oracle {
+                if expected {
                     admitted += 1;
                 } else {
                     declined += 1;
@@ -13816,15 +13827,13 @@ fn lower_writes_the_packed_header_hoist_as_the_classifier_decided_over_every_pac
                     NumericPolicy::default(),
                     knobs,
                 );
-                let stripped_quantized = stripped.operand_formats().collect::<Vec<_>>();
-                let stripped_oracle =
-                    q4_0_multi_row_hoist_active(&stripped, &stripped_quantized, knobs);
+                let stripped_expected = expected_of(&stripped);
                 assert_eq!(
-                    stripped.packed_row_header_hoist, stripped_oracle,
+                    stripped.packed_row_header_hoist, stripped_expected,
                     "{format:?} {fixture_name} {variant} stripped"
                 );
                 compared += 1;
-                if stripped_oracle {
+                if stripped_expected {
                     admitted += 1;
                 } else {
                     declined += 1;
@@ -13833,15 +13842,9 @@ fn lower_writes_the_packed_header_hoist_as_the_classifier_decided_over_every_pac
         }
     }
     println!("header hoist compared={compared} admitted={admitted} declined={declined}");
-    assert!(compared > 0, "no case was compared");
-    assert!(
-        admitted > 0,
-        "no case was admitted, so the equality is vacuous for admission"
-    );
-    assert!(
-        declined > 0,
-        "no case was declined, so the equality is vacuous for decline"
-    );
+    assert_eq!(compared, 4864, "every format x fixture x knob cell x both ops");
+    assert_eq!(admitted, 6, "only the hoist-on multi-token word cases admit");
+    assert_eq!(declined, 4858, "everything else declines");
 }
 
 #[cfg(feature = "metal")]

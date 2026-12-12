@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 22;
+const BACKEND_DECISIONS: usize = 21;
 const KERNEL_BODY_FILES: usize = 18;
 const INFER_SITES: usize = 18;
 const BIND_SITES: usize = 5;
@@ -33,7 +33,7 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 22] = [
+const DECISION_SITES: [DecisionSite; 21] = [
     site("2.4", &[MSL_EMIT], "fn classify_tiled_gemm("),
     site("2.4", &[MSL_EMIT], "fn classify_dense_batched_gemm("),
     site(
@@ -77,7 +77,6 @@ const DECISION_SITES: [DecisionSite; 22] = [
         &[BACKEND_RS, ARENA_PLAN],
         "fn set_command_buffer_chunks(",
     ),
-    site("2.7", &[MSL_EMIT], "fn q4_0_multi_row_hoist_active("),
     site(
         "2.7",
         &["omega/src/msl/index_narrowing.rs"],

@@ -1405,74 +1405,10 @@ pub(super) fn packed_row_block_grouped_axes(
         .then_some((selected_axis, out_axis)))
 }
 
-/// Whether [`push_packed_row_multi_row_body`]'s `Codec::Q4_0` fast arm
-/// (`push_packed_row_multi_row_q4_0_body`) would actually render for this
-/// op -- the same structural gates that function's own `fast_q4_0` local
-/// checks, minus `expert_source_mode` (not available at cache-key time; see
-/// below) and `token_total > 1` (folded in via `packed_row_block`'s own
-/// `PackedRowBlock` match, same as every other packed-row cache-key
-/// predicate on this page). Every structural axis this depends on --
-/// codec, `element_type`/dtype, gather state -- is already folded into
-/// [`crate::identity::kernel_identity`] independently (`_c` codec token,
-/// `_half`/`_wide`, `gather_bits`), so the ONLY new information this
-/// contributes is the `PROXIMA_Q4_0_MULTI_ROW_HOIST` env bit itself --
-/// matching [`Self`]'s sibling `packed_row_block_rows_override` posture one
-/// line up.
-///
-/// `expert_source_mode` (a caller-supplied bool `kernel_cache_key` itself
-/// has no parameter for) is assumed here to coincide with `weight_gathered`
-/// (`push_packed_row_multi_row_body`'s own doc: a routed expert's weight
-/// base is ALWAYS gathered once per token) -- so checking `!weight_gathered`
-/// alone reproduces `!expert_source_mode` without threading a fifth
-/// parameter through every `kernel_cache_key` caller. If a future MoE shape
-/// breaks that coincidence (routes an expert without gathering the weight
-/// operand), this predicate would need `expert_source_mode` threaded through
-/// explicitly -- named here as the residual, not silently assumed away.
-pub(super) fn q4_0_multi_row_hoist_active(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> bool {
-    let Some(block) = resolved.packed_row_block.as_ref() else {
-        return false;
-    };
-    // `push_packed_row_blocked_body`'s OWN dispatch condition
-    // (`packed_row_blocked_ggml.rs`) for whether
-    // `push_packed_row_multi_row_body` -- the only body this hoist arm ever
-    // renders inside -- runs at all, rather than the single-row body. A
-    // decode-shaped op (`token_total == 1`) never reaches the multi-row
-    // body, so it must never carry this arm's `_q0h` cache-key suffix
-    // either, or the cache key would claim a variant the render never
-    // actually emits.
-    if packed_row_block_token_total(block, &resolved.extents) <= 1 {
-        return false;
-    }
-    if block.codec != Codec::Q4_0 {
-        return false;
-    }
-    let Ok(element_type) = type_token(resolved.node, resolved.dtype) else {
-        return false;
-    };
-    if element_type != "float" {
-        return false;
-    }
-    if quantized[block.weight] != Some(Codec::Q4_0) || quantized[block.other].is_some() {
-        return false;
-    }
-    if gather_slots(resolved)[block.weight].is_some() {
-        return false;
-    }
-    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
-        return false;
-    };
-    is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other)
-        && knobs.q4_0_multi_row_hoist
-}
-
 /// Whether [`push_packed_row_multi_row_body`] renders the `Q4_0` pair-lane
 /// arm for this op -- the cache-key twin of [`fast_q4_0_pair_lane_active`],
 /// split from it only because a key is built without `expert_source_mode`
-/// (see [`q4_0_multi_row_hoist_active`]'s own doc for why `!weight_gathered`
+/// (see [`fast_q4_0_active`]'s own doc for why `!weight_gathered`
 /// stands in for it).
 fn q4_0_multi_row_pair_lane_active(
     resolved: &BoundOp,
@@ -1515,7 +1451,6 @@ fn q4_0_multi_row_pair_lane_active(
 fn multi_row_generic_arm_current(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
     expert_source_mode: bool,
 ) -> Option<(PackedRowBlock, Codec)> {
     if expert_source_mode {
@@ -1539,14 +1474,8 @@ fn multi_row_generic_arm_current(
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return None;
     };
-    if fast_q4_0_active(
-        resolved,
-        quantized,
-        &block,
-        *reduce_op,
-        knobs,
-        expert_source_mode,
-    ) || fast_q6k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
+    if fast_q4_0_active(resolved, expert_source_mode)
+        || fast_q6k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
     {
         return None;
     }
@@ -1562,7 +1491,7 @@ pub(super) fn multi_row_unroll_active(
     knobs: &EmitKnobs,
     expert_source_mode: bool,
 ) -> bool {
-    multi_row_generic_arm_current(resolved, quantized, knobs, expert_source_mode).is_some()
+    multi_row_generic_arm_current(resolved, quantized, expert_source_mode).is_some()
         && knobs.multi_row_unroll
 }
 
@@ -1579,7 +1508,7 @@ pub(super) fn multi_row_index32_active(
     expert_source_mode: bool,
 ) -> bool {
     let Some((block, codec)) =
-        multi_row_generic_arm_current(resolved, quantized, knobs, expert_source_mode)
+        multi_row_generic_arm_current(resolved, quantized, expert_source_mode)
     else {
         return false;
     };
@@ -1757,17 +1686,11 @@ pub(super) fn coord_index32_extents_fit(resolved: &BoundOp, output_axes: &[u16])
 /// (`elementwise_reduce_core.rs`), called as a function rather than
 /// re-derived so [`multi_row_generic_arm_current`] can never disagree with the
 /// render site about whether the `Q4_0` header-hoist body is what actually
-/// renders for this op.
-pub(super) fn fast_q4_0_active(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    block: &PackedRowBlock,
-    reduce_op: ScalarOp,
-    knobs: &EmitKnobs,
-    expert_source_mode: bool,
-) -> bool {
-    fast_q4_0_admitted(resolved, quantized, block, reduce_op, expert_source_mode)
-        && knobs.q4_0_multi_row_hoist
+/// renders for this op. Reads the field `lower` wrote, which already requires
+/// an ungathered weight -- the gate `!expert_source_mode` stood in for wherever
+/// a cache key is built without it.
+pub(super) fn fast_q4_0_active(resolved: &BoundOp, expert_source_mode: bool) -> bool {
+    !expert_source_mode && resolved.packed_row_header_hoist
 }
 
 /// [`push_packed_row_multi_row_body`]'s `Q4_0` pair-lane arm: the structural
@@ -1794,7 +1717,7 @@ pub(super) fn fast_q4_0_pair_lane_active(
         && multi_row_index32_active(resolved, quantized, knobs, expert_source_mode)
 }
 
-fn fast_q4_0_admitted(
+pub(super) fn fast_q4_0_admitted(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     block: &PackedRowBlock,
@@ -1989,7 +1912,7 @@ pub(super) fn metal_specialization(
                 .then_some(u64::from(rows))
         }),
         packed_row_level_stage_words: packed_row_level_stage_words(resolved, &quantized, knobs),
-        q4_0_multi_row_hoist: q4_0_multi_row_hoist_active(resolved, &quantized, knobs),
+        q4_0_multi_row_hoist: resolved.packed_row_header_hoist,
         q4_0_multi_row_pair_lane: q4_0_multi_row_pair_lane_active(resolved, &quantized, knobs),
         // no real `expert_source_mode` at cache-key time -- see
         // `multi_row_generic_arm_current`'s own doc for why `false` is safe
@@ -3374,7 +3297,7 @@ fn grouped_token_axes_fit(token_axes: &[u16]) -> Result<(), TiledGemmRejection> 
 /// ON: unset admits, only explicit `"0"` disables) AND [`classify_tiled_gemm`]'s
 /// own admission passed. Folds the `_tgq0` token into [`kernel_cache_key`] on
 /// the (now default) admitted path; explicit `"0"` is what stays byte-identical
-/// to before this switch existed, matching [`q4_0_multi_row_hoist_active`]'s
+/// to before this switch existed, matching the lowered header-hoist field's
 /// own posture one level up.
 #[cfg(feature = "metal-tiled-gemm")]
 fn tiled_gemm_q4_0_active(

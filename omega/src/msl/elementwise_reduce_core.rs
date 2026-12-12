@@ -935,14 +935,7 @@ pub(super) fn push_packed_row_multi_row_body(
     // `push_packed_row_multi_row_q4_0_body`'s own doc for what it changes.
     // Delegates to [`fast_q4_0_active`] so [`multi_row_generic_arm_current`]
     // can never disagree about which body renders.
-    let fast_q4_0 = fast_q4_0_active(
-        resolved,
-        quantized,
-        block,
-        reduce_op,
-        knobs,
-        expert_source_mode,
-    );
+    let fast_q4_0 = fast_q4_0_active(resolved, expert_source_mode);
     let fast_q6k = fast_q6k_active(resolved, quantized, block, reduce_op, expert_source_mode);
     if pair_lane_active {
         push_packed_row_multi_row_q4_0_pair_lane_body(
