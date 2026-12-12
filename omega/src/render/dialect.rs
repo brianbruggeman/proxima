@@ -449,4 +449,15 @@ pub trait Dialect {
     fn function_lead(&self) -> Option<&'static str> {
         None
     }
+    /// The complete statement broadcasting `value` from lane `lane` into `dest`, with its
+    /// terminator and no indent; `None` when the dialect spells no lane broadcast.
+    fn lane_broadcast(&self, _dest: &str, _value: &str, _lane: &str) -> Option<String> {
+        None
+    }
+    /// The encode kernel head for the entry `{name}_kernel`, through its opening brace and the
+    /// declaration of `gid`; the input buffer is `input` of `input` elements and the output
+    /// `output` of `storage` elements; `None` when the dialect spells no encode kernel head.
+    fn encode_entry(&self, _name: &str, _input: &str, _storage: &str) -> Option<String> {
+        None
+    }
 }

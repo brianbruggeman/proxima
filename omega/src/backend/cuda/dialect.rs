@@ -537,6 +537,19 @@ impl Dialect for Cuda {
     fn function_lead(&self) -> Option<&'static str> {
         Some("__device__")
     }
+
+    fn lane_broadcast(&self, dest: &str, value: &str, lane: &str) -> Option<String> {
+        Some(format!(
+            "{dest} = __shfl_sync({}, {value}, {lane});",
+            self.target.lane_mask()
+        ))
+    }
+
+    fn encode_entry(&self, name: &str, input: &str, storage: &str) -> Option<String> {
+        Some(format!(
+            "extern \"C\" __global__ void {name}_kernel(const {input} *input, {storage} *output, unsigned int threads) {{\n    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;\n    if (gid >= threads) return;\n"
+        ))
+    }
 }
 
 /// The kernel head from `extern "C"` through `gid`, each input buffer `in{index}` declared in

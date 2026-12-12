@@ -30,7 +30,7 @@ pub trait EncodeDialect {
     fn scalar_refusal(&self, layout: &FloatLayout) -> Option<&'static str>;
     /// The kernel signature through its opening brace and the declaration of `gid`, the thread's
     /// index; the input is `input` of `input_token` elements, the output `output` of `storage` elements.
-    fn kernel_open(&self, name: &str, input: &str, storage: &str) -> String;
+    fn kernel_open(&self, name: &str, input: &str, storage: &str) -> Option<String>;
     /// The function `name` that encodes one block, `None` when the layout has no rule or the dialect no block rendering.
     fn block_function(&self, layout: &BlockLayout, name: &str) -> Option<String>;
     /// Why the dialect renders no block format, `None` when it renders them.
@@ -108,23 +108,34 @@ fn rule_refusal(layout: &BlockLayout, rule: &EncodeRule) -> Result<(), &'static 
 pub fn format_encode_kernel(dialect: &dyn EncodeDialect, format: &NumericFormat, name: &str) -> Result<RenderedEncode, &'static str> {
     encode_kernel_refusal(dialect, format)?;
     match format {
-        NumericFormat::Scalar(layout) => scalar_encode_kernel(dialect, *layout, name).ok_or("the dialect has no storage for the scalar code"),
+        NumericFormat::Scalar(layout) => scalar_encode_kernel(dialect, *layout, name),
         NumericFormat::Block(layout) => {
             let function = dialect.block_function(layout, name).ok_or("the layout has no encode rule")?;
-            wrap_block_kernel(dialect, layout, name, function).ok_or("the dialect has no storage for a block byte")
+            wrap_block_kernel(dialect, layout, name, function)
         }
         NumericFormat::Levels(_) => Err("a level format has no encode rule"),
     }
 }
 
-fn scalar_encode_kernel(dialect: &dyn EncodeDialect, layout: FloatLayout, name: &str) -> Option<RenderedEncode> {
+fn scalar_encode_kernel(
+    dialect: &dyn EncodeDialect,
+    layout: FloatLayout,
+    name: &str,
+) -> Result<RenderedEncode, &'static str> {
     let bytes = usize::from(layout.width()) / usize::from(BYTE_BITS);
-    let storage = dialect.storage_token(bytes)?;
+    let storage = dialect
+        .storage_token(bytes)
+        .ok_or("the dialect has no storage for the scalar code")?;
     let prelude = dialect.prelude();
-    let store = dialect.scalar_store(layout, &format!("{name}_store"))?;
-    let open = dialect.kernel_open(name, row_token()?, storage);
+    let store = dialect
+        .scalar_store(layout, &format!("{name}_store"))
+        .ok_or("the dialect has no storage for the scalar code")?;
+    let input_token = row_token().ok_or("the dialect has no storage for the scalar code")?;
+    let open = dialect
+        .kernel_open(name, input_token, storage)
+        .ok_or("the dialect spells no encode kernel head")?;
     let source = format!("{prelude}{store}\n{open}    output[gid] = ({storage}){name}_store(input[gid]);\n}}\n");
-    Some(RenderedEncode { source, entry: format!("{name}_kernel"), elements_per_thread: 1, bytes_per_thread: bytes })
+    Ok(RenderedEncode { source, entry: format!("{name}_kernel"), elements_per_thread: 1, bytes_per_thread: bytes })
 }
 
 /// The layout of one host row element: the one scalar format the hardware stores in a whole word.
@@ -147,15 +158,20 @@ pub fn row_bytes() -> Option<usize> {
 }
 
 /// The kernel that runs `function` (named `name`) over one block per thread.
-#[must_use]
-pub fn wrap_block_kernel(dialect: &dyn EncodeDialect, layout: &BlockLayout, name: &str, function: String) -> Option<RenderedEncode> {
+#[must_use = "the refusal names why a block encode kernel has no rendering"]
+pub fn wrap_block_kernel(dialect: &dyn EncodeDialect, layout: &BlockLayout, name: &str, function: String) -> Result<RenderedEncode, &'static str> {
     let elements = usize::from(layout.elements);
     let bytes = usize::from(layout.block_bytes);
     let prelude = dialect.prelude();
-    let storage = dialect.storage_token(core::mem::size_of::<u8>())?;
-    let open = dialect.kernel_open(name, row_token()?, storage);
+    let storage = dialect
+        .storage_token(core::mem::size_of::<u8>())
+        .ok_or("the dialect has no storage for a block byte")?;
+    let input_token = row_token().ok_or("the dialect has no storage for a block byte")?;
+    let open = dialect
+        .kernel_open(name, input_token, storage)
+        .ok_or("the dialect spells no encode kernel head")?;
     let source = format!("{prelude}{function}\n{open}    {name}(input + gid * {elements}u, output + gid * {bytes}u);\n}}\n");
-    Some(RenderedEncode { source, entry: format!("{name}_kernel"), elements_per_thread: elements, bytes_per_thread: bytes })
+    Ok(RenderedEncode { source, entry: format!("{name}_kernel"), elements_per_thread: elements, bytes_per_thread: bytes })
 }
 
 /// Which rows a dispatch of a rendered encode covers: the element count of the source rows and the

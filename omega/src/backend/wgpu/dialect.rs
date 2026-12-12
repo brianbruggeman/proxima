@@ -502,6 +502,10 @@ impl Dialect for Wgsl {
     fn kernel_keyword(&self) -> &'static str {
         "@compute"
     }
+
+    fn lane_broadcast(&self, dest: &str, value: &str, lane: &str) -> Option<String> {
+        Some(format!("{dest} = subgroupBroadcast({value}, {lane});"))
+    }
 }
 
 impl Wgsl {

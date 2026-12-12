@@ -3670,7 +3670,12 @@ fn push_cooperative_reduce_body(
             // without this broadcast, the other lanes reuse their partial sums
             // as if they were the norm, corrupting every other output
             // coordinate.
-            let broadcast = target.shfl_broadcast_into("accumulator", "accumulator", "0");
+            let broadcast = Cuda { target }
+                .lane_broadcast("accumulator", "accumulator", "0")
+                .ok_or(EmitError::NonCooperativeReduceOp {
+                    node: resolved.node,
+                    op: op_token(reduce_op),
+                })?;
             source.push_str(&format!("    {broadcast}\n"));
         }
         // Recreate the non-reduction coordinate after the fold, whose loop
@@ -8003,6 +8008,29 @@ mod tests {
         )
         .expect_err("an elementwise chain is not a Reduce fold");
         assert_eq!(error, crate::render::Refusal::NotAReduce);
+    }
+
+    #[test]
+    fn a_row_tiled_reduce_shuffles_each_slot_with_the_captured_butterfly_text() {
+        let (bound, _weight) = q4_0_matvec_op(16, 32, true);
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
+        let element_type = type_token(Target::CUDA, bound.node, bound.dtype)
+            .expect("the bound dtype has a CUDA spelling");
+        let mut source = String::new();
+
+        push_row_tiled_cooperative_body(
+            Target::CUDA,
+            &mut source,
+            &bound,
+            &quantized,
+            element_type,
+            0,
+        )
+        .expect("the row-tiled body renders");
+
+        let captured = format!("        #pragma unroll\n        for (int shift = 16; shift > 0; shift >>= 1) {{\n            {element_type} shuffled = __shfl_down_sync(PROXIMA_ALL_LANES, accumulator[slot], shift);\n            accumulator[slot] = accumulator[slot] + shuffled;\n        }}\n");
+        assert!(source.contains(&captured), "captured shuffle text missing:\n{source}");
+        assert_eq!(source.matches(&captured).count(), 1, "captured shuffle text:\n{source}");
     }
 
     #[test]

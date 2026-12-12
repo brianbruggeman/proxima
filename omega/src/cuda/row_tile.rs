@@ -6,12 +6,14 @@ use proxima_tensor::{BoundOp, BoundOpKind, Keep};
 use super::{
     Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name, cooperative_identity,
     flat_packed_rows, gather_count, push_chunk_decode, push_reduction_coord_carry,
-    push_reduction_coord_decompose, reduction_dims, shuffle_combine_expr,
+    push_reduction_coord_decompose, reduction_dims,
 };
 use crate::backend::cuda::dialect::{
     Cuda, fold_init_tokens, operand_read, push_packed_matmul_offset, scalar_op_expr,
 };
+use crate::identity::op_token;
 use crate::render;
+use crate::render::Dialect;
 
 /// Activation rows one warp folds against a weight run it decodes once.
 pub(super) const ROW_TILE: usize = 8;
@@ -242,20 +244,14 @@ pub(super) fn push_row_tiled_cooperative_body(
         "    for (int slot = 0; slot < {ROW_TILE}; slot++) {{\n"
     ));
     source.push_str("        if (slot >= rows_here) { continue; }\n");
-    source.push_str("        #pragma unroll\n");
-    source.push_str(&format!(
-        "        for (int shift = {}; shift > 0; shift >>= 1) {{\n",
-        WARP_SIZE / 2
-    ));
-    source.push_str(&format!(
-        "            {element_type} shuffled = __shfl_down_sync(PROXIMA_ALL_LANES, accumulator[slot], shift);\n"
-    ));
-    let shuffle_expr =
-        shuffle_combine_expr(resolved.node, *reduce_op, "accumulator[slot]", "shuffled")?;
-    source.push_str(&format!(
-        "            accumulator[slot] = {shuffle_expr};\n"
-    ));
-    source.push_str("        }\n");
+    let width = u32::try_from(WARP_SIZE).unwrap_or(u32::MAX);
+    let shuffle_text = Cuda { target }
+        .lane_combine(*reduce_op, "accumulator[slot]", width, element_type, "        ")
+        .ok_or(EmitError::NonCooperativeReduceOp {
+            node: resolved.node,
+            op: op_token(*reduce_op),
+        })?;
+    source.push_str(&shuffle_text);
     source.push_str("    }\n");
 
     source.push_str("    if (lane != 0u) { return; }\n");

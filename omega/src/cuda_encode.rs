@@ -11,10 +11,12 @@ use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::DType;
 use proxima_tensor::NodeId;
 
+use crate::backend::cuda::dialect::Cuda;
 use crate::cuda::target::Target;
 use crate::cuda::{CONVERSION_INCLUDES_MARK, resolve_conversion_includes};
 use crate::cuda_layout::layout_store_cuda;
 use crate::encode_render::EncodeDialect;
+use crate::render::Dialect;
 
 const BYTE: usize = core::mem::size_of::<u8>();
 const HALF_WORD: usize = core::mem::size_of::<u16>();
@@ -54,10 +56,8 @@ impl EncodeDialect for CudaEncode {
             .map(|_| "the CUDA type mapping has no token for the layout")
     }
 
-    fn kernel_open(&self, name: &str, input: &str, storage: &str) -> String {
-        format!(
-            "extern \"C\" __global__ void {name}_kernel(const {input} *input, {storage} *output, unsigned int threads) {{\n    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;\n    if (gid >= threads) return;\n"
-        )
+    fn kernel_open(&self, name: &str, input: &str, storage: &str) -> Option<String> {
+        Cuda { target: self.target }.encode_entry(name, input, storage)
     }
 
     fn block_function(&self, _layout: &BlockLayout, _name: &str) -> Option<String> {
@@ -77,7 +77,7 @@ pub(crate) mod tests {
 
     use super::CudaEncode;
     use crate::cuda::target::Target;
-    use crate::encode_render::{encode_kernel_refusal, format_encode_kernel};
+    use crate::encode_render::{EncodeDialect, encode_kernel_refusal, format_encode_kernel};
     use crate::msl::encode_render::MslEncode;
 
     #[test]
@@ -100,6 +100,32 @@ pub(crate) mod tests {
         assert!(!rendered.is_empty(), "no format renders for CUDA");
         assert!(!refused.is_empty(), "the block refusal set is empty");
         assert!(refused.iter().all(|(format, reason)| matches!(format, NumericFormat::Block(_)) && reason.contains("CUDA")), "{refused:?}");
+    }
+
+    #[test]
+    fn a_cuda_scalar_encode_opens_with_the_captured_kernel_head() {
+        let cuda = CudaEncode { target: Target::CUDA };
+        let word = crate::msl::layout_render::hardware_word().expect("the widest hardware row exists");
+        let format = NumericFormat::every()
+            .into_iter()
+            .find(|candidate| {
+                matches!(candidate, NumericFormat::Scalar(layout)
+                    if crate::msl::layout_render::hardware_type(layout) == Some(word.scalar))
+            })
+            .expect("a scalar format of the word row exists");
+        let rendered = format_encode_kernel(&cuda, &format, "probe_encode")
+            .expect("the word-row scalar encode renders for cuda");
+
+        let NumericFormat::Scalar(layout) = format else {
+            panic!("the format chosen above is scalar")
+        };
+        let input_token = crate::msl::layout_render::hardware_type(&layout)
+            .expect("the word layout has a hardware type");
+        let storage_token = cuda
+            .storage_token(usize::from(layout.width()) / 8)
+            .expect("the word width fills a stored code");
+        let captured = format!("extern \"C\" __global__ void probe_encode_kernel(const {input_token} *input, {storage_token} *output, unsigned int threads) {{\n    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;\n    if (gid >= threads) return;\n");
+        assert!(rendered.source.contains(&captured), "captured encode head missing:\n{}", rendered.source);
     }
 
     #[test]

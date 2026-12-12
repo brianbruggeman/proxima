@@ -212,16 +212,6 @@ impl Target {
         )
     }
 
-    /// A complete statement that broadcasts `value` from `lane` into `dest`.
-    /// The shuffle is only ever rendered with its destination, so a caller
-    /// cannot emit the call as a discarded bare expression.
-    pub(crate) fn shfl_broadcast_into(&self, dest: &str, value: &str, lane: &str) -> String {
-        alloc::format!(
-            "{dest} = __shfl_sync({}, {value}, {lane});",
-            self.lane_mask()
-        )
-    }
-
     /// The `warp_partials[N]` extent a block-wide merge needs: one slot per
     /// warp in a full block.
     pub const fn max_warps_per_block(&self) -> u64 {

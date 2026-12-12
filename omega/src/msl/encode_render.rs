@@ -25,9 +25,11 @@ use proxima_numeric::float_layout::{FloatLayout, SignEncoding};
 use proxima_numeric::float_layout_codec;
 use proxima_numeric::{FormatCodec, NumericFormat};
 
+use super::dialect::Msl;
 use super::layout_render::{layout_load_msl, layout_store_msl};
 pub use crate::encode_render::RenderedEncode;
 use crate::encode_render::{EncodeDialect, wrap_block_kernel};
+use crate::render::Dialect;
 
 const F32_EXPONENT_MASK: u32 = 0x7f80_0000;
 const F32_MAGNITUDE_MASK: u32 = 0x7fff_ffff;
@@ -62,8 +64,8 @@ impl EncodeDialect for MslEncode {
         None
     }
 
-    fn kernel_open(&self, name: &str, input: &str, storage: &str) -> String {
-        format!("kernel void {name}_kernel(device const {input} *input [[buffer(0)]], device {storage} *output [[buffer(1)]], uint gid [[thread_position_in_grid]]) {{\n")
+    fn kernel_open(&self, name: &str, input: &str, storage: &str) -> Option<String> {
+        Msl.encode_entry(name, input, storage)
     }
 
     fn block_function(&self, layout: &BlockLayout, name: &str) -> Option<String> {
@@ -97,7 +99,7 @@ pub fn format_encode_kernel_msl(format: &NumericFormat, name: &str) -> Result<Re
 /// `None` when [`block_encode_msl_by_rule`] has no rendering.
 #[must_use]
 pub fn block_encode_kernel_by_rule(layout: &BlockLayout, rule: &EncodeRule, name: &str) -> Option<RenderedEncode> {
-    wrap_block_kernel(&MslEncode, layout, name, block_encode_msl_by_rule(layout, rule, name)?)
+    wrap_block_kernel(&MslEncode, layout, name, block_encode_msl_by_rule(layout, rule, name)?).ok()
 }
 
 fn code_bits(layout: &BlockLayout) -> u32 {

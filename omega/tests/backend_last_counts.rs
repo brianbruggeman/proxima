@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const BACKEND_DECISIONS: usize = 27;
-const KERNEL_BODY_FILES: usize = 30;
+const KERNEL_BODY_FILES: usize = 26;
 const INFER_SITES: usize = 20;
 const BIND_SITES: usize = 5;
 

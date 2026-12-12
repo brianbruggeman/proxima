@@ -429,6 +429,14 @@ impl Dialect for Msl {
     fn kernel_keyword(&self) -> &'static str {
         "kernel void "
     }
+
+    fn lane_broadcast(&self, dest: &str, value: &str, lane: &str) -> Option<String> {
+        Some(format!("{dest} = simd_broadcast({value}, {lane});"))
+    }
+
+    fn encode_entry(&self, name: &str, input: &str, storage: &str) -> Option<String> {
+        Some(format!("kernel void {name}_kernel(device const {input} *input [[buffer(0)]], device {storage} *output [[buffer(1)]], uint gid [[thread_position_in_grid]]) {{\n"))
+    }
 }
 
 /// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without an integer
