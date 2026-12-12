@@ -266,6 +266,25 @@ pub struct ContractionLimits {
     /// The format the target's matrix-multiply unit takes as a weight operand; `None` when the
     /// device states none, which keeps a weight at its decoded layout.
     pub mma_operand: Option<NumericFormat>,
+    /// The stage geometry the device's contraction tile stages in; `None` when the device
+    /// renders no such tile, so `lower` writes no contraction tile for it.
+    pub stage: Option<StageGeometry>,
+}
+
+/// The geometry one stage of a device's contraction tile covers, stated by the device so
+/// `lower` stages a weight without naming the backend that renders the stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StageGeometry {
+    /// Elements one stage of the contraction, e.g. `32`.
+    pub stage_k: u64,
+    /// Elements a whole segment stages for a scalar format, e.g. `8`.
+    pub whole_segment: u64,
+    /// Elements one half-stage carries per scale, e.g. `16`.
+    pub half_stage: u16,
+    /// Bytes of one staged fragment element, e.g. `2`.
+    pub fragment_bytes: u16,
+    /// Most 32-element chunks one int8 slab stages, e.g. `4`.
+    pub int8_slab_chunks: u32,
 }
 
 impl ContractionLimits {
@@ -278,6 +297,7 @@ impl ContractionLimits {
             early_tiled_formats: 0,
             early_tiled_min_tokens: 0,
             mma_operand: None,
+            stage: None,
         }
     }
 
@@ -291,6 +311,13 @@ impl ContractionLimits {
     #[must_use]
     pub const fn with_mma_operand(self, mma_operand: Option<NumericFormat>) -> Self {
         Self { mma_operand, ..self }
+    }
+
+    /// Names the stage geometry the device's contraction tile stages in; `None` when the
+    /// device renders no such tile.
+    #[must_use]
+    pub const fn with_stage(self, stage: Option<StageGeometry>) -> Self {
+        Self { stage, ..self }
     }
 
     /// Lets each of `formats` take the tiled form from `min_tokens` rows; a format outside
@@ -345,6 +372,18 @@ impl ContractionLimits {
             },
             mma_operand: match (self.mma_operand, other.mma_operand) {
                 (Some(left), Some(right)) if left.is_identity_of(&right) => Some(left),
+                _ => None,
+            },
+            stage: match (self.stage, other.stage) {
+                (Some(left), Some(right))
+                    if left.stage_k == right.stage_k
+                        && left.whole_segment == right.whole_segment
+                        && left.half_stage == right.half_stage
+                        && left.fragment_bytes == right.fragment_bytes
+                        && left.int8_slab_chunks == right.int8_slab_chunks =>
+                {
+                    Some(left)
+                }
                 _ => None,
             },
         }

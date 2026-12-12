@@ -362,6 +362,10 @@ pub struct BoundOp {
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
     /// change after `lower` ran.
     pub contraction_form: Option<ContractionForm>,
+    /// The tensor-core contraction tile `lower` admits for this op, e.g. a tiled tile over a
+    /// packed weight. `None` when no tile serves it, the device states no stage geometry, or
+    /// `lower` has not run. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub contraction_tile: Option<ContractionTile>,
     /// The format the contraction's weight stages at, read from the weight operand's own format
     /// slot, or from `contraction_weight_dtype` for a plain float read: its decoded element, or
     /// the device's MMA operand under a granted input rounding that narrows it. `None` with no
@@ -1053,6 +1057,7 @@ impl BoundOp {
             row_tile_position: None,
             row_tile_rows: None,
             contraction_form: None,
+            contraction_tile: None,
             contraction_weight_stage: None,
             contraction_weight_dtype: None,
             routed_activation_dtype: None,
@@ -1658,6 +1663,7 @@ impl BoundOp {
             row_tile_position: self.row_tile_position,
             row_tile_rows: self.row_tile_rows,
             contraction_form: self.contraction_form,
+            contraction_tile: self.contraction_tile,
             contraction_weight_stage: self.contraction_weight_stage,
             contraction_weight_dtype: self.contraction_weight_dtype,
             routed_activation_dtype: self.routed_activation_dtype,

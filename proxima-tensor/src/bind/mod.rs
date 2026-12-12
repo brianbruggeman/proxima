@@ -104,6 +104,7 @@ mod activation_layout;
 mod activation_quantize;
 mod cached_attention_form;
 mod coalesce;
+mod contraction_tile;
 mod executes;
 #[cfg(feature = "identity-copy-alias")]
 mod identity_copy_alias;
@@ -130,10 +131,12 @@ pub use builder_compose_window::*;
 pub use cached_attention_epilogue_liveness::*;
 pub use cached_attention_form::CachedAttentionForm;
 pub use coalesce::coalesce_dims;
+pub use contraction_tile::{ContractionTile, Staging};
 pub use dead_code_cached_attention::*;
 pub use executes::{
     ActivationLimits, AttentionLimits, AttentionSchedule, ContractionLimits, DeviceLimits,
     DeviceMemory, Executes, FlashLimits, FlashSchedule, Form, FormSet, ReduceLimits, Refusal,
+    StageGeometry,
 };
 pub use gdn_moe_fusion_apply::*;
 #[cfg(feature = "identity-copy-alias")]

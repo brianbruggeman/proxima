@@ -287,7 +287,7 @@ pub use bind::{
     BoundOpKind, BoundOperand, CachedAttentionArithmetic, CachedAttentionForm, ComposedBody,
     ContractionLimits, DeviceLimits, DeviceMemory, Executes, FlashLimits, FlashSchedule, Form,
     FormSet, INDEX32_REACH_LIMIT, Layout, Lookup, MoeWeighting, PackedRowBlock, ReduceLimits,
-    Refusal, ScorePlanes,
+    Refusal, ScorePlanes, StageGeometry,
     StepArg, bind, bind_unfused, bind_with_fusion, bind_with_fusion_for,
     bind_without_reduce_epilogue_fusion, block_node_ids, cached_attention_base_operands,
     correct_packed_matmul_layouts, dead_resolved_nodes, decode_split_shape_fits,
@@ -297,10 +297,10 @@ pub use bind::{
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use bind::{
-    ContractionForm, ProductContraction, axis_ownership, changed_nodes, contraction_form,
-    contraction_form_cause, dense_batched_contraction, gathered_operand_count, is_product_of,
-    product_contraction, refit_cached_attention_at, touched_positions,
-    unit_batched_product_contraction,
+    ContractionForm, ContractionTile, ProductContraction, Staging, axis_ownership, changed_nodes,
+    contraction_form, contraction_form_cause, dense_batched_contraction,
+    gathered_operand_count, is_product_of, product_contraction, refit_cached_attention_at,
+    touched_positions, unit_batched_product_contraction,
 };
 #[cfg(feature = "instrument")]
 #[cfg(any(feature = "std", feature = "alloc"))]

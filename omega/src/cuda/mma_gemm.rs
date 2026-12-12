@@ -17,10 +17,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use proxima_numeric::NumericFormat::{self, Scalar};
-use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit, level_exact_in};
+use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Form, Keep,
-    ProductContraction, ReduceInit, ScalarOp, granted_limits, unit_batched_product_contraction,
+    ProductContraction, ReduceInit, ScalarOp, StageGeometry, Staging, granted_limits,
+    unit_batched_product_contraction,
 };
 
 use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
@@ -29,7 +30,9 @@ use super::int8_gemm::{
 };
 use super::{Codec, EmitError, Target, flat_packed_rows, reduction_dims};
 use crate::backend::cuda::dialect::{Cuda, packed_accessor_name};
-use crate::lowering::{plain_weight_slot, weight_slot};
+use crate::lowering::{plain_weight_slot, staging_for, weight_alignment, weight_slot};
+
+pub use crate::lowering::mma_admits;
 use crate::render::{self, HardwareScalar, RunLevelOutputs};
 
 pub(super) const FEATURE_TILE: usize = 64;
@@ -49,19 +52,6 @@ const HALF_STAGE: u16 = 16;
 /// Bytes of one staged element: the tile's shared fragments are 16-bit halves.
 const STAGED_ELEMENT_BYTES: u16 = 2;
 const RUN_NAME: &str = "mma_run";
-
-/// How the tile reads its weight into the half fragments the multiply takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Staging {
-    /// The stored element already is the device's mma operand: copied, never decoded.
-    Raw,
-    /// Integer levels exact in the operand (`proxima_numeric::level_exact_in`): the scale and the
-    /// min term stay outside the multiply-accumulate.
-    Levels,
-    /// The decoded value, split into an operand high part and a low part so the product keeps f32
-    /// accuracy at the cost of a second multiply.
-    Values,
-}
 
 /// The structure a packed matmul must have for the tensor-core body: which
 /// operand is the packed weight and which output positions it owns.
@@ -84,48 +74,6 @@ impl MmaGemm {
     fn decodes_packed_runs(&self) -> bool {
         self.int8.is_none() && !self.plain_weight && !matches!(self.codec, Scalar(_))
     }
-}
-
-/// Whether the tensor-core gemm stages a weight of `format` under `grant`, read from the
-/// description alone: the tiled contraction is granted, and the weight is a scalar the lowering
-/// renders or a packed format whose [`HALF_STAGE`]-element run stays inside one scale unit and one
-/// sub-block (`render::run_admits`) under a grant of the packed position tiling.
-#[must_use]
-pub fn mma_admits(format: &NumericFormat, grant: &Executes) -> bool {
-    grant.forms.contains(Form::TiledContraction)
-        && match format {
-            Scalar(_) => render::lowers(format),
-            _ => {
-                grant.forms.contains(Form::PositionTiledPacked)
-                    && render::run_admits(format, HALF_STAGE)
-            }
-        }
-}
-
-/// Which route stages `format`, read against the device's mma operand (target data): a scalar equal
-/// to the operand is copied, a block whose levels the operand holds exactly keeps its scale outside
-/// the multiply, anything else is decoded and split.
-fn staging_for(format: &NumericFormat, operand: Option<&NumericFormat>) -> Staging {
-    let stored_as_operand = operand == Some(format)
-        && format.packed_bytes() == STAGED_ELEMENT_BYTES * format.packed_elements();
-    if stored_as_operand && matches!(format, Scalar(_)) {
-        Staging::Raw
-    } else if operand.is_some_and(|operand| level_exact_in(format, operand)) {
-        Staging::Levels
-    } else {
-        Staging::Values
-    }
-}
-
-/// Elements a weight row's base must be a multiple of: whole blocks of the format and whole stages.
-fn weight_alignment(format: &NumericFormat) -> i64 {
-    let unit = i64::from(format.packed_elements()).max(1);
-    let stage = STAGE_K as i64;
-    let (mut high, mut low) = (unit.max(stage), unit.min(stage));
-    while low > 0 {
-        (high, low) = (low, high % low);
-    }
-    unit / high * stage
 }
 
 fn bytes_per_element(format: &NumericFormat) -> u16 {
@@ -153,7 +101,14 @@ pub(super) fn grouped_contraction_grant(target: Target, base: Executes) -> Execu
                 crate::sized::CUDA_TILED_CONTRACTION_MIN_TOKENS,
                 crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS,
             )
-            .with_mma_operand(target.mma_operand_codec()),
+            .with_mma_operand(target.mma_operand_codec())
+            .with_stage(Some(StageGeometry {
+                stage_k: STAGE_K as u64,
+                whole_segment: WHOLE_SEGMENT,
+                half_stage: HALF_STAGE,
+                fragment_bytes: STAGED_ELEMENT_BYTES,
+                int8_slab_chunks: 4,
+            })),
         )
 }
 
@@ -218,7 +173,11 @@ pub(super) fn mma_gemm_plan_for(
     let staging = if plain_weight {
         Staging::Values
     } else {
-        staging_for(&codec, operand.as_ref())
+        staging_for(
+            &codec,
+            operand.as_ref(),
+            grant.contraction.and_then(|limits| limits.stage),
+        )
     };
     let activation = 1 - weight;
     let contraction = unit_batched_product_contraction(resolved, weight)?;
@@ -239,7 +198,13 @@ pub(super) fn mma_gemm_plan_for(
         && contraction
             .reduction_extent
             .is_multiple_of(reduction_granule)
-        && weight_layout.base.rem_euclid(weight_alignment(&codec)) == 0;
+        && weight_layout
+            .base
+            .rem_euclid(weight_alignment(
+                &codec,
+                grant.contraction.and_then(|limits| limits.stage),
+            ))
+            == 0;
     if !eligible {
         return None;
     }

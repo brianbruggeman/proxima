@@ -352,6 +352,7 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.row_tile_position = None;
         op.row_tile_rows = None;
         op.contraction_form = None;
+        op.contraction_tile = None;
         op.contraction_weight_stage = None;
         op.contraction_weight_dtype = None;
         op.routed_activation_dtype = None;

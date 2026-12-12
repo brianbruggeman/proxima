@@ -149,6 +149,7 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     copy.quantize_refusal = None;
     copy.row_tile_position = None;
     copy.row_tile_rows = None;
+    copy.contraction_tile = None;
     copy.batched_contraction_form = None;
     copy.packed_row_k_split = None;
     copy.packed_row_simdgroup_rows = None;

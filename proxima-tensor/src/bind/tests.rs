@@ -8604,6 +8604,7 @@ mod bound_graph_golden {
             .replace(", row_tile_position: None", "")
             .replace(", row_tile_rows: None", "")
             .replace(", contraction_form: None", "")
+            .replace(", contraction_tile: None", "")
             .replace(", contraction_weight_stage: None", "")
             .replace(", contraction_weight_dtype: None", "")
             .replace(", routed_activation_dtype: None", "")

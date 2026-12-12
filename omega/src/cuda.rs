@@ -4263,6 +4263,8 @@ pub(crate) fn emitted_mask_argument(source: &str) -> &str {
 }
 
 #[cfg(test)]
+mod contraction_tile_tests;
+#[cfg(test)]
 mod device_scalar_tests;
 #[cfg(test)]
 mod leaf_golden_tests;
@@ -6786,7 +6788,7 @@ mod tests {
         assert!(source.contains(&kernel.entry));
     }
 
-    fn dense_expert_free_op(rows: u32, width: u32, tokens: u32) -> BoundOp {
+    pub(super) fn dense_expert_free_op(rows: u32, width: u32, tokens: u32) -> BoundOp {
         let dtype = proxima_numeric::Numerics::default()
             .activation
             .to_dtype()
@@ -7131,7 +7133,7 @@ mod tests {
         );
     }
 
-    fn llama_scale_policy() -> NumericPolicy {
+    pub(super) fn llama_scale_policy() -> NumericPolicy {
         let table: toml::Table = include_str!("../tests/fixtures/llama_numeric_policy.toml")
             .parse()
             .expect("the llama policy fixture is toml");

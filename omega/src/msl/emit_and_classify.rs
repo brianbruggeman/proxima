@@ -543,6 +543,7 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         row_tile_position: resolved.row_tile_position,
         row_tile_rows: resolved.row_tile_rows,
         contraction_form: resolved.contraction_form,
+        contraction_tile: resolved.contraction_tile,
         contraction_weight_stage: resolved.contraction_weight_stage,
         contraction_weight_dtype: resolved.contraction_weight_dtype,
         routed_activation_dtype: resolved.routed_activation_dtype,

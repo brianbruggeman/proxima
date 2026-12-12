@@ -42,12 +42,7 @@ pub(super) struct Int8Gemm {
     pub(super) activation: BlockLayout,
 }
 
-fn chunks_per_slab(reduction: u64) -> usize {
-    [4usize, 2]
-        .into_iter()
-        .find(|chunks| reduction.is_multiple_of((chunks * DOT_ELEMENTS) as u64))
-        .unwrap_or(1)
-}
+use crate::lowering::chunks_per_slab;
 
 /// The int8 gemm serves only an activation some `BlockQuantize` already produced (`prequantized`,
 /// held as `block_q8_1` bytes from the start of its buffer); any other activation takes the
@@ -71,7 +66,7 @@ pub(super) fn int8_gemm_plan(
         .map(|&dim| resolved.extents[usize::from(dim)])
         .product();
     Some(Int8Gemm {
-        chunks: chunks_per_slab(reduction),
+        chunks: usize::try_from(chunks_per_slab(reduction, None)).unwrap_or(1),
         dot,
         activation,
     })

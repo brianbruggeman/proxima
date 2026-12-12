@@ -6,7 +6,7 @@ use crate::attention_geometry::{attention_form, effective_context_chunk_cap};
 use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_numeric::codec::Codec;
-use proxima_numeric::int8_dot::{Int8DotShape, int8_dot_shape};
+use proxima_numeric::int8_dot::{Int8DotShape, int8_dot_shape, level_exact_in};
 use proxima_numeric::lane_run::LaneRun;
 use proxima_numeric::row_block::{one_byte_codes, row_block_shape};
 use proxima_numeric::run_plan::run_admits;
@@ -15,11 +15,15 @@ use proxima_tensor::Op;
 #[cfg(feature = "instrument")]
 use proxima_tensor::contraction_form_cause;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, Missing,
-    NodeId, ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
-    contraction_form, dense_batched_contraction, gathered_operand_count, granted_limits,
-    is_int8_run_layout, is_product_of, quantize_rule_is_served, unit_batched_product_contraction,
+    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, ContractionTile, Executes, Form,
+    Keep, Layout, Missing, NodeId, ProductContraction, ReduceInit, ReduceLimits, ScalarOp,
+    StageGeometry,
+    Staging, StepArg, axis_ownership, contraction_form, dense_batched_contraction,
+    gathered_operand_count, granted_limits, is_int8_run_layout, is_product_of, product_contraction,
+    quantize_rule_is_served, unit_batched_product_contraction,
 };
+
+use crate::render::lowers;
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
 pub(crate) mod packed_row;
@@ -220,6 +224,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             .map(|facts| contraction_form(facts, executes));
         op.contraction_weight_stage =
             slot.and_then(|slot| contraction_weight_stage(op, slot, policy, executes));
+        write_contraction_tile(op, policy, executes);
         debug_rowwise_contraction(op, "contraction_form", product.as_ref(), executes);
         write_row_tile(op, executes);
         let batched = dense_batched_tile(op);
@@ -1076,6 +1081,209 @@ pub(crate) fn weight_slot(
         }
         _ => None,
     }
+}
+
+const FALLBACK_HALF_STAGE: u16 = 16;
+const FALLBACK_FRAGMENT_BYTES: u16 = 2;
+const FALLBACK_STAGE_K: u64 = 32;
+const FALLBACK_SLAB_CHUNKS: u32 = 4;
+
+/// Whether a tensor-core tile stages a weight of `format` under `grant`: the tiled contraction
+/// is granted, and the weight is a scalar the lowering renders or a packed format whose
+/// half-stage run stays inside one scale unit and sub-block under the packed position grant.
+#[must_use]
+pub fn mma_admits(format: &Codec, grant: &Executes) -> bool {
+    grant.forms.contains(Form::TiledContraction)
+        && match format {
+            Codec::Scalar(_) => lowers(format),
+            _ => {
+                let half_stage = grant
+                    .contraction
+                    .and_then(|limits| limits.stage)
+                    .map_or(FALLBACK_HALF_STAGE, |stage| stage.half_stage);
+                grant.forms.contains(Form::PositionTiledPacked) && run_admits(format, half_stage)
+            }
+        }
+}
+
+/// Which route stages `format` against the device's mma operand: a scalar equal to the operand
+/// is copied, levels exact in the operand keep their scale outside, anything else is split.
+pub(crate) fn staging_for(
+    format: &Codec,
+    operand: Option<&Codec>,
+    stage: Option<StageGeometry>,
+) -> Staging {
+    let fragment_bytes = stage.map_or(FALLBACK_FRAGMENT_BYTES, |stage| stage.fragment_bytes);
+    let stored_as_operand = operand == Some(format)
+        && format.packed_bytes() == fragment_bytes * format.packed_elements();
+    if stored_as_operand && matches!(format, Codec::Scalar(_)) {
+        Staging::Raw
+    } else if operand.is_some_and(|operand| level_exact_in(format, operand)) {
+        Staging::Levels
+    } else {
+        Staging::Values
+    }
+}
+
+/// Elements a weight row's base must be a multiple of: whole blocks of the format and whole stages.
+pub(crate) fn weight_alignment(format: &Codec, stage: Option<StageGeometry>) -> i64 {
+    let unit = i64::from(format.packed_elements()).max(1);
+    let stage_k = stage.map_or(FALLBACK_STAGE_K, |stage| stage.stage_k);
+    let stage_value = i64::try_from(stage_k).unwrap_or(i64::MAX);
+    let (mut high, mut low) = (unit.max(stage_value), unit.min(stage_value));
+    while low > 0 {
+        (high, low) = (low, high % low);
+    }
+    unit / high * stage_value
+}
+
+/// 32-element chunks per int8 slab: the largest stated count dividing the reduction, then half
+/// of it, else one chunk.
+#[must_use]
+pub(crate) fn chunks_per_slab(reduction: u64, stage: Option<StageGeometry>) -> u32 {
+    let maximum = stage.map_or(FALLBACK_SLAB_CHUNKS, |stage| stage.int8_slab_chunks);
+    for chunks in [maximum, maximum / 2] {
+        if chunks > 0 && reduction.is_multiple_of(u64::from(chunks) * DOT_GROUP_ELEMENTS) {
+            return chunks;
+        }
+    }
+    1
+}
+
+/// The int8 slab chunks for `codec` over a pre-quantized activation, by shape alone: the int8
+/// dot shape is present and not radix-centered, its block bytes are even, and the activation is
+/// a flat int8 run read from its buffer start.
+fn int8_tile_chunks(
+    op: &BoundOp,
+    codec: Codec,
+    activation_layout: &Layout,
+    output_axes: &[u16],
+    prequantized: Option<Codec>,
+    stage: StageGeometry,
+) -> Option<u32> {
+    if activation_layout.base != 0 {
+        return None;
+    }
+    let activation = prequantized?.block_layout()?;
+    if !is_int8_run_layout(&activation) {
+        return None;
+    }
+    let weight_layout = codec.block_layout()?;
+    let shape = int8_dot_shape(&weight_layout)?;
+    if matches!(shape, Int8DotShape::Radix { .. }) || weight_layout.block_bytes % 2 != 0 {
+        return None;
+    }
+    let reduction: u64 = reduction_dims(op, output_axes)
+        .iter()
+        .map(|&dim| op.extents[usize::from(dim)])
+        .product();
+    Some(chunks_per_slab(reduction, Some(stage)))
+}
+
+/// The contraction tile for `form`, or `None` when the tile cannot serve the op.
+fn contraction_tile_for(
+    op: &BoundOp,
+    policy: NumericPolicy,
+    grant: &Executes,
+    form: ContractionForm,
+    stage: StageGeometry,
+) -> Option<ContractionTile> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        reduce_op: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        output_axes,
+        epilogue_broadcast_axes,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
+    let [first, second] = quantized.as_slice() else {
+        return None;
+    };
+    if form == ContractionForm::Grouped {
+        let (grouped_weight, _, _) = weight_slot(*first, *second)?;
+        product_contraction(op, grouped_weight)?;
+        op.operands().get(grouped_weight)?.2.as_ref()?;
+        gather_slots(op).get(grouped_weight).copied().flatten()?;
+    }
+    let (weight, codec, prequantized, plain_weight) = match weight_slot(*first, *second) {
+        Some((weight, codec, prequantized)) => (weight, codec, prequantized, false),
+        None if form == ContractionForm::Tiled && first.is_none() && second.is_none() => {
+            let weight = plain_weight_slot(op, output_axes)?;
+            let codec = grant.contraction.and_then(|limits| limits.mma_operand)?;
+            (weight, codec, None, true)
+        }
+        None => return None,
+    };
+    let mut weights_only = [*first, *second];
+    weights_only[1 - weight] = None;
+    if !plain_weight && !mma_admits(&codec, grant) {
+        return None;
+    }
+    let operand = grant.contraction.and_then(|limits| limits.mma_operand);
+    let staging = if plain_weight {
+        Staging::Values
+    } else {
+        staging_for(&codec, operand.as_ref(), Some(stage))
+    };
+    let activation = 1 - weight;
+    let contraction = unit_batched_product_contraction(op, weight)?;
+    let weight_layout = &op.operands()[weight].1;
+    let reduction_granule = if codec.packed_elements() == 1 {
+        stage.whole_segment
+    } else {
+        stage.stage_k
+    };
+    let eligible = op.dtype.is_float() && op.dtype.bits() == ACTIVATION_FLOAT_BITS
+        && epilogue_broadcast_axes.is_empty()
+        && (contraction.gathered_operands == 0) == (form == ContractionForm::Tiled)
+        && (form == ContractionForm::Tiled
+            || (contraction.gathered_operands == 1 && contraction.weight_gathered))
+        && flat_packed_rows(op, &weights_only)
+        && op.reduce_folds_as_tree
+        && !reduction_dims(op, output_axes).is_empty()
+        && contraction.reduction_extent.is_multiple_of(reduction_granule)
+        && weight_layout
+            .base
+            .rem_euclid(weight_alignment(&codec, Some(stage)))
+            == 0;
+    if !eligible {
+        return None;
+    }
+    let activation_layout = &op.operands()[activation].1;
+    let tiled = op.contraction_form == Some(form);
+    let int8_slab_chunks = granted_limits(policy, grant)
+        .and_then(|_| int8_tile_chunks(op, codec, activation_layout, output_axes, prequantized, stage));
+    let served = prequantized.is_none() || int8_slab_chunks.is_some();
+    let tiled_form = form == ContractionForm::Tiled;
+    let several_tokens = tiled || (tiled_form && prequantized.is_some());
+    (served
+        && !contraction.feature_positions.is_empty()
+        && !contraction.token_positions.is_empty()
+        && several_tokens)
+        .then(|| ContractionTile {
+            form,
+            weight_slot: weight,
+            weight_format: codec,
+            staging,
+            plain_weight,
+            single_activation: tiled_form && admit(policy, NumericRewrite::InputRounding).is_ok(),
+            int8_slab_chunks,
+        })
+}
+
+/// Writes the tensor-core contraction tile onto `op` from its shape, the policy and the device's
+/// stated stage geometry; a device stating none gets no tile.
+fn write_contraction_tile(op: &mut BoundOp, policy: NumericPolicy, grant: &Executes) {
+    op.contraction_tile = None;
+    let Some(stage) = grant.contraction.and_then(|limits| limits.stage) else {
+        return;
+    };
+    op.contraction_tile = contraction_tile_for(op, policy, grant, ContractionForm::Tiled, stage)
+        .or_else(|| contraction_tile_for(op, policy, grant, ContractionForm::Grouped, stage));
 }
 
 /// Activation rows one fold of a packed-row matvec reads against a streamed weight row: the
