@@ -1676,6 +1676,7 @@ pub(crate) fn admit_selection_bound(
 mod tests {
     use super::*;
     use crate::alloc::string::ToString;
+    use crate::alloc::vec::Vec;
 
     /// The struct-literal surface (guiding-principle 4's config-as-mirror):
     /// every field the owner's invocation sets is present and matches the
