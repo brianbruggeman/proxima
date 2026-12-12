@@ -1802,7 +1802,7 @@ fn capture_copy_source() -> String {
     format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{}capture_copy(device const uchar* source [[buffer(0)]], device uchar* destination [[buffer(1)]], {}) {{ destination[gid] = source[gid]; }}\n",
         Msl.kernel_keyword(),
-        Msl.grid_position("gid").unwrap_or_default()
+        Msl.grid_position("uint", "gid").unwrap_or_default()
     )
 }
 
@@ -2340,7 +2340,7 @@ fn floor_noop_source(
     format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{}floor_noop({parameters}{dynamic_parameter}{}, uint tid [[thread_index_in_threadgroup]]) {{ {static_declaration}if (gid == 0xFFFFFFFFu) {{ {touches}{static_touch}{dynamic_touch}{} {readback}}} }}\n",
         Msl.kernel_keyword(),
-        Msl.grid_position("gid").unwrap_or_default(),
+        Msl.grid_position("uint", "gid").unwrap_or_default(),
         Msl.barrier()
     )
 }
@@ -3747,7 +3747,7 @@ fn empty_probe_source() -> String {
         "#include <metal_stdlib>\nusing namespace metal;\n{}m0_empty(device {}* sink [[buffer(0)]], {}) {{ }}\n",
         Msl.kernel_keyword(),
         Msl.scalar(Msl.word()).unwrap_or_default(),
-        Msl.grid_position("gid").unwrap_or_default()
+        Msl.grid_position("uint", "gid").unwrap_or_default()
     )
 }
 

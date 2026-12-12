@@ -88,9 +88,19 @@ pub trait Dialect {
     fn index(&self) -> Option<Cow<'static, str>> {
         None
     }
-    /// The kernel parameter that declares `name` as the thread's position in the grid, or
-    /// `None` when the dialect derives it in the body.
-    fn grid_position(&self, _name: &str) -> Option<String> {
+    /// The kernel parameter that declares `name` of type `ty` as the thread's position in the
+    /// grid, or `None` when the dialect derives it in the body.
+    fn grid_position(&self, _ty: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// The kernel parameter that declares `name` of type `ty` as the threadgroup's position in
+    /// the grid, or `None` when the dialect derives it in the body.
+    fn group_position(&self, _ty: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// The kernel parameter that declares `name` of type `ty` as the thread's position in its
+    /// threadgroup, or `None` when the dialect derives it in the body.
+    fn local_position(&self, _ty: &str, _name: &str) -> Option<String> {
         None
     }
     /// A declaration of `name` as an array of `ty` over `dims` (a scalar when `dims` is empty),

@@ -12,7 +12,9 @@
 //! `threadgroups_per_grid`, `threads_per_threadgroup` and
 //! `thread_index_in_threadgroup`.
 
+use super::dialect::Msl;
 use super::*;
+use crate::render::Dialect;
 
 /// Whether a grid of `threads` is wider than the 32 bits of a 1D
 /// `uint gid [[thread_position_in_grid]]` kernel and so must take the flat form.
@@ -124,63 +126,70 @@ pub(crate) fn fit_flat_width(spec: Grid2DSpec, max_width: u64) -> Grid2DSpec {
 /// per row, no `gid` at all) only `tg`; the dense-batched GEMM's 1D form a
 /// `uint3` whose `x` is the flat index and `z` the batch.
 struct GridAttribute {
-    parameter: &'static str,
+    parameter: String,
     definition: &'static str,
     body_reads: &'static [(&'static str, &'static str)],
 }
 
-const GRID_ATTRIBUTES: [GridAttribute; 7] = [
-    GridAttribute {
-        parameter: "uint stage_tid [[thread_position_in_threadgroup]]",
-        definition: "    uint stage_tid = wide_lane;\n",
-        body_reads: &[],
-    },
-    GridAttribute {
-        parameter: "uint stage_threads [[threads_per_threadgroup]]",
-        definition: "    uint stage_threads = wide_width.x * wide_width.y * wide_width.z;\n",
-        body_reads: &[],
-    },
-    GridAttribute {
-        parameter: "uint gid [[thread_position_in_grid]]",
-        definition: "    ulong gid = wide_group_index * ulong(wide_width.x) + ulong(wide_lane);\n",
-        body_reads: &[],
-    },
-    GridAttribute {
-        parameter: "uint3 dense_batch_gid [[thread_position_in_grid]]",
-        definition: "",
-        body_reads: &[
-            (
-                "(long)dense_batch_gid.x",
-                "(long)(wide_group_index * ulong(wide_width.x) + ulong(wide_lane))",
-            ),
-            ("(long)dense_batch_gid.z", "(long)wide_group.z"),
-        ],
-    },
-    GridAttribute {
-        parameter: "uint tgid [[threadgroup_position_in_grid]]",
-        definition: "    ulong tgid = wide_group_index;\n",
-        body_reads: &[],
-    },
-    GridAttribute {
-        parameter: "uint tg [[threadgroup_position_in_grid]]",
-        definition: "    ulong tg = wide_group_index;\n",
-        body_reads: &[],
-    },
-    GridAttribute {
-        parameter: "uint local [[thread_position_in_threadgroup]]",
-        definition: "    uint local = wide_lane;\n",
-        body_reads: &[],
-    },
-];
+fn grid_attributes() -> [GridAttribute; 7] {
+    [
+        GridAttribute {
+            parameter: Msl.local_position("uint", "stage_tid").unwrap_or_default(),
+            definition: "    uint stage_tid = wide_lane;\n",
+            body_reads: &[],
+        },
+        GridAttribute {
+            parameter: String::from("uint stage_threads [[threads_per_threadgroup]]"),
+            definition: "    uint stage_threads = wide_width.x * wide_width.y * wide_width.z;\n",
+            body_reads: &[],
+        },
+        GridAttribute {
+            parameter: Msl.grid_position("uint", "gid").unwrap_or_default(),
+            definition: "    ulong gid = wide_group_index * ulong(wide_width.x) + ulong(wide_lane);\n",
+            body_reads: &[],
+        },
+        GridAttribute {
+            parameter: Msl.grid_position("uint3", "dense_batch_gid").unwrap_or_default(),
+            definition: "",
+            body_reads: &[
+                (
+                    "(long)dense_batch_gid.x",
+                    "(long)(wide_group_index * ulong(wide_width.x) + ulong(wide_lane))",
+                ),
+                ("(long)dense_batch_gid.z", "(long)wide_group.z"),
+            ],
+        },
+        GridAttribute {
+            parameter: Msl.group_position("uint", "tgid").unwrap_or_default(),
+            definition: "    ulong tgid = wide_group_index;\n",
+            body_reads: &[],
+        },
+        GridAttribute {
+            parameter: Msl.group_position("uint", "tg").unwrap_or_default(),
+            definition: "    ulong tg = wide_group_index;\n",
+            body_reads: &[],
+        },
+        GridAttribute {
+            parameter: Msl.local_position("uint", "local").unwrap_or_default(),
+            definition: "    uint local = wide_lane;\n",
+            body_reads: &[],
+        },
+    ]
+}
 
-const WIDE_PARAMETERS: &str = "uint3 wide_group [[threadgroup_position_in_grid]],\n    \
+fn wide_parameters() -> String {
+    format!(
+        "{},\n    \
     uint3 wide_groups [[threadgroups_per_grid]],\n    \
     uint3 wide_width [[threads_per_threadgroup]],\n    \
-    uint wide_lane [[thread_index_in_threadgroup]]";
+    uint wide_lane [[thread_index_in_threadgroup]]",
+        Msl.group_position("uint3", "wide_group").unwrap_or_default()
+    )
+}
 
 const WIDE_PROLOGUE: &str = "    ulong wide_group_index = ulong(wide_group.y) * ulong(wide_groups.x) + ulong(wide_group.x);\n";
 
-/// Swaps a rendered 1D kernel's grid attributes ([`GRID_ATTRIBUTES`]) for the
+/// Swaps a rendered 1D kernel's grid attributes ([`grid_attributes`]) for the
 /// four [`flat_grid2d`]'s launch provides and gives the body each name back
 /// before it runs: `gid`, `tgid` and `tg` as `ulong`s rebuilt from the flat
 /// threadgroup index (a 32-bit `threadgroup_position_in_grid` would hold only
@@ -193,9 +202,10 @@ pub(super) fn widen_thread_index(node: NodeId, source: &str) -> Result<String, E
         expected,
         found: "missing",
     };
-    let first_attribute = GRID_ATTRIBUTES
+    let attributes = grid_attributes();
+    let first_attribute = attributes
         .iter()
-        .filter_map(|attribute| source.find(attribute.parameter))
+        .filter_map(|attribute| source.find(&attribute.parameter))
         .min()
         .ok_or_else(|| mismatch("grid attribute parameter"))?;
     let (terminator_offset, terminator_len) = [")\n{\n", ") {\n"]
@@ -211,11 +221,11 @@ pub(super) fn widen_thread_index(node: NodeId, source: &str) -> Result<String, E
     let body_start = parameters_end + terminator_len;
 
     let mut prologue = String::from(WIDE_PROLOGUE);
-    let mut widened_parameters = String::from(WIDE_PARAMETERS);
+    let mut widened_parameters = wide_parameters();
     let mut body = String::from(&source[body_start..]);
     for parameter in source[first_attribute..parameters_end].split(',') {
         let parameter = parameter.trim();
-        match GRID_ATTRIBUTES
+        match attributes
             .iter()
             .find(|attribute| attribute.parameter == parameter)
         {
@@ -253,5 +263,41 @@ pub(super) fn widen_for_grid(
             ..
         }) => widen_thread_index(node, &source),
         _ => Ok(source),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_grid_attribute_parameters_equal_the_rendered_literals_in_table_order() {
+        let expected = [
+            "uint stage_tid [[thread_position_in_threadgroup]]",
+            "uint stage_threads [[threads_per_threadgroup]]",
+            "uint gid [[thread_position_in_grid]]",
+            "uint3 dense_batch_gid [[thread_position_in_grid]]",
+            "uint tgid [[threadgroup_position_in_grid]]",
+            "uint tg [[threadgroup_position_in_grid]]",
+            "uint local [[thread_position_in_threadgroup]]",
+        ];
+        let attributes = grid_attributes();
+        let built: Vec<&str> = attributes
+            .iter()
+            .map(|attribute| attribute.parameter.as_str())
+            .collect();
+
+        assert_eq!(built, expected);
+    }
+
+    #[test]
+    fn built_wide_parameters_equal_the_rendered_literal() {
+        assert_eq!(
+            wide_parameters(),
+            "uint3 wide_group [[threadgroup_position_in_grid]],\n    \
+    uint3 wide_groups [[threadgroups_per_grid]],\n    \
+    uint3 wide_width [[threads_per_threadgroup]],\n    \
+    uint wide_lane [[thread_index_in_threadgroup]]"
+        );
     }
 }
