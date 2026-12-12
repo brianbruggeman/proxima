@@ -28,7 +28,8 @@ use proxima_tensor::{
 #[cfg(feature = "metal")]
 use proxima_numeric::float_layout::NAMED_LAYOUTS;
 #[cfg(feature = "metal")]
-use proxima_tensor::{ContractionForm, Executes, PackedRowBody, PackedRowReference};
+use proxima_tensor::{ContractionForm, Executes};
+use proxima_tensor::{PackedRowBody, PackedRowReference};
 
 use proxima_numeric::float_layout::FloatLayout;
 #[cfg(feature = "metal")]
@@ -6705,7 +6706,7 @@ fn the_cooperative_identities_of_the_bound_accumulator_keep_their_text() {
 /// nor `Q8_0`/`Q4_0` -- [`classify_packed_row_block`]'s own `NotKQuantCodec`
 /// gate never builds one of these in practice, so this drives the emitter's
 /// internal contract directly rather than through [`emit`]. `Float16` is the
-/// still-rejected exemplar (`Q5_0`/`Q5_1` now take `PackedBodySelect::BlockRendered`): `Q8_0` and `Q4_0` each gained a row-blocked arm
+/// still-rejected exemplar (`Q5_0`/`Q5_1` now take the plane packed-row body): `Q8_0` and `Q4_0` each gained a row-blocked arm
 /// (see `codec_row_block_step_bytes`/`block_super_element_msl`'s own docs) and are proved to SUCCEED through
 /// this same function by
 /// [`push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel`]/
@@ -6719,6 +6720,7 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
             .expect("packed rows fit u32"),
     );
     bound.packed_row_k_split = None;
+    bound.packed_row_body = Some(PackedRowBody::GenericLaneSpread);
     let block = PackedRowBlock {
         weight: 0,
         other: 1,
@@ -6772,6 +6774,7 @@ fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
             .expect("packed rows fit u32"),
     );
     bound.packed_row_k_split = None;
+    bound.packed_row_body = Some(PackedRowBody::FlatByteRun);
     let block = PackedRowBlock {
         weight: 0,
         other: 1,
@@ -6820,6 +6823,11 @@ fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
             .expect("packed rows fit u32"),
     );
     bound.packed_row_k_split = None;
+    bound.packed_row_body = Some(if q4_0_native_body_selected() {
+        PackedRowBody::Reference(PackedRowReference::FlatPair)
+    } else {
+        PackedRowBody::GenericLaneSpread
+    });
     let block = PackedRowBlock {
         weight: 0,
         other: 1,
@@ -7028,20 +7036,20 @@ fn a_lane_run_is_selected_only_when_the_policy_admits_both_rewrites() {
     let relaxed = NumericPolicy::llama_relaxed();
     let granted = lowered(&fixture, relaxed, &knobs);
     assert_eq!(
-        flat_lane_run(&granted, &block, &knobs),
+        flat_lane_run(&granted, &block),
         Some(expected),
         "llama_relaxed"
     );
     let refused = lowered(&fixture, NumericPolicy::default(), &knobs);
     assert_eq!(
-        flat_lane_run(&refused, &block, &knobs),
+        flat_lane_run(&refused, &block),
         None,
         "bit_exact grants neither rewrite"
     );
     let off = EmitKnobs::default().with_packed_lane_run_bytes(0);
     let unset = lowered(&fixture, relaxed, &off);
     assert_eq!(
-        flat_lane_run(&unset, &block, &off),
+        flat_lane_run(&unset, &block),
         None,
         "run_bytes 0 is off"
     );
@@ -7059,8 +7067,8 @@ fn the_packed_lane_run_knob_alone_selects_the_run_with_no_env() {
     let (off_run, on_run) =
         temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", None::<&str>, || {
             (
-                flat_lane_run(&lowered(&fixture, relaxed, &off), &block, &off),
-                flat_lane_run(&lowered(&fixture, relaxed, &on), &block, &on),
+                flat_lane_run(&lowered(&fixture, relaxed, &off), &block),
+                flat_lane_run(&lowered(&fixture, relaxed, &on), &block),
             )
         });
 
@@ -13929,19 +13937,19 @@ fn reshape_packed_row_for_body_selection(bound: &mut BoundOp, shape: usize) {
 
 #[cfg(feature = "metal")]
 #[test]
-fn lowered_packed_row_body_equals_metals_select_over_every_format() {
+fn lowered_packed_row_body_is_pinned_over_every_format() {
     let fixture = packed_row_multi_token_op(1, 256, 64);
     let weight_node = fixture.operands()[0].0;
     let metal_facts = executes();
     let word_layout = metal_facts
         .word_layout
         .expect("metal states its word layout");
-    let half_dtype = Codec::every()
+    let narrow_dtype = Codec::every()
         .filter_map(|format| format.to_dtype())
         .find(|dtype| {
             matches!(dtype, DType::Layout(layout) if !layout.is_integer() && layout.width() < word_layout.width())
         })
-        .expect("a codec decodes to a float layout narrower than the word");
+        .expect("a codec decodes to a layout narrower than the word");
     let integer_dtype = NAMED_LAYOUTS
         .iter()
         .find(|(layout, _name)| layout.is_integer())
@@ -13949,7 +13957,7 @@ fn lowered_packed_row_body_equals_metals_select_over_every_format() {
         .expect("a named layout is an integer layout");
     let dtypes: [(&str, DType); 3] = [
         ("word", DType::Layout(word_layout)),
-        ("half", half_dtype),
+        ("narrow", narrow_dtype),
         ("integer", integer_dtype),
     ];
     let shapes: [&str; 4] = [
@@ -13958,14 +13966,13 @@ fn lowered_packed_row_body_equals_metals_select_over_every_format() {
         "non-add reduce",
         "with epilogue",
     ];
-    let facts_cells: [(&str, Executes, bool); 3] = [
-        ("metal default", metal_facts, false),
+    let facts_cells: [(&str, Executes); 3] = [
+        ("metal default", metal_facts),
         (
             "metal without references",
             executes().with_packed_row_references(&[]),
-            true,
         ),
-        ("cpu", Executes::CPU, false),
+        ("cpu", Executes::CPU),
     ];
     let (mut compared, mut admitted, mut declined) = (0, 0, 0);
     let (mut reference_count, mut levels_count, mut flat_count) = (0, 0, 0);
@@ -13977,7 +13984,7 @@ fn lowered_packed_row_body_equals_metals_select_over_every_format() {
                 bound.dtype = *dtype;
                 reshape_packed_row_for_body_selection(&mut bound, shape_index);
                 for expert_source_mode in [false, true] {
-                    for (facts_name, cell_facts, references_removed) in &facts_cells {
+                    for (facts_name, cell_facts) in &facts_cells {
                         let facts = cell_facts.with_unsafe_expert_sources(expert_source_mode);
                         let mut ops = [bound.clone()];
                         lower(&mut ops, NumericPolicy::default(), &facts);
@@ -14006,43 +14013,6 @@ fn lowered_packed_row_body_equals_metals_select_over_every_format() {
                             admitted += 1;
                         } else {
                             declined += 1;
-                        }
-                        if let Some(block) = &lowered_op.packed_row_block {
-                            let BoundOpKind::Reduce { reduce_op, .. } = &lowered_op.kind else {
-                                panic!("{case}: a packed-row block is always a reduce");
-                            };
-                            let selected = PackedBodySelect::for_op(
-                                lowered_op,
-                                *reduce_op,
-                                block,
-                                expert_source_mode,
-                                &metal_facts,
-                            );
-                            let mut expected = match selected {
-                                PackedBodySelect::Q5KGgmlPort => {
-                                    PackedRowBody::Reference(PackedRowReference::HighPlanePort)
-                                }
-                                PackedBodySelect::SubBlockRendered => {
-                                    PackedRowBody::Reference(PackedRowReference::SubBlock)
-                                }
-                                PackedBodySelect::Q4_0Reference => {
-                                    PackedRowBody::Reference(PackedRowReference::FlatPair)
-                                }
-                                PackedBodySelect::FlatRendered => PackedRowBody::FlatByteRun,
-                                PackedBodySelect::BlockRendered => PackedRowBody::Planes,
-                                PackedBodySelect::LevelsRendered => PackedRowBody::Levels,
-                                PackedBodySelect::Generic => PackedRowBody::GenericLaneSpread,
-                            };
-                            if *references_removed
-                                && matches!(expected, PackedRowBody::Reference(_))
-                            {
-                                expected = PackedRowBody::GenericLaneSpread;
-                            }
-                            assert_eq!(
-                                lowered_op.packed_row_body,
-                                Some(expected),
-                                "{case}"
-                            );
                         }
                     }
                 }

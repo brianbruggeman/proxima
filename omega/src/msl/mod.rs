@@ -76,9 +76,10 @@ use crate::identity::{
 use crate::lowering::is_plain_product_reduce;
 pub use crate::lowering::packed_row::PackedRowBlockRejection;
 pub(crate) use crate::lowering::packed_row::{
-    PackedRowBlock, block_codec_row_body_rendered, block_rendered_elements,
-    level_codec_row_body_rendered, packed_row_block_token_total, scalar_run_read,
+    PackedRowBlock, packed_row_block_token_total, scalar_run_read,
 };
+#[cfg(test)]
+pub(crate) use crate::lowering::packed_row::block_rendered_elements;
 #[cfg(any(feature = "metal-tiled-gemm", test))]
 use crate::lowering::packed_row::classify_packed_row_block_with;
 #[cfg(test)]

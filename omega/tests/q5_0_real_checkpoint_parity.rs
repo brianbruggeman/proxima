@@ -4,7 +4,7 @@
 //! per guiding-principles section 9.
 //!
 //! 896 is 28 `Q5_0` blocks and not a whole number of 256-element spans, so before
-//! `PackedBodySelect::BlockRendered` these ops ran on the cooperative kernel. This test proves the
+//! the plane packed-row body rendered them, these ops ran on the cooperative kernel. This test proves the
 //! block-rendered plane body is numerically the dequantized f32 matvec, at the same relative
 //! tolerance `q4_0_real_checkpoint_parity.rs` uses, and carries a control: the same device output
 //! compared against an oracle whose neighbouring rows are swapped must exceed that tolerance.

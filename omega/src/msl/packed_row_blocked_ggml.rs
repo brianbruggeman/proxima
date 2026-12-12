@@ -1,7 +1,7 @@
 use super::dialect::Msl;
 use super::*;
 use crate::render;
-use proxima_tensor::Executes;
+use proxima_tensor::{PackedRowBody, PackedRowReference};
 
 /// the float-only scale-deferred shape the K-quant pair-dot bodies need; shared by the emitter and
 /// the body selection so both select the body from the same inputs
@@ -15,97 +15,6 @@ pub(super) fn packed_row_plain_product(
         && codec_supports_pair_dot(block.codec)
         && resolved.dtype == DType::FLOAT32
         && is_plain_product_reduce(resolved, reduce_op, block.weight, block.other)
-}
-
-// ONE exhaustive selection instead of four chained predicates. every axis
-// that used to be a boolean at the dispatch site (which codec family,
-// whether the op is a plain product, which reference body) is a variant
-// here, so a codec or epilogue shape whose body was removed is a
-// non-exhaustive match at compile time rather than a silent fallthrough
-// to the per-element arm -- which is how a missing fast body has cost us
-// an unmeasured regression before.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PackedBodySelect {
-    /// ggml's Q5_K body, kept because the rendered Q5_K measured slower (see its doc)
-    Q5KGgmlPort,
-    /// the sub-block matvec rendered from the codec's own block layout (Q4_K, Q6_K)
-    SubBlockRendered,
-    /// the level-set matvec rendered from the format's block layout and level table (IQ4_XS)
-    LevelsRendered,
-    /// the flat-block matvec rendered from a whole-byte-code layout (Q8_0), one block per lane
-    FlatRendered,
-    /// ggml's own Q4_0 lane geometry, kept as a REFERENCE/Oracle body.
-    Q4_0Reference,
-    /// the flat-block matvec reading the layout's coded planes (Q5_0, Q5_1, Q4_1), one
-    /// block per lane, extent a multiple of the block and not of 256
-    BlockRendered,
-    /// the generic lane-spread preamble plus its per-codec decode arms
-    Generic,
-}
-
-impl PackedBodySelect {
-    /// Total function of the op's own numeric configuration. Precedence is
-    /// exactly the previous chain's: ggml-port arms win over the Q4_0
-    /// reference body, which wins over the generic arm.
-    pub(super) fn select(
-        codec: Codec,
-        plain_product: bool,
-        plain_product_reduce: bool,
-        real_float: bool,
-        expert_source_mode: bool,
-        executes: &Executes,
-    ) -> Self {
-        let levels_rendered = matches!(codec, Codec::Levels(_))
-            && !expert_source_mode
-            && level_codec_row_body_rendered(plain_product_reduce, real_float, executes);
-        let ggml_port = plain_product
-            && matches!(codec, Codec::Q4K | Codec::Q5K | Codec::Q6K)
-            && cfg!(feature = "metal");
-        // the reference body transcribes the Q4_0 LAYOUT, so it is an
-        // implementation of that single cell rather than an axis of the
-        // selection: its admission is a feature check here, never a
-        // parameter a caller could set for a different codec.
-        let q4_0_reference = matches!(codec, Codec::Q4_0)
-            && plain_product_reduce
-            && real_float
-            && cfg!(feature = "metal-q4_0-native");
-        let flat_rendered = codec
-            .block_layout()
-            .is_some_and(|layout| FlatBlockForm::plan(&layout).is_ok())
-            && plain_product_reduce
-            && real_float
-            && !expert_source_mode;
-        let block_rendered = block_rendered_elements(codec, executes).is_some()
-            && block_codec_row_body_rendered(plain_product_reduce, real_float)
-            && !expert_source_mode;
-        match (ggml_port, codec, q4_0_reference) {
-            (true, Codec::Q5K, _) => Self::Q5KGgmlPort,
-            (true, _, _) => Self::SubBlockRendered,
-            (false, _, false) if flat_rendered => Self::FlatRendered,
-            (false, _, true) => Self::Q4_0Reference,
-            (false, _, false) if block_rendered => Self::BlockRendered,
-            (false, _, false) if levels_rendered => Self::LevelsRendered,
-            (false, _, false) => Self::Generic,
-        }
-    }
-
-    /// The selection the emitter makes for `resolved`, from the same inputs the emitter reads.
-    pub(super) fn for_op(
-        resolved: &BoundOp,
-        reduce_op: ScalarOp,
-        block: &PackedRowBlock,
-        expert_source_mode: bool,
-        executes: &Executes,
-    ) -> Self {
-        Self::select(
-            block.codec,
-            packed_row_plain_product(resolved, reduce_op, block, expert_source_mode),
-            is_plain_product_reduce(resolved, reduce_op, block.weight, block.other),
-            resolved.dtype == DType::FLOAT32,
-            expert_source_mode,
-            executes,
-        )
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,39 +178,13 @@ pub(super) fn push_packed_row_blocked_body(
         // have run the scale/minimum float algebra below on integer data.
         let plain_product =
             packed_row_plain_product(resolved, reduce_op, block, expert_source_mode);
-        // With `metal`: the ggml-geometry bodies. `Q4_K` and `Q6_K` are RENDERED from their
-        // `BlockLayout`s ([`sub_block_matvec_msl`]) at the launch geometry their
-        // `SubBlockMatvecGeometry` constructor names; `Q5_K` keeps
-        // [`push_q5k_ggml_port_body`] (its rendering measured slower, see that doc). Requires
-        // `plain_product` (float-only scale-deferred shape, the same gate
-        // `q4k_pair_dot`'s own arm below needs) and takes priority over it --
-        // both target the exact same design point. ALSO requires the codec be one of `Q4K`, `Q5K`, `Q6K`:
-        // `plain_product` alone is not codec-specific (every codec with
-        // `supports_pair_dot` reaches this arm), and routing a `Q5_K` matmul
-        // through a body that never reads its `qh` plane gave relative=0.977
-        // (`metal_matmul_on_packed_q5k_weights_matches_the_dequantized_f32_cpu_path`).
-        // (the gate itself now lives in `PackedBodySelect::select` below)
-        // `metal-q4_0-native` (NOT in omega's `metal`; `proxima-model-interop`'s
-        // `metal` enables it, proxima-model-interop/Cargo.toml:153): ggml's OWN `Q4_0` lane geometry
-        // (`push_q4_0_native_body`'s own doc) rather than this preamble's
-        // K-quant-shaped `ix = lane/8` split -- `Q4_0` has no `codec_
-        // supports_pair_dot` entry (its own doc: only the four K-quants have
-        // a paired-nibble body), so it never sets `plain_product` above and
-        // needs its own gate mirroring `Codec::Q4_0 if is_plain_product_
-        // reduce`'s existing per-element/pair-dot arms below. This body owns
-        // its own complete `ib` loop with no `sgitg`/`split` stride of its own.
-        // (the gate itself now lives in `PackedBodySelect::select` below)
-        let packed_body = PackedBodySelect::select(
-            codec,
-            plain_product,
-            // the two facts the reference arm needs, both structural: an identity
-            // epilogue and real f32 activations. Neither names a codec.
-            is_plain_product_reduce(resolved, reduce_op, weight, other),
-            resolved.dtype == DType::FLOAT32,
-            expert_source_mode,
-            &executes,
-        );
-        if packed_body == PackedBodySelect::Q5KGgmlPort {
+        // the body `lower` wrote on the op; a block with no body was never lowered, so it
+        // refuses here instead of falling back to the generic lane spread
+        let packed_body = resolved.packed_row_body.ok_or(EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        })?;
+        match packed_body {
+            PackedRowBody::Reference(PackedRowReference::HighPlanePort) => {
             push_q5k_ggml_port_body(
                 source,
                 weight,
@@ -311,7 +194,8 @@ pub(super) fn push_packed_row_blocked_body(
                 other_stride_is_one,
                 metal,
             );
-        } else if packed_body == PackedBodySelect::SubBlockRendered {
+            }
+            PackedRowBody::Reference(PackedRowReference::SubBlock) => {
             let layout = codec
                 .block_layout()
                 .ok_or(EmitError::PackedCodecNotSupported {
@@ -337,7 +221,8 @@ pub(super) fn push_packed_row_blocked_body(
                 codec: refusal.0,
             })?;
             source.push_str(&body);
-        } else if packed_body == PackedBodySelect::FlatRendered {
+            }
+            PackedRowBody::FlatByteRun => {
             let layout = codec
                 .block_layout()
                 .ok_or(EmitError::PackedCodecNotSupported {
@@ -370,7 +255,8 @@ pub(super) fn push_packed_row_blocked_body(
                         codec: refusal.0,
                     })?,
             );
-        } else if packed_body == PackedBodySelect::BlockRendered {
+            }
+            PackedRowBody::Planes => {
             let refused = |refusal: sub_block_matvec::SubBlockMatvecRefusal| {
                 EmitError::PackedCodecNotSupported {
                     node: resolved.node,
@@ -416,7 +302,8 @@ pub(super) fn push_packed_row_blocked_body(
                     .matvec_msl(&launch, &reduction_bound, element_type, fold)
                     .map_err(refused)?,
             );
-        } else if packed_body == PackedBodySelect::LevelsRendered {
+            }
+            PackedRowBody::Levels => {
             let Codec::Levels(format) = codec else {
                 return Err(EmitError::PackedCodecNotSupported {
                     node: resolved.node,
@@ -447,9 +334,11 @@ pub(super) fn push_packed_row_blocked_body(
                 codec: refusal.0,
             })?;
             source.push_str(&body);
-        } else if packed_body == PackedBodySelect::Q4_0Reference {
-            push_q4_0_native_body(source, weight, other, rows, other_stride_is_one, metal);
-        } else {
+            }
+            PackedRowBody::Reference(PackedRowReference::FlatPair) => {
+                push_q4_0_native_body(source, weight, other, rows, other_stride_is_one, metal);
+            }
+            PackedRowBody::GenericLaneSpread => {
             source.push_str(&format!("    uint ix = (uint)lane / {lanes_per_block}u;\n"));
             source.push_str(&format!("    uint it = (uint)lane % {lanes_per_block}u;\n"));
             source.push_str(&format!("    uint slot = it * {sub}u;\n"));
@@ -960,6 +849,7 @@ pub(super) fn push_packed_row_blocked_body(
                 source.push_str("        acts_row += acts_step;\n");
             }
             source.push_str("    }\n");
+            }
         }
         push_packed_row_combine_and_write(
             source,
@@ -1177,7 +1067,7 @@ pub(super) fn push_q4_0_native_body(
 // Copyright (c) 2023-2024 The ggml authors. MIT-licensed; see THIRD_PARTY.md.
 //
 /// A VERBATIM port of ggml's `kernel_mul_mv_q5_K_f32_impl<nr0=2, nsg=2, nw=32>`
-/// (`ggml-metal.metal:5209-5324`), selected for `Q5_K` by `PackedBodySelect::Q5KGgmlPort`.
+/// (`ggml-metal.metal:5209-5324`), selected for `Q5_K` by the high-plane reference body.
 ///
 /// This is the one K-quant matvec NOT rendered from its `BlockLayout` by default: the rendered
 /// `Q5_K` (`SubBlockMatvecGeometry::decode_high_plane`, bit-identical to this body on four real
@@ -1380,6 +1270,7 @@ mod admission_tests {
     use super::*;
     use crate::lowering::legacy_super_block_arm;
     use proxima_numeric::NumericFormat;
+    use proxima_tensor::Executes;
 
     fn planner_accepts(codec: Codec, executes: &Executes) -> bool {
         let scalar_run = scalar_run_read(codec, executes).zip(

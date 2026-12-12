@@ -402,8 +402,8 @@ pub(crate) fn scalar_run_read(codec: Codec, executes: &Executes) -> Option<Float
 }
 
 /// Whether the block body renders the op: a plain-product reduce over real f32 activations.
-/// Evaluated by `classify_packed_row_block` (admission) and
-/// `PackedBodySelect::select` (emission), so a codec is admitted exactly where emission renders it.
+/// Evaluated by `classify_packed_row_block` (admission) and the packed-row body decision in
+/// `packed_row_body` (emission), so a codec is admitted exactly where emission renders it.
 pub(crate) const fn block_codec_row_body_rendered(
     plain_product_reduce: bool,
     real_float: bool,
@@ -455,7 +455,9 @@ pub(crate) fn packed_row_body(
     };
     let plain_product_reduce =
         is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other);
-    let real_float = resolved.dtype == DType::FLOAT32;
+    let real_float = executes
+        .word_layout
+        .is_some_and(|word| resolved.dtype == DType::Layout(word));
     let expert_source_mode = executes.unsafe_expert_sources;
     let reference = reference_for(block.codec, executes);
     let plain_reference = plain_product_reduce && real_float && !expert_source_mode;
@@ -647,7 +649,7 @@ pub(crate) fn classify_packed_row_block_with(
 
 /// Whether the row-blocked kernel has a rendered body for a level-set codec: the reduce is a plain
 /// product, the activations are real f32, and the device grants [`Form::LevelCodecRowBody`]. The one
-/// predicate both `classify_packed_row_block` (admission) and `PackedBodySelect::select`
+/// predicate both `classify_packed_row_block` (admission) and the `packed_row_body` decision
 /// (emission) evaluate, so a level codec is admitted exactly where emission renders it; every
 /// other level-codec op runs on the cooperative kernel. `expert_source_mode` is not an input here:
 /// that mode removes the packed operand before classification (`emit_with_expert_sources_mode`)

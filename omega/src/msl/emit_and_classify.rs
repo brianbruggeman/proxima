@@ -1,6 +1,7 @@
 use super::signature_tokens_prelude::{resolve_preamble_splices, splice_declares};
 use alloc::borrow::ToOwned;
 use proxima_numeric::float_layout::FloatLayout;
+use proxima_tensor::PackedRowBody;
 
 use super::dialect::{Msl, operand_read};
 use super::*;
@@ -1741,7 +1742,7 @@ pub(super) fn fast_q4_0_admitted(
 
 /// [`push_packed_row_multi_row_body`]'s `fast_q6k` gate: the multi-row twin
 /// of the single-row rendered `Q6_K` admission in
-/// `push_packed_row_blocked_body` (`PackedBodySelect::SubBlockRendered` for `Q6K`), so a token group
+/// `push_packed_row_blocked_body` (the sub-block reference body for `Q6K`), so a token group
 /// takes the ggml `Q6_K` lane map exactly when a lone token would. The two
 /// bodies share the per-lane accumulation order, which is what lets a
 /// multi-row dispatch reproduce the single-row result bit for bit.
@@ -1905,7 +1906,7 @@ pub(super) fn metal_specialization(
             Some((split, rows))
         }),
         packed_row_lane_run: resolved.packed_row_block.as_ref().and_then(|block| {
-            let run = flat_lane_run(resolved, block, knobs)?;
+            let run = flat_lane_run(resolved, block)?;
             u8::try_from(run.run_bytes).ok()
         }),
         packed_row_activation_cap: resolved.packed_row_block.as_ref().and_then(|block| {
@@ -4001,23 +4002,10 @@ pub(super) fn lowered_level_stage_words(resolved: &BoundOp) -> Option<usize> {
 /// ([`metal_specialization`]'s `_lr` token) both read, so the key and the text cannot disagree.
 ///
 /// `Some` only when `lower` wrote `packed_row_lane_run_bytes` (the knob, both numeric grants, no K
-/// split, one activation row) and the body Metal selects is the flat byte-run one the run renders
-/// in ([`PackedBodySelect::FlatRendered`]), which `expert_source_mode` can veto.
-pub(super) fn flat_lane_run(
-    resolved: &BoundOp,
-    block: &PackedRowBlock,
-    knobs: &EmitKnobs,
-) -> Option<LaneRun> {
-    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
-        return None;
-    };
-    let flat = PackedBodySelect::for_op(
-        resolved,
-        *reduce_op,
-        block,
-        knobs.enable_unsafe_metal_expert_sources,
-        &executes_for(knobs),
-    ) == PackedBodySelect::FlatRendered;
+/// split, one activation row) and the body `lower` wrote on the op is the flat byte-run one the
+/// run renders in.
+pub(super) fn flat_lane_run(resolved: &BoundOp, block: &PackedRowBlock) -> Option<LaneRun> {
+    let flat = resolved.packed_row_body == Some(PackedRowBody::FlatByteRun);
     let run_bytes = usize::try_from(resolved.packed_row_lane_run_bytes.filter(|_| flat)?).ok()?;
     LaneRun::derive(&block.codec.block_layout()?, run_bytes)
 }
