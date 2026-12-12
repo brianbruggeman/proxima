@@ -95,8 +95,8 @@ impl HardwareType {
 
     /// The `simdgroup` 8x8 matrix type, e.g. `simdgroup_half8x8`.
     #[must_use]
-    pub fn matrix(&self) -> String {
-        format!("simdgroup_{}8x8", self.scalar)
+    pub fn matrix(&self) -> Option<String> {
+        Msl.fragment_type(self.row)
     }
 
     /// Two 4-wide vectors as one 8-element value, e.g. `matrix<half, 2, 4>` (`float2x4` for a

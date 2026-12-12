@@ -11121,11 +11121,10 @@ mod expert_grouped_decode_description {
                 .source
                 .contains(&format!("device const {} *a_ptr = in1", narrow.scalar))
         );
-        assert!(
-            rendered
-                .source
-                .contains(&format!("{} mb[2];", narrow.matrix()))
-        );
+        assert!(rendered.source.contains(&format!(
+                    "{} mb[2];",
+                    narrow.matrix().expect("the tile scalar has a fragment type")
+                )));
         let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::bit_exact(), &knobs)
             .expect("the bound producer layout keys the pipeline");
         let wide =

@@ -1,4 +1,6 @@
+use super::dialect::Msl;
 use super::*;
+use crate::render::Dialect;
 
 use proxima_tensor::{INDEX32_REACH_LIMIT, gathered_reach, index32_reach_fits};
 
@@ -307,7 +309,7 @@ fn cast_uniform_reads(body: &str, members: &[String]) -> String {
 
 pub(super) fn narrow_body_to_int32(source: &str) -> String {
     let members = uniform_long_members(source);
-    let Some(at) = source.find("kernel void ") else {
+    let Some(at) = source.find(Msl.kernel_keyword()) else {
         return source.to_string();
     };
     let (head, body) = source.split_at(at);
@@ -320,11 +322,11 @@ pub(super) fn narrow_body_to_int32(source: &str) -> String {
 /// compacted grouped op appends after it is a second kernel whose indices
 /// this proof does not cover, so its text is left 64-bit.
 pub(super) fn narrow_tiled_gemm(source: &str) -> String {
-    let Some(first) = source.find("kernel void ") else {
+    let Some(first) = source.find(Msl.kernel_keyword()) else {
         return source.to_string();
     };
     let second = source[first + 1..]
-        .find("kernel void ")
+        .find(Msl.kernel_keyword())
         .map_or(source.len(), |offset| first + 1 + offset);
     format!(
         "{}{}",

@@ -892,9 +892,16 @@ fn push_grouped_tile(
     stages: &GroupedStages,
 ) -> Result<(), EmitError> {
     let (epilogue_body, epilogue_operands) = epilogue;
+    let accumulator_matrix_type =
+        stages
+            .accumulator
+            .matrix()
+            .ok_or(EmitError::MslLayoutRefused {
+                refusal: render::Refusal::NoSpelling("fragment type"),
+            })?;
     source.push_str(&format!(
         "            {} acc[8];\n",
-        stages.accumulator.matrix()
+        accumulator_matrix_type
     ));
     source.push_str(&format!(
         "            for (int i = 0; i < 8; ++i) {{ acc[i] = make_filled_simdgroup_matrix<{}, 8>({}); }}\n",
@@ -913,7 +920,7 @@ fn push_grouped_tile(
     source.push_str("                threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     push_grouped_store(source, stages);
     source.push_str("                threadgroup_barrier(mem_flags::mem_threadgroup);\n");
-    push_grouped_multiply_accumulate(source, stages);
+    push_grouped_multiply_accumulate(source, stages)?;
     push_block_cursor_advance(
         source,
         "                ",
@@ -1076,7 +1083,16 @@ fn push_grouped_store(source: &mut String, stages: &GroupedStages) {
 /// half skip the step when the tile has no token there; their accumulators
 /// stay zero.
 #[cfg(feature = "metal-grouped-gemm")]
-fn push_grouped_multiply_accumulate(source: &mut String, stages: &GroupedStages) {
+fn push_grouped_multiply_accumulate(
+    source: &mut String,
+    stages: &GroupedStages,
+) -> Result<(), EmitError> {
+    let mma_a_matrix_type = stages.mma_a.matrix().ok_or(EmitError::MslLayoutRefused {
+        refusal: render::Refusal::NoSpelling("fragment type"),
+    })?;
+    let mma_b_matrix_type = stages.mma_b.matrix().ok_or(EmitError::MslLayoutRefused {
+        refusal: render::Refusal::NoSpelling("fragment type"),
+    })?;
     source.push_str("                if ((sgitg >> 1) == 0 || has_hi) {\n");
     source.push_str(&format!(
         "                    threadgroup const {} *lsma = weight_tile + 4 * 64 * (sgitg % 2);\n",
@@ -1088,11 +1104,11 @@ fn push_grouped_multiply_accumulate(source: &mut String, stages: &GroupedStages)
     ));
     source.push_str(&format!(
         "                    {} ma[4];\n",
-        stages.mma_a.matrix()
+        mma_a_matrix_type
     ));
     source.push_str(&format!(
         "                    {} mb[2];\n",
-        stages.mma_b.matrix()
+        mma_b_matrix_type
     ));
     let unroll = "_Pragma(\"clang loop unroll(full)\")";
     source.push_str(&format!(
@@ -1115,6 +1131,7 @@ fn push_grouped_multiply_accumulate(source: &mut String, stages: &GroupedStages)
     source.push_str("                        lsmb += 4 * 64;\n");
     source.push_str("                    }\n");
     source.push_str("                }\n");
+    Ok(())
 }
 
 /// The accumulators go to `out_tile` token-major (`out_tile[token][feature]`,

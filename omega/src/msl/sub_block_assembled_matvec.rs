@@ -21,7 +21,9 @@ use proxima_numeric::FloatLayout;
 use proxima_numeric::LevelTable;
 use proxima_numeric::block_layout::{BlockLayout, Plane, SubBlocks};
 
+use super::dialect::Msl;
 use crate::lowering::packed_row::{level_table_rendered, sub_block_cover};
+use crate::render::Dialect;
 use super::sub_block_matvec::{SubBlockMatvecGeometry, SubBlockMatvecRefusal, lane_split, require, select_by_owned, typed_field_read};
 use super::tiled_gemm_cooperative_scan::FULL_UNROLL;
 
@@ -152,7 +154,8 @@ pub(super) fn level_stage_msl(table: &LevelTable, element_fn: &str, words: usize
     };
     let count = words * size_of::<u32>() / element_bytes;
     format!(
-        "    threadgroup {element_type} {element_fn}_stage[{count}];\n    for (uint stage_index = stage_tid; stage_index < {count}u; stage_index += stage_threads) {{\n        {element_fn}_stage[stage_index] = {element_fn}_{constant}[stage_index];\n    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    threadgroup {element_type} {element_fn}_stage[{count}];\n    for (uint stage_index = stage_tid; stage_index < {count}u; stage_index += stage_threads) {{\n        {element_fn}_stage[stage_index] = {element_fn}_{constant}[stage_index];\n    }}\n    {}\n",
+        Msl.barrier()
     )
 }
 

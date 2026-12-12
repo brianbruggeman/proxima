@@ -421,6 +421,14 @@ impl Dialect for Msl {
             None => format!("(void){call}"),
         })
     }
+
+    fn barrier(&self) -> String {
+        String::from("threadgroup_barrier(mem_flags::mem_threadgroup);")
+    }
+
+    fn kernel_keyword(&self) -> &'static str {
+        "kernel void "
+    }
 }
 
 /// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without an integer

@@ -17,22 +17,28 @@ use proxima_numeric::float_layout::FloatLayout;
 pub(super) struct ActivationStaging {
     element: &'static str,
     bytes: u64,
+    matrix_type: String,
 }
 
 #[cfg(any(feature = "metal-tiled-gemm", feature = "metal-grouped-gemm"))]
 impl ActivationStaging {
     /// Fails with `RenderKindMismatch` when `layout` has no Metal hardware type.
     pub(super) fn new(node: NodeId, layout: &FloatLayout) -> Result<Self, EmitError> {
-        layout_render::hardware_stage_type(layout)
-            .map(|stage| Self {
-                element: stage.scalar,
-                bytes: stage.bytes,
-            })
-            .ok_or(EmitError::RenderKindMismatch {
-                node,
-                expected: "activation staging layout with a metal hardware type",
-                found: "other float layout",
-            })
+        let mismatch = |expected: &'static str| EmitError::RenderKindMismatch {
+            node,
+            expected,
+            found: "other float layout",
+        };
+        let stage = layout_render::hardware_stage_type(layout)
+            .ok_or_else(|| mismatch("activation staging layout with a metal hardware type"))?;
+        let matrix_type = Msl
+            .fragment_type(stage.row)
+            .ok_or_else(|| mismatch("activation staging layout with a metal fragment type"))?;
+        Ok(Self {
+            element: stage.scalar,
+            bytes: stage.bytes,
+            matrix_type,
+        })
     }
 
     pub(super) fn element(&self) -> &'static str {
@@ -43,8 +49,8 @@ impl ActivationStaging {
         format!("{}4", self.element)
     }
 
-    pub(super) fn matrix(&self) -> String {
-        format!("simdgroup_{}8x8", self.element)
+    pub(super) fn matrix(&self) -> &str {
+        &self.matrix_type
     }
 
     /// Bytes one staged element occupies in the threadgroup tile.
@@ -415,7 +421,7 @@ pub(super) fn push_tiled_gemm_body(
             metal,
             grid2d_active,
             (&staging, &weight_stage),
-        );
+        )?;
     } else {
         if wide_weight_stage_eligible {
             push_wide_weight_stage_setup(
@@ -576,9 +582,12 @@ pub(super) fn push_tiled_gemm_body(
         source.push_str(&format!(
             "        for (int sub_k = 0; sub_k < {sub_k_steps}; ++sub_k) {{\n"
         ));
+        let weight_matrix_type = weight_stage.matrix().ok_or(EmitError::MslLayoutRefused {
+            refusal: render::Refusal::NoSpelling("fragment type"),
+        })?;
         source.push_str(&format!(
             "            {} a_frag[{thread_mat_m}];\n",
-            weight_stage.matrix()
+            weight_matrix_type
         ));
         source.push_str(&format!(
             "{FULL_UNROLL}\n            for (int i = 0; i < {thread_mat_m}; ++i) {{\n"
@@ -724,7 +733,7 @@ fn push_mm_layout_k_loop(
     metal: &crate::identity::MetalOnlyExtras,
     grid2d_active: bool,
     stages: (&ActivationStaging, &layout_render::HardwareType),
-) {
+) -> Result<(), EmitError> {
     let (staging, weight_stage) = stages;
     let [token_axis, feature_axis] = axes;
     let weight = block.weight;
@@ -754,7 +763,10 @@ fn push_mm_layout_k_loop(
             "    device const float *mm_act_ptr = in{other} + mm_act_base;\n"
         ));
     }
-    source.push_str(&format!("    {} ma[4];\n", weight_stage.matrix()));
+    let weight_matrix_type = weight_stage.matrix().ok_or(EmitError::MslLayoutRefused {
+        refusal: render::Refusal::NoSpelling("fragment type"),
+    })?;
+    source.push_str(&format!("    {} ma[4];\n", weight_matrix_type));
     source.push_str(&format!("    {} mb[2];\n", staging.matrix()));
     source.push_str(&format!(
         "    for ({k0_counter_type} k0 = 0; k0 < u.reduction_total; k0 += {block_k}) {{\n"
@@ -781,6 +793,7 @@ fn push_mm_layout_k_loop(
     push_mm_layout_multiply(source, (staging, weight_stage));
     source.push_str("    }\n");
     source.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    Ok(())
 }
 
 /// The cursor of one weight row's current block, split off one absolute
@@ -1970,7 +1983,9 @@ pub(super) fn push_dense_batched_gemm_body(
         tile_cast.zero.as_str(),
     );
     let dense_element_type = tile_stage.scalar;
-    let dense_simdgroup_type = tile_stage.matrix();
+    let dense_simdgroup_type = tile_stage.matrix().ok_or(EmitError::MslLayoutRefused {
+        refusal: render::Refusal::NoSpelling("fragment type"),
+    })?;
     let slim_tgmem_active = metal.tiled_gemm_slim_tgmem;
     let dense_element_bytes = tile_stage.bytes;
     let weight_tile_bytes = weight_tile_elems * dense_element_bytes;

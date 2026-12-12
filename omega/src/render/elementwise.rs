@@ -493,6 +493,12 @@ mod tests {
                 quotient.unwrap_or("_")
             ))
         }
+        fn barrier(&self) -> String {
+            String::from("barrier;")
+        }
+        fn kernel_keyword(&self) -> &'static str {
+            "kernel "
+        }
     }
 
     fn broadcast_scale(hardware: HardwareScalar) -> BoundOp {

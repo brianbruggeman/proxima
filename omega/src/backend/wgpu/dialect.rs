@@ -494,6 +494,14 @@ impl Dialect for Wgsl {
     fn end(&self) -> Option<String> {
         Some(String::from("}\n"))
     }
+
+    fn barrier(&self) -> String {
+        String::from("workgroupBarrier();")
+    }
+
+    fn kernel_keyword(&self) -> &'static str {
+        "@compute"
+    }
 }
 
 impl Wgsl {

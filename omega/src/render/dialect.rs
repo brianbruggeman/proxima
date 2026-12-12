@@ -441,4 +441,8 @@ pub trait Dialect {
     fn spellable(&self, scalar: HardwareScalar) -> bool {
         self.scalar(scalar).is_some()
     }
+    /// The statement synchronizing the execution units of one workgroup, with its terminator.
+    fn barrier(&self) -> String;
+    /// The keyword or attribute that opens a kernel entry, as the head of its signature.
+    fn kernel_keyword(&self) -> &'static str;
 }

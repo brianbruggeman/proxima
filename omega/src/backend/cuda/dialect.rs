@@ -525,6 +525,14 @@ impl Dialect for Cuda {
     fn end(&self) -> Option<String> {
         Some(String::from("}\n"))
     }
+
+    fn barrier(&self) -> String {
+        String::from("__syncthreads();")
+    }
+
+    fn kernel_keyword(&self) -> &'static str {
+        "__global__ void "
+    }
 }
 
 /// The kernel head from `extern "C"` through `gid`, each input buffer `in{index}` declared in

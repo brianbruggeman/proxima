@@ -1,6 +1,6 @@
 use super::dialect::{Msl, operand_read, push_cooperative_gather_fetch};
 use super::*;
-use crate::render::{self, HardwareScalar, dimension_is_outermost};
+use crate::render::{self, Dialect, HardwareScalar, dimension_is_outermost};
 
 pub(super) fn render_elementwise(
     resolved: &BoundOp,
@@ -689,7 +689,7 @@ fn push_packed_row_split_fold(
         "        if (lane == 0u) {{ {store} = reduced; }}\n"
     ));
     source.push_str("    }\n");
-    source.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    source.push_str(&format!("    {}\n", Msl.barrier()));
     source.push_str("    if (sgitg == 0u && lane == 0u) {\n");
     source.push_str(&format!("        for (int q = 0; q < {rows}; ++q) {{\n"));
     source.push_str(&format!("            {element_type} total = {first};\n"));
