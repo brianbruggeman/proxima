@@ -12,7 +12,8 @@ use super::token_split::{
     axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
 };
 use super::{
-    Codec, gather_count, is_plain_product_reduce, legacy_super_block_arm, lone_packed_weight,
+    Codec, gather_count, gather_slots, is_plain_product_reduce, legacy_super_block_arm,
+    lone_packed_weight,
 };
 use crate::error::EmitError;
 
@@ -231,6 +232,38 @@ pub(crate) fn activation_buffer_is_word(dtype: DType, executes: &Executes) -> bo
     layout
         .and_then(|layout| executes.buffer_row(&layout))
         .is_some_and(|row| executes.is_word(&row))
+}
+
+/// Whether the multi-row packed matvec hoists this op's block header decode: a classified
+/// multi-row packed block whose format the device hoists, over a word-buffered layout output,
+/// an ungathered weight and an unformatted activation, in a plain product reduce.
+pub(crate) fn packed_row_header_hoist(op: &BoundOp, executes: &Executes) -> bool {
+    let Some(block) = &op.packed_row_block else {
+        return false;
+    };
+    if packed_row_block_token_total(block, &op.extents) <= 1 {
+        return false;
+    }
+    if !executes.header_hoists(&block.codec) {
+        return false;
+    }
+    if !matches!(op.dtype, DType::Layout(_)) || !activation_buffer_is_word(op.dtype, executes) {
+        return false;
+    }
+    if gather_slots(op)[block.weight].is_some() {
+        return false;
+    }
+    if op
+        .operand_formats()
+        .nth(block.other)
+        .is_some_and(|format| format.is_some())
+    {
+        return false;
+    }
+    let BoundOpKind::Reduce { reduce_op, .. } = &op.kind else {
+        return false;
+    };
+    is_plain_product_reduce(op, *reduce_op, block.weight, block.other)
 }
 
 fn dtype_is_word(dtype: DType, executes: &Executes) -> bool {

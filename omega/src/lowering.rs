@@ -28,7 +28,7 @@ pub(crate) mod token_split;
 use packed_row::{
     NO_PACKED_ROWS_REFUSAL, PackedRowBlock, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
     classify_packed_row_block_facts, level_reads_per_lane, level_stage_words,
-    packed_row_block_token_total, scalar_run_read, typed_field_planned,
+    packed_row_block_token_total, packed_row_header_hoist, scalar_run_read, typed_field_planned,
 };
 
 /// What buffer index `n` in `Kernel::bindings` is for, in dispatch order:
@@ -234,6 +234,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         let (rows, block, refusal) = packed_row_admission(op, executes);
         op.packed_row_rows = rows;
         op.packed_row_block = block;
+        op.packed_row_header_hoist = packed_row_header_hoist(op, executes);
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);

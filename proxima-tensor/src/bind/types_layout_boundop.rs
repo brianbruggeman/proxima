@@ -409,6 +409,11 @@ pub struct BoundOp {
     /// with no table, a device that states no staging budget, wave width or packed-row simdgroups,
     /// or `lower` has not run. Written by `lower`; stale if `extents` change after `lower` ran.
     pub packed_row_level_stage_words: Option<u32>,
+    /// Whether the multi-row packed matvec decodes this op's block header once per block,
+    /// written beside `packed_row_block` from `Executes::header_hoisted`; `false` when the
+    /// device hoists no format for this op or `lower` has not run. Written by `lower`; stale
+    /// if `extents` change after `lower` ran.
+    pub packed_row_header_hoist: bool,
     /// The axes an elementwise kernel decodes its thread index into, ascending. `None` decodes
     /// every axis, the unplanned text. Written by `lower`; stale if `extents` change after
     /// `lower` ran.
@@ -1046,6 +1051,7 @@ impl BoundOp {
             packed_row_lane_run_bytes: None,
             packed_row_rows: None,
             packed_row_block: None,
+            packed_row_header_hoist: false,
             packed_row_refusal: None,
             packed_row_level_stage_words: None,
             elementwise_decoded_axes: None,
@@ -1648,6 +1654,7 @@ impl BoundOp {
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
             packed_row_rows: self.packed_row_rows,
             packed_row_block: self.packed_row_block.clone(),
+            packed_row_header_hoist: self.packed_row_header_hoist,
             packed_row_refusal: self.packed_row_refusal,
             packed_row_level_stage_words: self.packed_row_level_stage_words,
             reduce_static_extents: self.reduce_static_extents.clone(),

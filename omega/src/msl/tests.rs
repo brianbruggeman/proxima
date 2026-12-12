@@ -28,7 +28,7 @@ use proxima_tensor::{
 #[cfg(feature = "metal")]
 use proxima_tensor::{ContractionForm, Executes};
 
-use proxima_numeric::float_layout::FloatLayout;
+use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
 
 use super::dialect::{Msl, operand_read};
 use super::*;
@@ -13703,6 +13703,136 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
             }
         }
     }
+    assert!(compared > 0, "no case was compared");
+    assert!(
+        admitted > 0,
+        "no case was admitted, so the equality is vacuous for admission"
+    );
+    assert!(
+        declined > 0,
+        "no case was declined, so the equality is vacuous for decline"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lower_writes_the_packed_header_hoist_as_the_classifier_decided_over_every_packed_format() {
+    let metal_executes = executes_for(&EmitKnobs::default());
+    let word_dtype = DType::Layout(
+        metal_executes
+            .word_layout
+            .expect("metal states a word layout"),
+    );
+    let half_layout = HARDWARE[layout_render::BUFFER_SCALARS[1].index()];
+    let half_dtype = DType::Layout(half_layout);
+    let wide_layout = HARDWARE
+        .iter()
+        .copied()
+        .find(|layout| {
+            layout.width() == half_layout.width()
+                && HardwareScalar::of(&Msl, layout)
+                    .is_some_and(|row| !layout_render::BUFFER_SCALARS.contains(&row))
+        })
+        .expect("a hardware row at the buffered width that metal buffers as the word");
+    let wide_dtype = DType::Layout(wide_layout);
+    let boolean_dtype = Codec::every()
+        .find(|format| format.is_bool())
+        .expect("a boolean format")
+        .to_dtype()
+        .expect("the boolean format names its dtype");
+    let mut fixtures: Vec<(String, BoundOp)> = vec![
+        ("one token".into(), packed_row_multi_token_op(1, 256, 64)),
+        (
+            "one token long k".into(),
+            packed_row_multi_token_op(1, 2048, 64),
+        ),
+        (
+            "eight tokens".into(),
+            packed_row_multi_token_op(8, 2048, 64),
+        ),
+        ("ragged k".into(), packed_row_multi_token_op(1, 288, 64)),
+        ("gathered".into(), gathered_matmul_op(2, 3, 4, 256)),
+        (
+            "tiled prefill".into(),
+            tiled_gemm_op(16, 512, 4),
+        ),
+    ];
+    for tokens in [8_u32, 16] {
+        for (label, dtype) in [
+            ("word output", word_dtype),
+            ("narrow buffered output", half_dtype),
+            ("word buffered output", wide_dtype),
+            ("boolean output", boolean_dtype),
+        ] {
+            let mut fixture = packed_row_multi_token_op(tokens, 256, 64);
+            fixture.dtype = dtype;
+            fixtures.push((format!("{tokens} tokens {label}"), fixture));
+        }
+    }
+    let mut non_product = packed_row_multi_token_op(8, 256, 64);
+    if let BoundOpKind::Reduce { reduce_op, .. } = &mut non_product.kind {
+        *reduce_op = ScalarOp::Maximum;
+    }
+    fixtures.push(("non-product body".into(), non_product));
+    fixtures.push(("gathered weight".into(), gathered_matmul_op(8, 3, 4, 256)));
+    let (mut compared, mut admitted, mut declined) = (0, 0, 0);
+    for format in Codec::every() {
+        let hoist_on = EmitKnobs::default().with_q4_0_multi_row_hoist(true);
+        let variants: [(&str, EmitKnobs); 4] = [
+            ("default", EmitKnobs::default()),
+            ("hoist on", hoist_on.clone()),
+            (
+                "hoist on unsafe sources",
+                hoist_on
+                    .clone()
+                    .with_enable_unsafe_metal_expert_sources(true),
+            ),
+            (
+                "hoist on packed-row disabled",
+                hoist_on.with_packed_row_disable(vec![codec_cache_key(format)]),
+            ),
+        ];
+        for (fixture_name, fixture) in &fixtures {
+            let weight_node = fixture.operands()[0].0;
+            let bound = reading_packed(fixture.clone(), weight_node, format);
+            for (variant, knobs) in &variants {
+                let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
+                let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
+                let oracle = q4_0_multi_row_hoist_active(&lowered_op, &quantized, knobs);
+                assert_eq!(
+                    lowered_op.packed_row_header_hoist, oracle,
+                    "{format:?} {fixture_name} {variant}"
+                );
+                compared += 1;
+                if oracle {
+                    admitted += 1;
+                } else {
+                    declined += 1;
+                }
+                let stripped = expert_source_described(
+                    &bound,
+                    weight_node,
+                    None,
+                    NumericPolicy::default(),
+                    knobs,
+                );
+                let stripped_quantized = stripped.operand_formats().collect::<Vec<_>>();
+                let stripped_oracle =
+                    q4_0_multi_row_hoist_active(&stripped, &stripped_quantized, knobs);
+                assert_eq!(
+                    stripped.packed_row_header_hoist, stripped_oracle,
+                    "{format:?} {fixture_name} {variant} stripped"
+                );
+                compared += 1;
+                if stripped_oracle {
+                    admitted += 1;
+                } else {
+                    declined += 1;
+                }
+            }
+        }
+    }
+    println!("header hoist compared={compared} admitted={admitted} declined={declined}");
     assert!(compared > 0, "no case was compared");
     assert!(
         admitted > 0,

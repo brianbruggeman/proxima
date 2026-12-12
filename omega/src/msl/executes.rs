@@ -144,6 +144,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
         .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)
         .with_packed_row_disabled(&disabled_packed_row_formats(knobs))
+        .with_header_hoisted(&header_hoisted_formats(knobs))
         .with_tiled_gemm_disabled(&disabled_tiled_gemm_formats(knobs))
         // measured pipeline limit is 576 at head_dim 128 for the group-8 single-range kernel
         .with_attention_group_threads_max(Some(512))
@@ -211,6 +212,18 @@ fn disabled_tiled_gemm_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
         .filter(|format| {
             knobs.tiled_gemm_disable.contains(format)
                 || (!knobs.tiled_gemm_q4_0 && format.block_layout() == Some(BlockLayout::Q4_0))
+        })
+        .collect()
+}
+
+/// The formats whose block header the multi-row packed matvec decodes once per block under
+/// `knobs`: the one format the hoist knob names, resolved here so `lower` compares formats.
+fn header_hoisted_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
+    NumericFormat::ALL
+        .iter()
+        .copied()
+        .filter(|format| {
+            knobs.q4_0_multi_row_hoist && *format == NumericFormat::Block(BlockLayout::Q4_0)
         })
         .collect()
 }

@@ -709,6 +709,10 @@ pub struct Executes {
     /// packed matvec, the same-binary A/B control for one format's rendered body; `0` disables
     /// nothing. Compare formats through [`Self::packed_row_disables`], never by spelling.
     pub packed_row_disabled: u64,
+    /// Bit `index` is set when the device decodes `NumericFormat::ALL[index]`'s block header
+    /// once per block in a multi-row packed matvec; `0` hoists nothing. Compare formats through
+    /// [`Self::header_hoists`], never by spelling.
+    pub header_hoisted: u64,
     /// Bit `index` is set when the device keeps `NumericFormat::ALL[index]` off the tiled and
     /// expert-grouped GEMM, the same-binary A/B control for one format's tiled form; `0`
     /// disables nothing. Compare formats through [`Self::tiled_gemm_disables`], never by spelling.
@@ -801,6 +805,7 @@ impl Executes {
         packed_scalar_run: None,
         unsafe_expert_sources: false,
         packed_row_disabled: 0,
+        header_hoisted: 0,
         tiled_gemm_disabled: 0,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
@@ -840,6 +845,7 @@ impl Executes {
         packed_scalar_run: None,
         unsafe_expert_sources: false,
         packed_row_disabled: 0,
+        header_hoisted: 0,
         tiled_gemm_disabled: 0,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
@@ -880,6 +886,7 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
+            header_hoisted: self.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
@@ -921,6 +928,7 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
+            header_hoisted: self.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
@@ -963,6 +971,7 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
+            header_hoisted: self.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
@@ -1006,6 +1015,7 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
+            header_hoisted: self.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
@@ -1048,6 +1058,7 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
+            header_hoisted: self.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
@@ -1213,6 +1224,30 @@ impl Executes {
             .iter()
             .position(|row| row == format)
             .is_some_and(|index| (self.packed_row_disabled >> index) & 1 == 1)
+    }
+
+    /// Decodes each of `formats`' block header once per block in a multi-row packed matvec; a
+    /// format outside `NumericFormat::ALL` has no bit and cannot be listed.
+    #[must_use]
+    pub fn with_header_hoisted(self, formats: &[NumericFormat]) -> Self {
+        let mask = formats
+            .iter()
+            .filter_map(|format| NumericFormat::ALL.iter().position(|row| row == format))
+            .fold(0_u64, |mask, index| mask | (1_u64 << index));
+        Self {
+            header_hoisted: mask,
+            ..self
+        }
+    }
+
+    /// Whether the device decodes `format`'s block header once per block in a multi-row packed
+    /// matvec.
+    #[must_use]
+    pub fn header_hoists(&self, format: &NumericFormat) -> bool {
+        NumericFormat::ALL
+            .iter()
+            .position(|row| row == format)
+            .is_some_and(|index| (self.header_hoisted >> index) & 1 == 1)
     }
 
     /// Keeps each of `formats` off the tiled and expert-grouped GEMM; a format outside
@@ -1408,6 +1443,7 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
+            header_hoisted: self.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
@@ -1500,6 +1536,7 @@ impl Executes {
             },
             unsafe_expert_sources: self.unsafe_expert_sources || other.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled | other.packed_row_disabled,
+            header_hoisted: self.header_hoisted & other.header_hoisted,
             tiled_gemm_disabled: self.tiled_gemm_disabled | other.tiled_gemm_disabled,
             attention_group_threads_max: match (
                 self.attention_group_threads_max,

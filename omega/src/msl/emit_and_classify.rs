@@ -799,7 +799,7 @@ pub fn expert_source_grid(
     )
 }
 
-fn expert_source_described(
+pub(super) fn expert_source_described(
     resolved: &BoundOp,
     source_node: NodeId,
     uniform_codec: Option<Codec>,
@@ -1428,7 +1428,7 @@ pub(super) fn packed_row_block_grouped_axes(
 /// breaks that coincidence (routes an expert without gathering the weight
 /// operand), this predicate would need `expert_source_mode` threaded through
 /// explicitly -- named here as the residual, not silently assumed away.
-fn q4_0_multi_row_hoist_active(
+pub(super) fn q4_0_multi_row_hoist_active(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
