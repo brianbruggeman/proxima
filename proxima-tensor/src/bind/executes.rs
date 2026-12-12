@@ -759,6 +759,9 @@ pub struct Executes {
     /// Threads per block a backend launches block quantize with, e.g. `Some(256)`; `None` when
     /// the backend does not run the kind.
     pub block_quantize_width: Option<u32>,
+    /// Rows one tile folds when a backend tiles a cooperative packed reduce along an output
+    /// axis, e.g. `Some(8)`; `None` when the backend keeps the one-warp-per-output body.
+    pub row_tile_rows: Option<u32>,
 }
 
 const _: () = assert!(HARDWARE_COUNT > 0 && HARDWARE_COUNT <= u32::BITS as usize);
@@ -821,6 +824,7 @@ impl Executes {
         attention_keys_per_split_at_scale: None,
         top_fraction_min_rows: None,
         block_quantize_width: None,
+        row_tile_rows: None,
         attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
@@ -861,6 +865,7 @@ impl Executes {
         attention_keys_per_split_at_scale: None,
         top_fraction_min_rows: None,
         block_quantize_width: None,
+        row_tile_rows: None,
         attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
@@ -902,6 +907,7 @@ impl Executes {
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
+            row_tile_rows: self.row_tile_rows,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -944,6 +950,7 @@ impl Executes {
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
+            row_tile_rows: self.row_tile_rows,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -987,6 +994,7 @@ impl Executes {
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
+            row_tile_rows: self.row_tile_rows,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1031,6 +1039,7 @@ impl Executes {
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
+            row_tile_rows: self.row_tile_rows,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1074,6 +1083,7 @@ impl Executes {
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
+            row_tile_rows: self.row_tile_rows,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1377,6 +1387,16 @@ impl Executes {
         }
     }
 
+    /// Sets the rows one tile folds along an output axis; `None` when the backend keeps the
+    /// one-warp-per-output body.
+    #[must_use]
+    pub const fn with_row_tile_rows(self, rows: Option<u32>) -> Self {
+        Self {
+            row_tile_rows: rows,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -1459,6 +1479,7 @@ impl Executes {
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
+            row_tile_rows: self.row_tile_rows,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1606,6 +1627,10 @@ impl Executes {
                 _ => None,
             },
             block_quantize_width: match (self.block_quantize_width, other.block_quantize_width) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            row_tile_rows: match (self.row_tile_rows, other.row_tile_rows) {
                 (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
             },

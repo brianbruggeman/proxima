@@ -169,6 +169,8 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         quantize_groups: original.quantize_groups,
         quantize_block_width: original.quantize_block_width,
         quantize_refusal: original.quantize_refusal,
+        row_tile_position: original.row_tile_position,
+        row_tile_rows: original.row_tile_rows,
         contraction_form: original.contraction_form,
         batched_contraction_form: original.batched_contraction_form,
         packed_row_k_split: original.packed_row_k_split,

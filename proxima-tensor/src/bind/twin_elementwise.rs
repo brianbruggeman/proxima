@@ -101,6 +101,8 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         quantize_groups: first.quantize_groups,
         quantize_block_width: first.quantize_block_width,
         quantize_refusal: first.quantize_refusal,
+        row_tile_position: first.row_tile_position,
+        row_tile_rows: first.row_tile_rows,
         contraction_form: first.contraction_form,
         batched_contraction_form: first.batched_contraction_form,
         packed_row_k_split: first.packed_row_k_split,

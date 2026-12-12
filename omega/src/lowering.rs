@@ -221,6 +221,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.contraction_weight_stage =
             slot.and_then(|slot| contraction_weight_stage(op, slot, policy, executes));
         debug_rowwise_contraction(op, "contraction_form", product.as_ref(), executes);
+        write_row_tile(op, executes);
         let batched = dense_batched_tile(op);
         op.batched_contraction_form = batched
             .as_ref()
@@ -505,6 +506,56 @@ fn write_block_quantize_schedule(op: &mut BoundOp, executes: &Executes) {
     let blocks = op.extents.iter().product::<u64>() / u64::from(layout.block_bytes);
     op.quantize_groups = Some(blocks * u64::from(layout.runs()));
     op.quantize_block_width = Some(width);
+}
+
+/// Writes the row tile (`row_tile_position`, `row_tile_rows`) onto an op: the last output
+/// position every packed operand ignores, some unpacked operand varies along, and whose
+/// extent is above 1, for a `Keep::Reduce` with no broadcast epilogue, no gather, a packed
+/// operand, a non-empty reduction and flat packed rows that folds as a tree. The rows come
+/// from `Executes::row_tile_rows`; a device stating none writes nothing.
+fn write_row_tile(op: &mut BoundOp, executes: &Executes) {
+    op.row_tile_position = None;
+    op.row_tile_rows = None;
+    let Some(rows) = executes.row_tile_rows else {
+        return;
+    };
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        epilogue_broadcast_axes,
+        ..
+    } = &op.kind
+    else {
+        return;
+    };
+    let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
+    let eligible = epilogue_broadcast_axes.is_empty()
+        && gather_count(op) == 0
+        && quantized.iter().any(Option::is_some)
+        && !reduction_dims(op, output_axes).is_empty()
+        && flat_packed_rows(op, &quantized)
+        && op.reduce_folds_as_tree;
+    if !eligible {
+        return;
+    }
+    let operands = op.operands();
+    let position = output_axes.iter().rposition(|&axis| {
+        let packed_ignores = quantized
+            .iter()
+            .zip(operands)
+            .filter(|(codec, _)| codec.is_some())
+            .all(|(_, (_, layout, _, _))| layout.stride(axis) == 0);
+        let unpacked_varies = quantized
+            .iter()
+            .zip(operands)
+            .filter(|(codec, _)| codec.is_none())
+            .any(|(_, (_, layout, _, _))| layout.stride(axis) != 0);
+        packed_ignores && unpacked_varies && op.extents[axis as usize] > 1
+    });
+    op.row_tile_position = position.and_then(|position| u16::try_from(position).ok());
+    if op.row_tile_position.is_some() {
+        op.row_tile_rows = Some(rows);
+    }
 }
 
 /// Whether `layout` reads element `gid` at `base + gid`: a non-negative base and strides that are
@@ -1125,6 +1176,19 @@ pub(crate) fn packed_reduction_in_order(
             expected *= resolved.extents[axis] as i64;
             matches
         })
+}
+
+/// Whether every packed operand's row holds the reduction in flat iteration order, the
+/// contract every body that addresses a packed weight as `row + r` relies on.
+pub(crate) fn flat_packed_rows(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
+        return false;
+    };
+    quantized
+        .iter()
+        .zip(resolved.operands())
+        .filter(|(codec, _)| codec.is_some())
+        .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, resolved))
 }
 
 fn activation_follows_gather(

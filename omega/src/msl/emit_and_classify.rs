@@ -540,6 +540,8 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         quantize_groups: resolved.quantize_groups,
         quantize_block_width: resolved.quantize_block_width,
         quantize_refusal: resolved.quantize_refusal,
+        row_tile_position: resolved.row_tile_position,
+        row_tile_rows: resolved.row_tile_rows,
         contraction_form: resolved.contraction_form,
         contraction_weight_stage: resolved.contraction_weight_stage,
         contraction_weight_dtype: resolved.contraction_weight_dtype,

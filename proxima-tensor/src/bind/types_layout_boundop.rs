@@ -348,6 +348,15 @@ pub struct BoundOp {
     /// `lower` ran and the layout, word size or source density refused the op. Written by
     /// `lower`; stale if `extents` change after `lower` ran.
     pub quantize_refusal: Option<&'static str>,
+    /// Position in `output_axes` a cooperative packed reduce tiles rows along, e.g. `Some(1)`
+    /// for the token axis of a batched packed matvec: the last output position every packed
+    /// operand ignores (stride 0), some unpacked operand varies along, and whose extent is
+    /// above 1. `None` when no position qualifies, the device states no row tile, or `lower`
+    /// has not run. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub row_tile_position: Option<u16>,
+    /// Rows one tile folds along `row_tile_position`, e.g. `Some(8)`. `None` with
+    /// `row_tile_position`. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub row_tile_rows: Option<u32>,
     /// How a backend executes this op's product contraction, decided from the unit-batched
     /// reading and the device's `Executes`. `None` when the op is not a two-operand product
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
@@ -1041,6 +1050,8 @@ impl BoundOp {
             quantize_groups: None,
             quantize_block_width: None,
             quantize_refusal: None,
+            row_tile_position: None,
+            row_tile_rows: None,
             contraction_form: None,
             contraction_weight_stage: None,
             contraction_weight_dtype: None,
@@ -1644,6 +1655,8 @@ impl BoundOp {
             quantize_groups: self.quantize_groups,
             quantize_block_width: self.quantize_block_width,
             quantize_refusal: self.quantize_refusal,
+            row_tile_position: self.row_tile_position,
+            row_tile_rows: self.row_tile_rows,
             contraction_form: self.contraction_form,
             contraction_weight_stage: self.contraction_weight_stage,
             contraction_weight_dtype: self.contraction_weight_dtype,

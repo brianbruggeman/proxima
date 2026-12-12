@@ -83,8 +83,8 @@ use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
 use crate::lowering::{
-    Binding, Codec, OperandDtypes, dispatch_bindings, gather_count, gather_is_reduction_invariant,
-    gather_slots, lower, operand_dtype, packed_reduction_in_order, program_operand_dtypes,
+    Binding, Codec, OperandDtypes, dispatch_bindings, flat_packed_rows, gather_count,
+    gather_is_reduction_invariant, gather_slots, lower, operand_dtype, program_operand_dtypes,
     reduction_dims,
 };
 use crate::render::{self, Dialect, HardwareScalar, hardware_facts};
@@ -2756,20 +2756,6 @@ fn render_elementwise(
     finish_translation_unit(target, source)
 }
 
-/// Whether every packed operand's row holds the reduction in flat iteration order, the
-/// contract every body that addresses a packed weight as `row + r` (chunked decode,
-/// row tiles, staged int8 dots, tensor-core tiles) relies on.
-fn flat_packed_rows(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
-    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
-        return false;
-    };
-    quantized
-        .iter()
-        .zip(resolved.operands())
-        .filter(|(codec, _)| codec.is_some())
-        .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, resolved))
-}
-
 /// The serial reduce kernel body for a broadcast-reduce epilogue: the fold writes one value per
 /// output coordinate, and the epilogue is then written over every reduced axis through
 /// `broadcast_out_strides`. A non-broadcast serial reduce is [`crate::render::reduce_serial`]; this
@@ -4148,6 +4134,12 @@ pub fn executes(target: &Target) -> Executes {
             u32::try_from(MAX_BLOCK_REDUCE_WIDTH).ok(),
         )
         .with_block_quantize_width(Some(256))
+        .with_row_tile_rows(
+            target
+                .card_asm
+                .then(|| u32::try_from(ROW_TILE).ok())
+                .flatten(),
+        )
 }
 
 /// Bytes of int8 plus scales a block stages in shared memory; a longer activation takes a global
@@ -4239,6 +4231,8 @@ mod device_scalar_tests;
 mod leaf_golden_tests;
 #[cfg(test)]
 mod reduce_golden_tests;
+#[cfg(all(test, feature = "cuda"))]
+mod row_tile_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -5589,7 +5583,7 @@ mod tests {
 
     /// `weight[rows, k] * activation[k]` summed over `k`, with the weight
     /// operand first or second. Returns the bound op and the weight's node.
-    fn q4_0_matvec_op(rows: u32, k: u32, weight_first: bool) -> (BoundOp, NodeId) {
+    pub(super) fn q4_0_matvec_op(rows: u32, k: u32, weight_first: bool) -> (BoundOp, NodeId) {
         let mut program = Vec::new();
         let weight = append(
             &mut program,
