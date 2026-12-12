@@ -159,12 +159,12 @@ impl BoundOpBuilder {
         Ok(emitted)
     }
 
-    /// [`push`](Self::push) appending to a caller-owned batch. A
-    /// [`ReadyBatch`] is a full-capacity inline array, so returning one by
-    /// value copies every slot whether or not the push readied anything --
-    /// and most pushes ready nothing. A caller walking a whole program
-    /// (`bind_plain`) reuses one batch instead and pays for the ops that
-    /// were actually emitted.
+    /// [`push`](Self::push) appending to a caller-owned batch. A caller
+    /// walking a whole program (`bind_plain`) reuses one [`ReadyBatch`]
+    /// instead of taking a fresh one per push, so its heap buffer is
+    /// allocated once for the whole walk. A push that readies nothing
+    /// allocates nothing, because `Vec::new` holds no heap buffer until
+    /// the first op is pushed.
     pub fn push_into(
         &self,
         expr: &Op,
@@ -714,10 +714,10 @@ pub(super) fn push_ready(
     node: NodeId,
     op: BoundOp,
 ) -> Result<(), TensorError> {
-    emitted.try_push(op).map_err(|_| TensorError::NotLowerable {
-        node,
-        reason: "one push readied more BoundOps than the no-alloc batch capacity allows",
-    })
+    let reason = "one push readied more BoundOps than the batch capacity allows";
+    let room = emitted.len() < READY_BATCH_CAPACITY;
+    let pushed = room.then(|| emitted.push(op));
+    pushed.ok_or(TensorError::NotLowerable { node, reason })
 }
 
 /// `In = (Op, Shapes)` matches [`shape::ShapeTable`]'s own `Pipe::Out`

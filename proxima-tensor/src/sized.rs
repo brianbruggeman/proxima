@@ -72,8 +72,7 @@
 pub const MAX_INLINE_RANK: usize = 4;
 
 /// Capacity for one [`crate::bind::BoundOpBuilder::push`] call's ready
-/// batch. Sizes an `ArrayVec` const generic
-/// ([`crate::bind::ReadyBatch`]) -- cannot be runtime config at any tier.
+/// batch ([`crate::bind::ReadyBatch`], a `Vec` held to this many items).
 /// Raised from 3 to 32: the multi-position recurrent-interval mixer at real dims
 /// (M=13/16, `omega/tests/qwen35_mixer_multi_position_metal_parity.rs`)
 /// readies more `BoundOp`s per push than 3 allows once a program carries

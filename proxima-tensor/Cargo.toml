@@ -209,7 +209,6 @@ q6k-int8-dot = []
 cohort-staged-graph = ["std", "dep:prime", "q4k-int8-dot", "q5k-int8-dot", "q6k-int8-dot"]
 
 [dependencies]
-arrayvec.workspace = true
 bon = { workspace = true, optional = true }
 conflaguration = { workspace = true, features = ["derive", "toml"], optional = true }
 half = { version = "2.7.1", default-features = false }

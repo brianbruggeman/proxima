@@ -1150,7 +1150,7 @@ pub(super) fn bind_plain_with_fusion_packed(
     for (position, expr) in program.iter().enumerate() {
         if reachable.contains(&NodeId(position as u32)) {
             building.push_into(expr, shapes, &mut ready)?;
-            built.extend(ready.drain(..));
+            built.append(&mut ready);
         } else {
             building.skip();
         }

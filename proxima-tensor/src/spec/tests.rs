@@ -5322,7 +5322,7 @@ fn cached_attention_single_range_fused_matches_the_unfused_program() {
         }
         let interpreter = Interpreter::new(&mut buffers);
         for chunk in resolved.chunks(READY_BATCH_CAPACITY) {
-            let batch: ReadyBatch = chunk.iter().cloned().collect();
+            let batch: ReadyBatch = chunk.to_vec();
             let waker = Waker::noop();
             let mut context = Context::from_waker(waker);
             let mut future = pin!(interpreter.call(batch));
@@ -16720,7 +16720,7 @@ mod gemma4_synthetic_parity {
             }
             let interpreter = Interpreter::new(&mut buffers);
             for chunk in resolved.chunks(READY_BATCH_CAPACITY) {
-                let batch: ReadyBatch = chunk.iter().cloned().collect();
+                let batch: ReadyBatch = chunk.to_vec();
                 let waker = Waker::noop();
                 let mut context = Context::from_waker(waker);
                 let mut future = pin!(interpreter.call(batch));

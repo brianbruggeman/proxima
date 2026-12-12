@@ -129,7 +129,7 @@ fn run_resolved_root_on_cpu(fixture: &Fixture, resolved: &[BoundOp], root: NodeI
     }
     let interpreter = Interpreter::new(&mut buffers);
     for chunk in resolved.chunks(READY_BATCH_CAPACITY) {
-        let batch: ReadyBatch = chunk.iter().cloned().collect();
+        let batch: ReadyBatch = chunk.to_vec();
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         let mut future = pin!(interpreter.call(batch));

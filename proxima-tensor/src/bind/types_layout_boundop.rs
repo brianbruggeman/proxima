@@ -116,11 +116,11 @@ pub use crate::sized::READY_BATCH_CAPACITY;
 
 /// The batch [`BoundOpBuilder::push`] readies for one `Op`: [`Pipe::Out`]
 /// for [`BoundOpBuilder`] and, by the composition law, [`Pipe::In`] for
-/// [`crate::cpu::Interpreter`]. Fixed-capacity and stack-resident rather
-/// than heap-backed like `BoundOperands` above — one `Vec` allocation per
-/// `Op` pushed through the chain was the actual cost this replaces, for a
-/// container that only ever holds 0 to `READY_BATCH_CAPACITY` items.
-pub type ReadyBatch = ArrayVec<BoundOp, READY_BATCH_CAPACITY>;
+/// [`crate::cpu::Interpreter`]. A `Vec`: 24 bytes move per join, where an
+/// inline array was over 100 KB and a debug build copies `Out` per await.
+/// `Vec::new` does not allocate, and `push_ready` holds the
+/// `READY_BATCH_CAPACITY` cap.
+pub type ReadyBatch = Vec<BoundOp>;
 
 /// One argument to a [`BodyStep`]: a fresh read of one of the [`BoundOp`]'s
 /// own physical operands, or the result of an earlier step in the same

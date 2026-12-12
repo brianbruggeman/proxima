@@ -33,11 +33,12 @@
 //!
 //! `BoundOpBuilder` also implements [`Pipe`]
 //! (`In = (Op, Shapes)`, `Out = `[`ReadyBatch`]) — the same state machine,
-//! not a second type wrapping it. `ReadyBatch` is a fixed-capacity, no-alloc
-//! batch rather than a `Vec`: a single `push` readies at most
-//! `READY_BATCH_CAPACITY` `BoundOp`s (see `push`'s own doc), so the
+//! not a second type wrapping it. `ReadyBatch` is a `Vec` held to
+//! `READY_BATCH_CAPACITY` `BoundOp`s per `push` (see `push`'s own doc): an
+//! empty `Vec` owns no heap, so an `Op` that readies nothing costs the
 //! composition boundary between this stage and [`crate::cpu::Interpreter`]
-//! never pays a heap allocation per `Op` pushed through the chain.
+//! no allocation, and the value moved across that boundary stays 24 bytes
+//! instead of 32 inline `BoundOp`s.
 //! [`Pipe::call`] takes `&self`, so `held` below is
 //! a `RefCell` and the node position a `Cell`, the same interior-mutability
 //! idiom [`shape::ShapeTable`] uses for its own `Pipe` impl.
@@ -60,7 +61,6 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::future::Future;
 
-use arrayvec::ArrayVec;
 use proxima_numeric::ScaleArithmetic;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_primitives::pipe::Pipe;

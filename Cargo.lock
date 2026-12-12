@@ -5427,7 +5427,6 @@ dependencies = [
 name = "proxima-tensor"
 version = "0.1.0"
 dependencies = [
- "arrayvec",
  "bon",
  "conflaguration",
  "criterion",

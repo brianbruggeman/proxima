@@ -3002,8 +3002,7 @@ fn interpreter_places_cached_softmax_weights_extra_outputs_in_the_buffer_table()
 
     let mut buffers = two_row_cached_softmax_weights_inputs();
     let interpreter = Interpreter::new(&mut buffers);
-    let mut ready = ReadyBatch::new();
-    ready.push(two_row_cached_softmax_weights_op());
+    let ready: ReadyBatch = vec![two_row_cached_softmax_weights_op()];
 
     block_on(Pipe::call(&interpreter, ready)).expect("cached softmax weights folds");
 
