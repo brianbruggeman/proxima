@@ -7,10 +7,11 @@
 //! own hybrid checkpoint, just from a scalar interval instead of a
 //! per-layer array.
 //!
-//! [`recurrent_interval_forward_program`] compiles the whole
-//! hybrid forward program (`proxima_tensor::spec::recurrent_interval_forward_program`),
-//! interleaving [`IntervalLayerKind::Attention`]/[`IntervalLayerKind::Ssm`]
-//! layers per that same per-layer marker.
+//! `header` reads this checkpoint's descriptor (`descriptor_from_architecture`), whose
+//! layers follow that same per-layer marker (`IntervalLayerKind::Attention` becomes
+//! `LayerKind::Attention`, `IntervalLayerKind::Ssm` becomes `LayerKind::Gdn`);
+//! `crate::lowering` lowers it with `proxima_tensor::spec::build_forward`, binds its
+//! leaves and refuses an incomplete bind through the shared census.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -19,22 +20,19 @@ use alloc::vec::Vec;
 
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
-use proxima_tensor::op::{NodeId, Op};
 use proxima_tensor::spec::{
-    CacheMask, CacheStrategy, Dialect, FamilyProfile, ForwardProgram, KeySourceKind, LayerAttentionConfig,
-    LayerKind, LayerSchedule, LoopCdConfig, ModelDescriptor, RopeTableSel, ValueSourceKind, build_forward,
+    CacheMask, CacheStrategy, Dialect, FamilyProfile, KeySourceKind, LayerAttentionConfig,
+    LayerKind, LayerSchedule, LoopCdConfig, ModelDescriptor, RopeTableSel, ValueSourceKind,
 };
 
 use crate::bind::{
     ModelHparams, metadata_f32_optional, metadata_str, metadata_u32, metadata_u32_optional_or,
     vocab_from_token_embedding,
 };
-use crate::bind_leaves::bind_program_leaves;
 use crate::error::InteropError;
 use crate::lowering::StepState;
 use crate::prism_hadamard::{PrismHadamard, prism_hadamard_from_metadata};
 use crate::inferred_profile::resolved_profile;
-use crate::profiles::binding_profile;
 use crate::serving_defaults::measured_serving_defaults;
 
 /// One layer's real tensor shape, derived from
@@ -246,37 +244,6 @@ fn metadata_u32_nonzero_uniform(parsed: &ParsedGguf, key: &str) -> Result<u32, I
     }
 }
 
-/// One bind attempt's report for a caller that never sees `BoundWeights`
-/// (`pub(crate)`, `crate::generate::LoadedModel`'s own field type) --
-/// `crate::short_conv::run_lfm2_prefill`'s bind-only counterpart, minus the
-/// forward-program compile and generation loop this checkpoint has no
-/// state-space kernel for yet.
-///
-/// # Errors
-///
-/// Whatever `recurrent_interval_architecture_from_metadata`, `recurrent_interval_forward_program`
-/// and [`bind_program_leaves`] can fail with.
-pub fn bind_recurrent_interval_checkpoint(
-    parsed: &ParsedGguf,
-    file_bytes: &[u8],
-) -> Result<(RecurrentIntervalHparams, usize, usize, usize), InteropError> {
-    let architecture = recurrent_interval_architecture_from_metadata(parsed)?;
-    let (program, _, _) = recurrent_interval_forward_program(&architecture)?;
-    let weights = bind_program_leaves(
-        parsed,
-        file_bytes,
-        &program,
-        &binding_profile(&architecture.family)?,
-        &[],
-    )?;
-    Ok((
-        architecture,
-        weights.resident_bytes,
-        weights.owned.len(),
-        weights.packed.len(),
-    ))
-}
-
 /// This checkpoint's forward-program seam -- `crate::short_conv::run_lfm2_prefill`'s
 /// call into [`proxima_tensor::spec::scheduled_forward_program_with_experts`]
 /// counterpart, minus the builder itself: every op-graph primitive that
@@ -466,24 +433,6 @@ pub fn descriptor_from_architecture(
     })
 }
 
-/// This checkpoint's forward program: [`descriptor_from_architecture`] lowered
-/// by [`proxima_tensor::spec::build_forward`].
-///
-/// # Errors
-///
-/// The family has no profile, or the descriptor does not lower.
-pub fn recurrent_interval_forward_program(
-    architecture: &RecurrentIntervalHparams,
-) -> Result<(Vec<Op>, NodeId, Vec<proxima_tensor::spec::LayerCacheRoots>), InteropError> {
-    let ForwardProgram {
-        program,
-        logits,
-        layer_roots,
-        ..
-    } = build_forward(&descriptor_from_architecture(architecture)?)?;
-    Ok((program, logits, layer_roots))
-}
-
 /// The `recurrent_interval` header reader
 /// ([`proxima_tensor::spec::ScheduleSource::RecurrentInterval`]): this header's
 /// descriptor and hyperparameters, the two values [`crate::lowering`] lowers
@@ -544,8 +493,8 @@ mod tests {
     /// The exact split the real checkpoint proved via `strings`:
     /// `full_attention_interval = 4` marks layers `3, 7, 11, ...` dense
     /// attention (16 of 64), every other layer a state-space mixer (48 of
-    /// 64) -- asserted here as the pure arithmetic this module's bind loop
-    /// relies on, independent of any real file.
+    /// 64) -- asserted here as the pure arithmetic the descriptor's per-layer
+    /// schedule relies on, independent of any real file.
     #[test]
     fn from_interval_matches_the_real_checkpoints_layer_split() {
         let kinds: Vec<IntervalLayerKind> = (0..64)

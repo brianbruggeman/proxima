@@ -880,7 +880,7 @@ pub struct LoadedModel<'file> {
     /// `proxima_tensor::spec::ForwardRoots::hidden` off the dense load path
     /// (`Self::load`/`Self::load_from_safetensors`, both wrapping
     /// `gqa_cached_forward_program_with_experts`) -- `None` on the
-    /// recurrent-interval hybrid path (`crate::recurrent_interval::recurrent_interval_forward_program` returns
+    /// recurrent-interval hybrid path (`proxima_tensor::spec::build_forward` over `crate::recurrent_interval::descriptor_from_architecture` returns
     /// a bare `logits` root with no named hidden-state counterpart yet).
     pub(super) hidden_root: Option<NodeId>,
     /// `general.name` off the checkpoint's own metadata ([`Self::load`]/
@@ -898,7 +898,7 @@ pub struct LoadedModel<'file> {
     /// [`CachedLayerRoots`] in that variant so both checkpoint families
     /// share one cache-threading loop, [`Self::run_decode_loop`]), and a mix
     /// of [`LayerCacheRoots::Attention`]/[`LayerCacheRoots::Ssm`] on the
-    /// recurrent-interval path (`crate::recurrent_interval::recurrent_interval_forward_program`'s own return).
+    /// recurrent-interval path (the return of `proxima_tensor::spec::build_forward` over `crate::recurrent_interval::descriptor_from_architecture`).
     pub(super) layer_roots: Vec<LayerCacheRoots>,
     /// One post-layer residual root per dense layer, when the forward
     /// builder exposes them (`crate::lowering::BoundProgram::residual_roots`'s

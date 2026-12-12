@@ -20,20 +20,19 @@ use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
 use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized_named_with_scratch};
 use proxima_tensor::op::{NodeId, Op};
-use proxima_tensor::spec::{ForwardProgram, LayerSchedule, ModelDescriptor, build_forward};
+use proxima_tensor::spec::{LayerSchedule, ModelDescriptor};
 
 use crate::bind::{
     BoundWeights, architecture_from_metadata, metadata_f32_optional, metadata_str, metadata_u32,
     metadata_u32_optional, metadata_u32_optional_or, vocab_from_token_embedding,
 };
-use crate::bind_leaves::bind_program_leaves;
 use crate::dense::descriptor_from_gguf;
 use crate::error::InteropError;
 use crate::generate::build_position_inputs;
-use crate::profiles::binding_profile;
+use crate::lowering::bind_checkpoint;
 use crate::rope_scaling::{RopeScaling, f32_from_u32};
 
-/// Every hparam [`build_forward`] needs, derived from a
+/// Every hparam [`proxima_tensor::spec::build_forward`] needs, derived from a
 /// real `lfm2moe`-architecture checkpoint's own metadata --
 /// [`crate::bind::ModelHparams`]'s hybrid-checkpoint counterpart, not
 /// a variant of it: that struct's single `kv_heads: u32` and lack of a
@@ -160,7 +159,7 @@ pub fn short_conv_architecture_from_metadata(
 /// check, but every NONZERO entry (a real attention layer's kv head count)
 /// must still agree -- a checkpoint with two different real kv head
 /// counts across its attention layers is not a shape this module (or
-/// [`build_forward`], which takes one `kv_heads: u32`)
+/// [`proxima_tensor::spec::build_forward`], which takes one `kv_heads: u32`)
 /// can represent, so that case is refused, not averaged or first-picked.
 fn metadata_u32_array_nonzero_uniform(parsed: &ParsedGguf, key: &str) -> Result<u32, InteropError> {
     match parsed.metadata_value(key) {
@@ -202,7 +201,7 @@ fn nonzero_uniform_u32_array(
 }
 
 /// One call's worth of position-dependent `Input`s
-/// [`build_forward`] needs beyond the model weights --
+/// [`proxima_tensor::spec::build_forward`] needs beyond the model weights --
 /// [`crate::generate::PositionInputs`]'s prefill-only, always-starts-at-0
 /// counterpart: this program has no key/value cache to offset positions
 /// against, so every call re-derives RoPE angles for absolute positions
@@ -256,24 +255,19 @@ pub fn short_conv_descriptor(parsed: &ParsedGguf) -> Result<ModelDescriptor, Int
     })
 }
 
-/// [`short_conv_descriptor`] lowered by [`build_forward`], with the weights its
-/// `Input` leaves name bound from `parsed` ([`bind_program_leaves`]) --
-/// lowering first, so the program decides what binds.
+/// [`short_conv_descriptor`] lowered and bound through the shared bind
+/// (`crate::lowering::bind_checkpoint`, then `BoundProgram::lowered_from`),
+/// which runs the census over the checkpoint's tensor directory.
 fn lower_and_bind<'file>(
     parsed: &ParsedGguf,
     file_bytes: &'file [u8],
 ) -> Result<(Vec<Op>, NodeId, BoundWeights<'file>), InteropError> {
-    let ForwardProgram {
-        program, logits, ..
-    } = build_forward(&short_conv_descriptor(parsed)?)?;
-    let weights = bind_program_leaves(
+    let bound = bind_checkpoint(parsed, file_bytes)?.lowered_from(
+        &short_conv_descriptor(parsed)?,
         parsed,
         file_bytes,
-        &program,
-        &binding_profile(metadata_str(parsed, "general.architecture")?)?,
-        &[],
     )?;
-    Ok((program, logits, weights))
+    Ok((bound.program, bound.logits_root, bound.weights))
 }
 
 /// One forward pass over `ids` (no generation loop), mirroring [`crate::generate::LoadedModel::forward_logits`]/
@@ -283,7 +277,7 @@ fn lower_and_bind<'file>(
 /// entry in `extra_node_ids`, in the same order.
 ///
 /// `extra_node_ids` are typically derived by building
-/// [`build_forward`] at two adjacent `block_count`s and
+/// [`proxima_tensor::spec::build_forward`] at two adjacent `block_count`s and
 /// diffing their `Op` sequences (`smollm2_layer_oracle_diff.rs`'s own
 /// technique) -- the id-is-index invariant that relies on holds here
 /// identically, since a shallower build only ever appends nodes to the
@@ -291,7 +285,7 @@ fn lower_and_bind<'file>(
 ///
 /// # Errors
 ///
-/// Whatever `lower_and_bind`/[`build_forward`]/
+/// Whatever `lower_and_bind`/[`proxima_tensor::spec::build_forward`]/
 /// evaluating the program can fail with, plus
 /// [`InteropError::MissingEvaluatedNode`] if the evaluator's output is
 /// missing the logits root or one of `extra_node_ids` -- an
@@ -363,8 +357,17 @@ pub fn short_conv_forward_values(
 #[cfg(all(test, feature = "std"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::hash::{DefaultHasher, Hasher};
+
+    use proxima_gguf::{GgufModel, TensorInfo, TensorPayload, parse_complete, write_complete};
+    use proxima_tensor::spec::{ForwardProgram, build_forward};
+
     use super::*;
+    use crate::bind_leaves::bind_program_leaves;
     use crate::error::InteropError;
+    use crate::profiles::binding_profile;
+    use crate::test_support::require_fixture;
 
     /// [`nonzero_uniform_u32_array`]'s own contract, proved directly: zero
     /// entries (convolution layers) are skipped, and every real, nonzero
@@ -389,5 +392,359 @@ mod tests {
             all_zero,
             Err(InteropError::MissingMetadataKey { .. })
         ));
+    }
+
+    fn host_checkpoint_path() -> String {
+        std::env::var("PROXIMA_SHORT_CONV_GGUF").unwrap_or_default()
+    }
+
+    struct HashSink {
+        hasher: DefaultHasher,
+    }
+
+    impl std::fmt::Write for HashSink {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.hasher.write(text.as_bytes());
+            Ok(())
+        }
+    }
+
+    fn block_debug_digest(block: &QuantizedBlock<'_>) -> u64 {
+        let mut sink = HashSink {
+            hasher: DefaultHasher::new(),
+        };
+        std::fmt::Write::write_fmt(&mut sink, format_args!("{block:?}"))
+            .expect("hash sink accepts block debug text");
+        sink.hasher.finish()
+    }
+
+    fn first_difference<T: PartialEq>(shared_values: &[T], direct_values: &[T]) -> usize {
+        let common_len = shared_values.len().min(direct_values.len());
+        (0..common_len)
+            .find(|&index| shared_values[index] != direct_values[index])
+            .unwrap_or(common_len)
+    }
+
+    fn panic_owned_difference<T>(name: &str, shared_values: &[T], direct_values: &[T]) -> !
+    where
+        T: core::fmt::Debug + PartialEq,
+    {
+        let differing_index = first_difference(shared_values, direct_values);
+        panic!(
+            "owned {name} differs: shared length={} first differing index={differing_index} shared value={:?} direct length={} direct value={:?}",
+            shared_values.len(),
+            shared_values.get(differing_index),
+            direct_values.len(),
+            direct_values.get(differing_index),
+        );
+    }
+
+    fn panic_packed_difference(
+        name: &str,
+        shared_block: &QuantizedBlock<'_>,
+        direct_block: &QuantizedBlock<'_>,
+    ) -> ! {
+        panic!(
+            "packed {name} differs: shared format={:?} packed length={:?} digest={} direct format={:?} packed length={:?} digest={}",
+            shared_block.format(),
+            shared_block.packed_bytes().map(|bytes| bytes.len()),
+            block_debug_digest(shared_block),
+            direct_block.format(),
+            direct_block.packed_bytes().map(|bytes| bytes.len()),
+            block_debug_digest(direct_block),
+        );
+    }
+
+    fn read_host_checkpoint(fixture_path: &str) -> (Vec<u8>, ParsedGguf) {
+        let file_bytes = std::fs::read(fixture_path)
+            .expect("host checkpoint named by PROXIMA_SHORT_CONV_GGUF must read");
+        let parsed = parse_complete(&file_bytes)
+            .expect("host checkpoint named by PROXIMA_SHORT_CONV_GGUF must parse");
+        (file_bytes, parsed)
+    }
+
+    fn host_tensor_payload<'file>(
+        parsed: &ParsedGguf,
+        file_bytes: &'file [u8],
+        tensor: &TensorInfo,
+    ) -> TensorPayload<'file> {
+        let range = parsed
+            .tensor_data_range(tensor, file_bytes.len() as u64)
+            .expect("host tensor range must lie in the host checkpoint");
+        TensorPayload {
+            name: tensor.name.clone(),
+            dims: tensor.dims.clone(),
+            ggml_type: tensor.ggml_type,
+            data: &file_bytes[range.start as usize..range.end as usize],
+        }
+    }
+
+    fn probe_tensor_payload<'file>(
+        parsed: &ParsedGguf,
+        file_bytes: &'file [u8],
+    ) -> TensorPayload<'file> {
+        let first_tensor = &parsed.tensors[0];
+        let first_range = parsed
+            .tensor_data_range(first_tensor, file_bytes.len() as u64)
+            .expect("first host tensor range must lie in the host checkpoint");
+        let first_bytes = &file_bytes[first_range.start as usize..first_range.end as usize];
+        TensorPayload {
+            name: "blk.0.unread_probe.weight".to_string(),
+            dims: first_tensor.dims.clone(),
+            ggml_type: first_tensor.ggml_type,
+            data: first_bytes,
+        }
+    }
+
+    fn probe_payloads<'file>(
+        parsed: &ParsedGguf,
+        file_bytes: &'file [u8],
+    ) -> Vec<TensorPayload<'file>> {
+        let mut payloads: Vec<TensorPayload<'_>> = parsed
+            .tensors
+            .iter()
+            .map(|tensor| host_tensor_payload(parsed, file_bytes, tensor))
+            .collect();
+        payloads.push(probe_tensor_payload(parsed, file_bytes));
+        payloads
+    }
+
+    fn encode_probe_checkpoint(parsed: &ParsedGguf, file_bytes: &[u8]) -> Vec<u8> {
+        write_complete(&GgufModel {
+            version: parsed.version,
+            metadata: parsed.metadata.clone(),
+            tensors: probe_payloads(parsed, file_bytes),
+        })
+        .expect("host checkpoint plus probe tensor must re-encode")
+    }
+
+    fn expect_unread_probe_refused(probed_parsed: &ParsedGguf, encoded_bytes: &[u8]) {
+        match lower_and_bind(probed_parsed, encoded_bytes) {
+            Err(InteropError::UnclaimedTensor { tensor })
+                if tensor == "blk.0.unread_probe.weight" => {}
+            Err(InteropError::UnclaimedTensor { tensor }) => panic!(
+                "expected UnclaimedTensor blk.0.unread_probe.weight at bind, got UnclaimedTensor {tensor}"
+            ),
+            Err(error) => panic!(
+                "expected UnclaimedTensor blk.0.unread_probe.weight at bind, got Err({error:?})"
+            ),
+            Ok((program, logits, weights)) => panic!(
+                "expected Err(UnclaimedTensor blk.0.unread_probe.weight) at bind, got Ok((program length={}, logits root={logits:?}, owned length={}, packed length={}))",
+                program.len(),
+                weights.owned().len(),
+                weights.packed().len(),
+            ),
+        }
+    }
+
+    fn shared_bind<'file>(
+        parsed: &ParsedGguf,
+        file_bytes: &'file [u8],
+    ) -> (Vec<Op>, NodeId, BoundWeights<'file>) {
+        match lower_and_bind(parsed, file_bytes) {
+            Ok(bound) => bound,
+            Err(error) => {
+                panic!("shared bind of the host checkpoint must succeed, got Err({error:?})")
+            }
+        }
+    }
+
+    fn direct_bind<'file>(
+        parsed: &ParsedGguf,
+        file_bytes: &'file [u8],
+    ) -> (ForwardProgram, BoundWeights<'file>) {
+        let descriptor = short_conv_descriptor(parsed)
+            .expect("short-conv descriptor must build from the host checkpoint");
+        let forward = build_forward(&descriptor)
+            .expect("direct forward build must succeed for the host descriptor");
+        let binding = binding_profile(
+            metadata_str(parsed, "general.architecture")
+                .expect("host checkpoint must name general.architecture"),
+        )
+        .expect("binding profile must resolve for the host architecture");
+        let direct_weights =
+            bind_program_leaves(parsed, file_bytes, &forward.program, &binding, &[])
+                .expect("direct bind must succeed for the host checkpoint");
+        (forward, direct_weights)
+    }
+
+    fn compare_program(shared_program: &[Op], shared_logits: NodeId, forward: &ForwardProgram) {
+        if shared_program != forward.program.as_slice() {
+            let differing_index = first_difference(shared_program, &forward.program);
+            panic!(
+                "program differs: shared length={} first differing index={differing_index} shared op={:?} direct length={} direct op={:?}",
+                shared_program.len(),
+                shared_program.get(differing_index),
+                forward.program.len(),
+                forward.program.get(differing_index),
+            );
+        }
+        if shared_logits != forward.logits {
+            panic!(
+                "logits root differs: shared={shared_logits:?} direct={:?}",
+                forward.logits
+            );
+        }
+    }
+
+    fn assert_shared_weights_empty(shared_weights: &BoundWeights<'_>) {
+        assert!(
+            shared_weights.packed_owned().is_empty(),
+            "shared packed_owned must be empty, got {} entries",
+            shared_weights.packed_owned().len()
+        );
+        assert!(
+            shared_weights.expert_ranges().is_empty(),
+            "shared expert_ranges must be empty, got {} entries",
+            shared_weights.expert_ranges().len()
+        );
+    }
+
+    fn assert_direct_weights_empty(direct_weights: &BoundWeights<'_>) {
+        assert!(
+            direct_weights.packed_owned().is_empty(),
+            "direct packed_owned must be empty, got {} entries",
+            direct_weights.packed_owned().len()
+        );
+        assert!(
+            direct_weights.expert_ranges().is_empty(),
+            "direct expert_ranges must be empty, got {} entries",
+            direct_weights.expert_ranges().len()
+        );
+    }
+
+    fn assert_bind_counts(shared_weights: &BoundWeights<'_>, direct_weights: &BoundWeights<'_>) {
+        assert_shared_weights_empty(shared_weights);
+        assert_direct_weights_empty(direct_weights);
+        assert_eq!(
+            shared_weights.resident_bytes(),
+            direct_weights.resident_bytes(),
+            "resident bytes differ between shared and direct binds"
+        );
+    }
+
+    fn named_map<V>(entries: &[(String, V)]) -> BTreeMap<&str, &V> {
+        entries
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect()
+    }
+
+    fn panic_if_owned_names_differ(shared_owned_names: &[&str], direct_owned_names: &[&str]) {
+        if shared_owned_names != direct_owned_names {
+            let differing_index = first_difference(shared_owned_names, direct_owned_names);
+            panic!(
+                "owned names differ: shared length={} first differing index={differing_index} shared name={:?} direct length={} direct name={:?}",
+                shared_owned_names.len(),
+                shared_owned_names.get(differing_index),
+                direct_owned_names.len(),
+                direct_owned_names.get(differing_index),
+            );
+        }
+    }
+
+    fn panic_if_packed_names_differ(shared_packed_names: &[&str], direct_packed_names: &[&str]) {
+        if shared_packed_names != direct_packed_names {
+            let differing_index = first_difference(shared_packed_names, direct_packed_names);
+            panic!(
+                "packed names differ: shared length={} first differing index={differing_index} shared name={:?} direct length={} direct name={:?}",
+                shared_packed_names.len(),
+                shared_packed_names.get(differing_index),
+                direct_packed_names.len(),
+                direct_packed_names.get(differing_index),
+            );
+        }
+    }
+
+    fn compare_owned_values<T: core::fmt::Debug + PartialEq>(
+        shared_owned: &BTreeMap<&str, &Vec<T>>,
+        direct_owned: &BTreeMap<&str, &Vec<T>>,
+    ) {
+        for (name, shared_values) in shared_owned {
+            let direct_values = direct_owned
+                .get(*name)
+                .expect("owned name sets already compared equal");
+            if shared_values.as_slice() != direct_values.as_slice() {
+                panic_owned_difference(name, shared_values.as_slice(), direct_values.as_slice());
+            }
+        }
+    }
+
+    fn compare_owned(shared_weights: &BoundWeights<'_>, direct_weights: &BoundWeights<'_>) {
+        let shared_owned = named_map(shared_weights.owned());
+        let direct_owned = named_map(direct_weights.owned());
+        let shared_owned_names: Vec<&str> = shared_owned.keys().copied().collect();
+        let direct_owned_names: Vec<&str> = direct_owned.keys().copied().collect();
+        panic_if_owned_names_differ(&shared_owned_names, &direct_owned_names);
+        compare_owned_values(&shared_owned, &direct_owned);
+    }
+
+    fn assert_packed_pair(
+        name: &str,
+        shared_block: &QuantizedBlock<'_>,
+        direct_block: &QuantizedBlock<'_>,
+    ) {
+        if shared_block.format() != direct_block.format()
+            || shared_block.packed_bytes() != direct_block.packed_bytes()
+        {
+            panic_packed_difference(name, shared_block, direct_block);
+        }
+        if shared_block.packed_bytes().is_none()
+            && direct_block.packed_bytes().is_none()
+            && block_debug_digest(shared_block) != block_debug_digest(direct_block)
+        {
+            panic_packed_difference(name, shared_block, direct_block);
+        }
+    }
+
+    fn compare_packed_values(
+        shared: &BTreeMap<&str, &QuantizedBlock<'_>>,
+        direct: &BTreeMap<&str, &QuantizedBlock<'_>>,
+    ) {
+        for (name, shared_block) in shared {
+            let direct_block = direct
+                .get(*name)
+                .expect("packed name sets already compared equal");
+            assert_packed_pair(name, shared_block, direct_block);
+        }
+    }
+
+    fn compare_packed(shared_weights: &BoundWeights<'_>, direct_weights: &BoundWeights<'_>) {
+        let shared_packed = named_map(shared_weights.packed());
+        let direct_packed = named_map(direct_weights.packed());
+        let shared_packed_names: Vec<&str> = shared_packed.keys().copied().collect();
+        let direct_packed_names: Vec<&str> = direct_packed.keys().copied().collect();
+        panic_if_packed_names_differ(&shared_packed_names, &direct_packed_names);
+        compare_packed_values(&shared_packed, &direct_packed);
+    }
+
+    #[test]
+    #[ignore = "requires the host checkpoint named by PROXIMA_SHORT_CONV_GGUF"]
+    fn an_unread_tensor_in_a_host_checkpoint_is_refused_at_bind() {
+        let fixture_path = host_checkpoint_path();
+        require_fixture(&fixture_path, Some("PROXIMA_SHORT_CONV_GGUF"));
+        temp_env::with_vars([("PROXIMA_FAMILY_PROFILE_INFERRED", Some("false"))], || {
+            let (file_bytes, parsed) = read_host_checkpoint(&fixture_path);
+            let encoded_bytes = encode_probe_checkpoint(&parsed, &file_bytes);
+            let probed_parsed = parse_complete(&encoded_bytes)
+                .expect("re-encoded host checkpoint plus probe tensor must parse");
+            expect_unread_probe_refused(&probed_parsed, &encoded_bytes);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires the host checkpoint named by PROXIMA_SHORT_CONV_GGUF"]
+    fn the_shared_bind_matches_the_direct_binds_program_and_weights() {
+        let fixture_path = host_checkpoint_path();
+        require_fixture(&fixture_path, Some("PROXIMA_SHORT_CONV_GGUF"));
+        temp_env::with_vars([("PROXIMA_FAMILY_PROFILE_INFERRED", Some("false"))], || {
+            let (file_bytes, parsed) = read_host_checkpoint(&fixture_path);
+            let (shared_program, shared_logits, shared_weights) = shared_bind(&parsed, &file_bytes);
+            let (forward, direct_weights) = direct_bind(&parsed, &file_bytes);
+            compare_program(&shared_program, shared_logits, &forward);
+            assert_bind_counts(&shared_weights, &direct_weights);
+            compare_owned(&shared_weights, &direct_weights);
+            compare_packed(&shared_weights, &direct_weights);
+        });
     }
 }

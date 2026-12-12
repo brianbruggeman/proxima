@@ -244,7 +244,7 @@ pub use quality::{Prompt, PromptQuality, QualityReport, parse_prompts_jsonl, qua
 pub use recurrent_config::RecurrentConfig;
 #[cfg(feature = "std")]
 pub use recurrent_interval::{
-    IntervalLayerKind, RecurrentIntervalHparams, SsmShape, bind_recurrent_interval_checkpoint,
+    IntervalLayerKind, RecurrentIntervalHparams, SsmShape,
     descriptor_from_architecture as recurrent_interval_descriptor_from_architecture,
     recurrent_interval_architecture_from_metadata,
 };

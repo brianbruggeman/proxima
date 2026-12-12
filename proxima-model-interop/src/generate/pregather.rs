@@ -150,7 +150,7 @@ impl<'file> LoadedModel<'file> {
     /// This checkpoint's pre-`lm_head` hidden-state root
     /// (`proxima_tensor::spec::ForwardRoots::hidden`), when the load path
     /// named one -- `None` on the recurrent-interval hybrid path
-    /// (`crate::recurrent_interval::recurrent_interval_forward_program` carries no named
+    /// (`proxima_tensor::spec::build_forward` over `crate::recurrent_interval::descriptor_from_architecture` carries no named
     /// hidden-state root yet). A caller composes this with
     /// [`Self::forward_node_values`] to read that tensor's row out
     /// directly; proxima names the node, it does not decide how a caller
