@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
-use proxima_tensor::{BoundOpKind, ScorePlanes};
+use proxima_tensor::{BoundOp, BoundOpKind, ScorePlanes};
 
 use crate::cuda::target::Target;
 
@@ -27,50 +27,17 @@ fn rounds_operands(policy: NumericPolicy) -> bool {
 /// `input_rounding` accepts (see `rounds_operands`); paired and whole-plane ops alike take it
 /// when their head width meets the mma width rule, and otherwise stay on the full-precision
 /// shared-memory body.
-pub(crate) fn cached_attention_uses_mma(kind: &BoundOpKind, numeric_policy: NumericPolicy) -> bool {
-    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
+pub(crate) fn cached_attention_uses_mma(resolved: &BoundOp, numeric_policy: NumericPolicy) -> bool {
+    let BoundOpKind::CachedAttention { head_dim, .. } = &resolved.kind else {
         return false;
     };
     rounds_operands(numeric_policy)
         && mma_head_dim_fits(*head_dim)
-        && cached_attention_tile_rows(kind, numeric_policy).is_some()
+        && resolved.attention_tile_rows.is_some()
 }
 
 fn mma_head_dim_fits(head_dim: u64) -> bool {
     MMA_HEAD_DIMS.contains(&head_dim) && head_dim.is_multiple_of(MMA_HEAD_DIM_STEP)
-}
-
-fn head_dim_fits(head_dim: u64, planes: ScorePlanes, numeric_policy: NumericPolicy) -> bool {
-    match planes {
-        ScorePlanes::Whole => {
-            (head_dim > 0 && head_dim.is_multiple_of(4) && head_dim <= LANE_FLOATS)
-                || (rounds_operands(numeric_policy) && mma_head_dim_fits(head_dim))
-        }
-        _ if rounds_operands(numeric_policy) => mma_head_dim_fits(head_dim),
-        _ => head_dim == LANE_FLOATS,
-    }
-}
-
-pub(crate) fn cached_attention_tile_rows(kind: &BoundOpKind, numeric_policy: NumericPolicy) -> Option<u64> {
-    let BoundOpKind::CachedAttention {
-        query_rows,
-        query_groups,
-        head_dim,
-        rotary_dim,
-        planes,
-        ..
-    } = kind
-    else {
-        return None;
-    };
-    let vector_planes = match planes {
-        ScorePlanes::Whole => true,
-        _ => rotary_dim % 8 == 0 && (head_dim - rotary_dim) % 4 == 0,
-    };
-    let fits = (1..=ATTENTION_TILE_ITEMS).contains(query_groups)
-        && head_dim_fits(*head_dim, *planes, numeric_policy)
-        && vector_planes;
-    (fits && *query_rows >= ATTENTION_TILE_MIN_ROWS).then(|| ATTENTION_TILE_ITEMS / query_groups)
 }
 
 const PAIRED_QUERY_LOAD: &str = "\

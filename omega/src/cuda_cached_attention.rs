@@ -19,9 +19,7 @@ use crate::cuda::{
     word_c,
 };
 use crate::cuda_cached_attention_mma::{MMA_ATTENTION_BODY, MMA_ATTENTION_HELPERS};
-use crate::cuda_cached_attention_tiled::{
-    cached_attention_tile_rows, cached_attention_uses_mma, tiled_attention_body,
-};
+use crate::cuda_cached_attention_tiled::{cached_attention_uses_mma, tiled_attention_body};
 use crate::error::EmitError;
 
 /// Whether the kernel reads `new_key_rows`, `new_upper` and `cached_lower` from its uniforms: every
@@ -33,7 +31,6 @@ pub(crate) fn cached_attention_runtime_bounds(kind: &BoundOpKind) -> bool {
 pub(crate) fn cached_attention_entry_name(
     resolved: &BoundOp,
     class: CudaAttentionClass,
-    split_chunks: Option<u64>,
     numeric_policy: NumericPolicy,
     quantized: &[Option<Codec>],
 ) -> Result<String, EmitError> {
@@ -57,16 +54,19 @@ pub(crate) fn cached_attention_entry_name(
     } else {
         String::new()
     };
-    let mma_token = if cached_attention_uses_mma(&resolved.kind, numeric_policy) {
+    let mma_token = if cached_attention_uses_mma(resolved, numeric_policy) {
         "_mma16x8x8h"
     } else {
         ""
     };
-    let tile_token = cached_attention_tile_rows(&resolved.kind, numeric_policy)
+    let tile_token = resolved
+        .attention_tile_rows
         .map_or_else(String::new, |tile_rows| {
             format!("_tq{tile_rows}{mma_token}")
         });
-    let split_token = split_chunks.map_or_else(String::new, |chunks| format!("_sk{chunks}"));
+    let split_token = resolved
+        .attention_splits
+        .map_or_else(String::new, |chunks| format!("_sk{chunks}"));
     let plane_token = if planes_of(&resolved.kind) == ScorePlanes::Whole {
         "_wp"
     } else {
@@ -94,7 +94,7 @@ pub(crate) fn render_cached_attention_cuda(
     numeric_policy: NumericPolicy,
     quantized: &[Option<Codec>],
 ) -> Result<String, EmitError> {
-    let helpers = if cached_attention_uses_mma(&resolved.kind, numeric_policy) {
+    let helpers = if cached_attention_uses_mma(resolved, numeric_policy) {
         format!("{MMA_INSTRUCTION}{MMA_ATTENTION_HELPERS}")
     } else {
         String::new()
@@ -110,12 +110,12 @@ pub(crate) fn render_cached_attention_cuda(
 }
 
 fn unsplit_tail(resolved: &BoundOp, numeric_policy: NumericPolicy) -> String {
-    let body = if cached_attention_uses_mma(&resolved.kind, numeric_policy) {
+    let body = if cached_attention_uses_mma(resolved, numeric_policy) {
         String::from(MMA_ATTENTION_BODY)
     } else {
         tiled_attention_body(&resolved.kind)
     };
-    match cached_attention_tile_rows(&resolved.kind, numeric_policy) {
+    match resolved.attention_tile_rows {
         Some(tile_rows) => format!("    constexpr int tile_rows = {tile_rows};\n{body}"),
         None => per_row_body(planes_of(&resolved.kind)),
     }

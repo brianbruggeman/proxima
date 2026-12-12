@@ -1,13 +1,16 @@
-//! `lower` writes the launch fields CUDA's own helpers decide today: the lane-major layout and
-//! block width, the MoE and attention block widths, the row-tile rows and the multiprocessor-fill
-//! split. Each case is held against the helper it replaces, across both dialects, a device with
-//! no probed multiprocessors and one with 36, and the default, relaxed and bit-exact policies; the
-//! grid and extra outputs `extent_fields` returns for the same lowered op are pinned as literals,
-//! so the table survives the helpers' deletion.
+//! `lower` writes the launch fields CUDA reads: the lane-major layout and block width, the MoE and
+//! attention block widths, the row-tile rows and the multiprocessor-fill split. Each case is
+//! lowered across both dialects, a device with no probed multiprocessors and one with 36, and the
+//! default, relaxed and bit-exact policies; the grid and extra outputs CUDA builds from those
+//! fields are held against literals pinned from the helpers the fields replaced.
 
 use proxima_tensor::Lookup;
 
 use super::*;
+use crate::cuda_cached_attention_tiled::LANE_FLOATS;
+
+/// floats one lane moves per vector load of a staged tile row (a `float4`).
+const FLOATS_PER_LANE_LOAD: u64 = 4;
 
 const PROBED: EmitDevice = SPLIT_DEVICE;
 
@@ -472,71 +475,8 @@ fn lowered_on(op: &BoundOp, policy: NumericPolicy, target: Target, device: EmitD
     lowered(op, policy, &grant_on(&executes(&target), device))
 }
 
-fn expected_width(target: Target, op: &BoundOp, quantized: &[Option<Codec>]) -> Option<u32> {
-    let width = match &op.kind {
-        BoundOpKind::MoeTopK { expert_count, .. } => moe_block_width(target, *expert_count),
-        BoundOpKind::CachedAttention { .. } if target.card_asm => attention_block_width(target),
-        BoundOpKind::Reduce {
-            keep: Keep::Reduce, ..
-        } if op.reduce_folds_as_tree && lane_major_reduce(op, quantized) => {
-            lane_major_block_width(target)
-        }
-        _ => return op.reduce_width,
-    };
-    u32::try_from(width).ok()
-}
-
-fn mismatches(
-    case: &Case,
-    policy_name: &str,
-    policy: NumericPolicy,
-    target: Target,
-    device: EmitDevice,
-) -> Vec<String> {
-    let op = lowered_on(&case.op, policy, target, device);
-    let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
-    let context = format!(
-        "{} card_asm {} wave {} with {} mps under {policy_name}",
-        case.name, target.card_asm, target.wave, device.multiprocessors
-    );
-    let mut found = Vec::new();
-    let lane_major = op.reduce_folds_as_tree && lane_major_reduce(&op, &quantized);
-    if op.reduce_lane_major != lane_major {
-        found.push(format!(
-            "{context}: lane major {} != {lane_major}",
-            op.reduce_lane_major
-        ));
-    }
-    let width = expected_width(target, &op, &quantized);
-    if op.reduce_width != width {
-        found.push(format!("{context}: width {:?} != {width:?}", op.reduce_width));
-    }
-    let tile = target
-        .card_asm
-        .then(|| cached_attention_tile_rows(&op.kind, policy))
-        .flatten();
-    if op.attention_tile_rows != tile {
-        found.push(format!(
-            "{context}: tile rows {:?} != {tile:?}",
-            op.attention_tile_rows
-        ));
-    }
-    let chunks = target
-        .card_asm
-        .then(|| split_chunks(&op.kind, device))
-        .flatten();
-    if op.attention_splits.map(u64::from) != chunks {
-        found.push(format!(
-            "{context}: splits {:?} != {chunks:?}",
-            op.attention_splits
-        ));
-    }
-    found
-}
-
 #[test]
-fn lowered_launch_fields_equal_the_cuda_helpers_across_dialects_devices_and_policies() {
-    let mut found = Vec::new();
+fn every_launch_field_group_is_written_across_dialects_devices_and_policies() {
     let mut lane_major_ops = 0_usize;
     let mut tiled_ops = 0_usize;
     let mut split_ops = 0_usize;
@@ -545,8 +485,7 @@ fn lowered_launch_fields_equal_the_cuda_helpers_across_dialects_devices_and_poli
     for case in cases() {
         for target in [Target::CUDA, Target::HIP] {
             for device in [EmitDevice::default(), PROBED] {
-                for (policy_name, policy) in policies() {
-                    found.extend(mismatches(&case, policy_name, policy, target, device));
+                for (_, policy) in policies() {
                     let op = lowered_on(&case.op, policy, target, device);
                     compared += 1;
                     lane_major_ops += usize::from(op.reduce_lane_major);
@@ -559,12 +498,6 @@ fn lowered_launch_fields_equal_the_cuda_helpers_across_dialects_devices_and_poli
             }
         }
     }
-    assert!(
-        found.is_empty(),
-        "{} mismatches:\n{}",
-        found.len(),
-        found.join("\n")
-    );
     assert!(
         lane_major_ops > 0 && tiled_ops > 0 && split_ops > 0 && moe_ops > 0,
         "{compared} compared: lane major {lane_major_ops} tiled {tiled_ops} split {split_ops} moe {moe_ops}"
@@ -675,7 +608,9 @@ fn wgsl_lowering_writes_no_moe_or_attention_launch_field_it_does_not_run() {
     );
 }
 
-fn render_launch(result: Result<(CudaGridSpec, Vec<(NodeId, usize)>), EmitError>) -> String {
+fn render_launch(
+    result: Result<(CudaGridSpec, Vec<(NodeId, usize)>), EmitError>,
+) -> String {
     match result {
         Ok((grid, extra)) => format!(
             "{}x{:?} {:?}",
@@ -696,9 +631,9 @@ fn recorded_table() -> String {
     for case in cases() {
         for device in [EmitDevice::default(), PROBED] {
             let op = lowered_on(&case.op, policy, Target::CUDA, device);
-            let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
-            let rendered =
-                render_launch(extent_fields(Target::CUDA, &op, &quantized, policy, device));
+            let launch = launch_grid(Target::CUDA, &op)
+                .and_then(|grid| Ok((grid, scratch_outputs(Target::CUDA, &op)?)));
+            let rendered = render_launch(launch);
             table.push_str(&format!(
                 "{} mps {} -> {rendered}\n",
                 case.name, device.multiprocessors
@@ -709,7 +644,7 @@ fn recorded_table() -> String {
 }
 
 /// `case mps probed -> threads x block width, extra outputs (node, length)`, pinned from
-/// `extent_fields` at base f9906ac0a for CUDA under the relaxed, activation-quantized policy.
+/// the old `extent_fields` at base f9906ac0a for CUDA under the relaxed, activation-quantized policy.
 const RECORDED_LAUNCHES: &str = r#"lane_major_state_update mps 0 -> 512xSome(128) []
 lane_major_state_update mps 36 -> 512xSome(128) []
 lane_major_tail_warp_rows_75 mps 0 -> 256xSome(128) []
@@ -831,4 +766,38 @@ staged_group_matvec mps 36 -> 256xSome(256) []
 #[test]
 fn the_grid_and_extra_outputs_of_every_case_are_the_recorded_literals() {
     assert_eq!(recorded_table(), RECORDED_LAUNCHES);
+}
+
+#[test]
+fn the_kernel_text_constants_equal_what_cuda_executes_states() {
+    let facts = executes(&Target::CUDA);
+
+    assert_eq!(facts.reduce_lane_major_warps, u32::try_from(LANE_MAJOR_WARPS).ok());
+    assert_eq!(facts.attention_warps, u32::try_from(ATTENTION_WARPS).ok());
+    assert_eq!(facts.attention_tile_items, u32::try_from(ATTENTION_TILE_ITEMS).ok());
+    assert_eq!(facts.attention_tile_min_rows, u32::try_from(ATTENTION_TILE_MIN_ROWS).ok());
+    assert_eq!(facts.attention_min_chunk_keys, Some(MIN_CHUNK_KEYS));
+    assert_eq!(
+        facts.wave_width.map(|wave| u64::from(wave) * FLOATS_PER_LANE_LOAD),
+        Some(LANE_FLOATS)
+    );
+}
+
+#[test]
+fn an_op_lowered_by_a_device_stating_no_block_is_refused_with_its_node() {
+    let mut cases = moe_cases();
+    cases.extend(attention_cases());
+    let mut refused = 0_usize;
+    for case in cases {
+        let mut ops = [case.op.clone()];
+        crate::lowering::lower(&mut ops, NumericPolicy::llama_relaxed(), &Executes::BASE);
+        let [op] = ops;
+        let launch = launch_grid(Target::CUDA, &op);
+        if let Err(EmitError::CudaUnsupportedOpKind { node, kind }) = launch {
+            assert_eq!(node, op.node, "{}", case.name);
+            assert!(kind.ends_with("_width_not_lowered"), "{}: {kind}", case.name);
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no MoeTopK or CachedAttention case reached the refusal");
 }

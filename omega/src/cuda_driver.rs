@@ -1524,7 +1524,6 @@ where
             &resolved,
             None,
             numeric_policy,
-            self.runtime.emit_device(),
             &operand_dtypes,
             &self.runtime.executes(),
             &mut micros,
@@ -2453,13 +2452,11 @@ fn validate_resolved(
     reject_unsupported_kinds(resolved, numeric_policy, grant)
 }
 
-#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 fn emit_and_pack(
     target: Target,
     resolved: &[BoundOp],
     prior: Option<PriorKernels<'_>>,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
     micros: &mut LowerMicros,
@@ -2473,7 +2470,6 @@ fn emit_and_pack(
         prior_kernels,
         resolved,
         numeric_policy,
-        device,
         operand_dtypes,
         grant,
     )
@@ -3020,7 +3016,6 @@ where
                     &resolved,
                     prior,
                     numeric_policy,
-                    self.driver.runtime.emit_device(),
                     &operand_dtypes,
                     &self.driver.runtime.executes(),
                     &mut micros,
@@ -3049,7 +3044,6 @@ where
                     &resolved,
                     prior,
                     numeric_policy,
-                    self.driver.runtime.emit_device(),
                     &operand_dtypes,
                     &self.driver.runtime.executes(),
                     &mut micros,
@@ -3167,7 +3161,6 @@ where
             node: next.node,
             error: error.to_string(),
         };
-        let device = self.driver.runtime.emit_device();
         let grant = self.driver.runtime.executes();
         let grid_started = Instant::now();
         if matches!(next.kind, BoundOpKind::CachedAttention { .. }) {
@@ -3177,7 +3170,6 @@ where
                 next,
                 &mut self.kernels[position],
                 numeric_policy,
-                device,
                 &self.operand_dtypes,
                 &grant,
             )
@@ -3192,7 +3184,6 @@ where
                 &mut self.kernels[position],
                 next,
                 numeric_policy,
-                device,
                 &self.operand_dtypes,
                 &grant,
             )
@@ -3360,6 +3351,7 @@ where
                         target,
                         other,
                         current,
+                        &self.driver.runtime.executes(),
                     )
             };
             let first = same_plan(&previous[position]);
@@ -3404,7 +3396,6 @@ where
             self.driver.runtime.emit_target(),
             previous,
             numeric_policy,
-            self.driver.runtime.emit_device(),
             &operand_dtypes,
             &self.driver.runtime.executes(),
         )
@@ -3467,7 +3458,6 @@ where
                 &self.resolved[position],
                 &mut self.kernels[position],
                 numeric_policy,
-                self.driver.runtime.emit_device(),
                 &operand_dtypes,
                 &self.driver.runtime.executes(),
             )
@@ -7362,13 +7352,11 @@ mod recording_runtime {
             .plan_with_config(&program, &[], &[out], &named, &RuntimeConfig::default())
             .expect("the recording driver plans the two-layer program under a HIP target");
         let policy = plan.numeric_policy;
-        let device = driver.runtime.emit_device();
         let cuda_differs = (0..plan.resolved.len()).any(|position| {
             let cuda = crate::cuda::emit_on_target(
                 Target::CUDA,
                 &plan.resolved[position],
                 policy,
-                device,
                 &OperandDtypes::new(),
                 &crate::cuda::executes(&Target::CUDA),
             )

@@ -77,9 +77,7 @@ use crate::backend::cuda::dialect::{
 use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
 };
-use crate::cuda_cached_attention_tiled::{
-    ATTENTION_TILE_ITEMS, ATTENTION_TILE_MIN_ROWS, cached_attention_tile_rows,
-};
+use crate::cuda_cached_attention_tiled::{ATTENTION_TILE_ITEMS, ATTENTION_TILE_MIN_ROWS};
 use crate::epilogue::epilogue_operand_is_loop_invariant;
 use crate::error::EmitError;
 use crate::grid::checked_product;
@@ -90,7 +88,6 @@ use crate::lowering::{
     reduction_dims,
 };
 use crate::render::{self, Dialect, HardwareScalar, hardware_facts};
-use proxima_tensor::index32_reach_fits;
 use target::Target;
 
 mod block_dot;
@@ -124,8 +121,8 @@ use mma_gemm::{
 };
 use row_tile::{ROW_TILE, lowered_row_tile, push_row_tiled_cooperative_body};
 use split_attention::{
-    MAX_SPLIT_CHUNKS, MIN_CHUNK_KEYS, SPLIT_WAVES, render_combine, split_chunks, split_pass,
-    split_scratch_len, split_scratch_node,
+    MIN_CHUNK_KEYS, launch_splits, render_combine, split_pass, split_scratch_len,
+    split_scratch_node,
 };
 use staged_matvec::{
     STAGED_THREADS, StagedMatvec, push_staged_matvec_body, staged_matvec_text_token,
@@ -302,7 +299,6 @@ pub fn emit_cuda_with_operand_dtypes(
         Target::CUDA,
         &lowered(resolved, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
-        device,
         operand_dtypes,
         grant,
     )
@@ -339,7 +335,6 @@ pub(crate) fn emit_on_target(
     target: Target,
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
@@ -352,7 +347,7 @@ pub(crate) fn emit_on_target(
     reject_unserved_prequantized(target, resolved, &quantized)?;
     let form_refusal = grant.admit(resolved).err().map(refusal_kind);
     let attention_chunks = if target.card_asm {
-        split_chunks(&resolved.kind, device)
+        launch_splits(resolved)
     } else {
         None
     };
@@ -362,13 +357,9 @@ pub(crate) fn emit_on_target(
         None
     };
     let entry = match cuda_cached_attention_class(&resolved.kind) {
-        Some(class) if target.card_asm => cached_attention_entry_name(
-            resolved,
-            class,
-            attention_chunks,
-            numeric_policy,
-            &quantized,
-        )?,
+        Some(class) if target.card_asm => {
+            cached_attention_entry_name(resolved, class, numeric_policy, &quantized)?
+        }
         _ => entry_name(target, resolved, &quantized, row_tile),
     };
     let operand_types = plain_operand_types(target, resolved, operand_dtypes)?;
@@ -465,9 +456,9 @@ pub(crate) fn emit_on_target(
             });
         }
     };
-    let (grid, extra_outputs) =
-        extent_fields(target, resolved, &quantized, numeric_policy, device)?;
-    let prologue = prologue_kernels(target, resolved, &quantized, device, &entry, &source)?;
+    let grid = launch_grid(target, resolved)?;
+    let extra_outputs = scratch_outputs(target, resolved)?;
+    let prologue = prologue_kernels(target, resolved, &quantized, &entry, &source)?;
     Ok(CudaKernel {
         source,
         entry,
@@ -627,12 +618,10 @@ fn reject_unserved_prequantized(
 
 /// The kernels launched ahead of the op: they are sized by its extents like the grid, so a
 /// reused kernel rebuilds them rather than keeping the previous extents' launch.
-#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 fn prologue_kernels(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    device: EmitDevice,
     entry: &str,
     source: &str,
 ) -> Result<Vec<CudaKernel>, EmitError> {
@@ -641,7 +630,7 @@ fn prologue_kernels(
     }
     match (
         StagedMatvec::spell(target, resolved)?,
-        split_chunks(&resolved.kind, device),
+        launch_splits(resolved),
     ) {
         (Some(plan), _) if plan.scratch => {
             Ok(vec![staged_prepass(resolved, &plan, entry, source)?])
@@ -651,20 +640,30 @@ fn prologue_kernels(
     }
 }
 
-/// The `CudaKernel` fields that follow the op's extents rather than its text:
-/// the launch grid and the extra output buffers. Shared by a fresh emit and by
-/// a reused kernel, so a reused kernel carries exactly what a fresh one would.
-fn extent_fields(
-    target: Target,
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    device: EmitDevice,
-) -> Result<(CudaGridSpec, Vec<(NodeId, usize)>), EmitError> {
+/// The block width `lower` wrote for a kind whose launch is one block shape; an op lowered by a
+/// device that states no such block has no width, and the emit refuses it by name.
+fn lowered_width(resolved: &BoundOp, unlowered: &'static str) -> Result<u64, EmitError> {
+    resolved
+        .reduce_width
+        .map(u64::from)
+        .ok_or(EmitError::CudaUnsupportedOpKind {
+            node: resolved.node,
+            kind: unlowered,
+        })
+}
+
+/// The attention block width `lower` wrote.
+pub(crate) fn attention_width(resolved: &BoundOp) -> Result<u64, EmitError> {
+    lowered_width(resolved, "cached_attention_width_not_lowered")
+}
+
+/// The `CudaKernel` launch grid that follows the op's extents rather than its text. Shared by a
+/// fresh emit and by a reused kernel, so a reused kernel carries exactly what a fresh one would.
+fn launch_grid(target: Target, resolved: &BoundOp) -> Result<CudaGridSpec, EmitError> {
     // the bound-op layer owns whether an op dispatches at all; an empty tensor
     // is an idle grid here, never a zero-thread launch the driver would reject
     if !resolved.launches() {
-        return Ok((CudaGridSpec::idle(), Vec::new()));
+        return Ok(CudaGridSpec::idle());
     }
     let cooperative = resolved.reduce_folds_as_tree;
     let row_tile = if target.card_asm {
@@ -677,7 +676,15 @@ fn extent_fields(
     } else {
         None
     };
-    let reduce_width = cooperative_width(target, resolved, quantized);
+    let reduce_width = match &resolved.kind {
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce, ..
+        } if resolved.reduce_lane_major => lowered_width(resolved, "lane_major_width_not_lowered")?,
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce, ..
+        } => resolved.reduce_width.map_or(target.wave, u64::from),
+        _ => target.wave,
+    };
     let staged = if target.card_asm {
         StagedMatvec::spell(target, resolved)?
     } else {
@@ -725,17 +732,13 @@ fn extent_fields(
             grid_threads(
                 target,
                 resolved,
-                numeric_policy,
                 cooperative,
-                cooperative && lane_major_reduce(resolved, quantized),
                 row_tile,
                 reduce_width,
             )?,
             match &resolved.kind {
-                BoundOpKind::MoeTopK { expert_count, .. } => {
-                    Some(moe_block_width(target, *expert_count))
-                }
-                BoundOpKind::CachedAttention { .. } => Some(attention_block_width(target)),
+                BoundOpKind::MoeTopK { .. } => Some(moe_width(resolved)?),
+                BoundOpKind::CachedAttention { .. } => Some(attention_width(resolved)?),
                 _ => cooperative.then_some(reduce_width),
             },
             kind,
@@ -748,6 +751,23 @@ fn extent_fields(
             limit: MAX_GRID_BLOCKS * grid.block_width_or_default(),
         });
     }
+    Ok(grid)
+}
+
+/// The extra output buffers the kernel writes beyond its own output: a `MoeTopK`'s selections,
+/// the staged matvec's activation scratch and the split attention's partial records.
+fn scratch_outputs(
+    target: Target,
+    resolved: &BoundOp,
+) -> Result<Vec<(NodeId, usize)>, EmitError> {
+    if !resolved.launches() {
+        return Ok(Vec::new());
+    }
+    let staged = if target.card_asm {
+        StagedMatvec::spell(target, resolved)?
+    } else {
+        None
+    };
     let mut extra_outputs = resolved
         .kind
         .moe_topk_extra_outputs(resolved.extents.iter().product::<u64>() as usize);
@@ -757,13 +777,13 @@ fn extent_fields(
             staged_scratch_len(plan.reduction),
         ));
     }
-    if let Some(chunks) = split_chunks(&resolved.kind, device) {
+    if let Some(chunks) = launch_splits(resolved).filter(|_| target.card_asm) {
         extra_outputs.push((
             split_scratch_node(resolved.node),
             split_scratch_len(&resolved.kind, chunks),
         ));
     }
-    Ok((grid, extra_outputs))
+    Ok(extra_outputs)
 }
 
 /// one warp lane per element, so a block is exactly one warp wide.
@@ -887,20 +907,17 @@ pub fn emit_cuda_reusing_with_operand_dtypes(
         previous_kernels,
         &lowered_all(resolved, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
-        device,
         operand_dtypes,
         grant,
     )
 }
 
-#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 pub(crate) fn emit_reusing_on_target(
     target: Target,
     previous_bound: &[BoundOp],
     previous_kernels: Vec<CudaKernel>,
     resolved: &[BoundOp],
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(Vec<CudaKernel>, usize), (NodeId, EmitError)> {
@@ -914,23 +931,15 @@ pub(crate) fn emit_reusing_on_target(
     for bound in resolved {
         let unchanged = previous
             .get_mut(&bound.node)
-            .filter(|(old, _)| same_emitted_text(target, old, bound))
+            .filter(|(old, _)| same_emitted_text(target, old, bound, grant))
             .and_then(|(_, kernel)| kernel.take());
         kernels.push(match unchanged {
             Some(kernel) => {
                 reused += 1;
-                refit_extent_fields(
-                    target,
-                    kernel,
-                    bound,
-                    numeric_policy,
-                    device,
-                    operand_dtypes,
-                    grant,
-                )
-                .map_err(|error| (bound.node, error))?
+                refit_extent_fields(target, kernel, bound, numeric_policy, operand_dtypes, grant)
+                    .map_err(|error| (bound.node, error))?
             }
-            None => emit_on_target(target, bound, numeric_policy, device, operand_dtypes, grant)
+            None => emit_on_target(target, bound, numeric_policy, operand_dtypes, grant)
                 .map_err(|error| (bound.node, error))?,
         });
     }
@@ -982,36 +991,25 @@ pub fn refit_kernel_with_operand_dtypes(
         &lowered(new, numeric_policy, &grant_on(grant, device)),
         kernel,
         numeric_policy,
-        device,
         operand_dtypes,
         grant,
     )
 }
 
-#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 pub(crate) fn refit_kernel_on_target(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
     kernel: &mut CudaKernel,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<bool, EmitError> {
-    if !same_emitted_text(target, old, new) {
-        *kernel = emit_on_target(target, new, numeric_policy, device, operand_dtypes, grant)?;
+    if !same_emitted_text(target, old, new, grant) {
+        *kernel = emit_on_target(target, new, numeric_policy, operand_dtypes, grant)?;
         return Ok(false);
     }
-    refit_extent_fields_in_place(
-        target,
-        kernel,
-        new,
-        numeric_policy,
-        device,
-        operand_dtypes,
-        grant,
-    )?;
+    refit_extent_fields_in_place(target, kernel, new, numeric_policy, operand_dtypes, grant)?;
     Ok(true)
 }
 
@@ -1032,7 +1030,6 @@ pub fn refit_grid(
         kernel,
         &lowered(new, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
-        device,
         &OperandDtypes::new(),
         grant,
     )
@@ -1043,7 +1040,6 @@ pub(crate) fn refit_grid_on_target(
     kernel: &mut CudaKernel,
     new: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(), EmitError> {
@@ -1051,7 +1047,6 @@ pub(crate) fn refit_grid_on_target(
         *kernel = grouped;
         return Ok(());
     }
-    let quantized = new.operand_formats().collect::<Vec<_>>();
     let staged = if target.card_asm && new.launches() {
         StagedMatvec::spell(target, new)?.filter(|plan| plan.scratch)
     } else {
@@ -1059,22 +1054,14 @@ pub(crate) fn refit_grid_on_target(
     };
     match (staged, kernel.prologue.as_mut_slice()) {
         (Some(plan), [prepass]) => {
-            let (grid, extra_outputs) =
-                extent_fields(target, new, &quantized, numeric_policy, device)?;
+            let grid = launch_grid(target, new)?;
+            let extra_outputs = scratch_outputs(target, new)?;
             prepass.grid = staged_prepass_grid(&plan, new.node)?;
             kernel.grid = grid;
             kernel.extra_outputs = extra_outputs;
             Ok(())
         }
-        _ => refit_extent_fields_in_place(
-            target,
-            kernel,
-            new,
-            numeric_policy,
-            device,
-            operand_dtypes,
-            grant,
-        ),
+        _ => refit_extent_fields_in_place(target, kernel, new, numeric_policy, operand_dtypes, grant),
     }
 }
 
@@ -1091,6 +1078,7 @@ pub fn same_text_modulo_extents(
         Target::CUDA,
         &lowered(old, numeric_policy, &grant_on(grant, device)),
         &lowered(new, numeric_policy, &grant_on(grant, device)),
+        grant,
     )
 }
 
@@ -1099,9 +1087,11 @@ pub(crate) fn same_text_modulo_extents_on_target(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
+    grant: &Executes,
 ) -> bool {
+    let tile_min_rows = grant.attention_tile_min_rows.map(u64::from);
     old.dtype == new.dtype
-        && project_text_kind(&old.kind) == project_text_kind(&new.kind)
+        && project_text_kind(&old.kind, tile_min_rows) == project_text_kind(&new.kind, tile_min_rows)
         && same_text_plan(target, old, new)
 }
 
@@ -1113,9 +1103,11 @@ fn same_emitted_text(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
+    grant: &Executes,
 ) -> bool {
+    let tile_min_rows = grant.attention_tile_min_rows.map(u64::from);
     old.dtype == new.dtype
-        && project_text_kind(&old.kind) == project_text_kind(&new.kind)
+        && project_text_kind(&old.kind, tile_min_rows) == project_text_kind(&new.kind, tile_min_rows)
         && (old.extents == new.extents || !(reads_packed(old) || reads_packed(new)))
         && same_text_plan(target, old, new)
 }
@@ -1155,7 +1147,7 @@ fn reads_packed(resolved: &BoundOp) -> bool {
 
 /// The kind with every stride and base value replaced by its text-relevant
 /// shape, so two kinds that differ only in those values compare equal.
-fn project_text_kind(kind: &BoundOpKind) -> BoundOpKind {
+fn project_text_kind(kind: &BoundOpKind, tile_min_rows: Option<u64>) -> BoundOpKind {
     let mut projected = kind.clone();
     match &mut projected {
         BoundOpKind::CachedAttention {
@@ -1172,7 +1164,9 @@ fn project_text_kind(kind: &BoundOpKind) -> BoundOpKind {
                 *cached_key_rows = 1;
             }
             if cached_attention_runtime_bounds(kind) {
-                *query_rows = (*query_rows).min(ATTENTION_TILE_MIN_ROWS);
+                if let Some(rows) = tile_min_rows {
+                    *query_rows = (*query_rows).min(rows);
+                }
                 *new_key_rows = 0;
                 *new_upper_inclusive = 0;
                 *cached_lower_inclusive = 0;
@@ -1245,7 +1239,6 @@ fn refit_extent_fields(
     mut kernel: CudaKernel,
     bound: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
@@ -1254,7 +1247,6 @@ fn refit_extent_fields(
         &mut kernel,
         bound,
         numeric_policy,
-        device,
         operand_dtypes,
         grant,
     )?;
@@ -1266,7 +1258,6 @@ fn refit_extent_fields_in_place(
     kernel: &mut CudaKernel,
     bound: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(), EmitError> {
@@ -1275,16 +1266,9 @@ fn refit_extent_fields_in_place(
         return Ok(());
     }
     let quantized = bound.operand_formats().collect::<Vec<_>>();
-    let (grid, extra_outputs) =
-        extent_fields(target, bound, &quantized, numeric_policy, device)?;
-    let prologue = prologue_kernels(
-        target,
-        bound,
-        &quantized,
-        device,
-        &kernel.entry,
-        &kernel.source,
-    )?;
+    let grid = launch_grid(target, bound)?;
+    let extra_outputs = scratch_outputs(target, bound)?;
+    let prologue = prologue_kernels(target, bound, &quantized, &kernel.entry, &kernel.source)?;
     kernel.grid = grid;
     kernel.extra_outputs = extra_outputs;
     kernel.prologue = prologue;
@@ -1685,13 +1669,6 @@ fn render_leaf(target: Target, resolved: &BoundOp, entry: &str) -> Result<String
 /// NVIDIA part `emit_cuda` targets and every AMD part `emit_hip` targets.
 pub(crate) const MAX_BLOCK_WIDTH: u64 = 1024;
 
-/// Block width of the `MoeTopK` kernel: `expert_count` rounded up to whole
-/// warps, so every `__shfl_xor_sync` reduces a full warp and the padding
-/// lanes past `expert_count` are masked rather than divergent.
-fn moe_block_width(target: Target, expert_count: u64) -> u64 {
-    expert_count.div_ceil(target.wave).max(1) * target.wave
-}
-
 /// [`BoundOpKind::MoeTopK`]'s fused kernel, the CUDA port of
 /// [`crate::msl`]'s `render_moe_topk`: one block per token, `top_k` rounds of
 /// take-the-maximum-with-exclusion. A warp reduces with `__shfl_xor_sync`, one
@@ -1723,7 +1700,7 @@ fn render_moe_topk(target: Target, resolved: &BoundOp, entry: &str) -> Result<St
         });
     };
     let selected_score = weighting.reads_weight_scores();
-    let block_width = moe_block_width(target, *expert_count);
+    let block_width = moe_width(resolved)?;
     if block_width > MAX_BLOCK_WIDTH {
         return Err(EmitError::WideGridUnsupported {
             node: resolved.node,
@@ -2003,85 +1980,22 @@ const BLOCK_REDUCE_ELEMENTS_PER_THREAD: u64 = 4;
 /// strided subset of the keys and the block merges their softmax states.
 pub(crate) const ATTENTION_WARPS: u64 = 4;
 
-/// [`ATTENTION_WARPS`] warps of THIS target's width. The attention bodies
-/// themselves hardwire a 32-lane sub-warp, so a target with any other
-/// wavefront never renders them; this stays a value, not a const, so the
-/// block arithmetic cannot silently disagree with the text.
-pub(crate) const fn attention_block_width(target: Target) -> u64 {
-    ATTENTION_WARPS * target.wave
+/// The `MoeTopK` block width `lower` wrote.
+fn moe_width(resolved: &BoundOp) -> Result<u64, EmitError> {
+    lowered_width(resolved, "moe_topk_width_not_lowered")
 }
 
-/// The split-attention path ([`crate::cuda::split_attention`]) exists only for
-/// the artifact-assembly target, so its width is the CUDA one by construction.
-pub(crate) const ATTENTION_BLOCK_WIDTH: u64 = attention_block_width(Target::CUDA);
-
+/// Warps of a lane-major reduce's block; mirrored by the `reduce_lane_major_warps` fact.
 const LANE_MAJOR_WARPS: u64 = 4;
-
-pub(crate) const fn lane_major_block_width(target: Target) -> u64 {
-    LANE_MAJOR_WARPS * target.wave
-}
-
-/// A broadcast-epilogue reduce whose reduction axis is strided for every operand while the
-/// last output axis is the contiguous one: lanes then own consecutive output elements, so
-/// every operand load and every epilogue store of a warp lands in one cache line, and the
-/// block's warps split the reduction and merge through shared memory.
-fn lane_major_reduce(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        output_axes,
-        epilogue_body,
-        epilogue_operands,
-        epilogue_broadcast_axes,
-        ..
-    } = &resolved.kind
-    else {
-        return false;
-    };
-    let reduce_dims = reduction_dims(resolved, output_axes);
-    let (Some(&last_output), [reduce_dim]) = (output_axes.last(), reduce_dims.as_slice()) else {
-        return false;
-    };
-    let operands = resolved.operands();
-    let kept_rows: u64 = output_axes
-        .iter()
-        .map(|dim| resolved.extents[usize::from(*dim)])
-        .product();
-    !epilogue_broadcast_axes.is_empty()
-        && kept_rows > 1
-        && quantized.iter().all(Option::is_none)
-        && gather_count(resolved) == 0
-        && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
-        && index32_reach_fits(resolved.extents[usize::from(*reduce_dim)])
-        && operands
-            .iter()
-            .all(|(_, layout, _, _)| layout.stride(*reduce_dim) != 1)
-        && operands
-            .iter()
-            .any(|(_, layout, _, _)| layout.stride(last_output) == 1)
-}
-
-fn cooperative_width(target: Target, resolved: &BoundOp, quantized: &[Option<Codec>]) -> u64 {
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce, ..
-    } = &resolved.kind
-    else {
-        return target.wave;
-    };
-    if lane_major_reduce(resolved, quantized) {
-        return lane_major_block_width(target);
-    }
-    resolved.reduce_width.map_or(target.wave, u64::from)
-}
 
 fn grid_threads(
     target: Target,
     resolved: &BoundOp,
-    numeric_policy: NumericPolicy,
     cooperative: bool,
-    lane_major: bool,
     row_tile: Option<(usize, usize)>,
     reduce_width: u64,
 ) -> Result<u64, EmitError> {
+    let lane_major = resolved.reduce_lane_major;
     let extents_product = || checked_product(resolved.node, resolved.extents.iter().copied());
     match &resolved.kind {
         BoundOpKind::Elementwise { .. } => extents_product(),
@@ -2098,10 +2012,7 @@ fn grid_threads(
             if lane_major {
                 return checked_product(
                     resolved.node,
-                    [
-                        kept_rows.div_ceil(target.wave),
-                        lane_major_block_width(target),
-                    ],
+                    [kept_rows.div_ceil(target.wave), reduce_width],
                 );
             }
             let row_per_warp = cooperative && kept_rows > 1;
@@ -2156,25 +2067,22 @@ fn grid_threads(
         // `EmitError::CudaUnsupportedOpKind` for each before `grid_threads`
         // is ever called. Grouped with `Iota`/`Constant` only to satisfy
         // exhaustiveness with a harmless value, never a real dispatch shape.
-        BoundOpKind::MoeTopK { expert_count, .. } => checked_product(
+        BoundOpKind::MoeTopK { .. } => checked_product(
             resolved.node,
-            [
-                resolved.extents.iter().product::<u64>(),
-                moe_block_width(target, *expert_count),
-            ],
+            [resolved.extents.iter().product::<u64>(), moe_width(resolved)?],
         ),
         BoundOpKind::CachedAttention {
             query_rows,
             kv_heads,
             query_groups,
             ..
-        } => match cached_attention_tile_rows(&resolved.kind, numeric_policy) {
+        } => match resolved.attention_tile_rows {
             Some(tile_rows) => checked_product(
                 resolved.node,
                 [
                     query_rows.div_ceil(tile_rows),
                     *kv_heads,
-                    attention_block_width(target),
+                    attention_width(resolved)?,
                 ],
             ),
             None => checked_product(
@@ -2183,7 +2091,7 @@ fn grid_threads(
                     *query_rows,
                     *kv_heads,
                     *query_groups,
-                    attention_block_width(target),
+                    attention_width(resolved)?,
                 ],
             ),
         },
@@ -2305,7 +2213,7 @@ fn text_plan_token(
         }
     } else if let Some((_, rows)) = row_tile {
         format!("_rt{rows}_gid64c9")
-    } else if resolved.reduce_folds_as_tree && lane_major_reduce(resolved, quantized) {
+    } else if resolved.reduce_lane_major {
         let wave_token = if target.wave == 32 {
             String::new()
         } else {
@@ -3416,7 +3324,7 @@ fn push_cooperative_reduce_body(
     let packed_chunked = quantized.iter().any(Option::is_some);
 
     let block_reduce = is_broadcast_epilogue && !packed_chunked;
-    let lane_major = lane_major_reduce(resolved, quantized);
+    let lane_major = resolved.reduce_lane_major;
     let wave = target.wave;
     let lane_bits = target.lane_bits();
     let warp_shift = target.warp_shift();
@@ -4149,6 +4057,12 @@ pub fn executes(target: &Target) -> Executes {
         )
 }
 
+/// Blocks per multiprocessor a split attention pass should launch so the device stays fed.
+const SPLIT_WAVES: u32 = 4;
+
+/// Most chunks one attention vector's key range is split across.
+const MAX_SPLIT_CHUNKS: u32 = 32;
+
 /// `facts` with the block shapes `lower` writes this target's launch fields from: the lane-major
 /// warps on every dialect, and the attention block, tile and split-fill facts only where the
 /// inline-`mma` attention bodies render (`card_asm`).
@@ -4166,8 +4080,8 @@ fn launch_facts(target: &Target, facts: Executes) -> Executes {
             u32::try_from(ATTENTION_TILE_MIN_ROWS).ok(),
         )
         .with_attention_split_fill(
-            u32::try_from(SPLIT_WAVES).ok(),
-            u32::try_from(MAX_SPLIT_CHUNKS).ok(),
+            Some(SPLIT_WAVES),
+            Some(MAX_SPLIT_CHUNKS),
             Some(MIN_CHUNK_KEYS),
         )
 }
@@ -4638,23 +4552,31 @@ mod tests {
         let encoder = whole_attention_over_keys(1, 1500, 6, 64);
         let tiled = whole_attention_over_keys(ATTENTION_TILE_MIN_ROWS, 1500, 6, 64);
 
+        let splits = |op: &BoundOp, device: EmitDevice| {
+            launch_splits(&lowered(
+                op,
+                NumericPolicy::default(),
+                &grant_on(&executes(&Target::CUDA), device),
+            ))
+        };
+
         assert_eq!(
-            split_chunks(&one_chunk.kind, SPLIT_DEVICE),
+            splits(&one_chunk, SPLIT_DEVICE),
             None,
             "one chunk of keys needs no split"
         );
         assert_eq!(
-            split_chunks(&encoder.kind, SPLIT_DEVICE),
+            splits(&encoder, SPLIT_DEVICE),
             Some(24),
             "36 multiprocessors x 4 waves over 6 vectors"
         );
         assert_eq!(
-            split_chunks(&encoder.kind, EmitDevice::default()),
+            splits(&encoder, EmitDevice::default()),
             None,
             "an unknown device keeps one block per vector"
         );
         assert_eq!(
-            split_chunks(&tiled.kind, SPLIT_DEVICE),
+            splits(&tiled, SPLIT_DEVICE),
             None,
             "the tiled body owns every row from the tile threshold up"
         );
@@ -8597,7 +8519,6 @@ pub fn emit_hip_at_wave(
         target,
         &lowered(resolved, numeric_policy, &grant_on(&grant, device)),
         numeric_policy,
-        device,
         operand_dtypes,
         &grant,
     )
@@ -8956,7 +8877,6 @@ mod rocm_tests {
             cuda,
             &lowered(&bound, NumericPolicy::default(), &executes(&cuda)),
             NumericPolicy::default(),
-            EmitDevice::default(),
             &OperandDtypes::new(),
             &executes(&cuda),
         )

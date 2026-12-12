@@ -6,18 +6,9 @@ use core::num::NonZeroU32;
 use proxima_numeric::codec::Codec;
 use proxima_tensor::{BoundOp, BoundOpKind, NodeId, ScorePlanes};
 
-use super::{
-    ATTENTION_BLOCK_WIDTH, Binding, CudaAttentionClass, CudaGridSpec, CudaKernel, EmitDevice,
-    EmitError, cuda_cached_attention_class,
-};
+use super::{Binding, CudaGridSpec, CudaKernel, EmitError, attention_width};
 use crate::cuda_cached_attention::render_attention;
-use crate::cuda_cached_attention_tiled::ATTENTION_TILE_MIN_ROWS;
 use crate::lowering::dispatch_bindings;
-
-/// Blocks per multiprocessor the split pass should launch so the device stays fed.
-pub(super) const SPLIT_WAVES: u64 = 4;
-
-pub(super) const MAX_SPLIT_CHUNKS: u64 = 32;
 
 /// Keys one chunk holds at least, so a chunk is never split finer than a block's four warps can use.
 pub(super) const MIN_CHUNK_KEYS: NonZeroU32 = NonZeroU32::new(16).expect("16 is nonzero");
@@ -26,42 +17,10 @@ const ODD_GUARD_TOKEN: &str = "@ODD_GUARD@";
 
 const MIN_CHUNK_KEYS_TOKEN: &str = "@MIN_CHUNK_KEYS@";
 
-/// Chunks of the key range a decode vector is split across, or `None` when the
-/// kernel keeps one block per vector. Only a runtime-length single-row query, or a
-/// whole-plane op below the row-tiling threshold, on a known device splits: the
-/// grid is then too small to fill the multiprocessors. A whole plane has no cached
-/// range, so its chunks are bounded by how many [`MIN_CHUNK_KEYS`] its keys fill.
-pub(super) fn split_chunks(kind: &BoundOpKind, device: EmitDevice) -> Option<u64> {
-    let BoundOpKind::CachedAttention {
-        query_rows,
-        new_key_rows,
-        kv_heads,
-        query_groups,
-        planes,
-        ..
-    } = kind
-    else {
-        return None;
-    };
-    let ceiling = match cuda_cached_attention_class(kind) {
-        Some(CudaAttentionClass::CachedBound) if *query_rows == 1 => MAX_SPLIT_CHUNKS,
-        Some(CudaAttentionClass::Static)
-            if *planes == ScorePlanes::Whole && *query_rows < ATTENTION_TILE_MIN_ROWS =>
-        {
-            new_key_rows
-                .div_ceil(u64::from(MIN_CHUNK_KEYS.get()))
-                .min(MAX_SPLIT_CHUNKS)
-        }
-        _ => return None,
-    };
-    if device.multiprocessors == 0 {
-        return None;
-    }
-    let vectors = query_rows * kv_heads * query_groups;
-    let chunks = (u64::from(device.multiprocessors) * SPLIT_WAVES)
-        .div_ceil(vectors.max(1))
-        .min(ceiling);
-    (chunks >= 2).then_some(chunks)
+/// Chunks of the key range `lower` split this vector across, or `None` when the kernel keeps one
+/// block per vector.
+pub(super) fn launch_splits(resolved: &BoundOp) -> Option<u64> {
+    resolved.attention_splits.map(u64::from)
 }
 
 pub(super) fn split_scratch_node(node: NodeId) -> NodeId {
@@ -120,14 +79,15 @@ pub(super) fn split_pass(
         })
         .collect();
     let vectors = split_vector_count(&resolved.kind);
+    let width = attention_width(resolved)?;
     Ok(CudaKernel {
         source,
         entry: split_entry,
         bindings,
         grid: CudaGridSpec::launch(
             resolved.node,
-            vectors * chunks * ATTENTION_BLOCK_WIDTH,
-            Some(ATTENTION_BLOCK_WIDTH),
+            vectors * chunks * width,
+            Some(width),
             "cached_attention_split",
         )?,
         extra_outputs: Vec::new(),
