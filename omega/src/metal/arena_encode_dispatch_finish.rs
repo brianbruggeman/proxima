@@ -5,6 +5,10 @@ use objc2_metal::MTLBlitCommandEncoder;
 use objc2_metal::MTLResource;
 #[cfg(feature = "instrument")]
 use std::borrow::Borrow;
+#[cfg(feature = "instrument")]
+use crate::msl::dialect::Msl;
+#[cfg(feature = "instrument")]
+use crate::render::Dialect;
 /// CARD 6.5: device output arena, hung off the cached [`Plan`] and built
 /// exactly once, on the plan's first placed call, from
 /// [`proxima_tensor::node_retirement`]'s own liveness ranges over
@@ -1794,7 +1798,13 @@ fn output_snapshot(
 }
 
 #[cfg(feature = "instrument")]
-const CAPTURE_COPY_SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\nkernel void capture_copy(device const uchar* source [[buffer(0)]], device uchar* destination [[buffer(1)]], uint gid [[thread_position_in_grid]]) { destination[gid] = source[gid]; }\n";
+fn capture_copy_source() -> String {
+    format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n{}capture_copy(device const uchar* source [[buffer(0)]], device uchar* destination [[buffer(1)]], {}) {{ destination[gid] = source[gid]; }}\n",
+        Msl.kernel_keyword(),
+        Msl.grid_position("gid").unwrap_or_default()
+    )
+}
 
 #[cfg(feature = "instrument")]
 thread_local! {
@@ -1811,7 +1821,7 @@ fn capture_copy_pipeline(
     let compile_error = |log: String| MetalError::CompileFailed { log };
     let library = device
         .newLibraryWithSource_options_error(
-            &NSString::from_str(CAPTURE_COPY_SOURCE),
+            &NSString::from_str(&capture_copy_source()),
             Some(&MTLCompileOptions::new()),
         )
         .map_err(|error| compile_error(error.localizedDescription().to_string()))?;
@@ -2317,6 +2327,24 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
 }
 
+#[cfg(feature = "instrument")]
+fn floor_noop_source(
+    parameters: &str,
+    dynamic_parameter: &str,
+    static_declaration: &str,
+    touches: &str,
+    static_touch: &str,
+    dynamic_touch: &str,
+    readback: &str,
+) -> String {
+    format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n{}floor_noop({parameters}{dynamic_parameter}{}, uint tid [[thread_index_in_threadgroup]]) {{ {static_declaration}if (gid == 0xFFFFFFFFu) {{ {touches}{static_touch}{dynamic_touch}{} {readback}}} }}\n",
+        Msl.kernel_keyword(),
+        Msl.grid_position("gid").unwrap_or_default(),
+        Msl.barrier()
+    )
+}
+
 /// The empty kernel for `record`: its buffer indices, its static threadgroup
 /// bytes and its dynamic threadgroup argument declared, nothing executed. The
 /// branch that touches them tests a thread id no grid reaches, so the
@@ -2386,8 +2414,14 @@ fn floor_pipeline_for(
         (false, true, Some(first)) => format!("b{first}[1] = dynamic_memory[0]; "),
         _ => String::new(),
     };
-    let source = format!(
-        "#include <metal_stdlib>\nusing namespace metal;\nkernel void floor_noop({parameters}{dynamic_parameter}uint gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {{ {static_declaration}if (gid == 0xFFFFFFFFu) {{ {touches}{static_touch}{dynamic_touch}threadgroup_barrier(mem_flags::mem_threadgroup); {readback}}} }}\n"
+    let source = floor_noop_source(
+        &parameters,
+        dynamic_parameter,
+        &static_declaration,
+        &touches,
+        &static_touch,
+        dynamic_touch,
+        &readback,
     );
     let cached = FLOOR_PIPELINES.with(|cache| cache.borrow().get(&source).cloned());
     if let Some(pipeline) = cached {
@@ -3707,16 +3741,26 @@ impl CapturedDispatch {
     }
 }
 
+#[cfg(feature = "instrument")]
+fn empty_probe_source() -> String {
+    format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n{}m0_empty(device {}* sink [[buffer(0)]], {}) {{ }}\n",
+        Msl.kernel_keyword(),
+        Msl.scalar(Msl.word()).unwrap_or_default(),
+        Msl.grid_position("gid").unwrap_or_default()
+    )
+}
+
 /// GPU time of one command buffer whose only work is a one-thread no-op
 /// kernel -- the per-command-buffer floor every isolated replay pays and the
 /// in-situ shared encoder does not.
 #[cfg(feature = "instrument")]
 pub fn time_empty_command_buffer_gpu_ns() -> Result<f64, MetalError> {
     let (device, queue) = device_and_queue()?;
-    let source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void m0_empty(device float* sink [[buffer(0)]], uint gid [[thread_position_in_grid]]) { }\n";
+    let source = empty_probe_source();
     let library = device
         .newLibraryWithSource_options_error(
-            &NSString::from_str(source),
+            &NSString::from_str(&source),
             Some(&MTLCompileOptions::new()),
         )
         .map_err(|error| MetalError::CompileFailed {
@@ -8967,5 +9011,50 @@ pub(super) mod narrowed_buffer_parity_tests {
         let unbound =
             dispatch_over(&cache_row()).with_narrowed_buffers(&[7], NumericFormat::Float16);
         assert!(unbound.is_err(), "binding 7 is not bound in this record");
+    }
+}
+
+#[cfg(all(test, feature = "instrument"))]
+mod probe_source_tests {
+    use super::{capture_copy_source, empty_probe_source, floor_noop_source};
+
+    #[test]
+    fn capture_copy_source_matches_the_literal_it_replaces() {
+        assert_eq!(
+            capture_copy_source(),
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void capture_copy(device const uchar* source [[buffer(0)]], device uchar* destination [[buffer(1)]], uint gid [[thread_position_in_grid]]) { destination[gid] = source[gid]; }\n"
+        );
+    }
+
+    #[test]
+    fn floor_noop_source_with_every_piece_empty_matches_the_literal_it_replaces() {
+        assert_eq!(
+            floor_noop_source("", "", "", "", "", "", ""),
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void floor_noop(uint gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { if (gid == 0xFFFFFFFFu) { threadgroup_barrier(mem_flags::mem_threadgroup); } }\n"
+        );
+    }
+
+    #[test]
+    fn floor_noop_source_with_every_piece_full_matches_the_literal_it_replaces() {
+        assert_eq!(
+            floor_noop_source(
+                "device uchar* b0 [[buffer(0)]], device uchar* b1 [[buffer(1)]], ",
+                "threadgroup uchar* dynamic_memory [[threadgroup(0)]], ",
+                "threadgroup uchar static_memory[16]; ",
+                "b0[0] = 0; b1[0] = 0; ",
+                "static_memory[tid % 16u] = 1; ",
+                "dynamic_memory[0] = 1; ",
+                "b0[1] = static_memory[(tid + 1u) % 16u] + dynamic_memory[0]; "
+            ),
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void floor_noop(device uchar* b0 [[buffer(0)]], device uchar* b1 [[buffer(1)]], threadgroup uchar* dynamic_memory [[threadgroup(0)]], uint gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup uchar static_memory[16]; if (gid == 0xFFFFFFFFu) { b0[0] = 0; b1[0] = 0; static_memory[tid % 16u] = 1; dynamic_memory[0] = 1; threadgroup_barrier(mem_flags::mem_threadgroup); b0[1] = static_memory[(tid + 1u) % 16u] + dynamic_memory[0]; } }\n"
+        );
+    }
+
+    #[test]
+    fn empty_probe_source_matches_the_literal_it_replaces() {
+        assert_eq!(
+            empty_probe_source(),
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void m0_empty(device float* sink [[buffer(0)]], uint gid [[thread_position_in_grid]]) { }\n"
+        );
     }
 }

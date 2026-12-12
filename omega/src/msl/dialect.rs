@@ -152,6 +152,10 @@ impl Dialect for Msl {
         self.signed(8)
     }
 
+    fn grid_position(&self, name: &str) -> Option<String> {
+        Some(format!("uint {name} [[thread_position_in_grid]]"))
+    }
+
     fn array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
         let extents = dims
             .iter()
@@ -435,7 +439,7 @@ impl Dialect for Msl {
     }
 
     fn encode_entry(&self, name: &str, input: &str, storage: &str) -> Option<String> {
-        Some(format!("kernel void {name}_kernel(device const {input} *input [[buffer(0)]], device {storage} *output [[buffer(1)]], uint gid [[thread_position_in_grid]]) {{\n"))
+        Some(format!("kernel void {name}_kernel(device const {input} *input [[buffer(0)]], device {storage} *output [[buffer(1)]], {}) {{\n", self.grid_position("gid").unwrap_or_default()))
     }
 }
 
@@ -710,7 +714,7 @@ pub(super) fn packed_read(
 pub(super) const STAGE_SCALAR_PARAMETERS: &str = "    uint stage_tid [[thread_position_in_threadgroup]],\n    uint stage_threads [[threads_per_threadgroup]]";
 
 pub(super) fn push_signature_tail(source: &mut String, threadgroup_threads: bool) {
-    source.push_str("    uint gid [[thread_position_in_grid]]");
+    source.push_str(&format!("    {}", Msl.grid_position("gid").unwrap_or_default()));
     if threadgroup_threads {
         source.push_str(",\n");
         source.push_str(STAGE_SCALAR_PARAMETERS);
@@ -806,6 +810,14 @@ pub(super) fn push_signature_bindings(
 #[cfg(test)]
 mod bitwise_tests {
     use super::*;
+
+    #[test]
+    fn msl_grid_position_spells_the_thread_position_in_grid_parameter() {
+        assert_eq!(
+            Msl.grid_position("gid").as_deref(),
+            Some("uint gid [[thread_position_in_grid]]")
+        );
+    }
 
     #[test]
     fn a_left_shift_past_the_width_is_clamped_to_zero_in_the_text() {

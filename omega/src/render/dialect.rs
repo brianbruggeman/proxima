@@ -88,6 +88,11 @@ pub trait Dialect {
     fn index(&self) -> Option<Cow<'static, str>> {
         None
     }
+    /// The kernel parameter that declares `name` as the thread's position in the grid, or
+    /// `None` when the dialect derives it in the body.
+    fn grid_position(&self, _name: &str) -> Option<String> {
+        None
+    }
     /// A declaration of `name` as an array of `ty` over `dims` (a scalar when `dims` is empty),
     /// with no indent and its terminator.
     fn array(&self, _ty: &str, _name: &str, _dims: &[usize]) -> Option<String> {
