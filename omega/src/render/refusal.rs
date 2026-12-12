@@ -34,4 +34,11 @@ pub enum Refusal {
     /// The shared leaf body was asked to render an op that is neither an iota nor a constant.
     #[error("the op is not a leaf")]
     NotALeaf,
+    /// The shared block-quantize render was asked to render an op that is not a block quantize.
+    #[error("the op is not a block quantize")]
+    NotABlockQuantize,
+    /// `lower` refused the block-quantize schedule, for the layout, word size or source density
+    /// it names, or left it unwritten.
+    #[error("the block quantize is refused: {0}")]
+    BlockQuantizeRefused(&'static str),
 }

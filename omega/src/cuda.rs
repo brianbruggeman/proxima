@@ -105,7 +105,6 @@ mod staged_matvec;
 mod sub_block_dot;
 pub mod target;
 pub use block_quantize::Missing;
-use block_quantize::{quantize_device, render_block_quantize};
 #[cfg(feature = "cuda-driver")]
 pub(crate) use block_quantize::consumer_missing;
 #[cfg(feature = "cuda-driver")]
@@ -434,7 +433,20 @@ pub(crate) fn emit_on_target(
             None => render_cached_attention_cuda(resolved, &entry, numeric_policy, &quantized)?,
         },
         BoundOpKind::MoeTopK { .. } => render_moe_topk(target, resolved, &entry)?,
-        BoundOpKind::BlockQuantize { .. } => render_block_quantize(target, resolved, &entry)?,
+        BoundOpKind::BlockQuantize { .. } => render::block_quantize(
+            &Cuda { target },
+            resolved,
+            &entry,
+        )
+        .map_err(|refusal| match refusal {
+            render::Refusal::BlockQuantizeRefused(kind) => {
+                EmitError::CudaUnsupportedOpKind {
+                    node: resolved.node,
+                    kind,
+                }
+            }
+            other => EmitError::CudaLayoutRefused { refusal: other },
+        })?,
         BoundOpKind::GatedDeltaNet { .. }
         | BoundOpKind::TopFractionSelect { .. }
         | BoundOpKind::RoundBatchedReduce { .. }
@@ -786,14 +798,22 @@ pub fn emit_q8_1_quantize(
             limit: MAX_GRID_BLOCKS * grid.block_width_or_default(),
         });
     }
+    let dialect = Cuda {
+        target: Target::CUDA,
+    };
+    let preamble = dialect
+        .preamble(&[dialect.word()])
+        .ok_or(EmitError::CudaLayoutRefused {
+            refusal: render::Refusal::NoSpelling("preamble"),
+        })?;
+    let device = render::quantize_device(
+        &dialect,
+        &BlockLayout::Q8_1,
+        ScaleArithmetic::Quotient,
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     Ok(CudaKernel {
-        source: [
-            "#include <cuda_fp16.h>\n",
-            &Target::CUDA.lane_mask_define(),
-            &quantize_device(&BlockLayout::Q8_1, ScaleArithmetic::Quotient),
-            Q8_1_QUANTIZE_ENTRY_TEXT,
-        ]
-        .concat(),
+        source: [preamble.as_str(), &device, Q8_1_QUANTIZE_ENTRY_TEXT].concat(),
         entry: String::from(Q8_1_QUANTIZE_ENTRY),
         bindings: vec![
             Binding::Input(activation),
