@@ -4217,33 +4217,43 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // host scan is not selected; leaving the leaf absent
                         // makes the proven single-position path fail before
                         // it can execute.
-                        let shapes = proxima_tensor::shape::infer(active_program, &symbols)
-                            .map_err(|error| InteropError::PreGatherExecutionUnsupported {
-                                architecture: String::from(self.family()),
-                                reason: alloc::format!(
-                                    "gdn prefill zero input shape inference failed: {error}"
-                                ),
-                            })?;
-                        let element_count = self
+                        let declared_shape = self
                             .program
                             .iter()
-                            .enumerate()
-                            .find_map(|(index, operation)| {
-                                matches!(operation, Op::Input { name: Some(name), .. }
-                                    if name == &gdn_prefill_names[0])
-                                .then(|| {
-                                    shapes
-                                        .of(NodeId(index as u32))
-                                        .iter()
-                                        .try_fold(1usize, |product, extent| {
-                                            product.checked_mul(*extent as usize)
-                                        })
-                                })
+                            .find_map(|operation| match operation {
+                                Op::Input {
+                                    name: Some(name),
+                                    shape,
+                                    ..
+                                } if name == &gdn_prefill_names[0] => Some(shape),
+                                _ => None,
                             })
-                            .flatten()
                             .ok_or_else(|| InteropError::PreGatherExecutionUnsupported {
                                 architecture: String::from(self.family()),
-                                reason: String::from("gdn prefill zero input shape is unavailable"),
+                                reason: String::from(
+                                    "gdn prefill zero input shape is unavailable",
+                                ),
+                            })?;
+                        let extents = proxima_tensor::shape::resolve_leaf_shape(
+                            declared_shape,
+                            &symbols,
+                        )
+                        .map_err(|error| InteropError::PreGatherExecutionUnsupported {
+                            architecture: String::from(self.family()),
+                            reason: alloc::format!(
+                                "gdn prefill zero input extents failed to resolve: {error}"
+                            ),
+                        })?;
+                        let element_count = extents
+                            .iter()
+                            .try_fold(1usize, |product, extent| {
+                                product.checked_mul(*extent as usize)
+                            })
+                            .ok_or_else(|| InteropError::PreGatherExecutionUnsupported {
+                                architecture: String::from(self.family()),
+                                reason: String::from(
+                                    "gdn prefill zero input shape is unavailable",
+                                ),
                             })?;
                         gdn_prefill_zero_scratch.clear();
                         gdn_prefill_zero_scratch.resize(element_count, 0.0);

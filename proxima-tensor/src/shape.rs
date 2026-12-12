@@ -748,7 +748,8 @@ fn split_outer_extent(
     Ok(whole_tiles.then_some((outer, operand_extent / width)))
 }
 
-fn resolve_leaf_shape(
+/// The extents shape inference gives a leaf (`Op::Input`/`Op::Constant`) at `symbols`.
+pub fn resolve_leaf_shape(
     shape: &[crate::op::Extent],
     symbols: &[u64],
 ) -> Result<Vec<u64>, TensorError> {
@@ -1236,6 +1237,30 @@ mod tests {
         let (program, _product, sum) = matmul_program();
         let shapes = infer(&program, &[512]).expect("matmul infers");
         assert_eq!(shapes.of(sum), &[512, 3072]);
+    }
+
+    #[test]
+    fn a_leaf_resolves_to_the_extents_inference_gives_it() {
+        let input_shape = [Extent::Static(4), Extent::Symbolic(0)];
+        let mut program = Vec::new();
+        let input_node = leaf(&mut program, &input_shape);
+
+        for symbol_value in [3u64, 7] {
+            let symbols = [symbol_value];
+            let resolved =
+                resolve_leaf_shape(&input_shape, &symbols).expect("leaf extents resolve");
+            let inferred = infer(&program, &symbols).expect("program infers");
+            assert_eq!(
+                resolved.as_slice(),
+                inferred.of(input_node),
+                "symbol value {symbol_value}"
+            );
+            assert_eq!(
+                resolved.as_slice(),
+                &[4, symbol_value],
+                "symbol value {symbol_value}"
+            );
+        }
     }
 
     #[test]
