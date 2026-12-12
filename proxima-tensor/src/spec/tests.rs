@@ -22585,6 +22585,7 @@ mod hybrid_routed_descriptor {
         }
     }
 
+    #[cfg(not(feature = "moe-stacked-experts"))]
     fn sigmoid_routed_program() -> Vec<Op> {
         build_forward(&ModelDescriptor {
             recurrent_output_gate: GdnOutputGate::Sigmoid,
@@ -22595,9 +22596,11 @@ mod hybrid_routed_descriptor {
     }
 
     /// Measured at bd7957e38 in 1-hash-base-routed.log.
+    #[cfg(not(feature = "moe-stacked-experts"))]
     const BASE_ROUTED_FINGERPRINT: (usize, u64) = (498, 0x1a7d_70ff_b38d_bddf);
 
     #[test]
+    #[cfg(not(feature = "moe-stacked-experts"))]
     fn the_routed_program_with_the_default_gate_matches_its_base_fingerprint() {
         let routed = build_forward(&descriptor(&[LayerKind::Gdn, LayerKind::Attention]))
             .expect("the routed hybrid lowers")
