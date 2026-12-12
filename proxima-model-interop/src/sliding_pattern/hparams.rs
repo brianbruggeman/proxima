@@ -279,7 +279,7 @@ mod tests {
     /// window cap: (12 x 2048 + 3 x 4096) x 131072. Today's formula charges
     /// all 35 layers at the last layer's shape and lands far above it.
     #[test]
-    fn memory_budget_gemma4_own_layers() {
+    fn memory_budget_own_layers() {
         let parsed = e2b_header();
         let layers = crate::lowering::kv_layers(&parsed)
             .expect("the e2b header carries every key kv_layers reads");
@@ -301,7 +301,7 @@ mod tests {
     /// The same 15 layers with each sliding layer capped at the 512-row
     /// window: 12 x 2048 x 512 + 3 x 4096 x 131072.
     #[test]
-    fn memory_budget_gemma4_window_cap() {
+    fn memory_budget_window_cap() {
         let parsed = e2b_header();
         let layers = crate::lowering::kv_layers(&parsed)
             .expect("the e2b header carries every key kv_layers reads");
@@ -313,14 +313,14 @@ mod tests {
 
     /// R2's own literals for the flint capture. Deliberately not derived from
     /// the capture the header is built from, or the comparison could not fail.
-    const FLINT_WIDTH: u32 = 128;
-    const FLINT_WINDOW: u32 = 513;
+    const CAPTURE_WIDTH: u32 = 128;
+    const CAPTURE_WINDOW: u32 = 513;
 
-    fn flint_sink_tensors() -> Vec<(String, u64)> {
+    fn sink_tensor_rows() -> Vec<(String, u64)> {
         flint_tensor_rows(".attn_sinks.weight")
     }
 
-    fn flint_sink_refs(sinks: &[(String, u64)]) -> Vec<(&str, u64)> {
+    fn sink_tensor_refs(sinks: &[(String, u64)]) -> Vec<(&str, u64)> {
         sinks
             .iter()
             .map(|(name, dim)| (name.as_str(), *dim))
@@ -330,7 +330,7 @@ mod tests {
     /// The capture's own 779-row tensor directory in the shape the parser hands
     /// the binder. Payload offsets stay `0` because the census compares names,
     /// and the row set, ggml types and dims are the committed capture's own.
-    fn flint_tensor_directory() -> Vec<TensorInfo> {
+    fn capture_tensor_directory() -> Vec<TensorInfo> {
         crate::oracle_fixtures::parse_tensor_rows(&read_fixture("tensor_dir.txt"))
             .into_iter()
             .map(|row| TensorInfo {
@@ -363,15 +363,15 @@ mod tests {
 
     /// The captured header plus the captured directory: the checkpoint a real
     /// load reads, minus the 23 GiB of payload the census does not touch.
-    fn flint_checkpoint() -> ParsedGguf {
+    fn capture_checkpoint() -> ParsedGguf {
         let mut parsed = flint_parsed_with(flint_metadata(), &[]);
-        parsed.tensors = flint_tensor_directory();
+        parsed.tensors = capture_tensor_directory();
         parsed.tensor_count = parsed.tensors.len() as u64;
         parsed
     }
 
     /// The descriptor and the forward program a real flint load lowers.
-    fn flint_forward(parsed: &ParsedGguf) -> (ModelDescriptor, ForwardProgram) {
+    fn captured_forward(parsed: &ParsedGguf) -> (ModelDescriptor, ForwardProgram) {
         let profile = family_profile("flint").expect("the shipped flint profile parses");
         let descriptor = sliding_pattern_descriptor_from_gguf(parsed, false, &profile)
             .expect("the captured header and the shipped profile lower");
@@ -380,7 +380,7 @@ mod tests {
         (descriptor, forward)
     }
 
-    fn flint_census(
+    fn sliding_pattern_census(
         parsed: &ParsedGguf,
         descriptor: &ModelDescriptor,
         forward: &ForwardProgram,
@@ -403,14 +403,14 @@ mod tests {
     /// `bind_descriptor` runs it before returning), so this asserts the same
     /// comparison a `LoadedModel::load` on this checkpoint makes.
     #[test]
-    fn flint_bind_all_tensors_() {
-        let parsed = flint_checkpoint();
+    fn census_claims_every_capture_tensor() {
+        let parsed = capture_checkpoint();
         assert_eq!(
             parsed.tensors.len(),
             779,
             "the capture's own tensor directory is the oracle this test reads"
         );
-        let (descriptor, forward) = flint_forward(&parsed);
+        let (descriptor, forward) = captured_forward(&parsed);
 
         let declared: alloc::collections::BTreeSet<&str> = forward
             .program
@@ -442,7 +442,7 @@ mod tests {
             "the program names the capture's 779 weights and nothing else beyond the step inputs"
         );
 
-        let census = flint_census(&parsed, &descriptor, &forward);
+        let census = sliding_pattern_census(&parsed, &descriptor, &forward);
 
         assert_eq!(
             census.unbound_leaves,
@@ -463,10 +463,10 @@ mod tests {
     /// planted extra.
     #[test]
     fn control_rejects_missing_tensor() {
-        let parsed = flint_checkpoint();
-        let (descriptor, forward) = flint_forward(&parsed);
+        let parsed = capture_checkpoint();
+        let (descriptor, forward) = captured_forward(&parsed);
         assert_eq!(
-            flint_census(&parsed, &descriptor, &forward),
+            sliding_pattern_census(&parsed, &descriptor, &forward),
             BindCensus::default(),
             "the capture passes its own comparison"
         );
@@ -477,7 +477,7 @@ mod tests {
         let mut short = parsed.clone();
         short.tensors.retain(|tensor| tensor.name != dropped);
         short.tensor_count = short.tensors.len() as u64;
-        let census = flint_census(&short, &descriptor, &forward);
+        let census = sliding_pattern_census(&short, &descriptor, &forward);
         assert_eq!(
             census.unbound_leaves,
             alloc::vec![String::from(dropped)],
@@ -502,7 +502,7 @@ mod tests {
             offset: 0,
         });
         planted.tensor_count = planted.tensors.len() as u64;
-        let census = flint_census(&planted, &descriptor, &forward);
+        let census = sliding_pattern_census(&planted, &descriptor, &forward);
         assert_eq!(
             census.unclaimed_tensors,
             alloc::vec![extra.clone()],
@@ -518,7 +518,7 @@ mod tests {
     /// Every fact R3 names, read back off the descriptor and the header carrier,
     /// as one predicate so the control proves the same comparison rejects a
     /// mutated header.
-    fn flint_dense_shared_problem(
+    fn dense_shared_problem(
         hparams: &SlidingPatternHparams,
         descriptor: &ModelDescriptor,
     ) -> Option<String> {
@@ -560,20 +560,20 @@ mod tests {
     /// layout knobs the header does not carry (RoPE pairing, score scale,
     /// activation, the FFN combination). This is the checkpoint's own profile,
     /// so the descriptor these assertions read is the one a load builds.
-    fn flint_descriptor(parsed: &ParsedGguf) -> ModelDescriptor {
-        flint_descriptor_result(parsed).expect("the flint header must build a descriptor")
+    fn capture_descriptor(parsed: &ParsedGguf) -> ModelDescriptor {
+        capture_descriptor_result(parsed).expect("the flint header must build a descriptor")
     }
 
-    fn flint_descriptor_result(
+    fn capture_descriptor_result(
         parsed: &ParsedGguf,
     ) -> Result<ModelDescriptor, proxima_tensor::error::TensorError> {
-        flint_descriptor_with_profile(parsed, "flint")
+        capture_descriptor_with_profile(parsed, "flint")
     }
 
     /// The reader is generic and takes any profile; naming the family lets a
     /// test pick a profile whose own routing function differs from the header's,
     /// which is what makes the value table's arms distinguishable.
-    fn flint_descriptor_with_profile(
+    fn capture_descriptor_with_profile(
         parsed: &ParsedGguf,
         family: &str,
     ) -> Result<ModelDescriptor, proxima_tensor::error::TensorError> {
@@ -582,8 +582,8 @@ mod tests {
         sliding_pattern_descriptor_from_gguf(parsed, false, &profile)
     }
 
-    fn flint_descriptor_error(parsed: &ParsedGguf) -> proxima_tensor::error::TensorError {
-        flint_descriptor_result(parsed).expect_err("this header is outside the engine's shape")
+    fn capture_descriptor_error(parsed: &ParsedGguf) -> proxima_tensor::error::TensorError {
+        capture_descriptor_result(parsed).expect_err("this header is outside the engine's shape")
     }
 
     /// Every width R2 names, plus the per-layer schedule, as one predicate so
@@ -605,8 +605,8 @@ mod tests {
             ("rope_dimension_count", hparams.rope_dimension_count),
             ("rope_dimension_count_swa", hparams.rope_dimension_count_swa),
         ] {
-            if found != FLINT_WIDTH {
-                return Some(format!("{name} = {found}, expected {FLINT_WIDTH}"));
+            if found != CAPTURE_WIDTH {
+                return Some(format!("{name} = {found}, expected {CAPTURE_WIDTH}"));
             }
         }
 
@@ -617,14 +617,14 @@ mod tests {
         }
         for (index, layer) in descriptor.layers.iter().enumerate() {
             let attention = &layer.attention;
-            if attention.head_dim != FLINT_WIDTH {
+            if attention.head_dim != CAPTURE_WIDTH {
                 return Some(format!(
-                    "layer {index} head_dim {}, expected {FLINT_WIDTH}",
+                    "layer {index} head_dim {}, expected {CAPTURE_WIDTH}",
                     attention.head_dim
                 ));
             }
             let expected_pairs = RopePairing::SplitHalf {
-                pairs: FLINT_WIDTH / 2,
+                pairs: CAPTURE_WIDTH / 2,
             };
             if attention.rope_pairing != expected_pairs {
                 return Some(format!(
@@ -632,7 +632,7 @@ mod tests {
                     attention.rope_pairing
                 ));
             }
-            let expected_window = captured[index].then_some(FLINT_WINDOW);
+            let expected_window = captured[index].then_some(CAPTURE_WINDOW);
             if attention.mask_window != expected_window {
                 return Some(format!(
                     "layer {index} window {:?}, expected {expected_window:?} from the capture",
@@ -647,11 +647,11 @@ mod tests {
     /// descriptor, every layer reports the capture's own 128 rather than a
     /// missing-key error, and a header that does carry the swa keys keeps them.
     #[test]
-    fn sliding_pattern_header_derives_the_flint_capture_widths_and_keeps_explicit_swa_keys() {
+    fn sliding_pattern_header_derives_the_capture_widths_and_keeps_explicit_swa_keys() {
         let parsed = flint_parsed(flint_metadata());
         let hparams = from_metadata(&parsed)
             .expect("the flint capture carries every key from_metadata reads");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         let captured = flint_layer_pattern("flint.attention.sliding_window_pattern");
 
         if let Some(problem) = sliding_pattern_header_problem(&hparams, &descriptor, &captured) {
@@ -667,8 +667,8 @@ mod tests {
         );
         for (index, &(kv_heads, head_dim, window)) in kv_layers.iter().enumerate() {
             assert_eq!(kv_heads, 4, "layer {index} keeps four kv heads");
-            assert_eq!(head_dim, FLINT_WIDTH, "layer {index} attends at 128");
-            let expected_window = captured[index].then_some(FLINT_WINDOW);
+            assert_eq!(head_dim, CAPTURE_WIDTH, "layer {index} attends at 128");
+            let expected_window = captured[index].then_some(CAPTURE_WINDOW);
             assert_eq!(window, expected_window, "layer {index} window");
         }
 
@@ -684,12 +684,12 @@ mod tests {
             "an explicit swa value key wins"
         );
         assert_eq!(
-            hparams.rope_dimension_count_swa, FLINT_WIDTH,
+            hparams.rope_dimension_count_swa, CAPTURE_WIDTH,
             "an absent rope.dimension_count_swa falls back to the full rotary width, not to the \
              narrower swa head (llama-model.cpp: n_rot_swa = n_rot_full)"
         );
 
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         let sliding: Vec<&LayerSchedule> = descriptor
             .layers
             .iter()
@@ -707,7 +707,7 @@ mod tests {
             assert_eq!(
                 layer.attention.rope_pairing,
                 RopePairing::SplitHalf {
-                    pairs: FLINT_WIDTH / 2
+                    pairs: CAPTURE_WIDTH / 2
                 },
                 "the sliding rotary width still comes from the full one, so it does not follow \
                  the explicit swa head width"
@@ -722,12 +722,12 @@ mod tests {
             hparams.rope_dimension_count_swa, 64,
             "an explicit swa rope key wins"
         );
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         for layer in &descriptor.layers {
             let expected_pairs = if layer.attention.mask_window.is_some() {
                 32
             } else {
-                FLINT_WIDTH / 2
+                CAPTURE_WIDTH / 2
             };
             assert_eq!(
                 layer.attention.rope_pairing,
@@ -760,7 +760,7 @@ mod tests {
             "a present zero wins over the head width, as llama.cpp's key read does"
         );
         assert_eq!(hparams.rope_dimension_count_swa, 0);
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         for (index, layer) in descriptor.layers.iter().enumerate() {
             assert_eq!(
                 layer.attention.rope_pairing,
@@ -780,7 +780,7 @@ mod tests {
             hparams.key_length, 64,
             "flint: 2048 / 32, the width llama.cpp seeds before the key is read"
         );
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         for (index, layer) in descriptor.layers.iter().enumerate() {
             assert_eq!(
                 layer.attention.head_dim, 64,
@@ -801,13 +801,13 @@ mod tests {
             }
         }
         let parsed = flint_parsed(unequal_full);
-        let error = flint_descriptor_error(&parsed);
+        let error = capture_descriptor_error(&parsed);
         assert!(
             matches!(
                 error,
                 proxima_tensor::error::TensorError::GgufUnequalValueWidth {
                     kind: "full",
-                    key_length: FLINT_WIDTH,
+                    key_length: CAPTURE_WIDTH,
                     value_length: 96
                 }
             ),
@@ -820,10 +820,10 @@ mod tests {
         let hparams = from_metadata(&parsed)
             .expect("the reviewable header still yields widths; the descriptor is what refuses");
         assert_eq!(
-            hparams.value_length_swa, FLINT_WIDTH,
+            hparams.value_length_swa, CAPTURE_WIDTH,
             "an absent value_length_swa falls back to value_length, which is why the pair is unequal"
         );
-        let error = flint_descriptor_error(&parsed);
+        let error = capture_descriptor_error(&parsed);
         assert!(
             matches!(
                 error,
@@ -842,10 +842,10 @@ mod tests {
     /// carries `ffn_{gate,up,down}_shexp.weight` on every routed block and no
     /// `ffn_gate_inp_shexp.weight` anywhere, so every block is ungated.
     #[test]
-    fn flint_routed_blocks_declare_no_shared_expert_gate() {
-        let sinks = flint_sink_tensors();
-        let refs = flint_sink_refs(&sinks);
-        let plain = flint_descriptor(&flint_parsed_with(flint_metadata(), &refs));
+    fn routed_blocks_declare_no_shared_expert_gate() {
+        let sinks = sink_tensor_rows();
+        let refs = sink_tensor_refs(&sinks);
+        let plain = capture_descriptor(&flint_parsed_with(flint_metadata(), &refs));
         assert!(
             plain
                 .layers
@@ -859,7 +859,7 @@ mod tests {
         // test asserts, and the control that the flag can move at all
         let mut planted: Vec<(&str, u64)> = refs.clone();
         planted.push(("blk.2.ffn_gate_inp_shexp.weight", 2048));
-        let gated = flint_descriptor(&flint_parsed_with(flint_metadata(), &planted));
+        let gated = capture_descriptor(&flint_parsed_with(flint_metadata(), &planted));
         assert!(
             gated.layers[2].ffn.shared_expert_gate,
             "blk.2 declares its own row"
@@ -880,14 +880,14 @@ mod tests {
     /// layer projects its own value; dropping one block's row makes exactly
     /// that block share the key projection.
     #[test]
-    fn flint_full_layers_project_their_own_value_from_the_directory() {
-        let mut rows = flint_sink_tensors();
+    fn full_layers_project_their_own_value_from_the_directory() {
+        let mut rows = sink_tensor_rows();
         rows.extend(flint_tensor_rows(".attn_v.weight"));
         let refs: Vec<(&str, u64)> = rows
             .iter()
             .map(|(name, width)| (name.as_str(), *width))
             .collect();
-        let projected = flint_descriptor(&flint_parsed_with(flint_metadata(), &refs));
+        let projected = capture_descriptor(&flint_parsed_with(flint_metadata(), &refs));
         assert_eq!(
             projected
                 .layers
@@ -903,7 +903,7 @@ mod tests {
             .copied()
             .filter(|(name, _)| *name != "blk.0.attn_v.weight")
             .collect();
-        let shared = flint_descriptor(&flint_parsed_with(flint_metadata(), &without_block_zero));
+        let shared = capture_descriptor(&flint_parsed_with(flint_metadata(), &without_block_zero));
         assert_eq!(
             shared.layers[0].attention.value_source_kind,
             ValueSourceKind::SharedWithKey,
@@ -929,22 +929,22 @@ mod tests {
     /// descriptor and the header carrier, with every absent key keeping the
     /// pre-change default.
     #[test]
-    fn flint_reader_leading_dense_and_shared_() {
-        let sinks = flint_sink_tensors();
-        let parsed = flint_parsed_with(flint_metadata(), &flint_sink_refs(&sinks));
+    fn reader_leading_dense_and_shared() {
+        let sinks = sink_tensor_rows();
+        let parsed = flint_parsed_with(flint_metadata(), &sink_tensor_refs(&sinks));
         let hparams = from_metadata(&parsed)
             .expect("the flint capture carries every key from_metadata reads");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
 
-        if let Some(problem) = flint_dense_shared_problem(&hparams, &descriptor) {
+        if let Some(problem) = dense_shared_problem(&hparams, &descriptor) {
             panic!("{problem}");
         }
 
         // one row only: the leaf is resolved per layer, not "any sink row sets
         // every layer"
         let partial: Vec<(String, u64)> = sinks.iter().take(1).cloned().collect();
-        let parsed = flint_parsed_with(flint_metadata(), &flint_sink_refs(&partial));
-        let descriptor = flint_descriptor(&parsed);
+        let parsed = flint_parsed_with(flint_metadata(), &sink_tensor_refs(&partial));
+        let descriptor = capture_descriptor(&parsed);
         assert!(
             descriptor.layers[0].attention.attention_sinks,
             "blk.0's own row declares layer 0's leaf"
@@ -958,7 +958,7 @@ mod tests {
 
         // the value table's other arms, under a profile whose own routing
         // function is sigmoid so the header's value is the only difference
-        let refs = flint_sink_refs(&sinks);
+        let refs = sink_tensor_refs(&sinks);
         let mut absent = flint_metadata();
         absent.retain(|(key, _)| *key != "flint.expert_gating_func");
         for (label, value, expected) in [
@@ -972,7 +972,7 @@ mod tests {
                 metadata.push(("flint.expert_gating_func", MetadataValue::U32(value)));
             }
             let parsed = flint_parsed_with(metadata, &refs);
-            let descriptor = flint_descriptor_with_profile(&parsed, "lfm2moe")
+            let descriptor = capture_descriptor_with_profile(&parsed, "lfm2moe")
                 .expect("a supported gating value builds");
             for layer in &descriptor.layers {
                 assert_eq!(
@@ -994,7 +994,7 @@ mod tests {
         });
         let parsed = flint_parsed_with(bare, &[]);
         let hparams = from_metadata(&parsed).expect("the four keys are optional");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
 
         assert_eq!(
             hparams.expert_shared_count, 0,
@@ -1035,7 +1035,7 @@ mod tests {
             )
         });
         let parsed = flint_parsed_with(dense, &[]);
-        let dense_descriptor = flint_descriptor(&parsed);
+        let dense_descriptor = capture_descriptor(&parsed);
         assert_eq!(
             dense_descriptor.leading_dense_block_count, 49,
             "a checkpoint with no experts is dense on every layer"
@@ -1045,14 +1045,14 @@ mod tests {
     /// AC24 control: the same comparison must reject a mutated capture, or the
     /// header it trusts proves nothing.
     #[test]
-    fn control_flint_reader_leading_dense_() {
-        let sinks = flint_sink_tensors();
-        let refs = flint_sink_refs(&sinks);
+    fn control_reader_leading_dense() {
+        let sinks = sink_tensor_rows();
+        let refs = sink_tensor_refs(&sinks);
         let parsed = flint_parsed_with(flint_metadata(), &refs);
         let hparams = from_metadata(&parsed).expect("the capture reads");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         assert_eq!(
-            flint_dense_shared_problem(&hparams, &descriptor),
+            dense_shared_problem(&hparams, &descriptor),
             None,
             "the captured header passes its own comparison"
         );
@@ -1079,8 +1079,8 @@ mod tests {
             }
             let parsed = flint_parsed_with(mutated, &refs);
             let hparams = from_metadata(&parsed).expect("a mutated value still reads");
-            let descriptor = flint_descriptor(&parsed);
-            let problem = flint_dense_shared_problem(&hparams, &descriptor)
+            let descriptor = capture_descriptor(&parsed);
+            let problem = dense_shared_problem(&hparams, &descriptor)
                 .unwrap_or_else(|| panic!("{key} = {value} must fail the comparison"));
             assert!(
                 problem.contains(names),
@@ -1098,7 +1098,7 @@ mod tests {
             }
         }
         let parsed = flint_parsed_with(unsupported, &refs);
-        let error = flint_descriptor_error(&parsed);
+        let error = capture_descriptor_error(&parsed);
         assert!(
             matches!(
                 error,
@@ -1109,8 +1109,8 @@ mod tests {
 
         let parsed = flint_parsed_with(flint_metadata(), &[]);
         let hparams = from_metadata(&parsed).expect("the capture reads without tensor rows");
-        let descriptor = flint_descriptor(&parsed);
-        let problem = flint_dense_shared_problem(&hparams, &descriptor)
+        let descriptor = capture_descriptor(&parsed);
+        let problem = dense_shared_problem(&hparams, &descriptor)
             .expect("dropping the sink rows must fail the comparison");
         assert!(
             problem.contains("declares no sink leaf"),
@@ -1123,7 +1123,7 @@ mod tests {
     /// the KV-relevant subset of that header, so this is the reader that carries
     /// every key it has.
     #[test]
-    fn sliding_pattern_header_reports_the_gemma4_fixture_widths() {
+    fn sliding_pattern_header_reports_the_fixture_widths() {
         let layers = kv_layers_from_metadata(&e2b_header())
             .expect("the e2b header carries every key kv_layers_from_metadata reads");
 
@@ -1149,7 +1149,7 @@ mod tests {
         let captured = flint_layer_pattern("flint.attention.sliding_window_pattern");
         let parsed = flint_parsed(flint_metadata());
         let hparams = from_metadata(&parsed).expect("the capture reads");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         assert_eq!(
             sliding_pattern_header_problem(&hparams, &descriptor, &captured),
             None,
@@ -1167,7 +1167,7 @@ mod tests {
         }
         let parsed = flint_parsed(narrowed);
         let hparams = from_metadata(&parsed).expect("a narrower head width still reads");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         let problem = sliding_pattern_header_problem(&hparams, &descriptor, &captured)
             .expect("a mutated key_length must fail the width comparison");
         assert!(
@@ -1185,7 +1185,7 @@ mod tests {
         }
         let parsed = flint_parsed(flipped);
         let hparams = from_metadata(&parsed).expect("a flipped schedule entry still reads");
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         let problem = sliding_pattern_header_problem(&hparams, &descriptor, &captured)
             .expect("a flipped schedule entry must fail the capture comparison");
         assert!(
@@ -1197,7 +1197,7 @@ mod tests {
     /// R4's own comparison: every layer's rope selection against the capture's
     /// 49-entry array, as one predicate so the control proves the same
     /// comparison rejects a mutated header.
-    fn flint_rope_pattern_problem(descriptor: &ModelDescriptor, captured: &[bool]) -> Option<String> {
+    fn rope_pattern_problem(descriptor: &ModelDescriptor, captured: &[bool]) -> Option<String> {
         if descriptor.layers.len() != captured.len() {
             return Some(format!(
                 "{} layers, expected one per captured entry ({})",
@@ -1222,12 +1222,12 @@ mod tests {
     /// cannot pass; the lowered program is the other half of the same fact, with
     /// the full layers declaring no table leaf at all.
     #[test]
-    fn flint_reader_rope_pattern_selects_rope_per_layer() {
+    fn reader_rope_pattern_selects_rope_per_layer() {
         let captured = flint_layer_pattern("flint.attention.rope_pattern");
         let parsed = flint_parsed(flint_metadata());
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
 
-        if let Some(problem) = flint_rope_pattern_problem(&descriptor, &captured) {
+        if let Some(problem) = rope_pattern_problem(&descriptor, &captured) {
             panic!("{problem}");
         }
         assert!(
@@ -1265,7 +1265,7 @@ mod tests {
         let mut absent = flint_metadata();
         absent.retain(|(key, _)| *key != "flint.attention.rope_pattern");
         let parsed = flint_parsed(absent);
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         assert!(
             descriptor
                 .layers
@@ -1281,9 +1281,9 @@ mod tests {
     fn control_rejects_mutated_rope_pattern() {
         let captured = flint_layer_pattern("flint.attention.rope_pattern");
         let parsed = flint_parsed(flint_metadata());
-        let descriptor = flint_descriptor(&parsed);
+        let descriptor = capture_descriptor(&parsed);
         assert_eq!(
-            flint_rope_pattern_problem(&descriptor, &captured),
+            rope_pattern_problem(&descriptor, &captured),
             None,
             "the captured header passes its own comparison"
         );
@@ -1298,8 +1298,8 @@ mod tests {
             }
         }
         let parsed = flint_parsed(flipped);
-        let descriptor = flint_descriptor(&parsed);
-        let problem = flint_rope_pattern_problem(&descriptor, &captured)
+        let descriptor = capture_descriptor(&parsed);
+        let problem = rope_pattern_problem(&descriptor, &captured)
             .expect("a flipped rope entry must fail the capture comparison");
         assert!(
             problem.contains("layer 5 rope"),
@@ -1316,7 +1316,7 @@ mod tests {
             }
         }
         let parsed = flint_parsed(short);
-        let error = flint_descriptor_error(&parsed);
+        let error = capture_descriptor_error(&parsed);
         assert!(
             matches!(
                 error,

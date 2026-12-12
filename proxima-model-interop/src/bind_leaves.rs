@@ -52,7 +52,7 @@ use crate::bind::{
 };
 
 use crate::error::InteropError;
-use crate::prism_hadamard::prism_hadamard_from_metadata;
+use crate::prism_hadamard::{PrismHadamard, prism_hadamard_from_metadata};
 use crate::profiles::{BindingProfile, TensorAlias};
 use crate::serving::WeightPrecisionRule;
 
@@ -249,86 +249,156 @@ impl BindCensus {
 /// that is claiming its remaining ones as draft layers, and their tensors are
 /// reported in [`BindCensus::draft_layer_tensors`] instead of as unclaimed.
 #[must_use]
-pub(crate) fn bind_census<'parsed>(
-    parsed: &'parsed ParsedGguf,
+pub(crate) fn bind_census(
+    parsed: &ParsedGguf,
     program: &[Op],
     binding: &BindingProfile,
     runtime_inputs: &[String],
     trunk_layers: u32,
 ) -> BindCensus {
-    let directory: BTreeMap<&'parsed str, &'parsed TensorInfo> = parsed
-        .tensors
-        .iter()
-        .map(|tensor| (tensor.name.as_str(), tensor))
-        .collect();
+    let directory = tensor_directory(parsed);
     let runtime: BTreeSet<&str> = runtime_inputs.iter().map(String::as_str).collect();
-    // a Hadamard-folded checkpoint's rotation/sign leaves come from metadata,
-    // not the tensor directory -- `bind_missing_leaves` binds them the same way
     let prism = prism_hadamard_from_metadata(parsed).ok().flatten();
-    let mut claimed: BTreeSet<&'parsed str> = BTreeSet::new();
-    let mut declared: BTreeSet<&str> = BTreeSet::new();
-    let mut unbound_leaves = Vec::new();
-
-    for op in program {
-        let Op::Input {
-            shape,
-            name: Some(leaf),
-            ..
-        } = op
-        else {
-            continue;
-        };
-        if !declared.insert(leaf.as_str()) || runtime.contains(leaf.as_str()) {
-            continue;
-        }
-        if prism
-            .as_ref()
-            .is_some_and(|prism| prism.leaf(leaf).is_some())
-        {
-            continue;
-        }
-        match resolve(&directory, binding, leaf) {
-            Some(Source::Direct(tensor)) => {
-                claimed.insert(tensor.name.as_str());
-            }
-            Some(Source::Part { tensor, .. }) => {
-                claimed.insert(tensor.name.as_str());
-            }
-            Some(Source::Join(names)) => {
-                for name in &names {
-                    if let Some((stored, _)) = directory.get_key_value(name.as_str()) {
-                        claimed.insert(stored);
-                    }
-                }
-            }
-            None => {
-                let per_expert = expert_stack_parts(leaf).is_some_and(|(layer, projection)| {
-                    let found = claim_per_expert_rows(&directory, &mut claimed, layer, projection);
-                    expert_extent(shape) == Some(found)
-                });
-                if !per_expert {
-                    unbound_leaves.push(leaf.clone());
-                }
-            }
-        }
-    }
-    for name in binding.extra.iter().chain(&binding.optional) {
-        if let Some((stored, _)) = directory.get_key_value(name.as_str()) {
-            claimed.insert(stored);
-        }
-    }
-
-    let (draft_layer_tensors, unclaimed_tensors) = split_draft_tensors(
-        &directory,
-        &claimed,
-        binding,
-        draft_layer_range(parsed, trunk_layers),
-    );
+    let (mut claimed, unbound_leaves) =
+        claim_program_leaves(&directory, program, binding, &runtime, prism.as_ref());
+    let (draft_layer_tensors, unclaimed_tensors) =
+        split_claims(parsed, &directory, binding, &mut claimed, trunk_layers);
     BindCensus {
         unbound_leaves,
         unclaimed_tensors,
         draft_layer_tensors,
     }
+}
+
+/// The tensor directory keyed by name, the form every claim reads.
+fn tensor_directory(parsed: &ParsedGguf) -> BTreeMap<&str, &TensorInfo> {
+    parsed
+        .tensors
+        .iter()
+        .map(|tensor| (tensor.name.as_str(), tensor))
+        .collect()
+}
+
+/// The leaf an op declares and no earlier op declared, unless the step feeds
+/// it or the checkpoint's metadata supplies it.
+fn leaf_to_claim<'op>(
+    op: &'op Op,
+    runtime: &BTreeSet<&str>,
+    declared: &mut BTreeSet<&'op str>,
+    prism: Option<&PrismHadamard>,
+) -> Option<(&'op String, &'op [Extent])> {
+    let Op::Input { shape, name, .. } = op else {
+        return None;
+    };
+    let leaf = name.as_ref()?;
+    if !declared.insert(leaf.as_str()) || runtime.contains(leaf.as_str()) {
+        return None;
+    }
+    if prism.is_some_and(|prism| prism.leaf(leaf).is_some()) {
+        return None;
+    }
+    Some((leaf, shape))
+}
+
+fn claim_program_leaves<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    program: &[Op],
+    binding: &BindingProfile,
+    runtime: &BTreeSet<&str>,
+    prism: Option<&PrismHadamard>,
+) -> (BTreeSet<&'parsed str>, Vec<String>) {
+    let mut claimed = BTreeSet::new();
+    let mut declared = BTreeSet::new();
+    let mut unbound = Vec::new();
+    for op in program {
+        let Some((leaf, shape)) = leaf_to_claim(op, runtime, &mut declared, prism) else {
+            continue;
+        };
+        if !claim_leaf(directory, binding, &mut claimed, leaf, shape) {
+            unbound.push(leaf.clone());
+        }
+    }
+    (claimed, unbound)
+}
+
+/// Claims the directory tensors one leaf resolves to; false when nothing does.
+fn claim_leaf<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    binding: &BindingProfile,
+    claimed: &mut BTreeSet<&'parsed str>,
+    leaf: &str,
+    shape: &[Extent],
+) -> bool {
+    match resolve(directory, binding, leaf) {
+        Some(Source::Direct(tensor) | Source::Part { tensor, .. }) => {
+            claimed.insert(tensor.name.as_str());
+            true
+        }
+        Some(Source::Join(names)) => {
+            claim_join(directory, claimed, &names);
+            true
+        }
+        None => claim_expert_stack(directory, claimed, leaf, shape),
+    }
+}
+
+/// Claims every stored row of a joined leaf.
+fn claim_join<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    claimed: &mut BTreeSet<&'parsed str>,
+    names: &[String],
+) {
+    for name in names {
+        if let Some((stored, _)) = directory.get_key_value(name.as_str()) {
+            claimed.insert(stored);
+        }
+    }
+}
+
+/// Claims a gathered stack's per-expert rows; true when the directory holds
+/// exactly the extent the leaf declares.
+fn claim_expert_stack<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    claimed: &mut BTreeSet<&'parsed str>,
+    leaf: &str,
+    shape: &[Extent],
+) -> bool {
+    let Some((layer, projection)) = expert_stack_parts(leaf) else {
+        return false;
+    };
+    let found = claim_per_expert_rows(directory, claimed, layer, projection);
+    expert_extent(shape) == Some(found)
+}
+
+/// Claims the tensors the binding profile declares beyond the program.
+fn claim_configured_tensors<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    binding: &BindingProfile,
+    claimed: &mut BTreeSet<&'parsed str>,
+) {
+    for name in binding.extra.iter().chain(&binding.optional) {
+        if let Some((stored, _)) = directory.get_key_value(name.as_str()) {
+            claimed.insert(stored);
+        }
+    }
+}
+
+/// Claims the profile's extra tensors, then splits what nothing claimed into
+/// draft-layer and unclaimed names.
+fn split_claims<'parsed>(
+    parsed: &ParsedGguf,
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    binding: &BindingProfile,
+    claimed: &mut BTreeSet<&'parsed str>,
+    trunk_layers: u32,
+) -> (Vec<String>, Vec<String>) {
+    claim_configured_tensors(directory, binding, claimed);
+    split_draft_tensors(
+        directory,
+        claimed,
+        binding,
+        draft_layer_range(parsed, trunk_layers),
+    )
 }
 
 /// The half-open block range `[trunk_layers, block_count)` a header declares as
@@ -1590,7 +1660,7 @@ mod tests {
     /// Llama-3.2-1B-Instruct's `rope_freqs.weight`: `head_dim 64 / 2` pairs, the
     /// llama3 scaling law's `1.0` for the high-frequency pairs ramping to `32.0`
     /// (`rope.scaling.factor`) for the low-frequency ones.
-    fn llama32_rope_freqs() -> Vec<f32> {
+    fn rope_freqs_factors() -> Vec<f32> {
         let mut factors = alloc::vec![1.0_f32; 8];
         factors.extend([1.0, 1.5, 2.5, 4.0, 6.0, 8.5, 12.0, 17.0, 23.0, 28.0]);
         factors.resize(32, 32.0);
@@ -1598,8 +1668,8 @@ mod tests {
     }
 
     #[test]
-    fn a_llama_checkpoint_binds_the_rope_freqs_tensor_its_directory_carries() {
-        let factors = llama32_rope_freqs();
+    fn a_checkpoint_binds_the_rope_freqs_tensor_its_directory_carries() {
+        let factors = rope_freqs_factors();
         let bytes = gguf(&[("rope_freqs.weight", &[32], GgmlType::F32, &f32_bytes(&factors))]);
         let parsed = parse_complete(&bytes).expect("parses");
         let profile = binding_profile("llama").expect("llama binds with the defaults");
