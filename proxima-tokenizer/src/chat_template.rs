@@ -17,6 +17,7 @@
 //! tokenization is the caller's decision (`Vocab::add_bos`); pass the
 //! checkpoint's BOS/EOS strings so templates that print them agree with it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use minijinja::{Environment, Error, ErrorKind, Value, context};
@@ -95,7 +96,8 @@ pub fn render_chat(
     environment.add_function("strftime_now", move |format: String| {
         strftime(&format, now_unix_seconds)
     });
-    environment.add_template(TEMPLATE_NAME, template)?;
+    let template = without_generation_markers(template);
+    environment.add_template(TEMPLATE_NAME, template.as_ref())?;
     let rendered_messages: Vec<Value> = messages
         .iter()
         .map(|(role, content)| context! { role => *role, content => *content })
@@ -109,6 +111,61 @@ pub fn render_chat(
     variables.insert("bos_token", Value::from(bos_token));
     variables.insert("eos_token", Value::from(eos_token));
     Ok(environment.get_template(TEMPLATE_NAME)?.render(variables)?)
+}
+
+/// Rewrites `generation` block tags to a no-op, keeping each tag's own
+/// whitespace-control characters so the trimming around the marker is unchanged.
+fn without_generation_markers(template: &str) -> Cow<'_, str> {
+    let mut rewritten = String::with_capacity(template.len());
+    let mut changed = false;
+    let mut cursor = 0;
+    while let Some(open) = template[cursor..].find('{').map(|offset| cursor + offset) {
+        let (end, replacement) = jinja_span(template, open);
+        rewritten.push_str(&template[cursor..open]);
+        rewritten.push_str(replacement.as_deref().unwrap_or(&template[open..end]));
+        changed |= replacement.is_some();
+        cursor = end;
+    }
+    rewritten.push_str(&template[cursor..]);
+    if changed {
+        Cow::Owned(rewritten)
+    } else {
+        Cow::Borrowed(template)
+    }
+}
+
+/// The end and any rewrite of the Jinja span at `open`; a lone `{` is one byte.
+fn jinja_span(template: &str, open: usize) -> (usize, Option<String>) {
+    let rest = &template[open..];
+    let close = match rest.as_bytes().get(1).copied() {
+        Some(b'{') => "}}",
+        Some(b'#') => "#}",
+        Some(b'%') => "%}",
+        _ => return (open + 1, None),
+    };
+    let Some(end) = rest.find(close).map(|offset| open + offset + close.len()) else {
+        return (open + 1, None);
+    };
+    let replacement = if close == "%}" {
+        statement_rewrite(&template[open..end])
+    } else {
+        None
+    };
+    (end, replacement)
+}
+
+/// `generation` becomes `if true` and `endgeneration` `endif`, in place.
+fn statement_rewrite(tag: &str) -> Option<String> {
+    let body = tag.strip_prefix("{%")?.strip_suffix("%}")?;
+    let marker = body.trim_matches(|character: char| {
+        character.is_whitespace() || character == '-' || character == '+'
+    });
+    let replacement = match marker {
+        "generation" => "if true",
+        "endgeneration" => "endif",
+        _ => return None,
+    };
+    Some(tag.replacen(marker, replacement, 1))
 }
 
 fn raise_exception(message: String) -> Result<String, Error> {
@@ -295,6 +352,55 @@ mod tests {
         );
     }
 
+    const GENERATION_FORMS: [(&str, &str, &str); 4] = [
+        (
+            "{% generation %}",
+            "{% endgeneration %}",
+            "before  hello  after",
+        ),
+        (
+            "{%- generation -%}",
+            "{%- endgeneration -%}",
+            "beforehelloafter",
+        ),
+        (
+            "{%- generation %}",
+            "{%- endgeneration %}",
+            "before hello after",
+        ),
+        (
+            "{% generation -%}",
+            "{% endgeneration -%}",
+            "before hello after",
+        ),
+    ];
+
+    #[test]
+    fn generation_markers_render_nothing_and_keep_their_trimming() {
+        for (open, close, expected) in GENERATION_FORMS {
+            let template = format!("before {open} hello {close} after");
+            let rendered = render_at(&template, 0)
+                .unwrap_or_else(|error| panic!("form {open} / {close}: {error}"));
+            assert_eq!(rendered, expected, "form {open} / {close}");
+        }
+    }
+
+    #[test]
+    fn a_template_without_generation_markers_is_borrowed() {
+        let template = "{{ messages[0].content }}";
+        assert!(matches!(
+            without_generation_markers(template),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn a_generation_word_outside_a_statement_is_kept() {
+        let template = r#"{{ "{% generation %}" }}"#;
+        let rendered = render_at(template, 0).unwrap();
+        assert_eq!(rendered, "{% generation %}");
+    }
+
     #[cfg(feature = "gguf")]
     mod real_checkpoints {
         use std::fs::File;
@@ -401,6 +507,34 @@ mod tests {
                 .as_str()
                 .expect("fixture has a prompt string");
             assert_eq!(rendered, expected);
+        }
+
+        const CHECKPOINT_ENV: &str = "PROXIMA_HYPER_CONNECTION_GGUF";
+
+        fn checkpoint_template() -> String {
+            let named = std::env::var_os(CHECKPOINT_ENV)
+                .expect("PROXIMA_HYPER_CONNECTION_GGUF names the checkpoint to load");
+            let (template, _bos, _eos) = template_and_specials(&PathBuf::from(named));
+            template
+        }
+
+        #[test]
+        #[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
+        fn a_checkpoint_template_with_generation_markers_renders() {
+            let template = checkpoint_template();
+            assert!(
+                template.contains("{%- generation -%}"),
+                "the checkpoint template carries the generation marker"
+            );
+            let rendered = render_chat(&template, &MESSAGES, true, "", "", &[], 0)
+                .expect("the checkpoint's own template renders");
+            for marker in ["generation", "endgeneration"] {
+                assert!(
+                    !rendered.contains(&format!("{{% {marker}"))
+                        && !rendered.contains(&format!("{{%- {marker}")),
+                    "{marker} tag survived into the rendered prompt"
+                );
+            }
         }
     }
 }
