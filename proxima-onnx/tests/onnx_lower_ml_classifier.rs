@@ -291,12 +291,10 @@ fn a_label_beyond_two_to_the_twenty_fourth_is_refused_with_its_value() {
 }
 
 #[test]
-fn an_unlowered_post_transform_is_refused_by_name() {
-    for named in ["SOFTMAX_ZERO", "PROBIT"] {
-        let attribute = three_class_attributes(vec![post_transform(named)]);
-        let message = Case::new(attribute, 3).refusal();
-        assert!(message.contains(named), "{message}");
-    }
+fn an_unknown_post_transform_is_refused_by_name() {
+    let attribute = three_class_attributes(vec![post_transform("SQUASH")]);
+    let message = Case::new(attribute, 3).refusal();
+    assert!(message.contains("SQUASH"), "{message}");
 }
 
 #[test]

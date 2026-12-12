@@ -108,6 +108,7 @@ mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
 mod ml_classifier;
+mod ml_classifier_post;
 mod ml_imputer;
 mod ml_linear;
 mod ml_normalizer;

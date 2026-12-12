@@ -7,8 +7,9 @@
 //! and labels each row by `argmax` mapped through `classlabels_ints`; a single
 //! column is thresholded instead (`:83-97`). Absent `intercepts` add nothing.
 //!
-//! `classlabels_strings` is refused because strings never enter the IR, as are
-//! `SOFTMAX_ZERO`, `PROBIT` and any label the int constant path cannot hold.
+//! `SOFTMAX_ZERO` and `PROBIT` are bodies in [`super::ml_classifier_post`].
+//! `classlabels_strings` is refused because strings never enter the IR, as is
+//! any label the int constant path cannot hold.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -21,6 +22,7 @@ use proxima_tensor::op::ConstantLiteral;
 
 use super::function::{BodyStep, lower_body};
 use super::ml::scope_name;
+use super::ml_classifier_post::{probit_steps, refuse_wide_constants, softmax_zero_steps};
 use super::ml_imputer::EXACT_LIMIT;
 use super::string_tensor::refuse;
 use super::{FoldState, LowerError, Value, attr_ints, declared_dtype, find_attr, lookup};
@@ -29,10 +31,12 @@ use crate::messages::NodeProto;
 const FLOAT_CODE: i64 = 1;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Post {
+pub(super) enum Post {
     None,
     Logistic,
     Softmax,
+    SoftmaxZero,
+    Probit,
 }
 
 struct Plan<'node> {
@@ -45,6 +49,12 @@ struct Plan<'node> {
     labels: &'node [i64],
 }
 
+impl Plan<'_> {
+    fn is_pair(&self) -> bool {
+        self.rows == 1 && self.columns == 2
+    }
+}
+
 fn floats_of<'node>(node: &'node NodeProto<'_>, name: &str) -> &'node [ConstantLiteral] {
     find_attr(node, name).map_or(&[], |attribute| attribute.floats.as_slice())
 }
@@ -55,10 +65,13 @@ fn post_of(node: &NodeProto<'_>) -> Result<Post, LowerError> {
         b"" | b"NONE" => Ok(Post::None),
         b"LOGISTIC" => Ok(Post::Logistic),
         b"SOFTMAX" => Ok(Post::Softmax),
+        b"SOFTMAX_ZERO" => Ok(Post::SoftmaxZero),
+        b"PROBIT" => Ok(Post::Probit),
         other => {
             let shown = String::from_utf8_lossy(other);
-            let reason =
-                format!("post_transform {shown:?} does not lower; NONE, LOGISTIC and SOFTMAX do");
+            let reason = format!(
+                "post_transform {shown:?} does not lower; NONE, LOGISTIC, SOFTMAX, SOFTMAX_ZERO and PROBIT do"
+            );
             Err(refuse(node, reason))
         }
     }
@@ -165,6 +178,7 @@ pub(super) fn lower_linear_classifier(
     let wide = dtype.is_float() && dtype.size_bytes() > size_of::<ConstantLiteral>();
     let cast = !wide && !(dtype.is_float() && dtype.size_bytes() == size_of::<ConstantLiteral>());
     let plan = plan_of(node, &shape, (cast, wide))?;
+    refuse_wide_constants(node, plan.post, plan.wide && !plan.is_pair())?;
     refuse_intercepts(node, plan.rows)?;
     refuse_inexact_labels(node, plan.labels)?;
     let mut body = score_steps(node, &plan);
@@ -283,12 +297,15 @@ fn narrow_step(node: &NodeProto<'_>, wide: bool) -> BodyStep {
 fn post_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
     let paired = scope_name(node, "linear_classifier", "Paired");
     let scores = scores_name(node);
-    let step = match plan.post {
-        Post::None => rename(&paired, &scores),
-        Post::Logistic => BodyStep::new("Sigmoid", &[&paired], &[&scores]),
-        Post::Softmax => BodyStep::new("Softmax", &[&paired], &[&scores]).int("axis", 1),
-    };
-    alloc::vec![step]
+    match plan.post {
+        Post::None => alloc::vec![rename(&paired, &scores)],
+        Post::Logistic => alloc::vec![BodyStep::new("Sigmoid", &[&paired], &[&scores])],
+        Post::Softmax => {
+            alloc::vec![BodyStep::new("Softmax", &[&paired], &[&scores]).int("axis", 1)]
+        }
+        Post::SoftmaxZero => softmax_zero_steps(node, &paired, &scores),
+        Post::Probit => probit_steps(node, &paired, &scores),
+    }
 }
 
 fn label_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
