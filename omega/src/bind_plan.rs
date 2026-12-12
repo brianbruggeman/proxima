@@ -10,18 +10,16 @@ use alloc::borrow::Cow;
 use proxima_numeric::{
     DType, DecodePlan, FloatLayout, NumericFormat, NumericPolicy, NumericRewrite, admit,
 };
+#[cfg(feature = "std")]
+use proxima_tensor::QuantizedBlock;
 use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
 #[cfg(feature = "std")]
-use proxima_tensor::bind::{
-    SymbolsTemplate, apply_symbols_template, narrow_accumulations, symbols_shapes_template,
-};
+use proxima_tensor::bind::{SymbolsTemplate, narrow_accumulations};
 use proxima_tensor::{
     BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes,
     TensorError, bind_unfused, correct_packed_matmul_layouts, derive_activation_quantize,
     is_product_of, prune_dead,
 };
-#[cfg(feature = "std")]
-use proxima_tensor::{QuantizedBlock, infer};
 
 #[cfg(proxima_lower_front)]
 use crate::block_contract::{BlockContractError, check_block_contract};
@@ -414,7 +412,7 @@ pub fn routed_contraction_input(
 }
 
 /// The one bind-and-lower stage every backend plans through, returning the lowered [`Bound`],
-/// the inferred shapes, the effective outputs and the leaf formats the bind stamped: [`infer`], run `check_shapes` on the
+/// the inferred shapes, the effective outputs and the leaf formats the bind stamped: [`proxima_tensor::infer`], run `check_shapes` on the
 /// shapes (a backend's block checks, before any format is stamped), default `outputs` to the
 /// root when empty, stamp [`LeafFormats::from_blocks`], [`bind_plan`] against `facts`, then
 /// [`lower`](crate::lowering::lower) under the bound policy. `config.formats` is replaced by the
@@ -449,85 +447,8 @@ pub fn bind_lowered<E: From<TensorError>>(
     Ok((bound, shapes, effective, leaf_formats))
 }
 
-/// The fewest rows the prefill kernels share one form for: below it cached attention runs untiled.
 #[cfg(feature = "std")]
-pub const ROW_CLASS_MIN: u64 = 16;
-
-/// Two row counts in the wide class other than `rows`, the points a shapes template is fitted at.
-#[cfg(feature = "std")]
-#[must_use]
-pub fn learning_rows(rows: u64) -> Option<[u64; 2]> {
-    let mut others = [rows / 2, rows / 4, rows * 2]
-        .into_iter()
-        .filter(|candidate| *candidate >= ROW_CLASS_MIN && *candidate != rows);
-    Some([others.next()?, others.next()?])
-}
-
-/// The shapes of `program` at `symbols`: the learned `template` when it covers them (every symbol
-/// it pinned holds, the row count is in the wide class or the build's own, and it yields one
-/// extent row per node), else [`infer`]. The one place a refit's shapes come from.
-///
-/// # Errors
-/// [`TensorError`] from inference when the template does not cover `symbols`.
-#[cfg(feature = "std")]
-pub fn shapes_at(
-    program: &[Op],
-    symbols: &[u64],
-    template: Option<&SymbolsTemplate>,
-) -> Result<Shapes, TensorError> {
-    let rows = symbols.first().copied().unwrap_or(0);
-    let moved = template
-        .filter(|(base, varying, _)| {
-            varying.first() != Some(&true) || rows >= ROW_CLASS_MIN || base.first() == Some(&rows)
-        })
-        .and_then(|template| apply_symbols_template(template, symbols))
-        .filter(|shapes| shapes.extents().len() == program.len());
-    match moved {
-        Some(shapes) => Ok(shapes),
-        None => infer(program, symbols),
-    }
-}
-
-/// Fits every extent affine in all symbols from shape inference at the build `symbols`, at two
-/// other row counts when the plan is wide, at each later symbol moved alone, and at every symbol
-/// moved together, so a refit at a new row count and a new kv is [`shapes_at`] without inference.
-/// `None` when inference fails at a point or the extents are not affine.
-#[cfg(feature = "std")]
-#[must_use]
-pub fn learn_shapes_template(program: &[Op], symbols: &[u64]) -> Option<SymbolsTemplate> {
-    let wide_rows = learning_rows(symbols.first().copied().unwrap_or(0));
-    let moved_alone = |index: usize, value: u64| {
-        let mut moved = symbols.to_vec();
-        moved[index] = value;
-        moved
-    };
-    let mut points = alloc::vec![symbols.to_vec()];
-    points.extend(
-        wide_rows
-            .into_iter()
-            .flatten()
-            .map(|rows| moved_alone(0, rows)),
-    );
-    points.extend((1..symbols.len()).map(|index| moved_alone(index, symbols[index] + 1)));
-    let joint: Vec<u64> = symbols
-        .iter()
-        .enumerate()
-        .map(|(index, value)| match (index, wide_rows) {
-            (0, Some([_, second])) => second,
-            (0, None) => *value,
-            _ => value + 3,
-        })
-        .collect();
-    points.push(joint);
-    let inferred: Option<Vec<Shapes>> = points
-        .iter()
-        .map(|point| shapes_at(program, point, None).ok())
-        .collect();
-    let binds: Option<Vec<(&[u64], &Shapes)>> = inferred
-        .as_ref()
-        .map(|all| points.iter().map(Vec::as_slice).zip(all).collect());
-    binds.as_deref().and_then(symbols_shapes_template)
-}
+pub use proxima_tensor::bind::{ROW_CLASS_MIN, learn_shapes_template, learning_rows, shapes_at};
 
 /// The one entry a plan binds through, first plan and refit alike: [`shapes_at`], run
 /// `check_shapes` on the shapes, default `outputs` to the root when empty, then

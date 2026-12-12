@@ -11,6 +11,7 @@ struct PlanState {
     weight_kinds: Vec<WeightKind>,
     options: StepOptions,
     prepared: StepPrepared,
+    template: Option<bind::SymbolsTemplate>,
 }
 
 /// A CPU step that is bound once per structural class and executed many times.
@@ -249,6 +250,7 @@ impl CpuStepPlan {
                     weight_kinds,
                     options,
                     prepared,
+                    template: None,
                 });
             }
         }
@@ -260,13 +262,17 @@ impl CpuStepPlan {
 
     fn refit_or_bind(
         &mut self,
-        state: PlanState,
+        mut state: PlanState,
         ops: &[Op],
         symbols: &[u64],
         blocks: &[QuantizedBlock<'_>],
     ) -> Result<PlanState, TensorError> {
         let quantized_weights = class_weights(ops, blocks)?;
-        let next_shapes = shape::infer(ops, symbols)?;
+        if state.template.is_none() {
+            state.template = bind::learn_shapes_template(ops, &state.symbols);
+        }
+        let template = state.template.take();
+        let next_shapes = bind::shapes_at(ops, symbols, template.as_ref())?;
         match refit_unadjusted(&state, ops, &next_shapes) {
             Ok(mut unadjusted) => {
                 self.refits += 1;
@@ -291,6 +297,7 @@ impl CpuStepPlan {
                     outputs,
                     weight_kinds,
                     options,
+                    template,
                     prepared: assemble_step(
                         ops,
                         &quantized_weights,
@@ -315,6 +322,7 @@ impl CpuStepPlan {
                 Ok(PlanState {
                     symbols: symbols.to_vec(),
                     prepared,
+                    template,
                     ..state
                 })
             }
@@ -652,6 +660,28 @@ mod tests {
 
         assert_eq!((plan.binds(), plan.refits(), plan.refusals()), (1, 1, 0));
         assert_bits_equal(&patched, &one_shot(&program, 5, &[sum]), sum);
+    }
+
+    #[test]
+    fn a_refit_takes_the_learned_template_shapes_and_they_equal_inference() {
+        let (program, _, sum) = matmul();
+        let mut plan = CpuStepPlan::new();
+
+        for rows in [32_u64, 33, 34, 35] {
+            planned(&mut plan, 7, &program, rows as usize, &[sum]).expect("the plan steps");
+            let state = plan.state.as_ref().expect("the plan is bound");
+            let inferred = shape::infer(&program, &[rows]).expect("the program infers");
+            assert_eq!(
+                state.prepared.shapes, inferred,
+                "the shapes the plan holds at {rows} rows"
+            );
+            if rows != 32 {
+                assert!(
+                    state.template.is_some(),
+                    "the learned template is held at {rows} rows"
+                );
+            }
+        }
     }
 
     static BINDER_CALLS: AtomicUsize = AtomicUsize::new(0);

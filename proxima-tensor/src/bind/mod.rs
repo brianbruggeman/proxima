@@ -151,6 +151,8 @@ pub use refit_cached_attention::{
 pub use refresh::{RefreshRefusal, refresh_bound_ops};
 #[cfg(feature = "instrument")]
 pub use repeat_nodes::{RepeatNodeRefusal, apply_repeat_nodes};
+#[cfg(feature = "std")]
+pub use rows_template::{ROW_CLASS_MIN, learn_shapes_template, learning_rows, shapes_at};
 pub use rows_template::{
     RowTemplate, SymbolsTemplate, apply_row_template, apply_symbols_template,
     refresh_cached_attention, row_template, rows_enumerable, symbols_shapes_template,
