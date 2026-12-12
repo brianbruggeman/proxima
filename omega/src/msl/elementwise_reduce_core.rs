@@ -173,7 +173,7 @@ pub(super) fn render_reduce(
             || classify_tiled_gemm(resolved, quantized, output_axes, knobs)
                 .ok()
                 .is_some()
-            || packed_row_block(resolved, quantized, knobs).is_some()
+            || resolved.packed_row_block.is_some()
         {
             return Err(EmitError::EpilogueNotSupported {
                 node: resolved.node,

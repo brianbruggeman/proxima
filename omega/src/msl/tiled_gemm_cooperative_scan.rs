@@ -2506,8 +2506,8 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         {
             return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
-        if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-            let (_base, split) = packed_row_dispatch(resolved, &block)?;
+        if let Some(block) = resolved.packed_row_block.as_ref() {
+            let (_base, split) = packed_row_dispatch(resolved, block)?;
             resolved
                 .packed_row_simdgroup_rows
                 .ok_or(EmitError::PackedRowNotLowered {
@@ -2539,7 +2539,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
             return Ok(Some(SIMD_WIDTH * split * row_widening));
         }
     }
-    if packed_row_block(resolved, quantized, knobs).is_some() {
+    if resolved.packed_row_block.is_some() {
         return Ok(Some(crate::sized::PACKED_ROW_BLOCK_SIMDGROUPS * SIMD_WIDTH));
     }
     if !resolved.reduce_admits_tree {
@@ -2739,7 +2739,7 @@ pub(super) fn push_cooperative_reduce_body(
     // [`push_packed_row_blocked_body`]'s own `token_total > 1` branch emits
     // -- one preamble, since both branches dispatch the identical
     // `output_index`/`lane` pair at `SIMD_WIDTH`.
-    if let Some(block) = packed_row_block(resolved, quantized, knobs) {
+    if let Some(block) = resolved.packed_row_block.as_ref() {
         if let Some(split) = resolved.packed_row_k_split {
             push_packed_row_split_preamble(source, split as usize);
         } else {
@@ -2757,7 +2757,7 @@ pub(super) fn push_cooperative_reduce_body(
             rank,
             quantized,
             element_type,
-            &block,
+            block,
             epilogue_body,
             epilogue_operands,
             knobs,

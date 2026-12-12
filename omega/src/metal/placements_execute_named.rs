@@ -877,7 +877,7 @@ pub(super) fn execute_plan_with_placements_inner(
             .resolved
             .iter()
             .enumerate()
-            .filter(|(_, bound)| is_packed_multi_token_projection(bound, &plan.emit_knobs))
+            .filter(|(_, bound)| is_packed_multi_token_projection(bound))
             .map(|(position, _)| position + 1)
             .collect::<Vec<usize>>()
     });

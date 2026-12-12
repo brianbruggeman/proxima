@@ -237,12 +237,7 @@ fn metal_reduce_kernel_text_is_pinned_for_rank_one_packed_flat_block_cooperative
             NumericPolicy::llama_relaxed(),
             &EmitKnobs::default(),
         );
-        let row_blocked = packed_row_block(
-            &lowered_bound,
-            &lowered_bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default(),
-        )
-        .is_some();
+        let row_blocked = lowered_bound.packed_row_block.is_some();
         if row_blocked {
             continue;
         }

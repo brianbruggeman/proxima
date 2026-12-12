@@ -1391,11 +1391,7 @@ fn q4k_row_blocked_matmul_uses_paired_nibble_decode() {
     let bound = q4k_row(bound);
 
     assert!(
-        packed_row_block_lowered(
-            &bound,
-            &bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default()
-        )
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
         .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
@@ -1879,11 +1875,7 @@ fn q5k_row_blocked_matmul_uses_paired_nibble_decode() {
     let bound = reading_packed(bound, weight_node, Codec::Q5K);
 
     assert!(
-        packed_row_block_lowered(
-            &bound,
-            &bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default()
-        )
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
         .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
@@ -1918,11 +1910,7 @@ fn q6k_row_blocked_matmul_uses_paired_nibble_decode() {
     let bound = reading_packed(bound, weight_node, Codec::Q6K);
 
     assert!(
-        packed_row_block_lowered(
-            &bound,
-            &bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default()
-        )
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
         .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
@@ -2255,11 +2243,7 @@ fn q4_0_codec_takes_the_row_blocked_path_at_a_256_extent() {
         "Q4_0 must be admitted by codec now that block_super_element_msl emulates its super-block read"
     );
     assert!(
-        packed_row_block_lowered(
-            &bound,
-            &bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default()
-        )
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
         .is_some(),
         "packed_row_block must agree with classify_packed_row_block's own admission"
     );
@@ -2357,11 +2341,7 @@ async fn half_precision_codec_outside_the_run_body_never_takes_a_k_quant_row_blo
         "{codec:?} at a non-plain-product reduce must be rejected by the run body's own gate"
     );
     assert!(
-        packed_row_block_lowered(
-            &bound,
-            &bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default()
-        )
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
         .is_none(),
         "packed_row_block must agree with classify_packed_row_block's own rejection"
     );
@@ -2393,11 +2373,7 @@ fn q4k_row_blocked_non_add_reduce_keeps_the_per_element_path() {
     let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert!(
-        packed_row_block_lowered(
-            &bound,
-            &bound.operand_formats().collect::<Vec<_>>(),
-            &EmitKnobs::default()
-        )
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
         .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
@@ -3900,7 +3876,7 @@ fn reduction_literal_default_is_none_and_key_carries_no_rl_token() {
 /// `c4-7-reduction-literal.md`'s negative boundary: `K=288` is not a
 /// whole multiple of `Q4K_BLOCK_ELEMENTS` (256), so
 /// `classify_packed_row_block` rejects it (`ExtentNotBlockMultiple`) and
-/// [`packed_row_block`] returns `None` -- `reduction_literal_value`'s own
+/// the `packed_row_block` field is `None` -- `reduction_literal_value`'s own
 /// admission short-circuits on that `None` regardless of the env override,
 /// so the key must carry no `_rl` token even with `PROXIMA_REDUCTION_LITERAL=1`.
 #[cfg(feature = "metal-reduction-literal")]
@@ -5315,7 +5291,7 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
 
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     assert!(
-        packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default()).is_some(),
+        packed_row_block_lowered(&bound, &EmitKnobs::default()).is_some(),
         "test fixture must actually clear the row-blocked gate for this assertion to mean anything"
     );
     let BoundOpKind::Reduce { output_axes, .. } = &bound.kind else {
@@ -6905,7 +6881,7 @@ fn packed_row_nsg2_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul
     let quantized = bound.operand_formats().collect::<Vec<_>>();
 
     assert!(
-        packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default()).is_some(),
+        packed_row_block_lowered(&bound, &EmitKnobs::default()).is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
@@ -6939,7 +6915,7 @@ fn ggml_port_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul() {
     let quantized = bound.operand_formats().collect::<Vec<_>>();
 
     assert!(
-        packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default()).is_some(),
+        packed_row_block_lowered(&bound, &EmitKnobs::default()).is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
@@ -6975,7 +6951,7 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
     let bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
     let quantized = bound.operand_formats().collect::<Vec<_>>();
 
-    let block = packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default()).expect(
+    let block = packed_row_block_lowered(&bound, &EmitKnobs::default()).expect(
         "test fixture must actually take the row-blocked path for this assertion to mean anything",
     );
 
@@ -7008,8 +6984,7 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         let weight_node = bound.operands()[0].0;
         let bound = reading_packed(bound, weight_node, codec);
         let bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
-        let quantized = bound.operand_formats().collect::<Vec<_>>();
-        packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default())
+        packed_row_block_lowered(&bound, &EmitKnobs::default())
             .expect("fixture takes the row-blocked path");
 
         let key = kernel_cache_key(&bound, NumericPolicy::default()).expect("key");
@@ -7036,9 +7011,8 @@ fn lane_run_fixture() -> BoundOp {
 #[test]
 fn a_lane_run_is_selected_only_when_the_policy_admits_both_rewrites() {
     let fixture = lane_run_fixture();
-    let quantized = fixture.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_packed_lane_run_bytes(8);
-    let block = packed_row_block_lowered(&fixture, &quantized, &knobs)
+    let block = packed_row_block_lowered(&fixture, &knobs)
         .expect("fixture takes the row-blocked path");
     let expected = LaneRun {
         run_bytes: 8,
@@ -7072,11 +7046,10 @@ fn a_lane_run_is_selected_only_when_the_policy_admits_both_rewrites() {
 #[test]
 fn the_packed_lane_run_knob_alone_selects_the_run_with_no_env() {
     let fixture = lane_run_fixture();
-    let quantized = fixture.operand_formats().collect::<Vec<_>>();
     let relaxed = NumericPolicy::llama_relaxed();
     let off = EmitKnobs::default().with_packed_lane_run_bytes(0);
     let on = EmitKnobs::default().with_packed_lane_run_bytes(8);
-    let block = packed_row_block_lowered(&fixture, &quantized, &on)
+    let block = packed_row_block_lowered(&fixture, &on)
         .expect("fixture takes the row-blocked path");
 
     let (off_run, on_run) =
@@ -11427,11 +11400,10 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     let bound = matmul_op(1, 512, 8);
     let weight_node = bound.operands()[0].0;
     let bound = reading_packed(bound, weight_node, Codec::Q6K);
-    let codecs = bound.operand_formats().collect::<Vec<_>>();
 
     assert_eq!(default_packed_rows(&Codec::Q6K), Some(rows));
     assert!(
-        packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default()).is_some(),
+        packed_row_block_lowered(&bound, &EmitKnobs::default()).is_some(),
         "fixture must take the row-blocked path"
     );
     let source = emit(&bound, NumericPolicy::default())
@@ -11442,7 +11414,7 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
         source.contains(&format!("long group_first = output_index * {rows};")),
         "{source}"
     );
-    let block = packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default())
+    let block = packed_row_block_lowered(&bound, &EmitKnobs::default())
         .expect("fixture must take the row-blocked path");
     let lowered_bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
     let (groups, split) = packed_row_dispatch(&lowered_bound, &block)
@@ -13674,16 +13646,8 @@ mod tiled_gemm_kernel_text_pin {
     }
 }
 
-fn packed_row_block_lowered(
-    bound: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> Option<PackedRowBlock> {
-    packed_row_block(
-        &lowered(bound, NumericPolicy::default(), knobs),
-        quantized,
-        knobs,
-    )
+fn packed_row_block_lowered(bound: &BoundOp, knobs: &EmitKnobs) -> Option<PackedRowBlock> {
+    lowered(bound, NumericPolicy::default(), knobs).packed_row_block
 }
 
 #[cfg(feature = "metal")]
@@ -13726,7 +13690,8 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
                 );
                 assert_eq!(
                     lowered_op.packed_row_block,
-                    packed_row_block(&lowered_op, &quantized, knobs),
+                    classify_packed_row_block_facts(&lowered_op, &quantized, &executes_for(knobs))
+                        .ok(),
                     "{format:?} {fixture_name} {variant} packed-row block"
                 );
                 compared += 1;
@@ -13774,7 +13739,7 @@ fn lower_declines_the_packed_row_block_for_a_narrow_routed_activation() {
         }
         assert_eq!(
             wide.packed_row_block,
-            packed_row_block(&wide, &quantized, &wide_knobs)
+            classify_packed_row_block_facts(&wide, &quantized, &executes_for(&wide_knobs)).ok()
         );
         let activation_slot = crate::bind_plan::routed_product_activation(&bound)
             .expect("the gathered fixture is a routed product");
@@ -13786,7 +13751,8 @@ fn lower_declines_the_packed_row_block_for_a_narrow_routed_activation() {
         assert_eq!(narrow.packed_row_block, None);
         assert_eq!(
             narrow.packed_row_block,
-            packed_row_block(&narrow, &quantized, &narrow_knobs)
+            classify_packed_row_block_facts(&narrow, &quantized, &executes_for(&narrow_knobs))
+                .ok()
         );
         checked_wide = true;
         break;
@@ -13937,8 +13903,7 @@ fn emitted_packed_row_split_and_lane_run_agree_with_their_keys_over_every_packed
                 let fixture = packed_row_multi_token_op(tokens, reduction, 64);
                 let weight_node = fixture.operands()[0].0;
                 let bound = reading_packed(fixture, weight_node, format);
-                let quantized = bound.operand_formats().collect::<Vec<_>>();
-                if packed_row_block_lowered(&bound, &quantized, &knobs).is_none() {
+                if packed_row_block_lowered(&bound, &knobs).is_none() {
                     continue;
                 }
                 let key = kernel_cache_key_with_knobs(&bound, policy, &knobs).expect("key builds");
@@ -14029,9 +13994,8 @@ fn super_block_tiled_fixtures_emit_the_lane_owned_block_walk_for_every_run_admit
             let name = format!("{format:?} {name}");
             assert_eq!(bound.reduce_lane_run, Some(8), "{name}");
             assert_eq!(bound.reduce_width, Some(wave), "{name}");
-            let formats: Vec<_> = bound.operand_formats().collect();
             assert!(
-                packed_row_block_lowered(&bound, &formats, &knobs).is_none(),
+                packed_row_block_lowered(&bound, &knobs).is_none(),
                 "{name}: the row-blocked body must be switched off so the cooperative arm renders"
             );
             let source = emit_with_knobs(&op, NumericPolicy::llama_relaxed(), &knobs)

@@ -216,14 +216,14 @@ pub(super) fn grid_threads_with_schedule(
                         .product(),
                     TiledGemmTile::CONFIGURED,
                 )?
-            } else if let Some(block) = packed_row_block(resolved, quantized, knobs) {
+            } else if let Some(block) = resolved.packed_row_block.as_ref() {
                 // one simdgroup per `recorded_packed_rows(resolved)`
                 // feature rows, times the split-K factor, tiled again by
                 // `ceil(token_total / activation_rows_per_fold)` once
                 // `block.token_axes` folds more than one activation row per
                 // streamed weight row -- `token_total == 1` collapses that
                 // factor to `1`, the byte-identical single-row shape.
-                let (base, split) = packed_row_dispatch(resolved, &block)?;
+                let (base, split) = packed_row_dispatch(resolved, block)?;
                 checked_product(resolved.node, [base, SIMD_WIDTH, split])?
             } else if reduce_is_cooperative_dispatch(
                 resolved,

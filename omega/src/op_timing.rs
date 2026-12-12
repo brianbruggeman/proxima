@@ -47,10 +47,10 @@ pub struct OpGpuTiming {
     pub weight_name: Option<String>,
     /// `bound.operands().len()` -- surfaced so a diagnostic caller can tell
     /// a two-operand (weight, activation) reduce, the shape
-    /// `crate::msl::packed_row_block` requires, from a fused reduce whose
+    /// `BoundOp::packed_row_block` requires, from a fused reduce whose
     /// element body absorbed a third operand (e.g. a gate/up product ahead
     /// of a down-projection), which disqualifies the row-blocked kernel via
-    /// that same function's `quantized.len() != 2` check.
+    /// the packed-row classifier's `quantized.len() != 2` check.
     pub operand_count: usize,
     /// The packed codec carried by this op's named operand, when present.
     pub packed_codec: Option<Codec>,

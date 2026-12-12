@@ -1416,9 +1416,8 @@ pub(super) fn resolve_steps(
 /// gathered weight: this diagnostic's blit substitution has no gather-aware
 /// ABI.
 #[cfg(feature = "instrument")]
-pub(super) fn is_packed_multi_token_projection(bound: &BoundOp, knobs: &EmitKnobs) -> bool {
-    let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
-    let Some(block) = crate::msl::packed_row_block(bound, &quantized, knobs) else {
+pub(super) fn is_packed_multi_token_projection(bound: &BoundOp) -> bool {
+    let Some(block) = bound.packed_row_block.as_ref() else {
         return false;
     };
     let token_total: u64 = block
@@ -1453,7 +1452,7 @@ fn capture_dispatch(
     let route_prepass_only = wanted.trim() == "route-prepass";
     let matched = wanted.trim() == "all"
         || (route_prepass_only && prepass.is_some())
-        || (output_only && is_packed_multi_token_projection(bound, &crate::msl::ambient_knobs()))
+        || (output_only && is_packed_multi_token_projection(bound))
         || wanted
             .split(',')
             .filter_map(|token| token.trim().parse::<u32>().ok())

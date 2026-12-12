@@ -494,8 +494,9 @@ pub(super) fn pipeline_for(
     // compiles into a non-instrument build.
     #[cfg(feature = "instrument")]
     {
-        let quantized = bound.operand_formats().collect::<Vec<_>>();
-        if let Some((block, rows)) = crate::msl::packed_row_block(bound, &quantized, knobs)
+        if let Some((block, rows)) = bound
+            .packed_row_block
+            .as_ref()
             .map(|block| {
                 bound
                     .packed_row_simdgroup_rows

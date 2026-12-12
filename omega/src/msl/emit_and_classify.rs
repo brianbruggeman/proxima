@@ -6,7 +6,7 @@ use super::dialect::{Msl, operand_read};
 use super::*;
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
-use crate::lowering::packed_row::{activation_buffer_is_word, packed_row_not_served};
+use crate::lowering::packed_row::packed_row_not_served;
 #[cfg(test)]
 use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
 #[cfg(feature = "metal-tiled-gemm")]
@@ -1299,7 +1299,7 @@ pub(super) fn is_expert_grouped(block: &TiledGemmBlock) -> bool {
 /// The row-blocked/tiled-GEMM structural shape [`kernel_cache_key`] folds
 /// into [`crate::identity::MetalOnlyExtras::packed_row_block_shape`] — 'G'
 /// (tiled `simdgroup_matrix` GEMM, checked FIRST: [`classify_tiled_gemm`] only
-/// ever returns `Some` when [`packed_row_block`] also would, since it is
+/// ever returns `Some` when `packed_row_block` also would, since it is
 /// built ON TOP of that same gate, so the two are mutually exclusive by
 /// construction and this order costs nothing extra to get right), 'M'/'B'
 /// (row-blocked, multiple/single activation row per streamed weight row),
@@ -1316,8 +1316,8 @@ pub(super) fn packed_row_block_shape_token(
     };
     if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
         expert_group_shape_token(&block)
-    } else if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        if packed_row_block_token_total(&block, &resolved.extents) > 1 {
+    } else if let Some(block) = resolved.packed_row_block.as_ref() {
+        if packed_row_block_token_total(block, &resolved.extents) > 1 {
             'M'
         } else {
             'B'
@@ -1331,21 +1331,17 @@ pub(super) fn packed_row_block_shape_token(
 /// the reduce axis — `push_packed_row_blocked_body`'s STRIDE-FREE
 /// SPECIALIZATION (see that function's own doc) renders different source
 /// text for the SAME 'B'/'M' structural shape depending on this CONCRETE
-/// resolved stride, not just op structure. `None` when [`packed_row_block`]
+/// resolved stride, not just op structure. `None` when `packed_row_block`
 /// has no match at all — [`packed_row_block_shape_token`]'s 'G'/'S' arms
 /// never render that specialization, so a stray extra token there would
 /// only cost an unnecessary cache miss, never a wrong hit; leaving it out
 /// entirely is just as sound and keeps a non-matching op's identity free of
 /// a token it has no reason to carry.
-pub(super) fn packed_row_block_stride_is_one(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> Option<bool> {
+pub(super) fn packed_row_block_stride_is_one(resolved: &BoundOp) -> Option<bool> {
     let BoundOpKind::Reduce { .. } = &resolved.kind else {
         return None;
     };
-    let block = packed_row_block(resolved, quantized, knobs)?;
+    let block = resolved.packed_row_block.as_ref()?;
     Some(
         resolved.operands()[block.other]
             .1
@@ -1358,16 +1354,12 @@ pub(super) fn packed_row_block_stride_is_one(
 /// row addressing for this op, and on which axis — `None` when it did not
 /// (no `packed_row_block` match, or a multi-row `M` block, which always
 /// takes the generic path; see [`packed_row_direct_output_axis`]'s own doc).
-pub(super) fn packed_row_block_direct_axis(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> Option<u16> {
+pub(super) fn packed_row_block_direct_axis(resolved: &BoundOp) -> Option<u16> {
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return None;
     };
-    let block = packed_row_block(resolved, quantized, knobs)?;
-    if packed_row_block_token_total(&block, &resolved.extents) > 1 {
+    let block = resolved.packed_row_block.as_ref()?;
+    if packed_row_block_token_total(block, &resolved.extents) > 1 {
         return None;
     }
     packed_row_direct_output_axis(resolved, output_axes)
@@ -1385,16 +1377,14 @@ pub(super) fn packed_row_block_direct_axis(
 /// way the single-axis case already is.
 pub(super) fn packed_row_block_grouped_axes(
     resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
 ) -> Result<Option<(u16, u16)>, EmitError> {
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return Ok(None);
     };
-    let Some(block) = packed_row_block(resolved, quantized, knobs) else {
+    let Some(block) = resolved.packed_row_block.as_ref() else {
         return Ok(None);
     };
-    if packed_row_block_token_total(&block, &resolved.extents) > 1 {
+    if packed_row_block_token_total(block, &resolved.extents) > 1 {
         return Ok(None);
     }
     let Some((_, selected_axis, _, out_axis)) =
@@ -1440,7 +1430,7 @@ fn q4_0_multi_row_hoist_active(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> bool {
-    let Some(block) = packed_row_block(resolved, quantized, knobs) else {
+    let Some(block) = resolved.packed_row_block.as_ref() else {
         return false;
     };
     // `push_packed_row_blocked_body`'s OWN dispatch condition
@@ -1451,7 +1441,7 @@ fn q4_0_multi_row_hoist_active(
     // body, so it must never carry this arm's `_q0h` cache-key suffix
     // either, or the cache key would claim a variant the render never
     // actually emits.
-    if packed_row_block_token_total(&block, &resolved.extents) <= 1 {
+    if packed_row_block_token_total(block, &resolved.extents) <= 1 {
         return false;
     }
     if block.codec != Codec::Q4_0 {
@@ -1486,16 +1476,16 @@ fn q4_0_multi_row_pair_lane_active(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> bool {
-    let Some(block) = packed_row_block(resolved, quantized, knobs) else {
+    let Some(block) = resolved.packed_row_block.as_ref() else {
         return false;
     };
-    if packed_row_block_token_total(&block, &resolved.extents) <= 1 {
+    if packed_row_block_token_total(block, &resolved.extents) <= 1 {
         return false;
     }
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return false;
     };
-    fast_q4_0_pair_lane_active(resolved, quantized, &block, *reduce_op, knobs, false)
+    fast_q4_0_pair_lane_active(resolved, quantized, block, *reduce_op, knobs, false)
 }
 
 /// The multi-row-experiment family's ONE shared admission prefix -- every
@@ -1528,7 +1518,7 @@ fn multi_row_generic_arm_current(
     if expert_source_mode {
         return None;
     }
-    let block = packed_row_block(resolved, quantized, knobs)?;
+    let block = resolved.packed_row_block.clone()?;
     if packed_row_block_token_total(&block, &resolved.extents) <= 1 {
         return None;
     }
@@ -1706,8 +1696,8 @@ pub(super) fn coord_index32_active(
             ),
         );
     }
-    if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        return Ok(expert_divide_is_rendered(resolved, output_axes, &block)?
+    if let Some(block) = resolved.packed_row_block.as_ref() {
+        return Ok(expert_divide_is_rendered(resolved, output_axes, block)?
             && output_total_fits_u32(resolved));
     }
     let cooperative = reduce_is_cooperative_dispatch(
@@ -1875,18 +1865,12 @@ pub(super) fn fast_q6k_active(
 /// mode agree on this field exactly like every other axis
 /// [`metal_specialization`] computes. See [`MetalOnlyExtras::reduction_literal`]'s
 /// own doc for the invariant this maintains.
-fn reduction_literal_value(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    output_axes: &[u16],
-    knobs: &EmitKnobs,
-) -> Option<u64> {
+fn reduction_literal_value(resolved: &BoundOp, output_axes: &[u16]) -> Option<u64> {
     if !reduction_literal_override() {
         return None;
     }
-    let block = packed_row_block(resolved, quantized, knobs)?;
-    if reduction_literal_decode_only()
-        && packed_row_block_token_total(&block, &resolved.extents) > 1
+    let block = resolved.packed_row_block.as_ref()?;
+    if reduction_literal_decode_only() && packed_row_block_token_total(block, &resolved.extents) > 1
     {
         return None;
     }
@@ -1911,7 +1895,9 @@ pub(super) fn metal_specialization(
     row_schedule: AttentionRowSchedule,
 ) -> Result<crate::identity::MetalOnlyExtras, EmitError> {
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    let packed_rows = packed_row_block(resolved, &quantized, knobs)
+    let packed_rows = resolved
+        .packed_row_block
+        .as_ref()
         .map(|_| {
             resolved
                 .packed_row_simdgroup_rows
@@ -1962,7 +1948,7 @@ pub(super) fn metal_specialization(
     });
     let reduction_literal = match &resolved.kind {
         BoundOpKind::Reduce { output_axes, .. } => {
-            reduction_literal_value(resolved, &quantized, output_axes, knobs)
+            reduction_literal_value(resolved, output_axes)
         }
         _ => None,
     };
@@ -1970,39 +1956,35 @@ pub(super) fn metal_specialization(
         dense_mma_input_layout: Some(dense_mma_input_layout),
         cooperative_width: grid.threadgroup_width,
         packed_row_block_shape: Some(packed_row_block_shape_token(resolved, &quantized, knobs)),
-        packed_row_block_stride_is_one: packed_row_block_stride_is_one(resolved, &quantized, knobs),
-        packed_row_block_direct_axis: packed_row_block_direct_axis(resolved, &quantized, knobs),
-        packed_row_block_grouped_axes: packed_row_block_grouped_axes(resolved, &quantized, knobs)?,
+        packed_row_block_stride_is_one: packed_row_block_stride_is_one(resolved),
+        packed_row_block_direct_axis: packed_row_block_direct_axis(resolved),
+        packed_row_block_grouped_axes: packed_row_block_grouped_axes(resolved)?,
         elementwise_addressing: elementwise_addressing_cache_token(resolved, knobs),
         operand_aliases: operand_alias_cache_token(resolved),
         numeric_policy_token: Some(crate::identity::numeric_policy_cache_token(numeric_policy)),
         merged_z: None,
-        packed_row_block_rows_override: packed_row_block(resolved, &quantized, knobs).and_then(
-            |block| {
-                let rows = usize::try_from(packed_rows?).ok()?;
-                // a split geometry's rows are its own default, never an override
-                (resolved.packed_row_k_split.is_none()
-                    && Some(rows) != default_packed_rows(&block.codec))
-                .then_some(rows)
-            },
-        ),
-        packed_row_k_split: packed_row_block(resolved, &quantized, knobs).and_then(|_| {
+        packed_row_block_rows_override: resolved.packed_row_block.as_ref().and_then(|block| {
+            let rows = usize::try_from(packed_rows?).ok()?;
+            // a split geometry's rows are its own default, never an override
+            (resolved.packed_row_k_split.is_none()
+                && Some(rows) != default_packed_rows(&block.codec))
+            .then_some(rows)
+        }),
+        packed_row_k_split: resolved.packed_row_block.as_ref().and_then(|_| {
             let split = u8::try_from(resolved.packed_row_k_split?).ok()?;
             let rows = u8::try_from(packed_rows?).ok()?;
             Some((split, rows))
         }),
-        packed_row_lane_run: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
-            let run = flat_lane_run(resolved, &block, knobs)?;
+        packed_row_lane_run: resolved.packed_row_block.as_ref().and_then(|block| {
+            let run = flat_lane_run(resolved, block, knobs)?;
             u8::try_from(run.run_bytes).ok()
         }),
-        packed_row_activation_cap: packed_row_block(resolved, &quantized, knobs).and_then(
-            |block| {
-                let token_total = packed_row_block_token_total(&block, &resolved.extents);
-                let rows = resolved.activation_rows_per_fold?;
-                (token_total > 1 && Some(rows) != stated_activation_rows_per_fold())
-                    .then_some(u64::from(rows))
-            },
-        ),
+        packed_row_activation_cap: resolved.packed_row_block.as_ref().and_then(|block| {
+            let token_total = packed_row_block_token_total(block, &resolved.extents);
+            let rows = resolved.activation_rows_per_fold?;
+            (token_total > 1 && Some(rows) != stated_activation_rows_per_fold())
+                .then_some(u64::from(rows))
+        }),
         packed_row_level_stage_words: packed_row_level_stage_words(resolved, &quantized, knobs),
         q4_0_multi_row_hoist: q4_0_multi_row_hoist_active(resolved, &quantized, knobs),
         q4_0_multi_row_pair_lane: q4_0_multi_row_pair_lane_active(resolved, &quantized, knobs),
@@ -2393,7 +2375,7 @@ pub(super) fn reduce_has_broadcast_epilogue(resolved: &BoundOp) -> bool {
 /// Whether this reduce takes the cooperative kernel STRUCTURE -- distinct
 /// from whether its plain combine may reassociate. [`push_cooperative_reduce_body`]
 /// hosts every packed-row/tiled-GEMM/gather/expert-source specialization
-/// ([`classify_tiled_gemm`], [`packed_row_block`]) as sub-branches that read
+/// ([`classify_tiled_gemm`], `packed_row_block`) as sub-branches that read
 /// their operand once per lane and never fold across lanes in a
 /// numerically-visible order -- [`NumericRewrite::TreeReduce`] permission is
 /// only needed by the one sub-branch that DOES (the generic per-lane
@@ -2440,7 +2422,7 @@ pub(super) fn reduce_is_cooperative_dispatch(
         || classify_tiled_gemm(resolved, quantized, output_axes, knobs)
             .ok()
             .is_some()
-        || packed_row_block_admitted(resolved, quantized, knobs)
+        || packed_row_block_admitted(resolved)
     {
         resolved.reduce_admits_tree
     } else {
@@ -2450,12 +2432,8 @@ pub(super) fn reduce_is_cooperative_dispatch(
 
 /// Whether `lower` admitted `resolved` to the packed-row-blocked kernel; the decline reason is
 /// logged once per op where `lower` decides (`packed_row_admission`), not at this call site.
-pub(super) fn packed_row_block_admitted(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> bool {
-    packed_row_block(resolved, quantized, knobs).is_some()
+pub(super) fn packed_row_block_admitted(resolved: &BoundOp) -> bool {
+    resolved.packed_row_block.is_some()
 }
 
 /// One row per matmul-shaped `Reduce` op (`reduce_op` `Add` from `init`
@@ -3014,38 +2992,6 @@ pub(crate) fn require_packed_row_lowered(resolved: &BoundOp) -> Result<(), EmitE
     Ok(())
 }
 
-pub(crate) fn packed_row_block(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> Option<PackedRowBlock> {
-    // `lower` decided admission into `packed_row_rows`; this builds the block from op structure.
-    resolved.packed_row_rows?;
-    // The experimental mixed-source path must use the descriptor-aware
-    // element reader; row-block pointer hoisting has a separate address ABI.
-    if knobs.enable_unsafe_metal_expert_sources {
-        return None;
-    }
-    let facts = executes_for(knobs);
-    // The operand dtype table is a plan knob `lower` cannot see, so the narrow check stays here.
-    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
-        && !activation_buffer_is_word(
-            knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype),
-            &facts,
-        )
-    {
-        return None;
-    }
-    classify_packed_row_block_with(
-        resolved,
-        quantized,
-        true,
-        |codec| row_block_extent_multiple(codec, &facts),
-        facts.contraction,
-    )
-    .ok()
-}
-
 /// Public diagnostic seam for `classify_tiled_gemm`, same shape as
 /// [`PackedRowBlockRejection`] for `classify_packed_row_block`: one variant
 /// per `return`/`None` site in that function, in the order they are checked,
@@ -3138,7 +3084,7 @@ pub(super) struct ExpertGather {
 }
 
 /// The additional narrowing [`push_tiled_gemm_body`]'s `simdgroup_matrix`
-/// path requires on top of [`packed_row_block`]'s own row-blocked
+/// path requires on top of `packed_row_block`'s own row-blocked
 /// eligibility -- the one decision [`grid_threads`] and
 /// [`push_cooperative_reduce_body`] must reach IDENTICALLY, same discipline
 /// [`PackedRowBlock`] itself follows (see its own doc): this reads a
@@ -3189,7 +3135,7 @@ pub(super) struct TiledGemmBlock {
 
 /// `resolved`/`quantized`/`reduce_op`/`init`/`output_axes` are exactly
 /// [`push_cooperative_reduce_body`]'s own parameters -- this and
-/// [`packed_row_block`] are the two gates that function consults, in order,
+/// `packed_row_block` are the two gates that function consults, in order,
 /// before falling back to the fully generic cooperative-reduce path.
 ///
 /// Feature-gated: without `metal-tiled-gemm`,
@@ -3938,7 +3884,7 @@ fn pinned_width_is_shape_neutral(
     {
         return false;
     }
-    packed_row_block(resolved, quantized, knobs).is_some()
+    resolved.packed_row_block.is_some()
         || !reduce_is_cooperative_dispatch(
             resolved,
             quantized,
@@ -4098,13 +4044,13 @@ pub(super) fn packed_row_dispatch(
 
 /// The word count of the level table `resolved`'s packed matvec stages into threadgroup memory,
 /// `None` when it reads its table in place. Reads the count `lower` wrote, behind
-/// [`packed_row_block`] so the knob-only gates it cannot see still decline the packed body.
+/// the op's `packed_row_block` field, which `lower` wrote with the same gates.
 pub(super) fn packed_row_level_stage_words(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Option<usize> {
-    packed_row_block(resolved, quantized, knobs)?;
+    resolved.packed_row_block.as_ref()?;
     if let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind
         && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
             .ok()

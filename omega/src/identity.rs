@@ -299,7 +299,7 @@ pub(crate) struct MetalOnlyExtras {
     /// renderer, because a renderer may only bake a value the cache key
     /// itself already serializes -- see [`kernel_identity`]'s `_rl{n}` token.
     /// `None` for the unset-env/feature-off default and for every op
-    /// [`crate::msl::packed_row_block`] does not admit, so the unset default
+    /// `BoundOp::packed_row_block` is absent, so the unset default
     /// folds no new token and every emitted byte stays identical to before
     /// this field existed.
     pub reduction_literal: Option<u64>,

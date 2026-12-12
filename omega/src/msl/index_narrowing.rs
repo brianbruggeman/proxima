@@ -40,8 +40,8 @@ pub(super) fn index_family(
             {
                 return Ok(Some(IndexFamily::TiledGemm));
             }
-            if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-                return Ok(expert_divide_is_rendered(resolved, output_axes, &block)?
+            if let Some(block) = resolved.packed_row_block.as_ref() {
+                return Ok(expert_divide_is_rendered(resolved, output_axes, block)?
                     .then_some(IndexFamily::ExpertPrologue));
             }
             let unpacked = quantized.iter().all(Option::is_none);
