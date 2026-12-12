@@ -17614,6 +17614,7 @@ mod gemma4_synthetic_parity {
             },
         ];
         let descriptor = ModelDescriptor {
+            selection_bound: None,
             vocab: VOCAB as u32,
             embedding: EMBEDDING as u32,
             feed_forward: FEED_FORWARD as u32,
@@ -20333,6 +20334,7 @@ mod head_repeats {
             })
             .collect();
         ModelDescriptor {
+            selection_bound: None,
             vocab: 16,
             embedding: 8,
             feed_forward: 16,
@@ -22090,6 +22092,7 @@ mod hybrid_dense_descriptor {
             })
             .collect();
         ModelDescriptor {
+            selection_bound: None,
             vocab: VOCAB,
             embedding: EMBEDDING,
             feed_forward: 16,
@@ -22452,6 +22455,7 @@ mod hybrid_routed_descriptor {
             })
             .collect();
         ModelDescriptor {
+            selection_bound: None,
             vocab: 16,
             embedding: 8,
             feed_forward: 0,

@@ -51,6 +51,28 @@ pub enum InteropError {
         draft_layers: u32,
         block_count: u32,
     },
+    /// A recurrent-interval header's `{family}.attention.compress_ratios`
+    /// states two different nonzero pool ratios: the pooled top-k indexer has
+    /// one shared ratio, so no single `kpool` exists to bound selection by.
+    #[error(
+        "header key {key:?} has two nonzero pool ratios {first} and {second}; the pooled indexer has one shared ratio"
+    )]
+    ConflictingPoolRatios {
+        key: String,
+        first: u32,
+        second: u32,
+    },
+    /// A recurrent-interval header states `{family}.attention.indexer.top_k`
+    /// but no nonzero `{family}.attention.compress_ratios` value: there is no
+    /// pool ratio to derive the key-selection bound from.
+    #[error(
+        "header key {top_key:?} = {top_k} needs a nonzero pool ratio in {ratios_key:?}; none is stated"
+    )]
+    IndexerTopKWithoutPoolRatio {
+        top_key: String,
+        top_k: u32,
+        ratios_key: String,
+    },
     /// A decode step selected no executor arm: the backend places recurrent
     /// state but no placed arm ran, and the host-state evaluator is not an
     /// arm for such a backend.

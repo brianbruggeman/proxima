@@ -427,6 +427,7 @@ pub fn descriptor_from_architecture(
         hadamard_latent_embedding: architecture.hadamard_latent_embedding,
         expert_shared_feed_forward: 0,
         prefill_width: None,
+        selection_bound: None,
         gated_attention: true,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

@@ -19,9 +19,12 @@ use proxima_tensor::spec::FamilyProfile;
 
 // blk.40 left the trunk: its 30 tensors are claimed as draft-layer tensors now,
 // so they no longer count as unclaimed, and layer 40's leaves no longer exist.
-const CENSUS_UNCLAIMED: usize = 350;
+// The 40 indexer tensors of the trunk attention layers are claimed under the
+// key-selection bound, so they leave unclaimed too.
+const CENSUS_UNCLAIMED: usize = 310;
 const CENSUS_UNBOUND: usize = 201;
 const CENSUS_DRAFT: usize = 30;
+const CENSUS_BOUNDED: usize = 40;
 
 /// `qwen3.6:35b-a3b`'s KV-relevant header (`ollama /api/show`,
 /// 2026-09-29): 40 blocks, `head_count_kv` of 2 on every fourth layer
@@ -136,6 +139,74 @@ fn a_draft_count_at_or_above_the_block_count_is_refused() {
     assert!(message.contains('4'), "{message}");
 }
 
+/// The recurrence header plus a pooled-indexer `top_k` and `compress_ratios`,
+/// the two keys the key-selection bound derives from.
+fn routed_recurrent_header_with_indexer(top_k: Option<u32>, ratios: &[i32]) -> ParsedGguf {
+    let mut metadata = routed_recurrent_metadata();
+    if let Some(top_k) = top_k {
+        metadata.push(("qwen35moe.attention.indexer.top_k", Value::U32(top_k)));
+    }
+    if !ratios.is_empty() {
+        metadata.push((
+            "qwen35moe.attention.compress_ratios",
+            Value::Array(MetadataArray::I32(ratios.to_vec())),
+        ));
+    }
+    parsed_header_with_extra_tensors(metadata, 8, 16, &[])
+}
+
+fn routed_hparams(parsed: &ParsedGguf) -> super::RecurrentRoutedIntervalHparams {
+    let profile = family_profile("qwen35moe").expect("the family row exists");
+    super::hparams_with_profile(parsed, profile).expect("the routed header reads")
+}
+
+fn routed_hparams_err(parsed: &ParsedGguf) -> crate::error::InteropError {
+    let profile = family_profile("qwen35moe").expect("the family row exists");
+    super::hparams_with_profile(parsed, profile).expect_err("the indexer keys are refused")
+}
+
+#[test]
+fn an_indexer_top_k_and_one_pool_ratio_bound_selection() {
+    let parsed = routed_recurrent_header_with_indexer(Some(8), &[0, 4, 0, 4]);
+
+    let hparams = routed_hparams(&parsed);
+    let descriptor = routed_descriptor(&parsed);
+
+    assert_eq!(hparams.selection_bound, Some(11), "top_k 8 + kpool 4 - 1");
+    assert_eq!(
+        descriptor.selection_bound,
+        Some(11),
+        "the descriptor carries the header's bound"
+    );
+}
+
+#[test]
+fn two_different_nonzero_pool_ratios_are_refused() {
+    let parsed = routed_recurrent_header_with_indexer(Some(8), &[0, 4, 0, 2]);
+
+    let error = routed_hparams_err(&parsed);
+
+    let message = error.to_string();
+    assert!(message.contains('4'), "{message}");
+    assert!(message.contains('2'), "{message}");
+}
+
+#[test]
+fn an_indexer_top_k_without_a_pool_ratio_is_refused() {
+    let parsed = routed_recurrent_header_with_indexer(Some(8), &[0, 0]);
+
+    let error = routed_hparams_err(&parsed);
+
+    assert!(error.to_string().contains("compress_ratios"), "{error}");
+}
+
+#[test]
+fn no_indexer_keys_reads_no_selection_bound() {
+    let parsed = routed_recurrent_header_with_indexer(None, &[]);
+
+    assert_eq!(routed_hparams(&parsed).selection_bound, None);
+}
+
 /// both profile sources: the facts-inferred one when the tensor-less header
 /// matches a template, and always the per-family row.
 fn qwen35moe_profiles(
@@ -194,6 +265,7 @@ fn routed_census(parsed: &ParsedGguf, binding: &BindingProfile) -> BindCensus {
         binding,
         &step_input_names(&descriptor, &forward.program),
         descriptor.block_count,
+        descriptor.selection_bound,
     )
 }
 
@@ -227,26 +299,39 @@ fn a_hyper_connection_header_bind_census_is_measured() {
     let binding = binding_profile(architecture).expect("the binding profile parses");
     let census = routed_census(&parsed, &binding);
     let mut lines = vec![format!(
-        "CENSUS unclaimed={} unbound={} draft={}",
+        "CENSUS unclaimed={} unbound={} draft={} bounded={}",
         census.unclaimed_tensors.len(),
         census.unbound_leaves.len(),
-        census.draft_layer_tensors.len()
+        census.draft_layer_tensors.len(),
+        census.bounded_selection_tensors.len()
     )];
     lines.extend(folded_counts("UNCLAIMED", &census.unclaimed_tensors));
     lines.extend(folded_counts("UNBOUND", &census.unbound_leaves));
     lines.extend(folded_counts("DRAFT", &census.draft_layer_tensors));
+    lines.extend(folded_counts("BOUNDED", &census.bounded_selection_tensors));
     assert_eq!(
         (
             census.unclaimed_tensors.len(),
             census.unbound_leaves.len(),
-            census.draft_layer_tensors.len()
+            census.draft_layer_tensors.len(),
+            census.bounded_selection_tensors.len()
         ),
-        (CENSUS_UNCLAIMED, CENSUS_UNBOUND, CENSUS_DRAFT),
+        (
+            CENSUS_UNCLAIMED,
+            CENSUS_UNBOUND,
+            CENSUS_DRAFT,
+            CENSUS_BOUNDED
+        ),
         "{}",
         lines.join("\n")
     );
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(&parsed, profile).expect("the routed header reads");
+    assert_eq!(
+        hparams.selection_bound,
+        Some(2051),
+        "top_k 2048 + kpool 4 - 1"
+    );
     let layers = hparams.layer_kinds;
     assert_eq!(layers.len(), 40);
     assert_eq!(layers[39], super::LayerKind::Attention);

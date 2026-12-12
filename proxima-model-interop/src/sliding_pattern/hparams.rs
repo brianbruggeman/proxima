@@ -393,6 +393,7 @@ mod tests {
             &binding,
             &runtime,
             descriptor.block_count,
+            descriptor.selection_bound,
         )
     }
 

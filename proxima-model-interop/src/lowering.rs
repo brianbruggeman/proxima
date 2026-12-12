@@ -458,6 +458,7 @@ fn refuse_incomplete_bind(
         binding,
         &step_input_names(descriptor, program),
         descriptor.block_count,
+        descriptor.selection_bound,
     );
     match census.first_problem() {
         Some(problem) => Err(problem),

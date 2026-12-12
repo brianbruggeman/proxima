@@ -1640,6 +1640,37 @@ pub fn resolve_context_length(
     }
 }
 
+/// Refuses a `context_length` past the checkpoint's key-selection bound
+/// (`RecurrentRoutedIntervalHparams::selection_bound`, `top_k + kpool - 1`):
+/// past it the pooled top-k indexer drops cells plain causal attention keeps,
+/// and proxima has no selection stage to reproduce that, so serving longer
+/// would silently diverge from the checkpoint's own attention. At or within
+/// the bound the indexer's selection is exactly causal and the load runs the
+/// ordinary dense path.
+///
+/// # Errors
+///
+/// [`InteropError::UnsupportedServingConfig`] naming the bound and the limit.
+// `std`-gated like its only caller, `generate::decode::LoadedModel`; `test`
+// keeps it reachable in a bare test build (`crate::memory_fit`'s precedent).
+#[cfg(any(feature = "std", test))]
+pub(crate) fn admit_selection_bound(
+    context_length: u32,
+    selection_bound: Option<usize>,
+) -> Result<(), InteropError> {
+    let Some(bound) = selection_bound else {
+        return Ok(());
+    };
+    if context_length as usize <= bound {
+        return Ok(());
+    }
+    Err(InteropError::UnsupportedServingConfig(format!(
+        "context length {context_length} exceeds the checkpoint's key-selection bound {bound} \
+         (top_k + kpool - 1): past it the pooled top-k indexer is not exactly causal and proxima \
+         has no selection stage yet"
+    )))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2762,5 +2793,43 @@ mod tests {
             }
             (expected, outcome) => panic!("expected {expected:?}, got {outcome:?}"),
         }
+    }
+
+    /// The admission outcome at `bound` and one token past it.
+    fn outcomes_at_and_past(bound: u32) -> Vec<Result<(), InteropError>> {
+        [bound, bound + 1]
+            .into_iter()
+            .map(|length| admit_selection_bound(length, Some(bound as usize)))
+            .collect()
+    }
+
+    /// At the bound the indexer's selection is exactly causal, so the length is
+    /// admitted; one token past it is refused, and the refusal names both
+    /// numbers so an operator can size the prompt without opening the header.
+    #[test]
+    fn a_context_length_past_the_selection_bound_is_refused() {
+        let bound = 2051_u32;
+        let outcomes = outcomes_at_and_past(bound);
+
+        assert!(
+            outcomes[0].is_ok(),
+            "at the bound selection is exactly causal"
+        );
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_err()).count(),
+            1,
+            "exactly one of the two lengths is refused"
+        );
+        let message = outcomes[1]
+            .as_ref()
+            .expect_err("one past the bound is refused")
+            .to_string();
+        assert!(message.contains("2051"), "{message}");
+        assert!(message.contains("2052"), "{message}");
+    }
+
+    #[test]
+    fn a_header_without_a_selection_bound_admits_every_context_length() {
+        assert!(admit_selection_bound(u32::MAX, None).is_ok());
     }
 }

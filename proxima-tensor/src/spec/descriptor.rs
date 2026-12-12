@@ -311,6 +311,15 @@ pub struct ModelDescriptor {
     /// per-step program every decode call resolves dynamically.
     #[serde(default)]
     pub prefill_width: Option<u32>,
+    /// The longest sequence the checkpoint's key-selection stage leaves
+    /// exactly causal: `top_k + kpool - 1`, from the header's
+    /// `attention.indexer.top_k` and its one shared nonzero
+    /// `attention.compress_ratios` value. `None` when the header states no
+    /// indexer. Past the bound the pooled top-k indexer drops cells plain
+    /// causal attention keeps, so serving refuses a longer context until the
+    /// selection stage exists.
+    #[serde(default)]
+    pub selection_bound: Option<usize>,
     /// Lowers attention layers as the gated variant a recurrent-hybrid stack
     /// pairs with its recurrent layers: `attn_q` projects `[Q | gate]` per head,
     /// the gate multiplies the attention output through a sigmoid, per-head
@@ -804,6 +813,7 @@ pub fn gqa_descriptor_from_shape(
         hadamard_latent_embedding: false,
         expert_shared_feed_forward: 0,
         prefill_width: None,
+        selection_bound: None,
         gated_attention: false,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

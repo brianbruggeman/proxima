@@ -66,6 +66,12 @@ pub struct RecurrentRoutedIntervalHparams {
     pub expert_feed_forward: u32,
     pub expert_shared_feed_forward: u32,
     pub layer_kinds: Vec<LayerKind>,
+    /// The longest sequence the checkpoint's key-selection stage leaves
+    /// exactly causal: `top_k + kpool - 1`, from
+    /// `{family}.attention.indexer.top_k` and the one shared nonzero
+    /// `{family}.attention.compress_ratios` value. `None` when the header
+    /// states no indexer top_k.
+    pub selection_bound: Option<usize>,
 }
 
 fn per_layer_kv(
@@ -114,6 +120,68 @@ fn draft_layer_count(
         });
     }
     Ok(draft_layers)
+}
+
+/// `{family}.attention.compress_ratios` as a flat list, whatever integer wire
+/// form it takes; `None` when the key is absent or is not one.
+fn compress_ratios(parsed: &ParsedGguf, key: &str) -> Option<Vec<u32>> {
+    match parsed.metadata_value(key)? {
+        MetadataValue::U32(value) => Some(vec![*value]),
+        MetadataValue::I32(value) => u32::try_from(*value).ok().map(|value| vec![value]),
+        MetadataValue::Array(MetadataArray::U32(values)) => Some(values.clone()),
+        MetadataValue::Array(MetadataArray::I32(values)) => values
+            .iter()
+            .map(|value| u32::try_from(*value).ok())
+            .collect(),
+        _ => None,
+    }
+}
+
+/// The one nonzero pool ratio `compress_ratios` states, or `None` when it is
+/// absent or all zero. Two different nonzero ratios are refused: the pooled
+/// indexer has one shared ratio, so there is no single `kpool` to bound
+/// selection by.
+fn pool_ratio(
+    parsed: &ParsedGguf,
+    prefix: &impl Fn(&str) -> String,
+) -> Result<Option<u32>, InteropError> {
+    let key = prefix("attention.compress_ratios");
+    let Some(ratios) = compress_ratios(parsed, &key) else {
+        return Ok(None);
+    };
+    let mut nonzero = ratios.into_iter().filter(|ratio| *ratio != 0);
+    let first = nonzero.next();
+    match (first, nonzero.find(|ratio| Some(*ratio) != first)) {
+        (Some(first), Some(second)) => {
+            Err(InteropError::ConflictingPoolRatios { key, first, second })
+        }
+        (first, _) => Ok(first),
+    }
+}
+
+/// `attention.indexer.top_k + kpool - 1` when the header states a top_k: the
+/// longest sequence the pooled key-selection stage leaves exactly causal. A
+/// top_k with no nonzero pool ratio is refused rather than bounded by a
+/// guess.
+fn selection_bound(
+    parsed: &ParsedGguf,
+    prefix: &impl Fn(&str) -> String,
+) -> Result<Option<usize>, InteropError> {
+    let top_key = prefix("attention.indexer.top_k");
+    let Some(top_k) = parsed
+        .metadata_value(&top_key)
+        .and_then(MetadataValue::as_u32)
+    else {
+        return Ok(None);
+    };
+    let Some(kpool) = pool_ratio(parsed, prefix)? else {
+        return Err(InteropError::IndexerTopKWithoutPoolRatio {
+            top_key,
+            top_k,
+            ratios_key: prefix("attention.compress_ratios"),
+        });
+    };
+    Ok(Some(top_k as usize + kpool as usize - 1))
 }
 
 pub fn from_metadata(parsed: &ParsedGguf) -> Result<RecurrentRoutedIntervalHparams, InteropError> {
@@ -172,6 +240,7 @@ pub(crate) fn hparams_with_profile(
         parsed.metadata_value(&prefix("rope.mrope_interleaved")),
         Some(MetadataValue::Bool(true))
     );
+    let selection_bound = selection_bound(parsed, &prefix)?;
     Ok(RecurrentRoutedIntervalHparams {
         family: family.to_owned(),
         profile,
@@ -213,6 +282,7 @@ pub(crate) fn hparams_with_profile(
             &prefix("expert_shared_feed_forward_length"),
         )?,
         layer_kinds,
+        selection_bound,
     })
 }
 

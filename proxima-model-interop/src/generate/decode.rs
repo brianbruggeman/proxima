@@ -20,6 +20,7 @@ use super::*;
 use crate::host_rows;
 use crate::kv_cache_format;
 use crate::memory_reclaim::monotonic_now;
+use crate::serving::admit_selection_bound;
 use proxima_tensor::partition::Hoisted;
 use proxima_tensor::{DeviceMemory, Executes};
 
@@ -2013,21 +2014,36 @@ impl<'file> LoadedModel<'file> {
     /// limit) or an explicit length past the limit is resolved or rejected
     /// the same way whichever entry point reached it. A checkpoint that
     /// declares no `context_length` has no limit to resolve to, so the
-    /// memory fit is the only bound.
+    /// memory fit is the only bound -- except the key-selection bound below.
+    ///
+    /// A header with a pooled top-k indexer states
+    /// [`crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams::selection_bound`],
+    /// and a resolved length past it is refused
+    /// ([`crate::serving::admit_selection_bound`]): past the bound the
+    /// indexer is no longer exactly causal, and proxima has no selection
+    /// stage yet.
     ///
     /// # Errors
     ///
     /// [`InteropError::ContextExceedsTrained`] when an explicit length is
-    /// above the limit and `context_length` is `ContextLength::Within`.
+    /// above the limit and `context_length` is `ContextLength::Within`;
+    /// [`InteropError::UnsupportedServingConfig`] past the key-selection
+    /// bound.
     pub(super) fn serving_context_length(
         &self,
         serving_config: &ServingConfig,
     ) -> Result<u32, InteropError> {
-        resolve_context_length(
+        let context_length = resolve_context_length(
             serving_config.context_length,
             self.trained_context_length.unwrap_or(u32::MAX),
             self.effective_rope_scaling(serving_config),
-        )
+        )?;
+        let bound = self
+            .recurrent_routed_interval_hparams
+            .as_ref()
+            .and_then(|hparams| hparams.selection_bound);
+        admit_selection_bound(context_length, bound)?;
+        Ok(context_length)
     }
 
     /// Writes [`Self::serving_context_length`] and

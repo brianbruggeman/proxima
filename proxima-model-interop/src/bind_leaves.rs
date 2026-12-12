@@ -215,6 +215,13 @@ pub(crate) struct BindCensus {
     /// read: claimed from metadata, never dropped. Empty unless the header
     /// states the count and trunk plus it is exactly the header's block count.
     pub draft_layer_tensors: Vec<String>,
+    /// `blk.{layer}.indexer.*` tensors of trunk attention layers, claimed as
+    /// unread under the descriptor's key-selection bound
+    /// ([`proxima_tensor::spec::ModelDescriptor::selection_bound`]): the
+    /// pooled indexer is part of the checkpoint's own attention, read only by
+    /// a selection stage proxima does not run yet, so it is neither bound nor
+    /// dropped. Empty unless the descriptor states a bound.
+    pub bounded_selection_tensors: Vec<String>,
 }
 
 impl BindCensus {
@@ -248,6 +255,10 @@ impl BindCensus {
 /// (`ModelDescriptor::block_count`): a header that declares more blocks than
 /// that is claiming its remaining ones as draft layers, and their tensors are
 /// reported in [`BindCensus::draft_layer_tensors`] instead of as unclaimed.
+/// `selection_bound` is the descriptor's own
+/// [`ModelDescriptor::selection_bound`]: when it is `Some`, trunk attention
+/// layers' `indexer.*` tensors are reported in
+/// [`BindCensus::bounded_selection_tensors`] rather than as unclaimed.
 #[must_use]
 pub(crate) fn bind_census(
     parsed: &ParsedGguf,
@@ -255,18 +266,26 @@ pub(crate) fn bind_census(
     binding: &BindingProfile,
     runtime_inputs: &[String],
     trunk_layers: u32,
+    selection_bound: Option<usize>,
 ) -> BindCensus {
     let directory = tensor_directory(parsed);
     let runtime: BTreeSet<&str> = runtime_inputs.iter().map(String::as_str).collect();
     let prism = prism_hadamard_from_metadata(parsed).ok().flatten();
     let (mut claimed, unbound_leaves) =
         claim_program_leaves(&directory, program, binding, &runtime, prism.as_ref());
-    let (draft_layer_tensors, unclaimed_tensors) =
-        split_claims(parsed, &directory, binding, &mut claimed, trunk_layers);
+    let (draft_layer_tensors, bounded_selection_tensors, unclaimed_tensors) = split_claims(
+        parsed,
+        &directory,
+        binding,
+        &mut claimed,
+        trunk_layers,
+        selection_bound,
+    );
     BindCensus {
         unbound_leaves,
         unclaimed_tensors,
         draft_layer_tensors,
+        bounded_selection_tensors,
     }
 }
 
@@ -384,21 +403,21 @@ fn claim_configured_tensors<'parsed>(
 }
 
 /// Claims the profile's extra tensors, then splits what nothing claimed into
-/// draft-layer and unclaimed names.
+/// draft-layer, bounded-selection and unclaimed names.
 fn split_claims<'parsed>(
     parsed: &ParsedGguf,
     directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
     binding: &BindingProfile,
     claimed: &mut BTreeSet<&'parsed str>,
     trunk_layers: u32,
-) -> (Vec<String>, Vec<String>) {
+    selection_bound: Option<usize>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     claim_configured_tensors(directory, binding, claimed);
-    split_draft_tensors(
-        directory,
-        claimed,
-        binding,
-        draft_layer_range(parsed, trunk_layers),
-    )
+    let draft = draft_layer_range(parsed, trunk_layers);
+    let (draft, unclaimed) = split_draft_tensors(directory, claimed, binding, draft);
+    let (bounded, unclaimed) =
+        split_bounded_selection(directory, unclaimed, trunk_layers, selection_bound);
+    (draft, bounded, unclaimed)
 }
 
 /// The half-open block range `[trunk_layers, block_count)` a header declares as
@@ -440,6 +459,48 @@ fn split_draft_tensors<'parsed>(
                 block_layer(name).is_some_and(|layer| (first..last).contains(&layer))
             })
         })
+}
+
+/// Splits the tensors nothing else claims into `(bounded, unclaimed)`: under a
+/// stated key-selection bound, a trunk attention layer's `indexer.*` tensor is
+/// claimed as unread, and every other name stays unclaimed. Without a bound
+/// the indexer stays unclaimed like any other weight the program does not read.
+fn split_bounded_selection<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    unclaimed: Vec<String>,
+    trunk_layers: u32,
+    selection_bound: Option<usize>,
+) -> (Vec<String>, Vec<String>) {
+    if selection_bound.is_none() {
+        return (Vec::new(), unclaimed);
+    }
+    unclaimed
+        .into_iter()
+        .partition(|name| is_trunk_attention_indexer(directory, name, trunk_layers))
+}
+
+/// Whether `name` is a trunk attention layer's `blk.{layer}.indexer.*` tensor:
+/// below the trunk, and on a layer whose directory entry carries
+/// `attn_q.weight` -- the same rule the hparams reader uses to call a layer
+/// attention.
+fn is_trunk_attention_indexer(
+    directory: &BTreeMap<&str, &TensorInfo>,
+    name: &str,
+    trunk_layers: u32,
+) -> bool {
+    let Some(layer) = indexer_layer(name) else {
+        return false;
+    };
+    layer < trunk_layers && directory.contains_key(format!("blk.{layer}.attn_q.weight").as_str())
+}
+
+/// The block index of a `blk.{layer}.indexer.*` tensor name.
+fn indexer_layer(name: &str) -> Option<u32> {
+    let (layer, suffix) = name.strip_prefix("blk.")?.split_once('.')?;
+    if !suffix.starts_with("indexer.") {
+        return None;
+    }
+    layer.parse().ok()
 }
 
 /// The expert count a gathered leaf declares, or `None` when its first extent
@@ -1675,7 +1736,7 @@ mod tests {
         let profile = binding_profile("llama").expect("llama binds with the defaults");
 
         let weights = bind(&bytes, &[], &profile).expect("binds");
-        let census = bind_census(&parsed, &[], &profile, &[], 0);
+        let census = bind_census(&parsed, &[], &profile, &[], 0, None);
 
         let [(name, values)] = weights.owned() else {
             panic!("one owned table, got {}", weights.owned().len());
@@ -1712,7 +1773,7 @@ mod tests {
         let mut program = Vec::new();
         input(&mut program, "token_embd.weight", &[4]);
 
-        let census = bind_census(&parsed, &program, &defaults(), &[], 2);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 2, None);
 
         assert_eq!(
             census.draft_layer_tensors,
@@ -1738,7 +1799,7 @@ mod tests {
         let mut program = Vec::new();
         input(&mut program, "token_embd.weight", &[4]);
 
-        let census = bind_census(&parsed, &program, &defaults(), &[], 2);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 2, None);
 
         assert!(
             census.draft_layer_tensors.is_empty(),
@@ -1758,7 +1819,7 @@ mod tests {
         let mut program = Vec::new();
         input(&mut program, "token_embd.weight", &[4]);
 
-        let census = bind_census(&parsed, &program, &defaults(), &[], 2);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 2, None);
 
         assert!(
             census.draft_layer_tensors.is_empty(),
@@ -1785,7 +1846,7 @@ mod tests {
         let mut program = Vec::new();
         input(&mut program, "token_embd.weight", &[4]);
 
-        let census = bind_census(&parsed, &program, &profile, &[], 0);
+        let census = bind_census(&parsed, &program, &profile, &[], 0, None);
         let weights = bind(&bytes, &program, &profile).expect("binds");
 
         assert_eq!(census, BindCensus::default(), "the census accepts both");
@@ -1912,7 +1973,7 @@ mod tests {
 
         let bytes = gguf(&rows);
         let parsed = parse_complete(&bytes).expect("parses");
-        let census = bind_census(&parsed, &program, &defaults(), &[], 0);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 0, None);
         assert_eq!(
             census,
             BindCensus::default(),
@@ -1922,7 +1983,7 @@ mod tests {
         // one expert short: the leaf declares two, so the stack cannot be built
         let short = gguf(&rows[..1]);
         let parsed = parse_complete(&short).expect("parses");
-        let census = bind_census(&parsed, &program, &defaults(), &[], 0);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 0, None);
         assert_eq!(
             census.unbound_leaves,
             alloc::vec![String::from("blk.0.ffn_gate_exps.weight")],
@@ -1947,7 +2008,7 @@ mod tests {
 
         let plain = gguf(&[]);
         let parsed = parse_complete(&plain).expect("parses");
-        let census = bind_census(&parsed, &program, &profile, &[], 0);
+        let census = bind_census(&parsed, &program, &profile, &[], 0, None);
         assert_eq!(
             census.unbound_leaves,
             alloc::vec![String::from("prism.hadamard.signs.8")],
@@ -1956,11 +2017,85 @@ mod tests {
 
         let folded = gguf_with_metadata(&hadamard_metadata(), &[]);
         let parsed = parse_complete(&folded).expect("parses");
-        let census = bind_census(&parsed, &program, &profile, &[], 0);
+        let census = bind_census(&parsed, &program, &profile, &[], 0, None);
         assert_eq!(
             census,
             BindCensus::default(),
             "the metadata states the leaf, so the directory need not"
         );
+    }
+
+    /// A header whose block 0 is attention (`attn_q.weight` in the directory)
+    /// and block 1 is not, each carrying indexer tensors.
+    fn indexer_header() -> ParsedGguf {
+        parsed_header_with_extra_tensors(
+            vec![(
+                "general.architecture",
+                MetadataValue::String("qwen35moe".into()),
+            )],
+            2,
+            2,
+            &[
+                ("blk.0.attn_q.weight", 4),
+                ("blk.0.indexer.k_proj.weight", 4),
+                ("blk.0.indexer.q_proj.weight", 4),
+                ("blk.1.indexer.q_proj.weight", 4),
+            ],
+        )
+    }
+
+    /// The bounded census claims exactly the attention layer's indexer, and
+    /// its `first_problem` still reports the unclaimed non-attention one.
+    fn assert_bounded_indexer_claim(bounded: &BindCensus) {
+        assert_eq!(
+            bounded.bounded_selection_tensors,
+            vec![
+                String::from("blk.0.indexer.k_proj.weight"),
+                String::from("blk.0.indexer.q_proj.weight"),
+            ],
+            "only the attention layer's indexer is claimed"
+        );
+        assert!(
+            matches!(
+                bounded.first_problem(),
+                Some(InteropError::UnclaimedTensor { tensor })
+                    if tensor == "blk.1.indexer.q_proj.weight"
+            ),
+            "the bounded indexer is not a problem; got {:?}",
+            bounded.first_problem()
+        );
+    }
+
+    /// Without a bound nothing is claimed and all three indexer tensors stay
+    /// unclaimed.
+    fn assert_unbounded_indexer_claim(unbounded: &BindCensus) {
+        assert!(
+            unbounded.bounded_selection_tensors.is_empty(),
+            "no bound, nothing claimed"
+        );
+        assert_eq!(
+            unbounded.unclaimed_tensors.len(),
+            3,
+            "all three indexer tensors stay unclaimed without a bound"
+        );
+    }
+
+    #[test]
+    fn indexer_tensors_of_trunk_attention_layers_are_bounded_not_unclaimed() {
+        let parsed = indexer_header();
+        let mut program = Vec::new();
+        input(&mut program, "token_embd.weight", &[2, 2]);
+        input(&mut program, "blk.0.attn_q.weight", &[4]);
+
+        let bounded = bind_census(&parsed, &program, &defaults(), &[], 2, Some(2051));
+        let unbounded = bind_census(&parsed, &program, &defaults(), &[], 2, None);
+
+        assert_bounded_indexer_claim(&bounded);
+        assert_eq!(
+            bounded.unclaimed_tensors,
+            vec![String::from("blk.1.indexer.q_proj.weight")],
+            "a non-attention layer's indexer stays unclaimed"
+        );
+        assert_unbounded_indexer_claim(&unbounded);
     }
 }

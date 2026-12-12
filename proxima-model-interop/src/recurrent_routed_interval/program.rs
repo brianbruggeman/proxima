@@ -135,6 +135,7 @@ pub fn descriptor_from_architecture(
         hadamard_latent_embedding: false,
         expert_shared_feed_forward: architecture.expert_shared_feed_forward,
         prefill_width: width,
+        selection_bound: architecture.selection_bound,
         gated_attention: true,
         recurrence: None,
         loopcd: LoopCdConfig::default(),
