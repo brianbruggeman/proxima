@@ -137,7 +137,7 @@ pub use dead_code_cached_attention::*;
 pub use executes::{
     ActivationLimits, AttentionLimits, AttentionSchedule, ContractionLimits, DeviceLimits,
     DeviceMemory, Executes, FlashLimits, FlashSchedule, Form, FormSet, ReduceLimits, Refusal,
-    StageGeometry,
+    StageGeometry, TiledContractionFacts,
 };
 pub use gdn_moe_fusion_apply::*;
 #[cfg(feature = "identity-copy-alias")]

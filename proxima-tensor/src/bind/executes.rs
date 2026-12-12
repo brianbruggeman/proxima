@@ -246,6 +246,97 @@ impl ActivationLimits {
     }
 }
 
+/// The tiled-contraction inputs a device states beyond [`ContractionLimits`]' token minimums, so
+/// a tile admission reads them from [`Executes`] instead of from the backend's own tables and
+/// knobs. [`Self::NONE`] is every backend that renders no such tile; it composes with
+/// [`ContractionLimits::with_tiled`] the way [`ContractionLimits::with_stage`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TiledContractionFacts {
+    /// Elements one staged weight block spans, per block layout, e.g. `(Q4_0, 32)`; a reduction
+    /// extent must be a multiple of it. A layout the list omits has no staged decode. Empty when
+    /// the device states none.
+    pub decode_block_extent: &'static [(BlockLayout, u32)],
+    /// Whether an expert-gathered multi-row tile is granted without [`Form::GroupedContraction`].
+    pub gathered_without_grouped: bool,
+    /// The weight stage the device is told to widen to, replacing the one its matrix-multiply
+    /// operand implies; `None` states no override.
+    pub weight_stage_override: Option<FloatLayout>,
+    /// Most token axes an expert-gathered tile decomposes a flat token index into; `None` when
+    /// the device renders no gathered tile.
+    pub max_grouped_token_axes: Option<u32>,
+    /// Elements of the reduction one pass of the tile covers; `None` when the device states none.
+    pub block_k: Option<u64>,
+    /// Whether a dense batched matmul with no packed weight may take the tile.
+    pub dense_admitted: bool,
+    /// Block layouts the device keeps off the tile, the same-binary A/B control for one layout;
+    /// empty keeps none off.
+    pub excluded_layouts: &'static [BlockLayout],
+}
+
+impl TiledContractionFacts {
+    /// A device with no tiled contraction: nothing stated, nothing admitted.
+    pub const NONE: Self = Self {
+        decode_block_extent: &[],
+        gathered_without_grouped: false,
+        weight_stage_override: None,
+        max_grouped_token_axes: None,
+        block_k: None,
+        dense_admitted: false,
+        excluded_layouts: &[],
+    };
+
+    /// The staged block extent of `layout`, `None` when the device states none for it.
+    #[must_use]
+    pub fn block_extent(&self, layout: &BlockLayout) -> Option<u32> {
+        self.decode_block_extent
+            .iter()
+            .find(|(row, _)| row == layout)
+            .map(|(_, extent)| *extent)
+    }
+
+    /// Whether the device keeps `layout` off the tile.
+    #[must_use]
+    pub fn excludes(&self, layout: &BlockLayout) -> bool {
+        self.excluded_layouts.contains(layout)
+    }
+
+    /// The tighter of two facts. Both lists follow the [`Executes::packed_rows_by_layout`]
+    /// precedent (a `'static` slice cannot be merged at runtime): the extents survive only when
+    /// the other side states some; the exclusions are the non-empty side's, the left winning.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            decode_block_extent: if other.decode_block_extent.is_empty() {
+                &[]
+            } else {
+                self.decode_block_extent
+            },
+            gathered_without_grouped: self.gathered_without_grouped
+                && other.gathered_without_grouped,
+            weight_stage_override: match (self.weight_stage_override, other.weight_stage_override)
+            {
+                (Some(left), Some(right)) if left.same_format(&right) => Some(left),
+                _ => None,
+            },
+            max_grouped_token_axes: match (self.max_grouped_token_axes, other.max_grouped_token_axes)
+            {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            block_k: match (self.block_k, other.block_k) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            dense_admitted: self.dense_admitted && other.dense_admitted,
+            excluded_layouts: if self.excluded_layouts.is_empty() {
+                other.excluded_layouts
+            } else {
+                self.excluded_layouts
+            },
+        }
+    }
+}
+
 /// Token-row minimums below which a contraction stays row-wise, one per form, carried
 /// in [`Executes`] so plan identity hashes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,6 +360,9 @@ pub struct ContractionLimits {
     /// The stage geometry the device's contraction tile stages in; `None` when the device
     /// renders no such tile, so `lower` writes no contraction tile for it.
     pub stage: Option<StageGeometry>,
+    /// The tiled-contraction inputs the device states; [`TiledContractionFacts::NONE`] when it
+    /// renders no such tile.
+    pub tiled: TiledContractionFacts,
 }
 
 /// The geometry one stage of a device's contraction tile covers, stated by the device so
@@ -298,6 +392,7 @@ impl ContractionLimits {
             early_tiled_min_tokens: 0,
             mma_operand: None,
             stage: None,
+            tiled: TiledContractionFacts::NONE,
         }
     }
 
@@ -318,6 +413,12 @@ impl ContractionLimits {
     #[must_use]
     pub const fn with_stage(self, stage: Option<StageGeometry>) -> Self {
         Self { stage, ..self }
+    }
+
+    /// Names the tiled-contraction inputs the device states.
+    #[must_use]
+    pub const fn with_tiled(self, tiled: TiledContractionFacts) -> Self {
+        Self { tiled, ..self }
     }
 
     /// Lets each of `formats` take the tiled form from `min_tokens` rows; a format outside
@@ -386,6 +487,7 @@ impl ContractionLimits {
                 }
                 _ => None,
             },
+            tiled: self.tiled.intersect(other.tiled),
         }
     }
 }

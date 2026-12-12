@@ -2418,8 +2418,9 @@ pub(super) const TILED_ADMITTED_BATCH: u32 = crate::sized::DENSE_TILED_MIN_THREA
 
 #[cfg(any(feature = "metal-tiled-gemm", feature = "metal-grouped-gemm"))]
 pub(super) fn default_dequant_target() -> FloatLayout {
-    GroupedGemmFormats::granted_by(&crate::msl::with_contraction_grants(
+    GroupedGemmFormats::granted_by(&crate::msl::with_contraction_grants_for(
         proxima_tensor::Executes::BASE,
+        &crate::msl::EmitKnobs::default(),
     ))
     .expect("the metal grant names a scalar mma operand")
     .dequant_out

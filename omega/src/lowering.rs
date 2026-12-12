@@ -2445,7 +2445,7 @@ pub(crate) mod tests {
         use crate::lowering::tests::reduce_schedule::round_batched;
         use crate::lowering::{Codec, contraction_slot, dense_batched_tile, lower};
         use crate::msl::tests::{gathered_matmul_op, tiled_gemm_op};
-        use crate::msl::with_contraction_grants;
+        use crate::msl::{EmitKnobs, with_contraction_grants_for};
 
         fn packed(op: BoundOp) -> BoundOp {
             let weight = op.operands()[0].0;
@@ -2497,7 +2497,7 @@ pub(crate) mod tests {
 
         #[test]
         fn lower_writes_the_form_each_backend_decided_before() {
-            let metal = with_contraction_grants(Executes::BASE);
+            let metal = with_contraction_grants_for(Executes::BASE, &EmitKnobs::default());
             let mut checked = 0;
             for (name, op, weight) in programs() {
                 assert_eq!(
@@ -2573,7 +2573,7 @@ pub(crate) mod tests {
             let weight = base.operands()[0].0;
             let granted = NumericPolicy::bit_exact().with_input_rounding(true);
             let denied = NumericPolicy::bit_exact();
-            let present = with_contraction_grants(Executes::BASE);
+            let present = with_contraction_grants_for(Executes::BASE, &EmitKnobs::default());
             let limits = present
                 .contraction
                 .expect("metal grants carry contraction limits");
@@ -2659,7 +2659,7 @@ pub(crate) mod tests {
         #[test]
         fn a_float_weight_the_operand_cannot_hold_keeps_its_own_stage_under_a_grant() {
             let granted = NumericPolicy::bit_exact().with_input_rounding(true);
-            let present = with_contraction_grants(Executes::BASE);
+            let present = with_contraction_grants_for(Executes::BASE, &EmitKnobs::default());
             let operand = present
                 .contraction
                 .and_then(|limits| limits.mma_operand)
@@ -2678,7 +2678,7 @@ pub(crate) mod tests {
         fn a_float_weight_wider_than_the_operand_rounds_to_it_only_under_a_grant() {
             let granted = NumericPolicy::bit_exact().with_input_rounding(true);
             let denied = NumericPolicy::bit_exact();
-            let present = with_contraction_grants(Executes::BASE);
+            let present = with_contraction_grants_for(Executes::BASE, &EmitKnobs::default());
             let operand = present
                 .contraction
                 .and_then(|limits| limits.mma_operand)
@@ -2821,7 +2821,7 @@ pub(crate) mod tests {
                 let outputs = [NodeId((program.len() - 1) as u32)];
                 let bound = bind(&program, &shapes, &outputs, NumericPolicy::default())
                     .expect("program binds");
-                for facts in [with_contraction_grants(Executes::BASE), low] {
+                for facts in [with_contraction_grants_for(Executes::BASE, &EmitKnobs::default()), low] {
                     let mut ops = bound.clone();
                     lower(&mut ops, NumericPolicy::default(), &facts);
                     for op in &ops {
@@ -2899,7 +2899,7 @@ pub(crate) mod tests {
         #[test]
         fn lowered_tiled_form_implies_dense_facts_and_grouped_form_gathered_facts_at_their_minimums()
          {
-            let facts = with_contraction_grants(Executes::BASE);
+            let facts = with_contraction_grants_for(Executes::BASE, &EmitKnobs::default());
             let limits = facts
                 .contraction
                 .expect("the grants carry contraction limits");

@@ -153,8 +153,8 @@ mod sub_block_assembled_matvec;
 mod sub_block_matvec;
 mod tiled_gemm_tile;
 mod wide_grid;
-#[cfg(feature = "metal-tiled-gemm")]
-pub(crate) use contraction_grant::with_contraction_grants;
+#[cfg(all(test, feature = "metal-tiled-gemm"))]
+pub(crate) use contraction_grant::with_contraction_grants_for;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use emit_and_classify::emit_inner_with_mma_selection_and_layout;
 #[cfg(all(feature = "metal", target_os = "macos"))]

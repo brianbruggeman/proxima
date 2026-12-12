@@ -1,7 +1,12 @@
 use alloc::vec::Vec;
 
 use proxima_numeric::NumericFormat;
-use proxima_tensor::{ContractionLimits, Executes, Form};
+use proxima_numeric::block_layout::BlockLayout;
+use proxima_tensor::{ContractionLimits, Executes, Form, TiledContractionFacts};
+
+use super::expert_grouped_gemm::GROUPED_MAX_TOKEN_AXES;
+use super::executes::KNOB_SWITCHED_LAYOUTS;
+use super::{EmitKnobs, tiled_decode};
 
 /// The formats `[tiled_gemm] early_formats` names, a comma separated list of format names. A name
 /// no format answers to is dropped here and caught by the unit test below.
@@ -12,14 +17,84 @@ fn early_tiled_formats() -> Vec<NumericFormat> {
         .collect()
 }
 
+/// The staged block extent the tiled decode table states for `NumericFormat::ALL[index]` when
+/// that format is a block layout, `None` otherwise.
+const fn staged_entry(index: usize) -> Option<(BlockLayout, u32)> {
+    let format = NumericFormat::ALL[index];
+    match (format.block_layout(), tiled_decode(format)) {
+        (Some(layout), Some(decode)) => Some((layout, decode.block_elements as u32)),
+        _ => None,
+    }
+}
+
+const fn staged_count() -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < NumericFormat::ALL.len() {
+        if staged_entry(index).is_some() {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+/// Every block layout the tiled decode table describes with its staged block extent, read from
+/// that table so the two cannot drift; the unit test walks every format against it. The array is
+/// seeded with the first described layout and overwritten in `ALL` order. A table that
+/// describes nothing fails at compile time, which is the only panic here.
+const fn staged_table<const COUNT: usize>() -> [(BlockLayout, u32); COUNT] {
+    let mut seed = None;
+    let mut index = 0;
+    while seed.is_none() && index < NumericFormat::ALL.len() {
+        seed = staged_entry(index);
+        index += 1;
+    }
+    let Some(first) = seed else {
+        panic!("the tiled decode table describes no block layout");
+    };
+    let mut table = [first; COUNT];
+    let mut filled = 0;
+    let mut cursor = 0;
+    while cursor < NumericFormat::ALL.len() {
+        if let Some(entry) = staged_entry(cursor) {
+            table[filled] = entry;
+            filled += 1;
+        }
+        cursor += 1;
+    }
+    table
+}
+
+static DECODE_BLOCK_EXTENT: [(BlockLayout, u32); staged_count()] = staged_table();
+
+/// The tiled-contraction inputs `classify_tiled_gemm` reads today, from the same knobs, feature
+/// gates and constants, so the supplied values equal its inputs by construction.
+fn tiled_facts(knobs: &EmitKnobs) -> TiledContractionFacts {
+    TiledContractionFacts {
+        decode_block_extent: &DECODE_BLOCK_EXTENT,
+        gathered_without_grouped: cfg!(feature = "metal-grouped-gemm")
+            || cfg!(feature = "metal-gathered-packed-row"),
+        weight_stage_override: knobs.grouped_gemm_dequant_out,
+        max_grouped_token_axes: u32::try_from(GROUPED_MAX_TOKEN_AXES).ok(),
+        block_k: Some(crate::sized::TILED_GEMM_BLOCK_K),
+        dense_admitted: knobs.tiled_gemm_dense,
+        excluded_layouts: if knobs.tiled_gemm_q4_0 {
+            &[]
+        } else {
+            KNOB_SWITCHED_LAYOUTS
+        },
+    }
+}
+
 /// `base` plus the contraction forms the Metal renderer executes, with the dense
 /// token minimum from `[tiled_gemm] min_tokens` (and `early_min_tokens` for the formats
 /// `early_formats` names) and the gathered-weight minimum from `[grouped_gemm] min_tokens`,
 /// read against the expected tokens per expert. The renderer's classifier and
 /// `crate::metal::executes` both read these values, so what the binder admits and what the
-/// emitter renders cannot drift.
+/// emitter renders cannot drift. The tiled facts follow the plan's own `knobs`.
 #[must_use]
-pub(crate) fn with_contraction_grants(base: Executes) -> Executes {
+pub(crate) fn with_contraction_grants_for(base: Executes, knobs: &EmitKnobs) -> Executes {
     let limits = ContractionLimits::new(
         crate::sized::TILED_GEMM_MIN_TOKENS,
         crate::sized::GROUPED_GEMM_MIN_TOKENS,
@@ -28,7 +103,8 @@ pub(crate) fn with_contraction_grants(base: Executes) -> Executes {
         &early_tiled_formats(),
         crate::sized::TILED_GEMM_EARLY_MIN_TOKENS,
     )
-    .with_mma_operand(NumericFormat::from_name(crate::sized::METAL_MMA_OPERAND));
+    .with_mma_operand(NumericFormat::from_name(crate::sized::METAL_MMA_OPERAND))
+    .with_tiled(tiled_facts(knobs));
     let granted = base.with(Form::TiledContraction).with_contraction(limits);
     if cfg!(feature = "metal-grouped-gemm") {
         granted.with(Form::GroupedContraction)
@@ -57,7 +133,7 @@ mod tests {
 
     #[test]
     fn the_granted_limits_carry_the_early_minimum_for_exactly_the_configured_formats() {
-        let limits = with_contraction_grants(Executes::BASE)
+        let limits = with_contraction_grants_for(Executes::BASE, &EmitKnobs::default())
             .contraction
             .expect("the grant states contraction limits");
         let early = early_tiled_formats();

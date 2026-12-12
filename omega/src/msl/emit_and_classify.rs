@@ -2853,7 +2853,7 @@ pub(super) fn classify_packed_row_block(
 /// description's block, which is the reduce-extent multiple its K loop needs (no
 /// ragged-K mask), `None` for a codec without a description.
 #[cfg(feature = "metal-tiled-gemm")]
-fn tiled_gemm_extent_multiple(codec: Codec) -> Option<usize> {
+pub(super) fn tiled_gemm_extent_multiple(codec: Codec) -> Option<usize> {
     tiled_decode(codec).map(|decode| decode.block_elements as usize)
 }
 

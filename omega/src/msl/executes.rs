@@ -16,7 +16,7 @@ use super::packed_row_nsg_factor;
 use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
-use super::with_contraction_grants;
+use super::contraction_grant::with_contraction_grants_for;
 
 /// Layouts whose per-element field reads (low plane, high plane and a byte-wide scale) hold more
 /// live registers per row than the base count, so a simdgroup folds fewer rows; the
@@ -201,7 +201,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
     };
     #[cfg(feature = "metal-tiled-gemm")]
     {
-        with_contraction_grants(granted)
+        with_contraction_grants_for(granted, knobs)
     }
     #[cfg(not(feature = "metal-tiled-gemm"))]
     {
@@ -225,6 +225,10 @@ fn disabled_packed_row_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
         .collect()
 }
 
+/// The layouts [`EmitKnobs::tiled_gemm_q4_0`] keeps off the tiled GEMM while it is off; the one
+/// place the knob's layout is named, read by both the format fact and the layout fact.
+pub(super) const KNOB_SWITCHED_LAYOUTS: &[BlockLayout] = &[BlockLayout::Q4_0];
+
 /// The formats kept off the tiled GEMM under `knobs`: the formats
 /// [`EmitKnobs::tiled_gemm_disable`] holds, resolved once where the environment is read,
 /// plus Q4_0 while [`EmitKnobs::tiled_gemm_q4_0`] is off.
@@ -234,7 +238,10 @@ fn disabled_tiled_gemm_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
         .copied()
         .filter(|format| {
             knobs.tiled_gemm_disable.contains(format)
-                || (!knobs.tiled_gemm_q4_0 && format.block_layout() == Some(BlockLayout::Q4_0))
+                || (!knobs.tiled_gemm_q4_0
+                    && format
+                        .block_layout()
+                        .is_some_and(|layout| KNOB_SWITCHED_LAYOUTS.contains(&layout)))
         })
         .collect()
 }
@@ -412,6 +419,54 @@ mod tests {
             .collect();
         assert_eq!(tiled_disabled_formats(&both), expected);
         assert_eq!(executes_for(&EmitKnobs::default()).tiled_gemm_disabled, 0);
+    }
+
+    #[cfg(feature = "metal-tiled-gemm")]
+    #[test]
+    fn metal_tiled_contraction_facts_equal_the_inputs_the_classifier_reads_per_knob_cell() {
+        use crate::msl::emit_and_classify::tiled_gemm_extent_multiple;
+        use crate::msl::expert_grouped_gemm::GROUPED_MAX_TOKEN_AXES;
+
+        let stage = HARDWARE[WORD.index()];
+        let cells = [
+            EmitKnobs::default(),
+            EmitKnobs::default().with_tiled_gemm_q4_0(false),
+            EmitKnobs::default().with_tiled_gemm_dense(false),
+            EmitKnobs::default().with_grouped_gemm_dequant_out(Some(stage)),
+        ];
+        let mut compared = 0_usize;
+
+        for knobs in &cells {
+            let tiled = executes_for(knobs)
+                .contraction
+                .expect("metal states contraction limits")
+                .tiled;
+            for format in NumericFormat::every() {
+                let Some(layout) = format.block_layout() else {
+                    continue;
+                };
+                let expected = tiled_gemm_extent_multiple(format).map(|extent| extent as u32);
+                assert_eq!(tiled.block_extent(&layout), expected);
+                assert_eq!(
+                    tiled.excludes(&layout),
+                    !knobs.tiled_gemm_q4_0 && KNOB_SWITCHED_LAYOUTS.contains(&layout)
+                );
+                compared += 1;
+            }
+            assert_eq!(tiled.weight_stage_override, knobs.grouped_gemm_dequant_out);
+            assert_eq!(tiled.dense_admitted, knobs.tiled_gemm_dense);
+            assert_eq!(
+                tiled.max_grouped_token_axes,
+                u32::try_from(GROUPED_MAX_TOKEN_AXES).ok()
+            );
+            assert_eq!(tiled.block_k, Some(crate::sized::TILED_GEMM_BLOCK_K));
+            assert_eq!(
+                tiled.gathered_without_grouped,
+                cfg!(feature = "metal-grouped-gemm") || cfg!(feature = "metal-gathered-packed-row")
+            );
+        }
+
+        assert!(compared > 0, "at least one block layout is compared");
     }
 
     #[test]
