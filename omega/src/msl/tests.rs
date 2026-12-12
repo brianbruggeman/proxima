@@ -7,6 +7,8 @@ use crate::epilogue::operand_aliases;
 use crate::fixture_format::reading_packed;
 #[cfg(feature = "metal")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
+#[cfg(feature = "metal-tiled-gemm")]
+use crate::lowering::tiled_tile::tiled_contraction_tile_for;
 #[cfg(feature = "metal")]
 use crate::lowering::{lone_packed_weight, packed_row_unserved};
 use crate::render::{Dialect, HardwareScalar};
@@ -66,6 +68,21 @@ pub(crate) fn reading_packed_lowered(bound: BoundOp, node: NodeId, format: Codec
     );
     let [op] = ops;
     op
+}
+
+/// The tiled block `bound` renders as after `lower`, or the shared admission's reason it is not
+/// one: the admission runs first so a declined op names its own gate, then the renderer reads the
+/// tile `lower` wrote under the same `knobs`.
+#[cfg(feature = "metal-tiled-gemm")]
+pub(super) fn tiled_block_with_reason(
+    bound: &BoundOp,
+    quantized: &[Option<Codec>],
+    output_axes: &[u16],
+    knobs: &EmitKnobs,
+) -> Result<TiledGemmBlock, TiledGemmRejection> {
+    let low = lowered(bound, NumericPolicy::default(), knobs);
+    tiled_contraction_tile_for(&low, &executes_for(knobs))?;
+    lowered_tiled_block(&low, quantized, output_axes, knobs)
 }
 
 /// The last node `program` builds -- what every fixture in this module
@@ -2453,7 +2470,7 @@ pub(super) fn widened_scalar_codec() -> Codec {
 /// `matmul_op`'s `[0, 1]`. This is the convention every real matmul in
 /// `proxima-tensor/src/spec.rs` follows (`"sg->sdg"`, `"so->sugdo"`,
 /// ...: token/sequence letters listed first, the weight's own letters
-/// last) and [`classify_tiled_gemm`]'s own doc names as load-bearing for
+/// last) and [`lowered_tiled_block`]'s own doc names as load-bearing for
 /// `native_packed_layout`'s packed-stride reconstruction — `matmul_op`'s
 /// own `[0, 1]` order fails that check by construction, so the tiled
 /// path needs its own fixture rather than reusing `matmul_op` (which
@@ -2518,7 +2535,7 @@ pub(crate) fn tiled_gemm_op(tokens: u32, k: u32, features: u32) -> BoundOp {
 /// Same fused body as [`matmul_op`], but a 3-output-axis shape (`h`, `d`
 /// weight-owned, `s` activation-owned) mirroring the multi-head Q/K/V
 /// projections `proxima-tensor/src/spec.rs`'s `"ihd->shdi"` pattern
-/// takes — `classify_tiled_gemm`'s own doc names this the documented
+/// takes — `lowered_tiled_block`'s own doc names this the documented
 /// scope limit (ROW 107), not a silent gap: [`push_tiled_gemm_body`]
 /// only understands a 2-D tile, so this shape must always stay on the
 /// row-blocked path regardless of token count.
@@ -2579,7 +2596,7 @@ fn multi_head_matmul_op(seq: u32, heads: u32, head_dim: u32, embed: u32) -> Boun
             // reverse of the weight's own outer-to-inner nesting (heads
             // outer, head_dim inner). This is the genuinely
             // non-contiguous multi-feature-axis shape
-            // `classify_tiled_gemm`'s axis-group fold still declines:
+            // `lowered_tiled_block`'s axis-group fold still declines:
             // reversing the declared order breaks `axes_fold_contiguously`
             // for the feature group even though each axis individually is
             // weight-owned -- unlike the NATURAL `[token, heads, head_dim]`
@@ -3214,7 +3231,7 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
         ));
     }
     assert!(
-        classify_tiled_gemm(
+        lowered_tiled_block(
             &bound,
             &[Some(Codec::BFloat16), Some(Codec::Float16)],
             output_axes,
@@ -3649,7 +3666,7 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
 }
 
 /// [`push_tiled_gemm_body`]'s empty-group guard, driven with a hand-built
-/// [`TiledGemmBlock`] -- [`classify_tiled_gemm`]'s own `is_empty()` gate
+/// [`TiledGemmBlock`] -- [`lowered_tiled_block`]'s own `is_empty()` gate
 /// never lets a real caller build one of these, so this drives the
 /// emitter's internal contract directly.
 #[cfg(feature = "metal-tiled-gemm")]
@@ -3678,7 +3695,7 @@ fn push_tiled_gemm_body_rejects_an_empty_token_axis_group() {
         &[],
         &crate::identity::MetalOnlyExtras::default(),
     )
-    .expect_err("an empty token axis group is never built by classify_tiled_gemm");
+    .expect_err("an empty token axis group is never built by lowered_tiled_block");
     assert!(matches!(
         error,
         EmitError::EmptyAxisGroup { group: "token", .. }
@@ -3687,7 +3704,7 @@ fn push_tiled_gemm_body_rejects_an_empty_token_axis_group() {
 
 /// [`push_tiled_gemm_body`]'s axis-lookup guard: a hand-built
 /// [`TiledGemmBlock`] naming an axis outside `output_axes` --
-/// [`classify_tiled_gemm`] only ever builds `token_axes`/`feature_axes`
+/// [`lowered_tiled_block`] only ever builds `token_axes`/`feature_axes`
 /// as a subset of `output_axes`, so this too drives the internal
 /// contract directly.
 #[cfg(feature = "metal-tiled-gemm")]
@@ -3761,7 +3778,7 @@ fn push_tiled_gemm_body_is_disabled_without_the_metal_tiled_gemm_feature() {
 fn tiled_gemm_never_triggers_without_the_metal_tiled_gemm_feature() {
     // 16 tokens clears every plausible threshold; without the feature
     // compiled in, `TILED_GEMM_MIN_TOKENS` does not exist at all and
-    // `classify_tiled_gemm` always returns `None` — see that function's
+    // `lowered_tiled_block` always returns `None` — see that function's
     // own doc. This test is cfg-gated the OPPOSITE way from the
     // `metal-tiled-gemm`-only tests below: it proves the tiled path is
     // invisible in the build that does not opt into it.
@@ -3792,10 +3809,10 @@ fn decode_shape_stays_on_the_row_blocked_path_with_tiled_gemm_compiled_in() {
     // correctness requirement ROW 107 states.
     let bound = tiled_gemm_op(1, 256, 4096);
     let weight_node = bound.operands()[0].0;
-    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let bound = reading_packed_lowered(bound, weight_node, Codec::Q4K);
 
     assert!(
-        classify_tiled_gemm(
+        lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -4252,7 +4269,7 @@ fn many_token_matmul_takes_the_tiled_gemm_path() {
     let bound = reading_packed_lowered(bound, weight_node, Codec::Q4K);
 
     assert!(
-        classify_tiled_gemm(
+        lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -4491,7 +4508,7 @@ async fn codec_without_a_tiled_decode_description_never_takes_the_tiled_gemm_pat
         "{codec:?} must have no description for this test to mean anything"
     );
     assert_eq!(
-        classify_tiled_gemm(
+        tiled_block_with_reason(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -5049,7 +5066,7 @@ fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
     );
 
     assert!(
-        classify_tiled_gemm(
+        lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -5080,7 +5097,7 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
     let default_knobs = EmitKnobs::default();
 
     assert!(
-        classify_tiled_gemm(
+        lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -5129,7 +5146,7 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
         .with_tiled_gemm_q4_0(true)
         .with_tiled_gemm_wide_weight_stage(false);
     assert!(
-        classify_tiled_gemm(
+        lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -5169,7 +5186,7 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
 /// contract directly, the same "hand-built shape a real classifier never
 /// produces" posture [`push_tiled_gemm_body_rejects_an_empty_token_axis_group`]
 /// already takes for [`TiledGemmBlock`] itself. The fix under test: admission
-/// declines BEFORE any renderer runs (`classify_tiled_gemm`, `kernel_cache_key`
+/// declines BEFORE any renderer runs (`lowered_tiled_block`, `kernel_cache_key`
 /// both return `Ok`/the expected `Err` with no `_tgq0` token folded in),
 /// never an [`EmitError`] surfacing at emit time the way it did before this
 /// gate existed.
@@ -5192,7 +5209,7 @@ fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
 
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(true);
-    let admission = classify_tiled_gemm(&bound, &codecs, &[1, 0], &knobs);
+    let admission = tiled_block_with_reason(&bound, &codecs, &[1, 0], &knobs);
     assert!(
         matches!(
             admission,
@@ -5210,7 +5227,7 @@ fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
     );
 }
 
-/// [`TiledGemmRejection::BlockKNotChunkAligned`]'s own doc: the predicate
+/// The facts table (`staged_entry`) lists a format only when this predicate holds: the predicate
 /// this test exercises directly ([`tiled_gemm_block_k_chunk_aligned`]) is
 /// the exact arithmetic `push_tiled_gemm_body`'s weight-staging chunk loop
 /// runs (`num_chunks = block_k.div_ceil(chunk_width)`, last chunk's write
@@ -5251,19 +5268,19 @@ fn tiled_gemm_block_k_chunk_aligned_rejects_a_ragged_combination() {
 
 /// The classification-time counterpart to the predicate test above: proves
 /// TODAY's actual build-time `crate::sized::TILED_GEMM_BLOCK_K` still
-/// clears [`TiledGemmRejection::BlockKNotChunkAligned`] for both codecs
-/// this path admits, so the new gate never regresses the real, currently
-/// working shapes.
+/// keeps both codecs this path admits in the facts table (`staged_entry`),
+/// so the alignment gate never regresses the real, currently working
+/// shapes.
 #[cfg(feature = "metal-tiled-gemm")]
 #[test]
-fn classify_tiled_gemm_admits_todays_real_sized_block_k_for_both_codecs() {
+fn lowered_tiled_block_admits_todays_real_sized_block_k_for_both_codecs() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
 
     let bound = reading_packed_lowered(bound, weight_node, Codec::Q4K);
     let codecs = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(true);
-    let admission = classify_tiled_gemm(&bound, &codecs, &[1, 0], &knobs);
+    let admission = lowered_tiled_block(&bound, &codecs, &[1, 0], &knobs);
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_K"
@@ -5271,7 +5288,7 @@ fn classify_tiled_gemm_admits_todays_real_sized_block_k_for_both_codecs() {
 
     let bound = reading_packed_lowered(bound, weight_node, Codec::Q4_0);
     let codecs = bound.operand_formats().collect::<Vec<_>>();
-    let admission = classify_tiled_gemm(&bound, &codecs, &[1, 0], &knobs);
+    let admission = lowered_tiled_block(&bound, &codecs, &[1, 0], &knobs);
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_0"
@@ -5285,7 +5302,7 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
     // this op keeps TWO weight-owned output axes (`heads`, `head_dim`)
     // declared in the REVERSE of the weight's own outer-to-inner nesting
     // (`multi_head_matmul_op`'s own doc) -- `axes_fold_contiguously`
-    // declines that group, so this is `classify_tiled_gemm`'s documented
+    // declines that group, so this is `lowered_tiled_block`'s documented
     // scope limit, not a silent gap. A NATURAL declared order (heads
     // before head_dim, matching the weight's own nesting) folds
     // contiguously and correctly clears tiled-GEMM admission instead --
@@ -5304,7 +5321,7 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
         panic!("multi_head_matmul_op always builds a Keep::Reduce fold")
     };
     assert!(
-        classify_tiled_gemm(&bound, &codecs, output_axes, &EmitKnobs::default())
+        lowered_tiled_block(&bound, &codecs, output_axes, &EmitKnobs::default())
             .ok()
             .is_none(),
         "a 3-output-axis matmul must never take the 2-D tiled GEMM path"
@@ -9702,7 +9719,7 @@ mod expert_grouped_gemm {
     }
 
     fn classify(bound: &BoundOp) -> Result<TiledGemmBlock, TiledGemmRejection> {
-        classify_tiled_gemm(
+        tiled_block_with_reason(
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &OUTPUT_AXES,
@@ -9953,7 +9970,7 @@ mod expert_grouped_gemm {
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let knobs = EmitKnobs::default().with_grouped_gemm_dequant_out(dequant_out);
 
-        let rejection = classify_tiled_gemm(
+        let rejection = tiled_block_with_reason(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &OUTPUT_AXES,
@@ -10001,7 +10018,7 @@ mod expert_grouped_gemm {
     }
 
     fn classify_stacked(bound: &BoundOp) -> Result<TiledGemmBlock, TiledGemmRejection> {
-        classify_tiled_gemm(
+        tiled_block_with_reason(
             bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &STACKED_OUTPUT_AXES,
@@ -10640,7 +10657,7 @@ mod tiled_decode_description {
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
         let bound = reading_packed_lowered(bound.clone(), bound.operands()[0].0, codec);
-        let block = classify_tiled_gemm(
+        let block = lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -10781,7 +10798,7 @@ mod tiled_decode_description {
         let bound = reading_packed_lowered(bound.clone(), bound.operands()[0].0, codec);
         let codecs = bound.operand_formats().collect::<Vec<_>>();
 
-        let tiled = classify_tiled_gemm(&bound, &codecs, &[1, 0], &EmitKnobs::default());
+        let tiled = lowered_tiled_block(&bound, &codecs, &[1, 0], &EmitKnobs::default());
         let row_blocked = classify_packed_row_block(&bound, &codecs, &EmitKnobs::default());
 
         assert!(
@@ -10805,7 +10822,7 @@ mod tiled_decode_description {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 288, 4);
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
 
-        let rejection = classify_tiled_gemm(
+        let rejection = tiled_block_with_reason(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -10829,7 +10846,7 @@ mod tiled_decode_description {
         let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(false);
         let classify = |packed: &BoundOp| {
             let packed = &lowered(packed, NumericPolicy::default(), &knobs);
-            classify_tiled_gemm(
+            tiled_block_with_reason(
                 packed,
                 &packed.operand_formats().collect::<Vec<_>>(),
                 &[1, 0],
@@ -10862,7 +10879,7 @@ mod tiled_decode_description {
             let knobs =
                 EmitKnobs::default().with_tiled_gemm_disable(disable.to_vec());
             let bound = lowered(&bound, NumericPolicy::default(), &knobs);
-            classify_tiled_gemm(
+            tiled_block_with_reason(
                 &bound,
                 &bound.operand_formats().collect::<Vec<_>>(),
                 &[1, 0],
@@ -10896,7 +10913,7 @@ mod tiled_decode_description {
     fn classify_widened_scalar(knobs: &EmitKnobs) -> Option<TiledGemmRejection> {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, widened_scalar_codec());
-        classify_tiled_gemm(
+        tiled_block_with_reason(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[1, 0],
@@ -11056,7 +11073,7 @@ mod expert_grouped_decode_description {
             let BoundOpKind::Reduce { output_axes, .. } = &lowered_op.kind else {
                 panic!("{codec:?}: a gathered product lowers to a reduce");
             };
-            if classify_tiled_gemm(&lowered_op, &quantized, output_axes, &knobs)
+            if lowered_tiled_block(&lowered_op, &quantized, output_axes, &knobs)
                 .ok()
                 .is_none()
             {
@@ -11328,7 +11345,7 @@ mod expert_grouped_decode_description {
         let decode = tiled_decode(codec).expect("described");
 
         let knobs = EmitKnobs::default().with_coord_index32(false);
-        let block = classify_tiled_gemm(
+        let block = lowered_tiled_block(
             &bound,
             &bound.operand_formats().collect::<Vec<_>>(),
             &[0, 1],

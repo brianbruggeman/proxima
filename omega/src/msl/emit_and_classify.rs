@@ -11,6 +11,8 @@ use crate::lowering::packed_row::packed_row_not_served;
 #[cfg(test)]
 use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
 #[cfg(feature = "metal-tiled-gemm")]
+#[cfg(feature = "instrument")]
+use crate::lowering::tiled_tile::tiled_contraction_tile_for;
 use crate::lowering::token_split::axes_fold_contiguously;
 use crate::lowering::{lone_packed_weight, plain_weight_node};
 use crate::render::{self, Dialect};
@@ -1300,14 +1302,14 @@ pub(super) fn is_expert_grouped(block: &TiledGemmBlock) -> bool {
 
 /// The row-blocked/tiled-GEMM structural shape [`kernel_cache_key`] folds
 /// into [`crate::identity::MetalOnlyExtras::packed_row_block_shape`] — 'G'
-/// (tiled `simdgroup_matrix` GEMM, checked FIRST: [`classify_tiled_gemm`] only
+/// (tiled `simdgroup_matrix` GEMM, checked FIRST: [`lowered_tiled_block`] only
 /// ever returns `Some` when `packed_row_block` also would, since it is
 /// built ON TOP of that same gate, so the two are mutually exclusive by
 /// construction and this order costs nothing extra to get right), 'M'/'B'
 /// (row-blocked, multiple/single activation row per streamed weight row),
 /// 'S' (fully serial, every non-`Reduce` op and every `Reduce` neither path
 /// claims). Kept here, not in `identity.rs`: every function it calls is
-/// Metal-only private state ([`PackedRowBlock`], [`classify_tiled_gemm`]).
+/// Metal-only private state ([`PackedRowBlock`], [`lowered_tiled_block`]).
 pub(super) fn packed_row_block_shape_token(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -1316,7 +1318,7 @@ pub(super) fn packed_row_block_shape_token(
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return 'S';
     };
-    if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
+    if let Ok(block) = lowered_tiled_block(resolved, quantized, output_axes, knobs) {
         expert_group_shape_token(&block)
     } else if let Some(block) = resolved.packed_row_block.as_ref() {
         if packed_row_block_token_total(block, &resolved.extents) > 1 {
@@ -1605,7 +1607,7 @@ pub(super) fn coord_index32_active(
             ),
         );
     };
-    if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    if lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .is_some()
         || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
@@ -1670,7 +1672,7 @@ pub(super) fn serial_reduce_index32_fits(resolved: &BoundOp, output_axes: &[u16]
 /// The shape-only half of [`coord_index32_active`]'s admission, split out so
 /// the render site (`push_cooperative_reduce_body`, already guaranteed on
 /// this exact seam by the time it reaches the coordinate-decomposition
-/// lines -- `classify_tiled_gemm`/`packed_row_block` already returned early
+/// lines -- `lowered_tiled_block`/`packed_row_block` already returned early
 /// above it) can re-check the SAME extent bound without needing
 /// `numeric_policy` (not one of that function's own parameters) or
 /// re-deriving the path-selection checks its caller already made.
@@ -1849,7 +1851,7 @@ pub(super) fn metal_specialization(
     };
     let staged_form = match &resolved.kind {
         BoundOpKind::Reduce { output_axes, .. } => {
-            classify_tiled_gemm(resolved, &quantized, output_axes, knobs).is_ok()
+            lowered_tiled_block(resolved, &quantized, output_axes, knobs).is_ok()
         }
         _ => false,
     };
@@ -2021,7 +2023,7 @@ pub(super) fn metal_specialization(
         },
         tiled_gemm_tile: match &resolved.kind {
             BoundOpKind::Reduce { output_axes, .. } => {
-                classify_tiled_gemm(resolved, &quantized, output_axes, knobs)
+                lowered_tiled_block(resolved, &quantized, output_axes, knobs)
                     .ok()
                     .map(|block| (block.tile.block_m, block.tile.block_n, block.tile.block_k))
             }
@@ -2300,7 +2302,7 @@ pub(super) fn reduce_has_broadcast_epilogue(resolved: &BoundOp) -> bool {
 /// Whether this reduce takes the cooperative kernel STRUCTURE -- distinct
 /// from whether its plain combine may reassociate. [`push_cooperative_reduce_body`]
 /// hosts every packed-row/tiled-GEMM/gather/expert-source specialization
-/// ([`classify_tiled_gemm`], `packed_row_block`) as sub-branches that read
+/// ([`lowered_tiled_block`], `packed_row_block`) as sub-branches that read
 /// their operand once per lane and never fold across lanes in a
 /// numerically-visible order -- [`NumericRewrite::TreeReduce`] permission is
 /// only needed by the one sub-branch that DOES (the generic per-lane
@@ -2344,7 +2346,7 @@ pub(super) fn reduce_is_cooperative_dispatch(
     // below ever fires for it).
     if expert_source_mode
         || reduce_has_broadcast_epilogue(resolved)
-        || classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        || lowered_tiled_block(resolved, quantized, output_axes, knobs)
             .ok()
             .is_some()
         || packed_row_block_admitted(resolved)
@@ -2371,7 +2373,7 @@ pub(super) fn packed_row_block_admitted(resolved: &BoundOp) -> bool {
 /// feature axis split ([`TiledGemmRejection::NotPackedRowBlock`] leaves
 /// those unset, so K/rows/tokens report `0` for that one rejection class --
 /// the rejection reason itself already names why) and
-/// [`classify_tiled_gemm`] for the admission/decline verdict, so this can
+/// [`lowered_tiled_block`] for the admission/decline verdict, so this can
 /// never drift from the two functions it reports on.
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 #[allow(
@@ -2427,7 +2429,7 @@ pub(crate) fn debug_tiled_gemm_classification(
     } else {
         "plain"
     };
-    match classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
+    match lowered_tiled_block(resolved, quantized, output_axes, knobs) {
         Ok(_) => proxima_telemetry::debug!(
             node = resolved.node.0,
             codec = ?codec,
@@ -2847,7 +2849,7 @@ pub(super) fn classify_packed_row_block(
 /// The codec table of the tiled and expert-grouped GEMM: the [`tiled_decode`]
 /// description's block, which is the reduce-extent multiple its K loop needs (no
 /// ragged-K mask), `None` for a codec without a description.
-#[cfg(feature = "metal-tiled-gemm")]
+#[cfg(all(test, feature = "metal-tiled-gemm"))]
 pub(super) fn tiled_gemm_extent_multiple(codec: Codec) -> Option<usize> {
     tiled_decode(codec).map(|decode| decode.block_elements as usize)
 }
@@ -2917,81 +2919,6 @@ pub(crate) fn require_packed_row_lowered(resolved: &BoundOp) -> Result<(), EmitE
     Ok(())
 }
 
-/// Public diagnostic seam for `classify_tiled_gemm`, same shape as
-/// [`PackedRowBlockRejection`] for `classify_packed_row_block`: one variant
-/// per `return`/`None` site in that function, in the order they are checked,
-/// so a caller printing `{rejection:?}` sees exactly which condition gave up
-/// on a real op instead of an inferred guess. `NotPackedRowBlock` wraps the
-/// more basic gate's own rejection when that one fails first -- the tiled
-/// path can never be more permissive than the row-blocked path it narrows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TiledGemmRejection {
-    /// The `metal-tiled-gemm` feature is not compiled in -- the tiled path
-    /// does not exist as far as this build can observe (see
-    /// `classify_tiled_gemm`'s own doc).
-    FeatureDisabled,
-    /// `classify_packed_row_block` itself rejected first; the tiled path
-    /// can only narrow that gate's `Ok`, never rescue its `Err`.
-    NotPackedRowBlock(PackedRowBlockRejection),
-    /// The weight is a flat scalar array whose layout is not the resolved dequant target, and
-    /// either `EmitKnobs::grouped_gemm_dequant_out` does not ask for a compute layout (the widening
-    /// decode runs only where configuration names one, so every other model keeps its route) or the
-    /// weight is a gathered expert slab, whose grouped decode does not widen.
-    ScalarWeightNotWidened { codec: &'static str },
-    /// The resolved dequant target has no Metal hardware type, so the weight tile has no element
-    /// type to be declared or sized in.
-    WeightStageHasNoHardwareType,
-    /// `lower` wrote no scalar weight stage onto the op, and configuration names none.
-    WeightStageNotLowered,
-    /// Every output axis partitions into a token group (activation-owned)
-    /// and a feature group (weight-owned) by nonzero-stride ownership; an
-    /// axis neither or both operands depend on, an empty group, or the two
-    /// groups interleaving in `output_axes` rather than token-group-then-
-    /// feature-group (`native_packed_layout`'s own convention) is a
-    /// broadcast/ordering shape this restricted path has never been
-    /// measured against.
-    AxisOwnershipAmbiguous,
-    /// The token or feature group has more than one axis, but they do NOT
-    /// nest contiguously (for the owning operand, or for the op's own
-    /// output layout) — see `axes_fold_contiguously`.
-    AxisGroupNotContiguous,
-    /// `lower` decided the contraction form is `Rowwise`; its logged cause
-    /// says why (limits, grant, token minimum or gather shape).
-    LoweredFormRowwise,
-    /// `epilogue_broadcast_axes` is non-empty -- the RMSNorm-shaped
-    /// broadcast-reduce epilogue (`BoundOpKind::Reduce::
-    /// epilogue_broadcast_axes`'s own doc) has a Metal renderer only on the
-    /// plain cooperative-reduce path (`render_reduce`'s own broadcast gate),
-    /// never on `push_tiled_gemm_body`'s per-tile write-back. A PLAIN
-    /// (non-broadcast) epilogue is admitted and rendered generically by
-    /// `push_tiled_gemm_body`'s own reuse of `render::reduce_epilogue_write`
-    /// (see that call site's doc) -- this variant is reached only for the
-    /// one epilogue shape the tail still cannot handle.
-    BroadcastEpilogueNotSupported,
-    /// `crate::sized::TILED_GEMM_BLOCK_K` is neither `<=` this codec's own
-    /// staging chunk width (`tiled_gemm_codec_chunk_width`) nor a whole
-    /// multiple of it -- `push_tiled_gemm_body`'s per-row chunk loop would
-    /// write past the row's own K-width in `weight_tile` for the last
-    /// chunk (see `tiled_gemm_block_k_chunk_aligned`'s own doc). Every
-    /// value `omega/build.rs`'s `require_divides_q4k_block` +
-    /// `require_multiple_of_eight` currently admit for `tiled_gemm.
-    /// block_k` happens to satisfy this, but that is an EMERGENT property
-    /// of two independently-motivated build-time rules, not an explicit
-    /// one -- this variant is the explicit, classification-time backstop
-    /// so a future change to either rule (or a third packed codec with a
-    /// different chunk width) cannot silently reopen the overrun.
-    BlockKNotChunkAligned { block_k: u64, chunk_width: u64 },
-    /// The ACTIVATION is the gathered operand, not the weight.
-    GatheredActivation,
-    /// The token group holds more axes than the grouped kernel decomposes a
-    /// flat token index into (`GROUPED_MAX_TOKEN_AXES`).
-    GatheredTokenAxesTooMany { axes: usize },
-    /// The activation is not unit-stride along the reduction axis, which the
-    /// grouped kernel's vector loads of an activation row assume.
-    GatheredActivationNotUnitStride,
-}
-
 /// The expert addressing a gathered weight needs on the grouped tiled path:
 /// `slot` is the weight operand's position among the gathered operands,
 /// which names its `gather_idx{slot}` buffer and its `u.gather_*` uniforms.
@@ -3058,118 +2985,42 @@ pub(super) struct TiledGemmBlock {
     pub(super) tile: TiledGemmTile,
 }
 
-/// `resolved`/`quantized`/`reduce_op`/`init`/`output_axes` are exactly
-/// [`push_cooperative_reduce_body`]'s own parameters -- this and
-/// `packed_row_block` are the two gates that function consults, in order,
-/// before falling back to the fully generic cooperative-reduce path.
+/// The tiled `simdgroup_matrix` block `resolved` renders as, read off the
+/// [`BoundOp::contraction_tile`] `lower` wrote (`tiled_contraction_tile_for`, from this backend's
+/// `TiledContractionFacts`): the weight slot and format come from the tile, the axis geometry from
+/// the op's own product contraction. No admission is decided here, so an op `lower` wrote no tile
+/// onto is `Err(NotLowered)`; the route compaction and the weight tile's hardware type are the
+/// render rows that stay.
 ///
-/// Feature-gated: without `metal-tiled-gemm`,
-/// [`crate::sized::TILED_GEMM_MIN_TOKENS`] does not exist (see that
-/// constant's own doc), so this always returns
-/// `Err(TiledGemmRejection::FeatureDisabled)` and every dispatch keeps taking
-/// the row-blocked or generic path exactly as it does today — the tiled
-/// kernel does not exist as far as the rest of this module can observe.
-pub(super) fn classify_tiled_gemm(
+/// Feature-gated: without `metal-tiled-gemm` this always returns
+/// `Err(TiledGemmRejection::FeatureDisabled)` and every dispatch keeps taking the row-blocked or
+/// generic path.
+pub(super) fn lowered_tiled_block(
     resolved: &BoundOp,
-    quantized: &[Option<Codec>],
+    _quantized: &[Option<Codec>],
     output_axes: &[u16],
     knobs: &EmitKnobs,
 ) -> Result<TiledGemmBlock, TiledGemmRejection> {
     #[cfg(not(feature = "metal-tiled-gemm"))]
     {
-        let _ = (resolved, quantized, output_axes, knobs);
+        let _ = (resolved, output_axes, knobs);
         Err(TiledGemmRejection::FeatureDisabled)
     }
     #[cfg(feature = "metal-tiled-gemm")]
     {
-        if resolved
-            .contraction_form
-            .unwrap_or(ContractionForm::Rowwise)
-            == ContractionForm::Rowwise
-        {
-            return Err(TiledGemmRejection::LoweredFormRowwise);
-        }
-        let PackedRowBlock {
-            weight,
-            other,
-            reduce_dim,
-            codec,
-            ..
-        } = classify_packed_row_block_with(
-            resolved,
-            quantized,
-            cfg!(feature = "metal-grouped-gemm") || cfg!(feature = "metal-gathered-packed-row"),
-            tiled_gemm_extent_multiple,
-            executes().contraction,
-        )
-        .map_err(TiledGemmRejection::NotPackedRowBlock)?;
-        let mut gathered = classify_expert_gather(resolved, weight)?;
-        if !scalar_weight_admitted(codec, knobs)
-            || (gathered.is_some() && scalar_weight_widens(codec, knobs))
-        {
-            return Err(TiledGemmRejection::ScalarWeightNotWidened {
-                codec: codec.name().unwrap_or("unnamed"),
-            });
-        }
-        // A plain matmul: every output axis is EITHER token (activation-
-        // owned) or feature (weight-owned) -- never both, never neither.
-        // `attn_q`/`attn_k`/`attn_v` keep TWO weight-owned axes (`heads` and
-        // `head_dim`, split by the einsum but one flat out-features run on
-        // disk); folding them the same way `classify_packed_row_block`
-        // already folds `attn_output`'s three reduce axes is what lets this
-        // path reach them at all (ROW 114 -- ROW 107's "documented scope
-        // limit" was this fold, not yet written).
-        let weight_layout = &resolved.operands()[weight].1;
-        let other_layout = &resolved.operands()[other].1;
+        let tile = resolved
+            .contraction_tile
+            .ok_or(TiledGemmRejection::NotLowered)?;
+        let (weight, codec) = (tile.weight_slot, tile.weight_format);
+        let other = 1 - weight;
+        let reduce_dim = (0..resolved.extents.len() as u16)
+            .rev()
+            .find(|dim| !output_axes.contains(dim))
+            .map(usize::from)
+            .ok_or(TiledGemmRejection::NotLowered)?;
+        let mut gathered = lowered_expert_gather(resolved, weight)?;
         let (_, token_axes, feature_axes) = split_tiled_axes(resolved, weight, output_axes)?;
-        if token_axes.is_empty() || feature_axes.is_empty() {
-            return Err(TiledGemmRejection::AxisOwnershipAmbiguous);
-        }
-        // `native_packed_layout`'s own doc: a packed weight's on-disk layout
-        // is `[out_dim, in_dim]` row-major, reconstructed by walking
-        // `output_axes` so the "out" (feature) side must sit LAST, after
-        // every token axis -- checked here as "the two groups reassemble
-        // `output_axes` in order", which also catches an interleaved shape
-        // (token/feature/token) this path has never been measured against.
-        let reassembled: Vec<u16> = token_axes
-            .iter()
-            .chain(feature_axes.iter())
-            .copied()
-            .collect();
-        if reassembled != output_axes {
-            return Err(TiledGemmRejection::AxisOwnershipAmbiguous);
-        }
-        // A group with more than one axis is only a single logical token/
-        // feature dimension if it nests contiguously -- same identity
-        // `classify_packed_row_block`'s reduce-dim fold already leans on,
-        // checked for the OWNING operand (the other operand's stride is
-        // uniformly zero across the group, trivially "contiguous") AND for
-        // the op's own output layout, since the tile write-back below also
-        // walks the flattened group with one stride.
-        let BoundOpKind::Reduce {
-            out_layout,
-            epilogue_broadcast_axes,
-            ..
-        } = &resolved.kind
-        else {
-            return Err(TiledGemmRejection::NotPackedRowBlock(
-                PackedRowBlockRejection::NotReduceKeepReduce,
-            ));
-        };
-        if !epilogue_broadcast_axes.is_empty() {
-            return Err(TiledGemmRejection::BroadcastEpilogueNotSupported);
-        }
-        let token_groups_contiguous = gathered.is_some()
-            || (axes_fold_contiguously(&token_axes, &resolved.extents, other_layout)
-                && axes_fold_contiguously(&token_axes, &resolved.extents, out_layout));
-        let groups_contiguous = token_groups_contiguous
-            && axes_fold_contiguously(&feature_axes, &resolved.extents, weight_layout)
-            && axes_fold_contiguously(&feature_axes, &resolved.extents, out_layout);
-        if !groups_contiguous {
-            return Err(TiledGemmRejection::AxisGroupNotContiguous);
-        }
         if let Some(gather) = gathered.as_mut() {
-            grouped_token_axes_fit(&token_axes)?;
             gather.route_flat = resolved.operands()[weight]
                 .2
                 .as_ref()
@@ -3184,22 +3035,6 @@ pub(super) fn classify_tiled_gemm(
                     .product();
                 gather.compacted = grouped_route_is_compacted(gather.route_flat, feature_extent);
             }
-            if other_layout.stride(reduce_dim as u16) != 1 {
-                return Err(TiledGemmRejection::GatheredActivationNotUnitStride);
-            }
-        }
-        // See `TiledGemmRejection::BlockKNotChunkAligned`'s own doc: today's
-        // build-time `tiled_gemm.block_k` always satisfies this (an emergent
-        // property of two independent build.rs rules), but this admission
-        // gate is the explicit, load-bearing check rather than relying on
-        // that emergence -- `push_tiled_gemm_body`'s own chunk loop can never
-        // reach a ragged combination for an op this function admitted.
-        let chunk_width = tiled_gemm_codec_chunk_width(codec);
-        if !tiled_gemm_block_k_chunk_aligned(crate::sized::TILED_GEMM_BLOCK_K, chunk_width) {
-            return Err(TiledGemmRejection::BlockKNotChunkAligned {
-                block_k: crate::sized::TILED_GEMM_BLOCK_K,
-                chunk_width,
-            });
         }
         let feature_extent: u64 = feature_axes
             .iter()
@@ -3251,27 +3086,17 @@ fn split_tiled_axes(
     Ok((contraction, token_axes, feature_axes))
 }
 
-/// Whether the weight is a gathered expert slab the grouped tiled path can
-/// serve, and which gather slot names its route. `None` for a dense weight.
-/// A gathered op is only ever admitted under `metal-grouped-gemm`; its codec
-/// was already admitted by the `tiled_decode` table, the same one the dense
-/// tiled path reads.
+/// The gather slot that names a gathered weight's route, `None` for a dense weight. `lower`
+/// already admitted the op, so a gathered tile's weight has a slot.
 #[cfg(feature = "metal-tiled-gemm")]
-fn classify_expert_gather(
+fn lowered_expert_gather(
     resolved: &BoundOp,
     weight: usize,
 ) -> Result<Option<ExpertGather>, TiledGemmRejection> {
     if gather_count(resolved) == 0 {
         return Ok(None);
     }
-    if !cfg!(feature = "metal-grouped-gemm") {
-        return Err(TiledGemmRejection::NotPackedRowBlock(
-            PackedRowBlockRejection::GatheredOperand,
-        ));
-    }
-    let Some(slot) = gather_slots(resolved)[weight] else {
-        return Err(TiledGemmRejection::GatheredActivation);
-    };
+    let slot = gather_slots(resolved)[weight].ok_or(TiledGemmRejection::NotLowered)?;
     Ok(Some(ExpertGather {
         slot,
         route_flat: true,
@@ -3279,21 +3104,9 @@ fn classify_expert_gather(
     }))
 }
 
-/// The grouped kernel decomposes a flat token into one coordinate per token axis,
-/// so a token group wider than `GROUPED_MAX_TOKEN_AXES` is refused.
-#[cfg(feature = "metal-tiled-gemm")]
-fn grouped_token_axes_fit(token_axes: &[u16]) -> Result<(), TiledGemmRejection> {
-    if token_axes.len() > GROUPED_MAX_TOKEN_AXES {
-        return Err(TiledGemmRejection::GatheredTokenAxesTooMany {
-            axes: token_axes.len(),
-        });
-    }
-    Ok(())
-}
-
 /// `true` only when [`push_tiled_gemm_body`] actually renders its `Codec::
 /// Q4_0` decode arm for this op -- `EmitKnobs::tiled_gemm_q4_0` admits (default
-/// ON: unset admits, only explicit `"0"` disables) AND [`classify_tiled_gemm`]'s
+/// ON: unset admits, only explicit `"0"` disables) AND [`lowered_tiled_block`]'s
 /// own admission passed. Folds the `_tgq0` token into [`kernel_cache_key`] on
 /// the (now default) admitted path; explicit `"0"` is what stays byte-identical
 /// to before this switch existed, matching the lowered header-hoist field's
@@ -3306,7 +3119,7 @@ fn tiled_gemm_q4_0_active(
     knobs: &EmitKnobs,
 ) -> bool {
     matches!(
-        classify_tiled_gemm(resolved, quantized, output_axes, knobs),
+        lowered_tiled_block(resolved, quantized, output_axes, knobs),
         Ok(TiledGemmBlock {
             codec: Codec::Q4_0,
             ..
@@ -3324,7 +3137,7 @@ fn tiled_gemm_q4_0_active(
     false
 }
 
-/// [`classify_tiled_gemm`] restricted to the dense-weight form. The env-switched
+/// [`lowered_tiled_block`] restricted to the dense-weight form. The env-switched
 /// staging variants (wide activation load, wide weight stage, direct store,
 /// 2D grid) are written against contiguous token tiles; an expert-grouped
 /// block stages scattered tokens and keeps the flat grid, so each of those
@@ -3336,7 +3149,7 @@ fn tiled_gemm_dense_weight_block(
     output_axes: &[u16],
     knobs: &EmitKnobs,
 ) -> Option<TiledGemmBlock> {
-    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .filter(|block| block.gathered.is_none())
 }
@@ -3359,7 +3172,7 @@ pub(super) fn expert_group_depth(
         let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
             return None;
         };
-        let block = classify_tiled_gemm(resolved, quantized, output_axes, knobs).ok()?;
+        let block = lowered_tiled_block(resolved, quantized, output_axes, knobs).ok()?;
         block.gathered?;
         if grouped_route_compacted(&block) {
             return Some(1);
@@ -3373,7 +3186,7 @@ pub(super) fn expert_group_depth(
 
 /// item 3c (`STAGING.md` §5.3): `true` only when `EmitKnobs::tiled_gemm_wide_act_load`
 /// admits (default ON: unset admits, only explicit `"0"` disables)
-/// AND `resolved` takes the packed [`classify_tiled_gemm`] path.
+/// AND `resolved` takes the packed [`lowered_tiled_block`] path.
 #[cfg(feature = "metal-tiled-gemm")]
 pub(super) fn wide_activation_load_active(
     resolved: &BoundOp,
@@ -3427,7 +3240,7 @@ pub(super) fn slim_tgmem_active(
     if !knobs.tiled_gemm_slim_tgmem {
         return false;
     }
-    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .is_some()
         || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
@@ -3459,7 +3272,7 @@ pub(super) fn slim_tgmem_active(
 /// a direct device store without that same per-element unpack, which is
 /// exactly the threadgroup-restage path this lever exists to skip. Declining
 /// the direct path for a non-identity epilogue is therefore the correct
-/// answer for this lever, not a punt: [`classify_tiled_gemm`]'s own
+/// answer for this lever, not a punt: [`lowered_tiled_block`]'s own
 /// `BroadcastEpilogueNotSupported` gate already excludes the one epilogue
 /// shape this function has no representation for at all; a PLAIN (non-
 /// broadcast) fused epilogue is structurally admitted upstream but still
@@ -3563,7 +3376,7 @@ pub(super) fn mm_layout_active(
     knobs: &EmitKnobs,
 ) -> bool {
     knobs.tiled_gemm_mm_layout
-        && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        && lowered_tiled_block(resolved, quantized, output_axes, knobs)
             .ok()
             .is_some_and(|block| mm_layout_geometry_supported(block.tile))
         && wide_weight_stage_active(resolved, quantized, output_axes, knobs)
@@ -3597,7 +3410,7 @@ pub(super) fn dynamic_tgmem_active(
     knobs: &EmitKnobs,
 ) -> bool {
     knobs.tiled_gemm_dynamic_tgmem
-        && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        && lowered_tiled_block(resolved, quantized, output_axes, knobs)
             .ok()
             .is_some()
         && slim_tgmem_active(resolved, quantized, numeric_policy, output_axes, knobs)
@@ -3636,7 +3449,7 @@ pub(super) fn tiled_gemm_grid2d_spec(
         return Ok(None);
     }
     let (feature_extent, token_extent, tile) =
-        if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
+        if let Ok(block) = lowered_tiled_block(resolved, quantized, output_axes, knobs) {
             (
                 block
                     .feature_axes
@@ -3800,7 +3613,7 @@ fn pinned_width_is_shape_neutral(
     else {
         return false;
     };
-    if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    if lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .is_some()
         || classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)
@@ -3831,7 +3644,7 @@ pub(super) fn tiled_decode_codec_of(
     output_axes: &[u16],
     knobs: &EmitKnobs,
 ) -> Option<Codec> {
-    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .map(|block| block.codec)
 }
@@ -3873,7 +3686,8 @@ pub fn diagnose_tiled_gemm_block(
     quantized: &[Option<Codec>],
     output_axes: &[u16],
 ) -> Result<(), TiledGemmRejection> {
-    classify_tiled_gemm(resolved, quantized, output_axes, &ambient_knobs()).map(drop)
+    let _ = (quantized, output_axes);
+    tiled_contraction_tile_for(resolved, &executes_for(&ambient_knobs())).map(drop)
 }
 
 /// Public diagnostic seam: which condition, if any, rejected `resolved`
@@ -3896,9 +3710,9 @@ pub fn diagnose_packed_row_block(
 /// `TILED_GEMM_NSG * SIMD_WIDTH`-thread threadgroup per
 /// `crate::sized::TILED_GEMM_BLOCK_M x TILED_GEMM_BLOCK_N` output tile,
 /// tiling both `feature_extent` and `token_extent`. Only ever called from
-/// behind `classify_tiled_gemm(..).ok().is_some()` (`grid_threads`' own call site),
+/// behind `lowered_tiled_block(..).ok().is_some()` (`grid_threads`' own call site),
 /// which is itself only `Some` behind `feature = "metal-tiled-gemm"` (see
-/// [`classify_tiled_gemm`]'s doc) -- the `#[cfg(not(..))]` arm is therefore
+/// [`lowered_tiled_block`]'s doc) -- the `#[cfg(not(..))]` arm is therefore
 /// as unreachable as [`push_tiled_gemm_body`]'s own stub, for the same
 /// reason.
 pub(super) fn tiled_gemm_threadgroups(
@@ -3977,7 +3791,7 @@ pub(super) fn packed_row_level_stage_words(
 ) -> Option<usize> {
     resolved.packed_row_block.as_ref()?;
     if let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind
-        && classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        && lowered_tiled_block(resolved, quantized, output_axes, knobs)
             .ok()
             .is_some()
     {
@@ -4089,7 +3903,7 @@ pub(super) struct DenseBatchedGemmBlock {
     pub(super) batch_axes: Vec<u16>,
 }
 
-/// The dense-batched sibling of [`classify_tiled_gemm`] -- narrows two
+/// The dense-batched sibling of [`lowered_tiled_block`] -- narrows two
 /// UNQUANTIZED operands onto the same `simdgroup_matrix` tiled path instead
 /// of narrowing [`classify_packed_row_block`]'s packed-weight admission.
 /// Structurally independent of that function (dense operands are never
@@ -4098,7 +3912,7 @@ pub(super) struct DenseBatchedGemmBlock {
 /// every shared primitive ([`axes_fold_contiguously`], [`is_plain_product_reduce`],
 /// [`crate::sized::TILED_GEMM_MIN_TOKENS`]) rather than re-deriving them.
 ///
-/// Feature-gated exactly like [`classify_tiled_gemm`]: without
+/// Feature-gated exactly like [`lowered_tiled_block`]: without
 /// `metal-tiled-gemm` this always returns `Err(DenseBatchedGemmRejection::FeatureDisabled)`,
 /// and with the feature on but `EmitKnobs::tiled_gemm_dense` explicitly off it
 /// always returns `Err(DenseBatchedGemmRejection::EnvDisabled)` -- with the

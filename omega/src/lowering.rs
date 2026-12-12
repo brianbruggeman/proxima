@@ -31,7 +31,7 @@ use crate::render::lowers;
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
 pub(crate) mod packed_row;
 pub(crate) mod token_split;
-mod tiled_tile;
+pub(crate) mod tiled_tile;
 
 use tiled_tile::tiled_contraction_tile_for;
 
@@ -1296,7 +1296,7 @@ fn contraction_tile_for(
 fn write_contraction_tile(op: &mut BoundOp, policy: NumericPolicy, grant: &Executes) {
     op.contraction_tile = None;
     let Some(stage) = grant.contraction.and_then(|limits| limits.stage) else {
-        op.contraction_tile = tiled_contraction_tile_for(op, grant);
+        op.contraction_tile = tiled_contraction_tile_for(op, grant).ok();
         return;
     };
     op.contraction_tile = contraction_tile_for(op, policy, grant, ContractionForm::Tiled, stage)

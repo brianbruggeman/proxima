@@ -184,7 +184,7 @@ fn rewrites(
 
 /// An unpacked product picks its weight slot by the flatness of its strides, which a coalesce
 /// rewrites: the shared bind says `Some(Rowwise)` where the coalesced ops say `None`. Metal reads
-/// an absent form as `Rowwise` (`classify_tiled_gemm`), so the comparison reads it the same way;
+/// an absent form as `Rowwise` (`lowered_tiled_block`), so the comparison reads it the same way;
 /// a packed weight's slot is its format and survives every rewrite, so those ops compare raw.
 fn as_metal_reads_the_form(ops: &mut [BoundOp]) {
     ops.iter_mut()

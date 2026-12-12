@@ -1294,7 +1294,7 @@ pub(super) fn expert_grouped_launch_tokens(
 ) -> Option<u64> {
     None
 }
-/// Never invoked: without `metal-grouped-gemm`, [`classify_tiled_gemm`] never
+/// Never invoked: without `metal-grouped-gemm`, [`lowered_tiled_block`] never
 /// returns an expert-grouped block, so [`push_cooperative_reduce_body`]'s
 /// `is_expert_grouped` arm is unreachable -- this exists so that arm
 /// type-checks in that build, the way [`push_tiled_gemm_body`]'s own stub does.
@@ -1744,7 +1744,7 @@ fn grouped_block(
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return None;
     };
-    classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .filter(|block| is_expert_grouped(block) && grouped_route_compacted(block))
 }
@@ -1845,7 +1845,7 @@ pub(super) fn push_grouped_route_prepass_if_compacted(
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return Ok(());
     };
-    let Some(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+    let Some(block) = lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
         .filter(|block| is_expert_grouped(block) && grouped_route_compacted(block))
     else {

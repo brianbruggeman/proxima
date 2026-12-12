@@ -368,7 +368,7 @@ pub(super) fn push_tiled_gemm_body(
     // weight row and asks the codec's `dequantize_*` for sixteen `half` at it,
     // the shape llama.cpp's `kernel_mul_mm` has for every codec
     // (`kernels/mul_mm.metal`, `kernels/dequantize.h`). `tiled_gemm_codec_
-    // chunk_width` is the SAME definition `classify_tiled_gemm` checks against
+    // chunk_width` is the SAME definition `lowered_tiled_block` checks against
     // `tiled_gemm_block_k_chunk_aligned` before admitting an op onto this path,
     // so an admitted op's `block_k` is always either <= this chunk width or a
     // whole multiple of it and `num_chunks` below covers `block_k` exactly
@@ -1378,7 +1378,7 @@ fn push_tiled_gemm_restage_writeback(
     // addressing the `out_offset` computation just above already uses, so a
     // fused GeGLU-shaped (or any other plain, non-broadcast) epilogue reads
     // its extra operands at the exact element `push_tiled_gemm_body` is
-    // about to write. `classify_tiled_gemm`'s own `BroadcastEpilogueNotSupported`
+    // about to write. `lowered_tiled_block`'s own `BroadcastEpilogueNotSupported`
     // gate is what keeps a broadcast-reduce epilogue -- the one shape this
     // write tail cannot express -- from ever reaching this function at all.
     let accumulator_expr = format!("({element_type})out_tile[idx]");
@@ -1402,11 +1402,11 @@ fn push_tiled_gemm_restage_writeback(
     Ok(())
 }
 
-/// Never actually invoked: [`classify_tiled_gemm`]'s own `#[cfg(not(feature
+/// Never actually invoked: [`lowered_tiled_block`]'s own `#[cfg(not(feature
 /// = "metal-tiled-gemm"))]` arm always returns `None`, so no caller ever
 /// holds a `&TiledGemmBlock` to pass here without the feature -- this stub
 /// exists only so [`push_cooperative_reduce_body`]'s `if let Some(block) =
-/// classify_tiled_gemm(...)` arm still type-checks in that build.
+/// lowered_tiled_block(...)` arm still type-checks in that build.
 #[cfg(not(feature = "metal-tiled-gemm"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_tiled_gemm_body(
@@ -2494,7 +2494,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         ..
     } = &resolved.kind
     {
-        if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+        if lowered_tiled_block(resolved, quantized, output_axes, knobs)
             .ok()
             .is_some()
         {
@@ -2670,7 +2670,7 @@ pub(super) fn push_cooperative_reduce_body(
     // `output_index` nor `lane` the way the row-blocked path below does, see
     // `kernel_cache_key`'s own comment for why the two are mutually
     // exclusive by construction.
-    if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
+    if let Ok(block) = lowered_tiled_block(resolved, quantized, output_axes, knobs) {
         if is_expert_grouped(&block) {
             push_expert_grouped_gemm_body(
                 source,
@@ -2705,7 +2705,7 @@ pub(super) fn push_cooperative_reduce_body(
 
     // The dense (unquantized) counterpart, mutually exclusive with the arm
     // above by construction: `classify_dense_batched_gemm` requires BOTH
-    // operands unquantized, `classify_tiled_gemm` requires exactly ONE
+    // operands unquantized, `lowered_tiled_block` requires exactly ONE
     // packed. Same preamble ownership as the arm above.
     if let Ok(block) =
         classify_dense_batched_gemm(resolved, quantized, numeric_policy, output_axes, knobs)

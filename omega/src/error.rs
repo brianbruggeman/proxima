@@ -372,21 +372,21 @@ pub enum EmitError {
     #[error("node {node} packed operand codec {codec} never reaches the row-blocked path")]
     NonKQuantCodec { node: NodeId, codec: &'static str },
 
-    /// `classify_tiled_gemm`'s own `token_axes.is_empty() ||
+    /// `lowered_tiled_block`'s own `token_axes.is_empty() ||
     /// feature_axes.is_empty()` gate already rejects an empty group before
     /// returning `Some`, so `crate::msl::push_tiled_gemm_body` never
     /// legitimately observes an empty `group`.
     #[error("node {node} tiled-GEMM {group} axis group is empty")]
     EmptyAxisGroup { node: NodeId, group: &'static str },
 
-    /// `classify_tiled_gemm` builds `token_axes`/`feature_axes` as a subset
+    /// `lowered_tiled_block` builds `token_axes`/`feature_axes` as a subset
     /// of `output_axes` by construction, so every axis in either group is
     /// guaranteed to appear in `output_axes` when the render side looks it
     /// back up.
     #[error("node {node} tiled-GEMM axis {axis} is not one of the op's output axes")]
     AxisNotInOutputAxes { node: NodeId, axis: u16 },
 
-    /// `classify_tiled_gemm`'s `#[cfg(not(feature = "metal-tiled-gemm"))]`
+    /// `lowered_tiled_block`'s `#[cfg(not(feature = "metal-tiled-gemm"))]`
     /// arm always returns `Err(TiledGemmRejection::FeatureDisabled)`, so no
     /// caller in that build ever holds a `TiledGemmBlock` to render or
     /// dispatch threadgroups for.

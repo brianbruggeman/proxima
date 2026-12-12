@@ -163,7 +163,7 @@ pub(super) fn grid_threads_with_schedule(
                     .iter()
                     .map(|dim| resolved.extents[*dim as usize]),
             )?;
-            if let Ok(block) = classify_tiled_gemm(resolved, quantized, output_axes, knobs) {
+            if let Ok(block) = lowered_tiled_block(resolved, quantized, output_axes, knobs) {
                 // TILED_GEMM_NSG simdgroups per BLOCK_M x BLOCK_N output
                 // tile, tiled over BOTH the feature axis and the token axis
                 // — the amortization the row-blocked path does not do (it
@@ -248,7 +248,7 @@ pub(super) fn grid_threads_with_schedule(
         // `round_zero_reduce_bound`'s own doc: the per-round thread count is
         // whatever the round-0 `Reduce` this fold replaced would dispatch --
         // `GridSpec::depth` (not this) carries the round axis. Delegating
-        // (rather than re-deriving `packed_row_block`/`classify_tiled_gemm`
+        // (rather than re-deriving `packed_row_block`/`lowered_tiled_block`
         // classification here) is what keeps this in lock-step with
         // `render_reduce(round_zero, ..)`'s own dispatch-style decision.
         #[cfg(feature = "metal-moe-mul-mat-id")]

@@ -518,7 +518,7 @@ const fn level_row_block_elements(format: &LevelFormat) -> Option<usize> {
 
 /// `classify_packed_row_block` with the multi-row gathered rejection
 /// optionally lifted and the codec table swapped: `admit_gathered_rows` is only
-/// ever `true` from `classify_tiled_gemm`, whose expert-grouped path selects
+/// ever `true` from `tiled_contraction_tile_for`, whose expert-grouped path selects
 /// the tokens that share one expert itself and so never reuses a weight row
 /// across tokens that route elsewhere, and `extent_multiple` is the calling
 /// path's own codec table ([`row_block_extent_multiple`] here,

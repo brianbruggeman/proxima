@@ -1,16 +1,17 @@
-//! `lower`'s simdgroup contraction tile against the tiled classifier: over every format, dense and
-//! gathered op, token count and knob cell, the two admit the same ops and agree on form, weight
-//! slot and weight format.
+//! The tiled reader against `lower`'s simdgroup contraction tile: over every format, dense and
+//! gathered op, token count and knob cell, the reader admits exactly the ops the lowered tile
+//! admits and agrees on form, weight slot and weight format.
 
 use alloc::vec::Vec;
 
 use proxima_tensor::{ContractionForm, TiledContractionFacts};
 
-use super::emit_and_classify::{classify_tiled_gemm, lowered};
+use super::emit_and_classify::{lowered, lowered_tiled_block};
 use super::tests::{TILED_ADMITTED_TOKENS, gathered_matmul_op, tiled_gemm_op};
 use super::tiled_key_golden_tests::{knob_cells, switched_off_label};
 use super::*;
 use crate::fixture_format::reading_packed;
+use crate::lowering::tiled_tile::tiled_contraction_tile_for;
 
 const REDUCTION: u32 = 256;
 const FEATURES: u32 = 4;
@@ -47,7 +48,7 @@ fn metal_states_no_stage_and_tiled_facts_so_the_two_admissions_never_both_apply(
 }
 
 #[test]
-fn lowered_tile_admits_what_the_tiled_classifier_admits_per_format_cell_and_knob() {
+fn the_tiled_reader_admits_what_the_lowered_tile_admits_per_format_cell_and_knob() {
     let switched = switched_off_label().expect("the tiled switch turns one format off");
     let (mut compared, mut admitted, mut declined) = (0_usize, 0_usize, 0_usize);
     for format in Codec::every().filter(|format| format.packed_len(REDUCTION as usize).is_some()) {
@@ -58,15 +59,21 @@ fn lowered_tile_admits_what_the_tiled_classifier_admits_per_format_cell_and_knob
             let axes = output_axes(&bound);
             for (label, knobs) in knob_cells(format, &switched) {
                 let low = lowered(&bound, NumericPolicy::default(), &knobs);
-                let class = classify_tiled_gemm(&low, &codecs, &axes, &knobs);
+                let read = lowered_tiled_block(&low, &codecs, &axes, &knobs);
                 let tile = low.contraction_tile;
+                let reason = tiled_contraction_tile_for(&low, &executes_for(&knobs));
                 assert_eq!(
-                    class.is_ok(),
+                    read.is_ok(),
                     tile.is_some(),
-                    "{cell} {format:?} knobs={label}: classify {:?}",
-                    class.as_ref().map(drop)
+                    "{cell} {format:?} knobs={label}: reader {:?}",
+                    read.as_ref().map(drop)
                 );
-                if let (Ok(block), Some(tile)) = (&class, tile) {
+                assert_eq!(
+                    reason.is_ok(),
+                    tile.is_some(),
+                    "{cell} {format:?} knobs={label}: admission {reason:?}"
+                );
+                if let (Ok(block), Some(tile)) = (&read, tile) {
                     assert_eq!(tile.weight_slot, block.weight, "{cell} {format:?} {label}");
                     assert_eq!(tile.weight_format, block.codec, "{cell} {format:?} {label}");
                     assert_eq!(

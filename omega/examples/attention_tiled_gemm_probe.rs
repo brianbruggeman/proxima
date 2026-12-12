@@ -1,6 +1,6 @@
 //! Step 1's own ask (ROW 114): which condition rejects each REAL attention
 //! matmul from the tiled-GEMM `simdgroup_matrix` path
-//! ([`omega::msl::classify_tiled_gemm`]), read off the real bound graph a
+//! ([`omega::msl::diagnose_tiled_gemm_block`]), read off the real bound graph a
 //! decode step actually builds -- not a synthetic fixture, not an inferred
 //! guess from the source.
 //!

@@ -1910,7 +1910,7 @@ pub(crate) const fn tiled_decode(codec: Codec) -> Option<TiledDecode> {
 /// K-quant's first 32 elements of its 256-element super-block. `0` for a
 /// codec with no [`tiled_decode`] description, which
 /// [`tiled_gemm_block_k_chunk_aligned`] rejects.
-/// `classify_tiled_gemm`'s admission gate and `push_tiled_gemm_body`'s emitter
+/// `tiled_contraction_tile_for`'s admission gate and `push_tiled_gemm_body`'s emitter
 /// must agree on this value byte-for-byte -- this is the one definition both
 /// read, so they cannot silently drift apart.
 #[cfg(feature = "metal-tiled-gemm")]
@@ -1931,7 +1931,7 @@ pub(crate) const fn tiled_gemm_codec_chunk_width(codec: Codec) -> u64 {
 /// when `block_k <= chunk_width` (a single chunk that exactly covers, or
 /// under-covers with the remainder handled by the loop's own upper bound)
 /// or `block_k` is a whole multiple of `chunk_width` (every chunk fully
-/// covers, none ragged) -- `classify_tiled_gemm` calls this with the SAME
+/// covers, none ragged) -- `tiled_contraction_tile_for` calls this with the SAME
 /// `chunk_width` `push_tiled_gemm_body` computes
 /// ([`tiled_gemm_codec_chunk_width`]) so an admitted op can never reach the
 /// emitter with a ragged combination. The chunk the stager writes is also a

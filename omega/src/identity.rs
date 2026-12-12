@@ -280,7 +280,7 @@ pub(crate) struct MetalOnlyExtras {
     pub softmax_runtime_rows: bool,
     /// `EmitKnobs::tiled_gemm_q4_0`: `true` when
     /// [`crate::msl::push_tiled_gemm_body`] actually rendered its `Codec::
-    /// Q4_0` decode arm for this op (admission on AND `classify_tiled_gemm`'s
+    /// Q4_0` decode arm for this op (admission on AND `lowered_tiled_block`'s
     /// own admission passed). Default ON (unset admits; only explicit `"0"`
     /// disables), so the UNSET-env default now folds the `_tgq0` token below;
     /// the explicit-`"0"` default is what stays byte-identical to before this

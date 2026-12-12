@@ -74,7 +74,7 @@ const fn staged_table<const COUNT: usize>() -> [(NumericFormat, u32); COUNT] {
 
 static DECODE_BLOCK_EXTENT: [(NumericFormat, u32); staged_count()] = staged_table();
 
-/// The tiled-contraction inputs `classify_tiled_gemm` reads today, from the same knobs, feature
+/// The tiled-contraction inputs `tiled_contraction_tile_for` reads today, from the same knobs, feature
 /// gates and constants, so the supplied values equal its inputs by construction.
 fn tiled_facts(knobs: &EmitKnobs) -> TiledContractionFacts {
     TiledContractionFacts {

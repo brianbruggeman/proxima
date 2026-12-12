@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use super::emit_and_classify::{
-    classify_dense_batched_gemm, classify_tiled_gemm, diagnose_dense_batched_gemm_block,
-    diagnose_tiled_gemm_block, lowered,
+    classify_dense_batched_gemm, diagnose_dense_batched_gemm_block, diagnose_tiled_gemm_block,
+    lowered,
 };
 use super::tests::{
     TILED_ADMITTED_BATCH, TILED_ADMITTED_TOKENS, dense_batched_score_shaped_op, gathered_matmul_op,
-    tiled_gemm_op,
+    tiled_block_with_reason, tiled_gemm_op,
 };
 use super::tiled_key_golden_tests::{knob_cells, switched_off_label};
 use super::*;
@@ -158,7 +158,7 @@ fn render_row(
     let diagnose_tiled = diagnose_tiled_gemm_block(bound, &codecs, &axes);
     let diagnose_dense = diagnose_dense_batched_gemm_block(bound, &codecs, numeric, &axes);
     let low = lowered(bound, numeric, knobs);
-    let class_tiled = classify_tiled_gemm(&low, &codecs, &axes, knobs).map(drop);
+    let class_tiled = tiled_block_with_reason(&low, &codecs, &axes, knobs).map(drop);
     let class_dense = classify_dense_batched_gemm(&low, &codecs, numeric, &axes, knobs).map(drop);
     format!(
         "{cell} codec={codec} policy={policy_label} knobs={knob_label} \

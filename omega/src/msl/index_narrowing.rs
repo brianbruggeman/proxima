@@ -26,7 +26,7 @@ pub(super) fn index_family(
             epilogue_operands,
             ..
         } => {
-            if classify_tiled_gemm(resolved, quantized, output_axes, knobs)
+            if lowered_tiled_block(resolved, quantized, output_axes, knobs)
                 .ok()
                 .is_some()
                 || classify_dense_batched_gemm(

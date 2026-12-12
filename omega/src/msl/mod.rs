@@ -80,7 +80,7 @@ pub(crate) use crate::lowering::packed_row::{
 };
 #[cfg(test)]
 pub(crate) use crate::lowering::packed_row::block_rendered_elements;
-#[cfg(any(feature = "metal-tiled-gemm", test))]
+#[cfg(test)]
 use crate::lowering::packed_row::classify_packed_row_block_with;
 #[cfg(test)]
 use crate::lowering::packed_row::row_block_extent_multiple;
@@ -171,6 +171,7 @@ pub(crate) use emit_and_classify::kernel_cache_key_for_grid_with_layout;
 ))]
 pub(crate) use emit_and_classify::validate_attention_variant_storage;
 pub use emit_and_classify::*;
+pub use crate::lowering::tiled_tile::TiledGemmRejection;
 pub use emit_knobs::{EmitKnobs, ReductionLiteral};
 pub(crate) use executes::{
     METAL_ATTENTION, default_packed_row_executes, stated_activation_rows_per_fold,
