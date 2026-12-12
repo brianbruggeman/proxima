@@ -387,7 +387,13 @@ mod tests {
     ) -> BindCensus {
         let binding = binding_profile("flint").expect("the binding defaults parse");
         let runtime = step_input_names(descriptor, &forward.program);
-        bind_census(parsed, &forward.program, &binding, &runtime)
+        bind_census(
+            parsed,
+            &forward.program,
+            &binding,
+            &runtime,
+            descriptor.block_count,
+        )
     }
 
     /// R7: the real capture's 779 tensors are exactly the weights the lowered

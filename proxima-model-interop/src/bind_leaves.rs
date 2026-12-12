@@ -48,7 +48,7 @@ use crate::bind::{
     BoundWeights, aligned_f32_view, as_block, bind_dense_as, bind_gathered_as,
     bind_matmul_weight_as, bind_matmul_weight_paired, bind_matmul_weight_transposed_f32,
     bind_matmul_weight_triple, bind_moe_expert_weights, bind_moe_stacked_experts, bind_native_f32,
-    codec_from_ggml_type, reinterpret_f32,
+    codec_from_ggml_type, metadata_str, metadata_u32_optional_or, reinterpret_f32,
 };
 
 use crate::error::InteropError;
@@ -210,6 +210,11 @@ pub(crate) struct BindCensus {
     /// [`BindingProfile::extra`] entry claims: a weight the checkpoint carries
     /// that the lowered program never reads.
     pub unclaimed_tensors: Vec<String>,
+    /// `blk.{layer}.*` tensors of the draft blocks a header declares beyond
+    /// the trunk (`nextn_predict_layers`), which the trunk program does not
+    /// read: claimed from metadata, never dropped. Empty unless the header
+    /// states the count and trunk plus it is exactly the header's block count.
+    pub draft_layer_tensors: Vec<String>,
 }
 
 impl BindCensus {
@@ -238,12 +243,18 @@ impl BindCensus {
 /// A gathered rank-3 leaf the directory does not name whole is claimed by its
 /// per-expert rows (`blk.{layer}.{projection}.{expert}.weight`), the same
 /// convention [`bind_per_expert_stack`] binds.
+///
+/// `trunk_layers` is the count of blocks the lowered program actually reads
+/// (`ModelDescriptor::block_count`): a header that declares more blocks than
+/// that is claiming its remaining ones as draft layers, and their tensors are
+/// reported in [`BindCensus::draft_layer_tensors`] instead of as unclaimed.
 #[must_use]
 pub(crate) fn bind_census<'parsed>(
     parsed: &'parsed ParsedGguf,
     program: &[Op],
     binding: &BindingProfile,
     runtime_inputs: &[String],
+    trunk_layers: u32,
 ) -> BindCensus {
     let directory: BTreeMap<&'parsed str, &'parsed TensorInfo> = parsed
         .tensors
@@ -307,15 +318,58 @@ pub(crate) fn bind_census<'parsed>(
         }
     }
 
-    let unclaimed_tensors = directory
-        .keys()
-        .filter(|name| !claimed.contains(*name) && !binding.is_unread(name))
-        .map(|name| String::from(*name))
-        .collect();
+    let (draft_layer_tensors, unclaimed_tensors) = split_draft_tensors(
+        &directory,
+        &claimed,
+        binding,
+        draft_layer_range(parsed, trunk_layers),
+    );
     BindCensus {
         unbound_leaves,
         unclaimed_tensors,
+        draft_layer_tensors,
     }
+}
+
+/// The half-open block range `[trunk_layers, block_count)` a header declares as
+/// draft layers, or `None` when it declares none: `nextn_predict_layers` must be
+/// stated positive and trunk plus it must equal the header's own block count.
+/// A disagreement is not guessed past -- the tensors stay unclaimed and the load
+/// refuses them by name.
+fn draft_layer_range(parsed: &ParsedGguf, trunk_layers: u32) -> Option<(u32, u32)> {
+    let family = metadata_str(parsed, "general.architecture").ok()?;
+    let prefix = |name: &str| format!("{family}.{name}");
+    let block_count = metadata_u32_optional_or(parsed, &prefix("block_count"), 0);
+    let nextn = metadata_u32_optional_or(parsed, &prefix("nextn_predict_layers"), 0);
+    (nextn > 0 && trunk_layers.checked_add(nextn) == Some(block_count))
+        .then_some((trunk_layers, block_count))
+}
+
+/// The block index `blk.{layer}.{rest}` names.
+fn block_layer(name: &str) -> Option<u32> {
+    name.strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(layer, _)| layer.parse().ok())
+}
+
+/// Splits the directory tensors nothing claims into `(draft, unclaimed)`:
+/// a `blk.{layer}.*` name inside `draft` is a draft-layer tensor, and every
+/// other one stays unclaimed.
+fn split_draft_tensors<'parsed>(
+    directory: &BTreeMap<&'parsed str, &'parsed TensorInfo>,
+    claimed: &BTreeSet<&'parsed str>,
+    binding: &BindingProfile,
+    draft: Option<(u32, u32)>,
+) -> (Vec<String>, Vec<String>) {
+    directory
+        .keys()
+        .filter(|name| !claimed.contains(*name) && !binding.is_unread(name))
+        .map(|name| String::from(*name))
+        .partition(|name| {
+            draft.is_some_and(|(first, last)| {
+                block_layer(name).is_some_and(|layer| (first..last).contains(&layer))
+            })
+        })
 }
 
 /// The expert count a gathered leaf declares, or `None` when its first extent
@@ -830,6 +884,7 @@ mod tests {
     use super::*;
     use crate::Codec;
     use crate::profiles::binding_profile;
+    use crate::test_support::parsed_header_with_extra_tensors;
 
     fn dims(values: &[u64]) -> ArrayVec<u64, { proxima_gguf::tensor::MAX_DIMS }> {
         values.iter().copied().collect()
@@ -1550,7 +1605,7 @@ mod tests {
         let profile = binding_profile("llama").expect("llama binds with the defaults");
 
         let weights = bind(&bytes, &[], &profile).expect("binds");
-        let census = bind_census(&parsed, &[], &profile, &[]);
+        let census = bind_census(&parsed, &[], &profile, &[], 0);
 
         let [(name, values)] = weights.owned() else {
             panic!("one owned table, got {}", weights.owned().len());
@@ -1558,6 +1613,93 @@ mod tests {
         assert_eq!(name, "rope_freqs.weight");
         assert_eq!(values, &factors);
         assert_eq!(census, BindCensus::default(), "the tensor is claimed");
+    }
+
+    /// A header stating its block count and draft-layer count, carrying one
+    /// attention tensor and one nextn tensor in block 2.
+    fn draft_header(block_count: u32, nextn: u32) -> ParsedGguf {
+        parsed_header_with_extra_tensors(
+            vec![
+                (
+                    "general.architecture",
+                    MetadataValue::String("qwen35moe".into()),
+                ),
+                ("qwen35moe.block_count", MetadataValue::U32(block_count)),
+                ("qwen35moe.nextn_predict_layers", MetadataValue::U32(nextn)),
+            ],
+            2,
+            2,
+            &[
+                ("blk.2.attn_q.weight", 4),
+                ("blk.2.nextn.eh_proj.weight", 4),
+            ],
+        )
+    }
+
+    #[test]
+    fn draft_layer_tensors_are_claimed_by_the_header_not_left_unclaimed() {
+        let parsed = draft_header(3, 1);
+        let mut program = Vec::new();
+        input(&mut program, "token_embd.weight", &[4]);
+
+        let census = bind_census(&parsed, &program, &defaults(), &[], 2);
+
+        assert_eq!(
+            census.draft_layer_tensors,
+            vec![
+                String::from("blk.2.attn_q.weight"),
+                String::from("blk.2.nextn.eh_proj.weight"),
+            ]
+        );
+        assert!(
+            census.unclaimed_tensors.is_empty(),
+            "the draft layer is claimed, got {:?}",
+            census.unclaimed_tensors
+        );
+        assert!(
+            census.first_problem().is_none(),
+            "a draft layer is not a problem"
+        );
+    }
+
+    #[test]
+    fn draft_layer_tensors_stay_unclaimed_without_a_draft_count() {
+        let parsed = draft_header(3, 0);
+        let mut program = Vec::new();
+        input(&mut program, "token_embd.weight", &[4]);
+
+        let census = bind_census(&parsed, &program, &defaults(), &[], 2);
+
+        assert!(
+            census.draft_layer_tensors.is_empty(),
+            "no nextn count, no draft layer"
+        );
+        assert_eq!(
+            census.unclaimed_tensors.len(),
+            2,
+            "both block-2 tensors stay unclaimed, got {:?}",
+            census.unclaimed_tensors
+        );
+    }
+
+    #[test]
+    fn a_draft_count_that_disagrees_with_the_block_count_claims_nothing() {
+        let parsed = draft_header(4, 1);
+        let mut program = Vec::new();
+        input(&mut program, "token_embd.weight", &[4]);
+
+        let census = bind_census(&parsed, &program, &defaults(), &[], 2);
+
+        assert!(
+            census.draft_layer_tensors.is_empty(),
+            "2 trunk + 1 draft is not the header's 4 blocks"
+        );
+        assert_eq!(
+            census.unclaimed_tensors.len(),
+            2,
+            "the disagreement leaves them unclaimed, got {:?}",
+            census.unclaimed_tensors
+        );
     }
 
     #[test]
@@ -1573,7 +1715,7 @@ mod tests {
         let mut program = Vec::new();
         input(&mut program, "token_embd.weight", &[4]);
 
-        let census = bind_census(&parsed, &program, &profile, &[]);
+        let census = bind_census(&parsed, &program, &profile, &[], 0);
         let weights = bind(&bytes, &program, &profile).expect("binds");
 
         assert_eq!(census, BindCensus::default(), "the census accepts both");
@@ -1700,7 +1842,7 @@ mod tests {
 
         let bytes = gguf(&rows);
         let parsed = parse_complete(&bytes).expect("parses");
-        let census = bind_census(&parsed, &program, &defaults(), &[]);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 0);
         assert_eq!(
             census,
             BindCensus::default(),
@@ -1710,7 +1852,7 @@ mod tests {
         // one expert short: the leaf declares two, so the stack cannot be built
         let short = gguf(&rows[..1]);
         let parsed = parse_complete(&short).expect("parses");
-        let census = bind_census(&parsed, &program, &defaults(), &[]);
+        let census = bind_census(&parsed, &program, &defaults(), &[], 0);
         assert_eq!(
             census.unbound_leaves,
             alloc::vec![String::from("blk.0.ffn_gate_exps.weight")],
@@ -1735,7 +1877,7 @@ mod tests {
 
         let plain = gguf(&[]);
         let parsed = parse_complete(&plain).expect("parses");
-        let census = bind_census(&parsed, &program, &profile, &[]);
+        let census = bind_census(&parsed, &program, &profile, &[], 0);
         assert_eq!(
             census.unbound_leaves,
             alloc::vec![String::from("prism.hadamard.signs.8")],
@@ -1744,7 +1886,7 @@ mod tests {
 
         let folded = gguf_with_metadata(&hadamard_metadata(), &[]);
         let parsed = parse_complete(&folded).expect("parses");
-        let census = bind_census(&parsed, &program, &profile, &[]);
+        let census = bind_census(&parsed, &program, &profile, &[], 0);
         assert_eq!(
             census,
             BindCensus::default(),

@@ -17,10 +17,11 @@ use crate::test_support::{
 };
 use proxima_tensor::spec::FamilyProfile;
 
-// blk.40 left the trunk: its tensors are no longer claimed by a trunk layer,
-// and layer 40's leaves no longer exist.
-const CENSUS_UNCLAIMED: usize = 380;
+// blk.40 left the trunk: its 30 tensors are claimed as draft-layer tensors now,
+// so they no longer count as unclaimed, and layer 40's leaves no longer exist.
+const CENSUS_UNCLAIMED: usize = 350;
 const CENSUS_UNBOUND: usize = 201;
+const CENSUS_DRAFT: usize = 30;
 
 /// `qwen3.6:35b-a3b`'s KV-relevant header (`ollama /api/show`,
 /// 2026-09-29): 40 blocks, `head_count_kv` of 2 on every fourth layer
@@ -192,6 +193,7 @@ fn routed_census(parsed: &ParsedGguf, binding: &BindingProfile) -> BindCensus {
         &forward.program,
         binding,
         &step_input_names(&descriptor, &forward.program),
+        descriptor.block_count,
     )
 }
 
@@ -225,15 +227,21 @@ fn a_hyper_connection_header_bind_census_is_measured() {
     let binding = binding_profile(architecture).expect("the binding profile parses");
     let census = routed_census(&parsed, &binding);
     let mut lines = vec![format!(
-        "CENSUS unclaimed={} unbound={}",
+        "CENSUS unclaimed={} unbound={} draft={}",
         census.unclaimed_tensors.len(),
-        census.unbound_leaves.len()
+        census.unbound_leaves.len(),
+        census.draft_layer_tensors.len()
     )];
     lines.extend(folded_counts("UNCLAIMED", &census.unclaimed_tensors));
     lines.extend(folded_counts("UNBOUND", &census.unbound_leaves));
+    lines.extend(folded_counts("DRAFT", &census.draft_layer_tensors));
     assert_eq!(
-        (census.unclaimed_tensors.len(), census.unbound_leaves.len()),
-        (CENSUS_UNCLAIMED, CENSUS_UNBOUND),
+        (
+            census.unclaimed_tensors.len(),
+            census.unbound_leaves.len(),
+            census.draft_layer_tensors.len()
+        ),
+        (CENSUS_UNCLAIMED, CENSUS_UNBOUND, CENSUS_DRAFT),
         "{}",
         lines.join("\n")
     );
