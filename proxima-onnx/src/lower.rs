@@ -107,6 +107,7 @@ mod loss;
 mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
+mod ml_linear;
 mod movement;
 mod non_max_suppression;
 mod non_zero;
@@ -1515,6 +1516,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "NonMaxSuppression",
     "Binarizer",
     "ArrayFeatureExtractor",
+    "LinearRegressor",
     "TreeEnsemble",
     "NonZero",
     "ImageDecoder",
@@ -1777,6 +1779,7 @@ fn lower_node(
         }
         "Binarizer" => ml::lower_binarizer(program, values, fold, node),
         "ArrayFeatureExtractor" => ml::lower_feature_extractor(program, values, fold, node),
+        "LinearRegressor" => ml_linear::lower_linear_regressor(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),

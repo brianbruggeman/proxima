@@ -23,7 +23,7 @@ use super::function::{BodyStep, lower_body};
 use super::{FoldState, LowerError, Value, attr_float, lookup};
 use crate::messages::NodeProto;
 
-fn scope_name(node: &NodeProto<'_>, family: &str, local: &str) -> String {
+pub(super) fn scope_name(node: &NodeProto<'_>, family: &str, local: &str) -> String {
     let scope = node.output.first().copied().unwrap_or(node.name);
     format!("{scope}/{family}/{local}")
 }
