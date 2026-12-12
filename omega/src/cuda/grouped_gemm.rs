@@ -16,9 +16,10 @@ use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, Executes, product_co
 use super::mma_gemm::{GEMM_THREADS, MmaGemm, gemm_tiles, mma_gemm_plan_for};
 use super::target::Target;
 use super::{Codec, CudaGridSpec, CudaKernel, EmitError, gather_slots};
-use crate::backend::cuda::dialect::push_gather_fault_check;
+use crate::backend::cuda::dialect::{Cuda, push_gather_fault_check};
 use crate::lowering::Binding;
 use crate::lowering::weight_slot;
+use crate::render::Dialect;
 use crate::route_compaction::{
     COUNT_HEADER_WORDS, ROUTE_COMPACTION_MISMATCH_FAULT, compaction_words, device_bases, tile_upper_bound,
 };
@@ -100,6 +101,10 @@ pub(super) fn prepass_source(resolved: &BoundOp, plan: &GroupedGemm, entry: &str
     let slot = plan.route.slot;
     let weight = plan.gemm.weight;
     let header = COUNT_HEADER_WORDS;
+    let target = plan.gemm.target;
+    let dialect = Cuda { target };
+    let kernel_keyword = dialect.kernel_keyword();
+    let barrier = dialect.barrier();
     let (_, token_tile) = gemm_tiles(&plan.gemm);
     let mut fetch = String::new();
     fetch.push_str(&format!(
@@ -116,7 +121,7 @@ pub(super) fn prepass_source(resolved: &BoundOp, plan: &GroupedGemm, entry: &str
     ));
     let mut source = String::new();
     source.push_str(&format!(
-        "\nextern \"C\" __global__ void {entry}(\n    const {index_type}* __restrict__ gather_idx{slot},\n    const Uniforms* __restrict__ u_ptr,\n    unsigned int* __restrict__ fault,\n    unsigned int* __restrict__ route_compaction\n) {{\n    const Uniforms u = *u_ptr;\n    const int tid = (int)threadIdx.x;\n    const int warp = tid >> 5;\n    const int lane = tid & 31;\n    const int warps = (int)(blockDim.x >> 5);\n"
+        "\nextern \"C\" {kernel_keyword}{entry}(\n    const {index_type}* __restrict__ gather_idx{slot},\n    const Uniforms* __restrict__ u_ptr,\n    unsigned int* __restrict__ fault,\n    unsigned int* __restrict__ route_compaction\n) {{\n    const Uniforms u = *u_ptr;\n    const int tid = (int)threadIdx.x;\n    const int warp = tid >> 5;\n    const int lane = tid & 31;\n    const int warps = (int)(blockDim.x >> 5);\n"
     ));
     source.push_str("    long long tokens = 1;\n");
     for &position in &plan.gemm.token_positions {
@@ -130,10 +135,10 @@ pub(super) fn prepass_source(resolved: &BoundOp, plan: &GroupedGemm, entry: &str
     source.push_str("            if (expert == 0 && live) {\n");
     push_fault(&mut source, weight, slot);
     source.push_str(&format!(
-        "            }}\n            fetched{weight} = live ? max((long long)0, min(fetched{weight}, u.gather_extent[{slot}] - 1)) : -1ll;\n            tally += __popc(__ballot_sync(PROXIMA_ALL_LANES, fetched{weight} == expert));\n        }}\n        if (lane == 0) {{ route_compaction[{header}ll + expert] = tally; }}\n    }}\n    __syncthreads();\n"
+        "            }}\n            fetched{weight} = live ? max((long long)0, min(fetched{weight}, u.gather_extent[{slot}] - 1)) : -1ll;\n            tally += __popc(__ballot_sync(PROXIMA_ALL_LANES, fetched{weight} == expert));\n        }}\n        if (lane == 0) {{ route_compaction[{header}ll + expert] = tally; }}\n    }}\n    {barrier}\n"
     ));
     source.push_str(&format!(
-        "    if (tid == 0) {{\n        unsigned int running = 0u;\n        unsigned int tile_running = 0u;\n        for (long long expert = 0; expert < experts; ++expert) {{\n            const unsigned int rows = route_compaction[{header}ll + expert];\n            const unsigned int expert_tiles = (rows + {token_tile}u - 1u) / {token_tile}u;\n            route_compaction[{header}ll + experts + expert] = running;\n            route_compaction[tile_start_base + expert] = tile_running;\n            for (unsigned int tile = 0u; tile < expert_tiles; ++tile) {{ route_compaction[tile_expert_base + tile_running + tile] = (unsigned int)expert; }}\n            tile_running += expert_tiles;\n            running += rows;\n        }}\n        route_compaction[0] = running;\n    }}\n    __syncthreads();\n"
+        "    if (tid == 0) {{\n        unsigned int running = 0u;\n        unsigned int tile_running = 0u;\n        for (long long expert = 0; expert < experts; ++expert) {{\n            const unsigned int rows = route_compaction[{header}ll + expert];\n            const unsigned int expert_tiles = (rows + {token_tile}u - 1u) / {token_tile}u;\n            route_compaction[{header}ll + experts + expert] = running;\n            route_compaction[tile_start_base + expert] = tile_running;\n            for (unsigned int tile = 0u; tile < expert_tiles; ++tile) {{ route_compaction[tile_expert_base + tile_running + tile] = (unsigned int)expert; }}\n            tile_running += expert_tiles;\n            running += rows;\n        }}\n        route_compaction[0] = running;\n    }}\n    {barrier}\n"
     ));
     source.push_str(&format!(
         "    for (long long expert = warp; expert < experts; expert += warps) {{\n        unsigned int placed = 0u;\n        const unsigned int offset = route_compaction[{header}ll + experts + expert];\n        for (long long base = 0; base < tokens; base += 32) {{\n            const long long entry = base + lane;\n            const bool live = entry < tokens;\n{fetch}            fetched{weight} = live ? max((long long)0, min(fetched{weight}, u.gather_extent[{slot}] - 1)) : -1ll;\n            const bool hit = fetched{weight} == expert;\n            const unsigned int votes = __ballot_sync(PROXIMA_ALL_LANES, hit);\n            if (hit) {{ route_compaction[list_base + offset + placed + __popc(votes & ((1u << lane) - 1u))] = (unsigned int)entry; }}\n            placed += __popc(votes);\n        }}\n    }}\n}}\n"

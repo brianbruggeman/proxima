@@ -6723,6 +6723,26 @@ mod tests {
     }
 
     #[test]
+    fn grouped_prepass_source_keeps_its_head_and_barrier_count_through_the_dialect() {
+        let experts = 8;
+        let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
+            .expect("minimum fits")
+            * experts
+            + 8;
+        let bound = stacked_expert_op(experts, 128, 512, slots);
+        let codec = grouped_codecs().next().expect("a grouped codec");
+        let (kernels, _) = grouped_pair(&bound, codec).expect("the grouped form is taken");
+        let source = &kernels[0].source;
+        let head = format!("extern \"C\" __global__ void {}(", kernels[0].entry);
+        assert!(source.contains(&head), "the prepass head spells {head:?}");
+        assert_eq!(
+            source.matches("__syncthreads();").count(),
+            4,
+            "the grouped module keeps its base barrier count"
+        );
+    }
+
+    #[test]
     fn a_gathered_expert_product_above_the_grouped_minimum_renders_a_prepass_and_a_grouped_kernel_for_every_decoded_codec()
      {
         let experts = 8;

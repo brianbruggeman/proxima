@@ -35,6 +35,7 @@ use proxima_core::kv_carry::{
 };
 use proxima_primitives::sync::blocking::Mutex;
 
+use crate::backend::cuda::dialect::Cuda;
 use crate::backend::lower_under;
 use crate::bind_plan::{
     BindConfig, Bound, ROW_CLASS_MIN, configured_policy, finish_bound, learn_shapes_template,
@@ -54,7 +55,7 @@ use crate::derived_quantize::ActivationRefusal;
 use crate::kernel_cache_config::KernelCacheConfig;
 use crate::lowering::{Binding, Codec, OperandDtypes, gather_count, program_operand_dtypes};
 use crate::msl::layout_render::{hardware_stage_type, hardware_word};
-use crate::render::carried_format;
+use crate::render::{Dialect, carried_format};
 use crate::resident_identity::{ResidentIdentity, ResidentLedger, ResidentRefusal};
 use proxima_numeric::NumericFormat;
 use proxima_numeric::float_layout::NAMED_LAYOUTS;
@@ -4896,22 +4897,27 @@ fn block_length(block: &QuantizedBlock<'_>) -> usize {
     }
 }
 
+fn add_one_source() -> String {
+    format!(
+        r#"
+        extern "C" {}proxima_add_one(
+            const float *in, float *out, const int *u
+        ) {{
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < u[0]) out[i] = in[i] + 1.0f;
+        }}
+        "#,
+        Cuda { target: Target::CUDA }.kernel_keyword()
+    )
+}
+
 fn add_one_kernel(
     input: NodeId,
     output: NodeId,
     elements: usize,
 ) -> Result<CudaKernel, CudaDriverError> {
     Ok(CudaKernel {
-        source: String::from(
-            r#"
-        extern "C" __global__ void proxima_add_one(
-            const float *in, float *out, const int *u
-        ) {
-            int i = blockIdx.x * blockDim.x + threadIdx.x;
-            if (i < u[0]) out[i] = in[i] + 1.0f;
-        }
-        "#,
-        ),
+        source: add_one_source(),
         entry: String::from("proxima_add_one"),
         bindings: vec![
             Binding::Input(input),
@@ -5003,7 +5009,7 @@ mod tests {
     use super::PoolSchedule;
     use super::{
         CudaDriver, CudaDriverError, CudaFunction, PRECOMPILED_ADD_ONE_PTX, add_one_kernel,
-        block_address, block_length, cached_ptx, cuda_header_dir, cuda_headers_named,
+        add_one_source, block_address, block_length, cached_ptx, cuda_header_dir, cuda_headers_named,
         launch_blocks, packed_bytes, resolve_cuda_include_dir, store_ptx, validate_cuda_dtype,
     };
     use crate::cuda::CudaGridSpec;
@@ -5437,6 +5443,19 @@ mod tests {
 
     const ALTERNATIONS: u64 = 8;
     const INPUT: [f32; 3] = [1.0, 2.0, 3.0];
+
+    #[test]
+    fn add_one_source_matches_the_probe_text_it_replaces_byte_for_byte() {
+        let expected = r#"
+        extern "C" __global__ void proxima_add_one(
+            const float *in, float *out, const int *u
+        ) {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < u[0]) out[i] = in[i] + 1.0f;
+        }
+        "#;
+        assert_eq!(add_one_source(), expected);
+    }
 
     fn add_two_kernel() -> crate::cuda::CudaKernel {
         let mut kernel = add_one_kernel(NodeId(0), NodeId(1), INPUT.len())
