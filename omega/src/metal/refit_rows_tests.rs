@@ -328,7 +328,7 @@ fn a_plan_infers_once_at_build_its_first_row_refit_learns_the_template_and_later
 
     assert_eq!(built, 1, "a plan build infers once, the entry's own inference");
     assert!(first && second, "487 and 300 rows are in the wide class and fit the 512-row arena");
-    assert_eq!(learned, 4, "the first refit infers the build point, two row counts and the joint point");
+    assert_eq!(learned, 3, "the first refit infers the build point and two row counts; the joint point repeats the second row count and is not inferred twice");
     assert_eq!(later, 0, "the second refit takes its shapes and its row binds from the learned template");
 }
 

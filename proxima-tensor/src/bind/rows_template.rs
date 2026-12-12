@@ -365,10 +365,16 @@ pub fn shapes_at(
 /// Fits every extent affine in all symbols from shape inference at the build `symbols`, at two
 /// other row counts when the plan is wide, at each later symbol moved alone, and at every symbol
 /// moved together, so a refit at a new row count and a new kv is [`shapes_at`] without inference.
-/// `None` when inference fails at a point or the extents are not affine.
+/// `None` when inference fails at a point or the extents are not affine. A point repeated by the
+/// walk is inferred once, and `known` is the caller's own shapes at `symbols`, taken as the base
+/// point instead of inferring it again.
 #[cfg(feature = "std")]
 #[must_use]
-pub fn learn_shapes_template(program: &[Op], symbols: &[u64]) -> Option<SymbolsTemplate> {
+pub fn learn_shapes_template(
+    program: &[Op],
+    symbols: &[u64],
+    known: Option<&Shapes>,
+) -> Option<SymbolsTemplate> {
     let wide_rows = learning_rows(symbols.first().copied().unwrap_or(0));
     let moved_alone = |index: usize, value: u64| {
         let mut moved = symbols.to_vec();
@@ -393,9 +399,19 @@ pub fn learn_shapes_template(program: &[Op], symbols: &[u64]) -> Option<SymbolsT
         })
         .collect();
     points.push(joint);
+    let mut distinct: Vec<Vec<u64>> = Vec::with_capacity(points.len());
+    for point in points {
+        if !distinct.contains(&point) {
+            distinct.push(point);
+        }
+    }
+    let points = distinct;
     let inferred: Option<Vec<Shapes>> = points
         .iter()
-        .map(|point| shapes_at(program, point, None).ok())
+        .map(|point| match known {
+            Some(shapes) if point == symbols => Some(shapes.clone()),
+            _ => shapes_at(program, point, None).ok(),
+        })
         .collect();
     let binds: Option<Vec<(&[u64], &Shapes)>> = inferred
         .as_ref()

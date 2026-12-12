@@ -270,7 +270,8 @@ impl CpuStepPlan {
     ) -> Result<PlanState, TensorError> {
         let quantized_weights = class_weights(ops, blocks)?;
         if state.template.is_none() {
-            state.template = bind::learn_shapes_template(ops, &state.symbols);
+            state.template =
+                bind::learn_shapes_template(ops, &state.symbols, Some(&state.prepared.shapes));
         }
         let template = state.template.take();
         let next_shapes = bind::shapes_at(ops, symbols, template.as_ref())?;

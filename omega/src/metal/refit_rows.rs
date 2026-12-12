@@ -59,7 +59,7 @@ pub(super) fn refit_rows(plan: &mut Plan, symbols: &[u64]) -> Result<bool, Metal
 pub(super) fn ensure_shapes_template(plan: &mut Plan) {
     if plan.rebind.learned_shapes.is_none() {
         plan.rebind.learned_shapes =
-            Some(learn_shapes_template(&plan.program, &plan.bound_symbols));
+            Some(learn_shapes_template(&plan.program, &plan.bound_symbols, None));
     }
 }
 

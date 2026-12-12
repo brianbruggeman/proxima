@@ -3246,7 +3246,7 @@ where
     /// learning leaves the lazy learning at the first full refit in place.
     fn learn_rows_at_build(&mut self, symbols: &[u64], numeric_policy: NumericPolicy) {
         let rows = self.bound_rows;
-        *self.shapes_template = learn_shapes_template(&self.program, symbols);
+        *self.shapes_template = learn_shapes_template(&self.program, symbols, None);
         proxima_telemetry::debug!(
             fitted = self.shapes_template.is_some(),
             symbol_count = symbols.len() as u64,
