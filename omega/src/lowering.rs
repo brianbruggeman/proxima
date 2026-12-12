@@ -1,7 +1,9 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::attention_geometry::{attention_form, effective_context_chunk_cap};
+use crate::attention_geometry::{
+    attention_form, attention_row_decision, effective_context_chunk_cap,
+};
 
 use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
@@ -223,6 +225,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
         op.attention_splits = attention_splits(op, policy, executes);
         op.attention_form = attention_form(op, policy, executes);
+        op.attention_row_decision = attention_row_decision(op, executes);
         write_block_quantize_schedule(op, executes);
         let slot = contraction_slot(op);
         let product = slot.and_then(|slot| unit_batched_product_contraction(op, slot));

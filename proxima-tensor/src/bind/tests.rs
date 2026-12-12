@@ -8599,6 +8599,7 @@ mod bound_graph_golden {
             .replace(", attention_per_query_head_grid: false", "")
             .replace(", attention_splits: None", "")
             .replace(", attention_form: None", "")
+            .replace(", attention_row_decision: None", "")
             .replace(", quantize_groups: None", "")
             .replace(", quantize_block_width: None", "")
             .replace(", quantize_refusal: None", "")

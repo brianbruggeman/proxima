@@ -339,6 +339,12 @@ pub struct BoundOp {
     /// `attention_splits`, which the single-range merge reads; stale if the key extents change
     /// after `lower` ran; `None` until then.
     pub attention_form: Option<CachedAttentionForm>,
+    /// The flash and key/value reuse decision `lower` makes for a cached attention op from the
+    /// plan's `Executes::attention_schedule`, e.g. `Some(AttentionRowDecision { flash: false,
+    /// kv_reuse: KvReuse::Off })`. `None` when the op is not a cached attention or `lower` has not
+    /// run. Written by `lower` after `attention_form`; stale if the key extents change after
+    /// `lower` ran.
+    pub attention_row_decision: Option<AttentionRowDecision>,
     /// 32-element groups a block quantize launches over: the extents product over the layout's
     /// block bytes, times its runs, e.g. `Some(2)` for two blocks of one run. `None` when the op
     /// is not a block quantize, the device runs no block quantize, or `lower` has not run.
@@ -1118,6 +1124,7 @@ impl BoundOp {
             attention_per_query_head_grid: false,
             attention_splits: None,
             attention_form: None,
+            attention_row_decision: None,
             quantize_groups: None,
             quantize_block_width: None,
             quantize_refusal: None,
@@ -1727,6 +1734,7 @@ impl BoundOp {
             attention_per_query_head_grid: self.attention_per_query_head_grid,
             attention_splits: self.attention_splits,
             attention_form: self.attention_form,
+            attention_row_decision: self.attention_row_decision,
             quantize_groups: self.quantize_groups,
             quantize_block_width: self.quantize_block_width,
             quantize_refusal: self.quantize_refusal,

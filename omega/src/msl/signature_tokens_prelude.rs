@@ -20,7 +20,7 @@ use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 #[cfg(feature = "metal-attn-variants")]
-use proxima_tensor::{AttentionSchedule, FlashSchedule};
+use proxima_tensor::{AttentionSchedule, FlashSchedule, KvReuse};
 
 pub(super) const SELECTION_THREADGROUP_WIDTH: u64 = 1024;
 
@@ -1854,6 +1854,11 @@ impl AttentionRowSchedule {
     #[cfg(feature = "metal-attn-variants")]
     pub(crate) const fn attention_schedule(self) -> AttentionSchedule {
         AttentionSchedule {
+            kv_reuse: match self.kv_reuse {
+                AttentionKvReuseMode::Legacy => KvReuse::Off,
+                AttentionKvReuseMode::SharedK => KvReuse::SharedK,
+                AttentionKvReuseMode::SharedKv => KvReuse::SharedKv,
+            },
             simdgroups: self.simdgroup_count.explicit_count(),
             tile_rows: self.tile_height.explicit_rows(),
             flash: self.decomposition.flash_schedule(),

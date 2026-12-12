@@ -1,8 +1,9 @@
 use crate::error::EmitError;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
-    AttentionLimits, BoundOp, BoundOpKind, CachedAttentionForm, Executes, FlashSchedule,
-    ScorePlanes, cached_attention_base_operands, decode_split_shape_fits, partial_rotary_fits,
+    AttentionLimits, AttentionRowDecision, BoundOp, BoundOpKind, CachedAttentionForm, Executes,
+    FlashSchedule, KvReuse, ScorePlanes, cached_attention_base_operands, decode_split_shape_fits,
+    partial_rotary_fits,
 };
 
 /// Why the flash decomposition cannot serve a cached-attention op: one variant per admission
@@ -524,6 +525,25 @@ pub fn merged_single_range(kind: &BoundOpKind) -> bool {
         return false;
     };
     has_ninth_operand(kind) && *cached_key_rows == 0 && *planes != ScorePlanes::Whole
+}
+
+/// The row-schedule decision for a cached attention op under the plan's schedule: whether the op
+/// runs [`flash_resolved`], and the requested key/value reuse only where the op's lowered form is
+/// the two-range row-tiled one. `None` for any other op. Read `op.attention_form` after `lower`
+/// wrote it.
+#[must_use]
+pub fn attention_row_decision(op: &BoundOp, executes: &Executes) -> Option<AttentionRowDecision> {
+    if !matches!(op.kind, BoundOpKind::CachedAttention { .. }) {
+        return None;
+    }
+    let kv_reuse = match op.attention_form {
+        Some(CachedAttentionForm::TwoRangeRowTiled { .. }) => executes.attention_schedule.kv_reuse,
+        _ => KvReuse::Off,
+    };
+    Some(AttentionRowDecision {
+        flash: flash_resolved(executes, &op.kind),
+        kv_reuse,
+    })
 }
 
 /// The error a reader raises for a cached attention op with no lowered form, carrying the op's

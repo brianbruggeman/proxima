@@ -35,7 +35,7 @@ pub(crate) fn default_dense_mma_input_layout(
 }
 
 #[cfg(feature = "metal-attn-variants")]
-fn effective_attention_row_schedule(
+pub(super) fn effective_attention_row_schedule(
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
     row_schedule: AttentionRowSchedule,

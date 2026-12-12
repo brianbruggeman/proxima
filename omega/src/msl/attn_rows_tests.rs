@@ -3611,3 +3611,55 @@ fn flash_admission_refuses_an_op_legacy_splits_and_admits_one_it_runs_whole() {
         Ok(())
     );
 }
+
+#[cfg(feature = "metal-attn-variants")]
+#[test]
+fn lowered_attention_row_decision_matches_the_effective_row_schedule_for_every_requested_schedule()
+{
+    assert_default_sizing();
+    let requests = [
+        ("legacy", AttentionRowSchedule::legacy()),
+        ("shared keys", AttentionRowSchedule::shared_k()),
+        ("shared keys and values", AttentionRowSchedule::shared_kv()),
+        ("flash", flash_schedule(AttentionDecomposition::Flash)),
+        (
+            "flash where admitted",
+            flash_schedule(AttentionDecomposition::FlashWhereAdmitted),
+        ),
+    ];
+    let mut compared = 0_u32;
+    let mut flash_cells = 0_u32;
+    let mut reuse_kept = 0_u32;
+    let mut reuse_declined = 0_u32;
+    for policy in [NumericPolicy::llama_relaxed(), NumericPolicy::bit_exact()] {
+        for op in &sweep_ops() {
+            for (label, requested) in requests {
+                let lowered_op = lowered_under(op, policy, requested.attention_schedule());
+                let effective = effective_attention_row_schedule(&lowered_op, policy, requested);
+                let decision = lowered_op
+                    .attention_row_decision
+                    .expect("lower writes a decision for every cached attention op");
+                let kind = &lowered_op.kind;
+                assert_eq!(decision.flash, effective.is_flash(), "{label}: {kind:?}");
+                assert_eq!(
+                    decision.kv_reuse != proxima_tensor::KvReuse::Off,
+                    effective.has_shared_k(),
+                    "{label}: {kind:?}"
+                );
+                assert_eq!(
+                    decision.kv_reuse == proxima_tensor::KvReuse::SharedKv,
+                    effective.is_shared_kv(),
+                    "{label}: {kind:?}"
+                );
+                compared += 1;
+                flash_cells += u32::from(decision.flash);
+                reuse_kept += u32::from(requested.has_shared_k() && effective.has_shared_k());
+                reuse_declined += u32::from(requested.has_shared_k() && !effective.has_shared_k());
+            }
+        }
+    }
+    assert_eq!(
+        (compared, flash_cells, reuse_kept, reuse_declined),
+        (290, 58, 36, 80)
+    );
+}

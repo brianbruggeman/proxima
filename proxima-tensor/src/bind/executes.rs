@@ -665,15 +665,41 @@ pub enum FlashSchedule {
     WhereAdmitted,
 }
 
+/// Which cached keys and values the row-tiled form keeps resident across the query rows of a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvReuse {
+    /// Every row reads its own keys and values.
+    Off,
+    /// Rows share each key block.
+    SharedK,
+    /// Rows share each key block and each value block.
+    SharedKv,
+}
+
+/// The part of a cached attention op's row schedule `lower` decides, written onto
+/// [`BoundOp::attention_row_decision`]: whether the op runs flash, and the key/value reuse the op's
+/// lowered form keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionRowDecision {
+    /// Whether the plan's schedule runs the op as flash.
+    pub flash: bool,
+    /// The reuse requested through [`AttentionSchedule::kv_reuse`], kept only when the lowered form
+    /// is the two-range row-tiled one; [`KvReuse::Off`] otherwise.
+    pub kv_reuse: KvReuse,
+}
+
 /// The per-plan request that changes a cached attention op's form, as the `lower` stage reads it.
 ///
 /// Teaching pointer: the form `lower` writes onto [`BoundOp::attention_form`] is a function of the
 /// op, the policy and [`Executes`]. A schedule is a request the plan makes, not a capability the
 /// device has, and the IR has no other carrier for one, so it rides in [`Executes`] where plan
-/// identity already hashes it. It holds only what moves the form; axes that change kernel text
-/// alone (kv reuse, prefetch, simd topology, query parallelism, MMA precision) are not here.
+/// identity already hashes it. It holds what moves the form or what `lower` resolves per op into
+/// [`AttentionRowDecision`]; axes that change kernel text alone (prefetch, simd topology, query
+/// parallelism, MMA precision) are not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttentionSchedule {
+    /// The key/value reuse the plan asks for; `lower` keeps it only where the form admits it.
+    pub kv_reuse: KvReuse,
     /// Simdgroups per row-tiled threadgroup the plan fixes, e.g. `Some(4)`; `None` leaves the Legacy search.
     pub simdgroups: Option<u64>,
     /// Query rows per row-tiled threadgroup the plan fixes, e.g. `Some(8)`; `None` leaves the Legacy tile height.
@@ -687,6 +713,7 @@ pub struct AttentionSchedule {
 impl AttentionSchedule {
     /// The Legacy schedule: no override, no flash, whole planes row-tiled.
     pub const NEUTRAL: Self = Self {
+        kv_reuse: KvReuse::Off,
         simdgroups: None,
         tile_rows: None,
         flash: FlashSchedule::Off,
@@ -697,6 +724,11 @@ impl AttentionSchedule {
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
         Self {
+            kv_reuse: match (self.kv_reuse, other.kv_reuse) {
+                (KvReuse::SharedK, KvReuse::SharedK) => KvReuse::SharedK,
+                (KvReuse::SharedKv, KvReuse::SharedKv) => KvReuse::SharedKv,
+                _ => KvReuse::Off,
+            },
             simdgroups: match (self.simdgroups, other.simdgroups) {
                 (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
