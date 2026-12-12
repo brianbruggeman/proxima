@@ -309,6 +309,9 @@ pub(crate) fn prepare_lowered(
     // layout correction) has already read the original axes, and everything below (schedule,
     // retirement, kernel selection, emission, dispatch) sees one coalesced view of each fold
     coalesce_reduce_dims(&mut resolved);
+    // the schedule `lower` wrote over the pre-rewrite axes (the packed-row block's axis indices
+    // among them) is stale once prune, twin fusion or coalescing changed an op's extents
+    crate::lowering::lower(&mut resolved, numeric_policy, &context.facts);
     #[cfg(feature = "instrument")]
     counter!(PREPARE_OPTIMIZE_TICKS, elapsed_ticks(optimize_started));
 

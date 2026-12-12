@@ -1,8 +1,10 @@
 //! Metal binds and lowers once, inside `bind_and_lower`, then runs its own rewrites (dead-op
 //! prune, placed-output promotion, twin fusion, reduce-dim coalescing, wavefront reorder). The
-//! old shape bound, ran those rewrites, and lowered last. `lower` must read nothing the rewrites
-//! change, so both orders must hand the arena the same ops, reduce fields included.
+//! old shape bound, ran those rewrites, and lowered last. The reduce fields read nothing the
+//! rewrites change, so both orders hand the arena the same ops; the packed-row block names axes
+//! the coalesce renumbers, so `prepare_lowered` lowers again after the rewrites.
 
+use proxima_numeric::codec::Codec;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::bind::{fuse_twin_elementwise, prune_dead};
 use proxima_tensor::spec::{
@@ -250,4 +252,118 @@ fn lowering_inside_the_shared_bind_equals_lowering_after_metals_rewrites() {
         coalesced > 0,
         "no fixture coalesced a fold, so coalescing was never compared"
     );
+}
+
+const PROJECTION_ROWS: u32 = 8;
+const PROJECTION_REDUCTION: u32 = 256;
+
+/// A weight `[rows, reduction]` times an activation `[reduction, 1]`, summed over the reduction:
+/// the unit token axis the coalesce removes.
+fn packed_projection_program(weight_dtype: DType, activation_dtype: DType) -> (Vec<Op>, NodeId) {
+    use proxima_tensor::{IndexMap, Keep, Reduce, map};
+    let (rows, reduction) = (PROJECTION_ROWS, PROJECTION_REDUCTION);
+    let mut program = Vec::new();
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype: weight_dtype,
+            shape: vec![Extent::Static(rows), Extent::Static(reduction)],
+            name: None,
+        },
+    );
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: activation_dtype,
+            shape: vec![Extent::Static(reduction), Extent::Static(1)],
+            name: None,
+        },
+    );
+    let product = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: activation_dtype,
+            body: ScalarOp::Multiply,
+            operands: vec![
+                (weight, IndexMap::Affine(map::projection(3, &[0, 2]))),
+                (activation, IndexMap::Affine(map::projection(3, &[2, 1]))),
+            ],
+            name: None,
+        },
+    );
+    let sum = append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype: activation_dtype,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: product,
+            in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+            out_map: IndexMap::Affine(map::projection(3, &[0, 1])),
+            keep: Keep::Reduce,
+            name: None,
+        }),
+    );
+    (program, sum)
+}
+
+#[test]
+fn a_packed_projection_reaches_emit_with_the_block_of_its_coalesced_axes() {
+    let facts = executes();
+    let word = DType::Layout(facts.word_layout.expect("metal states its word layout"));
+    let (program, root) = packed_projection_program(word, word);
+    let activation = vec![0.5; PROJECTION_REDUCTION as usize];
+    let (mut admitted, mut planned, mut refusals) = (0, 0, Vec::new());
+    for codec in Codec::ALL.iter().filter(|codec| codec.block_layout().is_some()) {
+        let elements = (PROJECTION_ROWS * PROJECTION_REDUCTION) as usize;
+        let Some(len) = codec.packed_len(elements) else {
+            continue;
+        };
+        let weights = vec![0u8; len];
+        let blocks = [
+            QuantizedBlock::Packed {
+                codec: *codec,
+                bytes: &weights,
+            },
+            QuantizedBlock::from(activation.as_slice()),
+        ];
+        let plan = match super::execute_and_hazards::plan_with_placed_inputs(
+            &program,
+            &[],
+            &blocks,
+            &[root],
+            (NumericPolicy::default(), None),
+            &[],
+            (true, false),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                refusals.push(format!("{codec:?}: {error:?}"));
+                continue;
+            }
+        };
+        planned += 1;
+        for op in plan
+            .prepared
+            .resolved
+            .iter()
+            .filter(|op| op.operand_formats().any(|format| format.is_some()))
+        {
+            let formats: Vec<_> = op.operand_formats().collect();
+            let expected =
+                crate::lowering::packed_row::classify_packed_row_block_facts(op, &formats, &facts)
+                    .ok();
+            assert_eq!(
+                op.packed_row_block, expected,
+                "{codec:?}: the block names the axes of the op emit renders, not of the op `lower` first saw"
+            );
+            assert_eq!(op.extents.len(), 2, "{codec:?}: the unit token axis coalesces away");
+            admitted += usize::from(expected.is_some());
+        }
+    }
+    assert!(
+        planned > 0,
+        "no packed format planned, so nothing was compared: {refusals:?}"
+    );
+    assert!(admitted > 0, "no packed format was admitted to the row-blocked form");
 }
