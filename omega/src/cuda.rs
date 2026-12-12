@@ -7045,10 +7045,12 @@ mod tests {
     #[test]
     fn a_grouped_expert_product_under_input_rounding_keeps_the_split_activation_for_every_int8_weight()
      {
+        let experts = 8;
         let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
             .expect("minimum fits")
+            * experts
             + 16;
-        let bound = stacked_expert_op(8, 128, 512, slots);
+        let bound = stacked_expert_op(experts, 128, 512, slots);
         let policy = NumericPolicy::bit_exact()
             .with_reassociation(true)
             .with_input_rounding(true);
