@@ -85,7 +85,9 @@ fn check_case(
                     "{label} weight format"
                 );
             }
-            if staged_matvec_plan(Target::CUDA, &lowered_op, &quantized).is_none() {
+            let staged = StagedMatvec::spell(Target::CUDA, &lowered_op)
+                .expect("a tiled op's staged schedule is spelled or absent");
+            if staged.is_none() {
                 let int8_expected = tile
                     .int8_slab_chunks
                     .map(|chunks| format!("s8c{chunks}"));

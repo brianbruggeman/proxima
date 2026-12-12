@@ -8,11 +8,11 @@ use proxima_numeric::block_layout::BlockLayout;
 use proxima_tensor::{BoundOp, BoundOpKind, NodeId, ProductContraction, axis_ownership};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
-use super::block_quantize::consumer_missing;
 use super::target::Target;
 use super::int8_gemm::{activation_block_offset, activation_code_offset, activation_code_words, activation_scale_offset};
 use super::{
-    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots, reduction_dims,
+    CudaGridSpec, CudaKernel, EmitError, STAGED_GATHER_TOKEN, STAGED_SLOT_ACTIVATION_TOKEN,
+    WARP_SIZE, gather_slots, reduction_dims,
 };
 use crate::backend::cuda::dialect::{Cuda, push_gather_fault_check};
 use crate::lowering::{Binding, reduced_run_is_contiguous};
@@ -78,64 +78,89 @@ impl StagedMatvec {
     }
 }
 
-fn readable_activation_layout(activation: &Codec) -> Option<BlockLayout> {
-    let layout = activation.block_layout()?;
-    consumer_missing(&layout).ok()?;
-    Some(layout)
+/// The text token of the staged matvec an op was lowered as, `None` when it was not: rows per
+/// warp, where the activation lives and the gather and per-slot flags, all read from the op's
+/// lowered fields. It spells nothing, so a lowered op whose dot this target cannot spell still
+/// names its plan here and fails in [`StagedMatvec::spell`] where the text is built.
+pub(super) fn staged_matvec_text_token(resolved: &BoundOp) -> Option<String> {
+    let rows = resolved.staged_matvec_rows?;
+    let operands = resolved.staged_matvec_operands.as_ref()?;
+    let source = match (operands.external.is_some(), resolved.staged_matvec_in_group_memory) {
+        (true, _) => "q",
+        (false, false) => "g",
+        (false, true) => "",
+    };
+    let gathered = match gather_slots(resolved).get(operands.weight).copied().flatten() {
+        Some(_) => STAGED_GATHER_TOKEN,
+        None => "",
+    };
+    let per_slot = if resolved.staged_matvec_per_gather_slot {
+        STAGED_SLOT_ACTIVATION_TOKEN
+    } else {
+        ""
+    };
+    Some(format!(
+        "_smv{STAGED_WARPS}x{rows}{source}{gathered}{per_slot}_gid64c9"
+    ))
 }
 
-/// The spelling of an op `omega::lower` scheduled as a staged matvec: whether it stages, its
-/// rows per warp, and where the activation lives are read from the op's lowered fields; what is
-/// built here is only what the text needs (the dot shape, the external activation layout, the
-/// gather slot). `block_dot_i8` and `readable_activation_layout` returning `None` are render
-/// refusals: this target cannot spell that dot or read that pre-quantized activation.
-pub(super) fn staged_matvec_plan(
-    target: Target,
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-) -> Option<StagedMatvec> {
-    let rows = usize::try_from(resolved.staged_matvec_rows?).ok()?;
-    let BoundOpKind::Reduce { output_axes, operands, .. } = &resolved.kind else {
-        return None;
-    };
-    let (weight_slot, activation_slot, codec, external) = match quantized {
-        [Some(codec), None] => (0, 1, *codec, None),
-        [None, Some(codec)] => (1, 0, *codec, None),
-        [Some(codec), Some(activation)] if activation.is_quantized_activation() && !codec.is_quantized_activation() => {
-            (0, 1, *codec, Some(readable_activation_layout(activation)?))
-        }
-        [Some(activation), Some(codec)] if activation.is_quantized_activation() && !codec.is_quantized_activation() => {
-            (1, 0, *codec, Some(readable_activation_layout(activation)?))
-        }
-        _ => return None,
-    };
-    let dot = block_dot_i8(target, &codec.block_layout()?)?;
-    let reduce_dims = reduction_dims(resolved, output_axes);
-    if reduce_dims.is_empty() {
-        return None;
+impl StagedMatvec {
+    /// Spells the staged matvec `omega::lower` scheduled for `resolved`: the slots, rows,
+    /// staging and activation placement are read from its lowered fields and decided nowhere
+    /// here; only the dot shape (render text) is built. `Ok(None)` is an op lower did not
+    /// schedule as staged; a scheduled op whose dot this target cannot spell is an error.
+    pub(super) fn spell(
+        target: Target,
+        resolved: &BoundOp,
+    ) -> Result<Option<StagedMatvec>, EmitError> {
+        let (Some(rows), Some(operands)) = (
+            resolved.staged_matvec_rows,
+            resolved.staged_matvec_operands.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let unspelled = |kind| EmitError::CudaUnsupportedOpKind {
+            node: resolved.node,
+            kind,
+        };
+        let BoundOpKind::Reduce { output_axes, operands: layouts, .. } = &resolved.kind else {
+            return Err(unspelled("staged_matvec_not_a_reduce"));
+        };
+        let dot = resolved
+            .operand_formats()
+            .nth(operands.weight)
+            .flatten()
+            .and_then(|codec| codec.block_layout())
+            .and_then(|layout| block_dot_i8(target, &layout))
+            .ok_or(unspelled("staged_matvec_dot_not_spelled"))?;
+        let reduce_dims = reduction_dims(resolved, output_axes);
+        let reduce_extents: Vec<u64> = reduce_dims
+            .iter()
+            .map(|dim| resolved.extents.get(usize::from(*dim)).copied())
+            .collect::<Option<_>>()
+            .ok_or(unspelled("staged_matvec_reduction_not_lowered"))?;
+        let (_, activation_layout, _, _) = layouts
+            .get(operands.activation)
+            .ok_or(unspelled("staged_matvec_reduction_not_lowered"))?;
+        Ok(Some(StagedMatvec {
+            weight_slot: operands.weight,
+            gather: gather_slots(resolved).get(operands.weight).copied().flatten(),
+            activation_per_slot: resolved.staged_matvec_per_gather_slot,
+            activation_slot: operands.activation,
+            contiguous_activation: reduced_run_is_contiguous(
+                activation_layout,
+                &reduce_dims,
+                &reduce_extents,
+            ),
+            reduction: reduce_extents.iter().product(),
+            reduce_dims,
+            reduce_extents,
+            scratch: operands.external.is_none() && !resolved.staged_matvec_in_group_memory,
+            external: operands.external,
+            rows: usize::try_from(rows).map_err(|_| unspelled("staged_matvec_reduction_not_lowered"))?,
+            dot,
+        }))
     }
-    let reduce_extents: Vec<u64> = reduce_dims
-        .iter()
-        .map(|dim| resolved.extents.get(usize::from(*dim)).copied())
-        .collect::<Option<_>>()?;
-    let reduction: u64 = reduce_extents.iter().product();
-    let (_, activation_layout, _, _) = operands.get(activation_slot)?;
-    let contiguous_activation = reduced_run_is_contiguous(activation_layout, &reduce_dims, &reduce_extents);
-    let gather = gather_slots(resolved).get(weight_slot).copied().flatten();
-    Some(StagedMatvec {
-        weight_slot,
-        gather,
-        activation_per_slot: resolved.staged_matvec_per_gather_slot,
-        activation_slot,
-        reduce_dims,
-        contiguous_activation,
-        reduce_extents,
-        reduction,
-        scratch: external.is_none() && !resolved.staged_matvec_in_group_memory,
-        external,
-        rows,
-        dot,
-    })
 }
 
 /// Threads to launch: one block per `STAGED_WARPS * rows_per_warp` output rows.
@@ -700,7 +725,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::cuda::{EmitDevice, executes_on};
+    use crate::cuda::{Codec, EmitDevice, executes_on};
     use crate::fixture_format::reading_packed;
     use crate::lowering::lower;
 
@@ -915,8 +940,9 @@ mod tests {
                 let mut lowered = [op.clone()];
                 lower(&mut lowered, policy, &grant);
                 let [lowered] = lowered;
-                let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
-                let plan = staged_matvec_plan(target, &lowered, &quantized);
+                let plan = StagedMatvec::spell(target, &lowered).unwrap_or_else(|error| {
+                    panic!("a lowered staged matvec is spelled: {error:?} {:?}", op.operands())
+                });
                 compared += 1;
                 if target == Target::HIP {
                     assert_eq!(
@@ -934,19 +960,21 @@ mod tests {
                         let operands = lowered.staged_matvec_operands.as_ref().expect(
                             "an admitted staged matvec carries the operand slots lower decided",
                         );
-                        assert_eq!(
-                            operands.weight, plan.weight_slot,
-                            "lowered weight slot is the plan's: {:?}",
+                        let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+                        assert!(
+                            formats[plan.weight_slot].is_some_and(|codec| !codec.is_quantized_activation()),
+                            "the weight slot holds the packed codec: {:?}",
                             op.operands()
                         );
                         assert_eq!(
-                            operands.activation, plan.activation_slot,
-                            "lowered activation slot is the plan's: {:?}",
+                            plan.external.is_some(),
+                            formats[plan.activation_slot].is_some(),
+                            "an external layout exactly when the activation arrives pre-quantized: {:?}",
                             op.operands()
                         );
                         assert_eq!(
-                            operands.external, plan.external,
-                            "lowered external layout is the plan's: {:?}",
+                            plan.external, operands.external,
+                            "the spelled external layout is the lowered one: {:?}",
                             op.operands()
                         );
                         assert!(
@@ -966,7 +994,7 @@ mod tests {
                         declined += 1;
                         assert_eq!(
                             lowered.staged_matvec_rows, None,
-                            "an op lowered as staged is a render refusal on CUDA: {:?}",
+                            "spell declines only an op lower did not schedule as staged: {:?}",
                             op.operands()
                         );
                         assert_eq!(

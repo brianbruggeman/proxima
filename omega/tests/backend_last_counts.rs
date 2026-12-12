@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 15;
+const BACKEND_DECISIONS: usize = 14;
 const KERNEL_BODY_FILES: usize = 18;
 const INFER_SITES: usize = 18;
 const BIND_SITES: usize = 5;
@@ -33,14 +33,9 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 15] = [
+const DECISION_SITES: [DecisionSite; 14] = [
     site("2.4", &[MSL_EMIT], "fn classify_tiled_gemm("),
     site("2.4", &[MSL_EMIT], "fn classify_dense_batched_gemm("),
-    site(
-        "2.3",
-        &["omega/src/cuda/staged_matvec.rs"],
-        "fn staged_matvec_plan(",
-    ),
     site("2.5", &[MSL_EMIT], "fn grid_spec_with_tile_height("),
     site("2.5", &[MSL_EMIT], "fn metal_specialization("),
     site("2.5", &["omega/src/cuda.rs"], "fn extent_fields("),

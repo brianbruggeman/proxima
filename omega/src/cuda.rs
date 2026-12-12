@@ -125,7 +125,8 @@ use split_attention::{
     render_combine, split_chunks, split_pass, split_scratch_len, split_scratch_node,
 };
 use staged_matvec::{
-    STAGED_THREADS, push_staged_matvec_body, staged_matvec_plan, staged_matvec_threads,
+    STAGED_THREADS, StagedMatvec, push_staged_matvec_body, staged_matvec_text_token,
+    staged_matvec_threads,
     staged_prepass, staged_prepass_grid, staged_scratch_len, staged_scratch_node,
 };
 
@@ -605,8 +606,7 @@ fn reject_unserved_prequantized(
     quantized: &[Option<Codec>],
 ) -> Result<(), EmitError> {
     let staged = target.card_asm
-        && staged_matvec_plan(target, resolved, quantized)
-            .is_some_and(|plan| plan.external.is_some());
+        && StagedMatvec::spell(target, resolved)?.is_some_and(|plan| plan.external.is_some());
     let tiled = if target.card_asm {
         gemm_from_tile(target, resolved, ContractionForm::Tiled)?
     } else {
@@ -637,7 +637,7 @@ fn prologue_kernels(
         return Ok(Vec::new());
     }
     match (
-        staged_matvec_plan(target, resolved, quantized),
+        StagedMatvec::spell(target, resolved)?,
         split_chunks(&resolved.kind, device),
     ) {
         (Some(plan), _) if plan.scratch => {
@@ -675,10 +675,11 @@ fn extent_fields(
         None
     };
     let reduce_width = cooperative_width(target, resolved, quantized);
-    let staged = target
-        .card_asm
-        .then(|| staged_matvec_plan(target, resolved, quantized))
-        .flatten();
+    let staged = if target.card_asm {
+        StagedMatvec::spell(target, resolved)?
+    } else {
+        None
+    };
     let kind = resolved.kind.name();
     let grid = if matches!(resolved.kind, BoundOpKind::BlockQuantize { .. }) {
         if let Some(kind) = resolved.quantize_refusal {
@@ -1048,15 +1049,11 @@ pub(crate) fn refit_grid_on_target(
         return Ok(());
     }
     let quantized = new.operand_formats().collect::<Vec<_>>();
-    let staged = target
-        .card_asm
-        .then(|| {
-            new.launches()
-                .then(|| staged_matvec_plan(target, new, &quantized))
-                .flatten()
-        })
-        .flatten()
-        .filter(|plan| plan.scratch);
+    let staged = if target.card_asm && new.launches() {
+        StagedMatvec::spell(target, new)?.filter(|plan| plan.scratch)
+    } else {
+        None
+    };
     match (staged, kernel.prologue.as_mut_slice()) {
         (Some(plan), [prepass]) => {
             let (grid, extra_outputs) =
@@ -2280,31 +2277,12 @@ fn text_plan_token(
     quantized: &[Option<Codec>],
     row_tile: Option<(usize, usize)>,
 ) -> String {
-    let revision = if let Some(plan) = target
+    let revision = if let Some(token) = target
         .card_asm
-        .then(|| staged_matvec_plan(target, resolved, quantized))
+        .then(|| staged_matvec_text_token(resolved))
         .flatten()
     {
-        let source = match (plan.scratch, plan.external.is_some()) {
-            (_, true) => "q",
-            (true, false) => "g",
-            (false, false) => "",
-        };
-        let gathered = if plan.gather.is_some() {
-            STAGED_GATHER_TOKEN
-        } else {
-            ""
-        };
-        let per_slot = if plan.activation_per_slot {
-            STAGED_SLOT_ACTIVATION_TOKEN
-        } else {
-            ""
-        };
-        format!(
-            "_smv{}x{}{source}{gathered}{per_slot}_gid64c9",
-            staged_matvec::STAGED_WARPS,
-            plan.rows
-        )
+        token
     } else if let Some(tile) = target
         .card_asm
         .then(|| {
@@ -3918,10 +3896,11 @@ fn render_reduce(
         .iter()
         .zip(quantized)
         .all(|(&token, codec)| codec.is_some() || token == element_type);
-    let staged = (target.card_asm && uniform_inputs)
-        .then(|| staged_matvec_plan(target, resolved, quantized))
-        .flatten()
-        .filter(|_| grouped.is_none());
+    let staged = if target.card_asm && uniform_inputs && grouped.is_none() {
+        StagedMatvec::spell(target, resolved)?
+    } else {
+        None
+    };
     let planned = if target.card_asm && uniform_inputs && staged.is_none() && grouped.is_none()
     {
         gemm_from_tile(target, resolved, ContractionForm::Tiled)?
@@ -5281,12 +5260,11 @@ mod tests {
             "an empty output row set dispatches nothing"
         );
         let policy = NumericPolicy::default().with_activation_quantization(true);
-        let quantized = bound.operand_formats().collect::<Vec<_>>();
-        let plan = staged_matvec_plan(
+        let plan = StagedMatvec::spell(
             Target::CUDA,
             &lowered(&bound, policy, &executes(&Target::CUDA)),
-            &quantized,
         )
+        .expect("the empty shape's staged dot is spelled")
         .expect("the empty shape still takes the staged plan");
         assert_eq!(
             staged_matvec_threads(&bound, &plan),
