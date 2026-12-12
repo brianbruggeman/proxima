@@ -27,7 +27,7 @@ fn hyper_connection_checkpoint_profile_names_its_open_fields() {
             assert_eq!(architecture, "qwen4exp");
             assert_eq!(
                 fields,
-                "embedding_scale, routed_gating, activation, score_scale_inverse_sqrt_head_dim, value_norm, rope_layout, ssm_v_head_reordered"
+                "embedding_scale, routed_gating, activation, score_scale_inverse_sqrt_head_dim, value_norm, rope_layout, ssm_v_head_reordered, recurrent_output_gate"
             );
         }
         other => panic!("expected the Unresolved facts refusal, got {other:?}"),
@@ -86,7 +86,7 @@ fn a_hyper_connection_checkpoint_with_no_row_reports_its_open_fields() {
                 assert_eq!(architecture, "qwen4exp");
                 assert_eq!(
                     fields,
-                    "embedding_scale, routed_gating, activation, score_scale_inverse_sqrt_head_dim, value_norm, rope_layout, ssm_v_head_reordered"
+                    "embedding_scale, routed_gating, activation, score_scale_inverse_sqrt_head_dim, value_norm, rope_layout, ssm_v_head_reordered, recurrent_output_gate"
                 );
             }
             other => panic!("expected the Unresolved facts refusal, got {other:?}"),

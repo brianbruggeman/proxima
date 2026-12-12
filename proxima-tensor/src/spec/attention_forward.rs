@@ -2867,6 +2867,7 @@ pub fn gqa_cached_forward_program_with_experts_and_layer_taps(
         recurrence: None,
         schedule_source: ScheduleSource::SlidingPattern,
         ssm_v_head_reordered: false,
+        recurrent_output_gate: GdnOutputGate::default(),
     };
     let mut descriptor = gqa_descriptor_from_shape(
         vocab,
@@ -3130,6 +3131,7 @@ pub fn recurrent_interval_forward_program_with_last_row(
         ssm_epsilon: rms_eps,
         v_head_reordered: false,
         ssm_out_head_major: false,
+        recurrent_output_gate: GdnOutputGate::default(),
         hadamard_block: 0,
         hadamard_gdn_v_grouped: false,
         hadamard_latent_embedding: false,

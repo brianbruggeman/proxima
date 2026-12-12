@@ -24,8 +24,8 @@ use proxima_gguf::value::{MetadataArray, MetadataValue};
 #[cfg(feature = "toml")]
 use proxima_tensor::spec::DECODER_ONLY_TOML;
 use proxima_tensor::spec::{
-    Activation, EmbeddingScale, ExpertGatingFunc, FfnCombination, ParallelDenseMoeConfig, RecurrenceProfile,
-    RopeLayout, ScheduleSource, expert_gating_func,
+    Activation, EmbeddingScale, ExpertGatingFunc, FfnCombination, GdnOutputGate,
+    ParallelDenseMoeConfig, RecurrenceProfile, RopeLayout, ScheduleSource, expert_gating_func,
 };
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -100,6 +100,7 @@ pub struct ProfileFacts {
     pub recurrence: Slot<Option<RecurrenceProfile>>,
     pub schedule_source: Slot<ScheduleSource>,
     pub ssm_v_head_reordered: Slot<bool>,
+    pub recurrent_output_gate: Slot<GdnOutputGate>,
 }
 
 impl ProfileFacts {
@@ -140,6 +141,10 @@ impl ProfileFacts {
             (
                 "ssm_v_head_reordered",
                 self.ssm_v_head_reordered.is_unresolved(),
+            ),
+            (
+                "recurrent_output_gate",
+                self.recurrent_output_gate.is_unresolved(),
             ),
         ];
         table
@@ -301,6 +306,7 @@ pub fn infer_profile(
         recurrence: recurrence(&reading),
         schedule_source: schedule_source(&reading),
         ssm_v_head_reordered: ssm_order(&reading),
+        recurrent_output_gate: recurrent_gate(&reading),
     })
 }
 
@@ -429,6 +435,16 @@ fn ssm_order(reading: &Reading) -> Slot<bool> {
                 .and_then(Json::as_bool),
         ),
     }
+}
+
+/// The output gate of a recurrent header, which no header states: a
+/// non-recurrent checkpoint has no such field, so it is never named open.
+fn recurrent_gate(reading: &Reading) -> Slot<GdnOutputGate> {
+    if !reading.dialect.roles.contains_key("ssm_state") || reading.flag("ssm_state") == Some(false)
+    {
+        return Slot::NotApplicable;
+    }
+    Slot::Unresolved
 }
 
 /// The `{arch}.*` metadata of `parsed` as a JSON object with the prefix

@@ -1618,11 +1618,12 @@ pub fn sigmoid(
 /// (fused QKVZ, causal conv, delta-rule recurrence) is identical between the
 /// two checkpoints.
 /// [`append_delta_net_mixer`]'s output-gate selector -- see
-/// [`recurrent_interval_forward_program`] for the worked example passing
-/// [`GdnOutputGate::Silu`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`recurrent_interval_forward_program`] for the worked example reading
+/// [`ModelDescriptor::recurrent_output_gate`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum GdnOutputGate {
     /// `recurrent_interval_forward_program`'s own GDN layers (llama.cpp's hybrid-model source, lines 243-250).
+    #[default]
     Silu,
     /// qwen4exp's GDN layers (reference: PR 27742 line 2895-2897) -- no
     /// production call site in this crate (that forward-program assembly is

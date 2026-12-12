@@ -129,6 +129,7 @@ pub fn descriptor_from_architecture(
         ssm_epsilon: architecture.rms_epsilon,
         v_head_reordered: architecture.v_head_reordered,
         ssm_out_head_major: architecture.v_head_reordered,
+        recurrent_output_gate: profile.recurrent_output_gate,
         hadamard_block: 0,
         hadamard_gdn_v_grouped: false,
         hadamard_latent_embedding: false,

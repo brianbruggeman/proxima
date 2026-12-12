@@ -280,6 +280,13 @@ pub struct ModelDescriptor {
     /// emits garbage grouped (793-l5-q36-fix.json vs 793-l5-q36-base.json).
     #[serde(default)]
     pub ssm_out_head_major: bool,
+    /// The elementwise function on the recurrent layer's output gate before it
+    /// scales the normed state readout (`append_delta_net_mixer`'s own
+    /// `output_gate`).
+    #[cfg_attr(feature = "config", setting(skip))]
+    #[cfg_attr(feature = "config", builder(default))]
+    #[serde(default)]
+    pub recurrent_output_gate: GdnOutputGate,
     /// The block width of a Hadamard-folded checkpoint (`prism.hadamard.block_size`); `0` for an
     /// unfolded one. Every projection except the recurrence's `ssm_alpha`/`ssm_beta` then reads
     /// `H * (D * x)`, see [`HadamardFold`].
@@ -545,6 +552,12 @@ pub struct FamilyProfile {
     /// V heads the way llama.cpp's does. An explicit header value always wins.
     #[serde(default)]
     pub ssm_v_head_reordered: bool,
+    /// The elementwise function on a recurrent header's output gate
+    /// ([`ModelDescriptor::recurrent_output_gate`]); the checkpoint never
+    /// states it. Absent means silu, the value both hybrid engines passed
+    /// before the gate became data.
+    #[serde(default)]
+    pub recurrent_output_gate: GdnOutputGate,
 }
 
 /// How a family's GGUF header spells its layer schedule, as data on
@@ -785,6 +798,7 @@ pub fn gqa_descriptor_from_shape(
         ssm_epsilon: 0.0,
         v_head_reordered: false,
         ssm_out_head_major: false,
+        recurrent_output_gate: GdnOutputGate::default(),
         hadamard_block: 0,
         hadamard_gdn_v_grouped: false,
         hadamard_latent_embedding: false,

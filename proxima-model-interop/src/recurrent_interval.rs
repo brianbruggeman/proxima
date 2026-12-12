@@ -421,6 +421,7 @@ pub fn descriptor_from_architecture(
         ssm_epsilon: architecture.rms_epsilon,
         v_head_reordered: architecture.v_head_reordered,
         ssm_out_head_major: architecture.v_head_reordered,
+        recurrent_output_gate: profile.recurrent_output_gate,
         hadamard_block: architecture.hadamard_block,
         hadamard_gdn_v_grouped: architecture.hadamard_gdn_v_grouped,
         hadamard_latent_embedding: architecture.hadamard_latent_embedding,

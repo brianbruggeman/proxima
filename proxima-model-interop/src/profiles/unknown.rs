@@ -24,7 +24,7 @@ use bon::Builder;
 use conflaguration::{Settings, Validate};
 use proxima_telemetry::debug;
 use proxima_tensor::spec::{
-    EmbeddingScale, ExpertGatingFunc, FamilyProfile, FfnCombination, LayerFfnConfig,
+    EmbeddingScale, ExpertGatingFunc, FamilyProfile, FfnCombination, GdnOutputGate, LayerFfnConfig,
     ScheduleSource,
 };
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,7 @@ pub(crate) fn profile_from_arch_config(family: &str, config: &ArchConfig) -> Fam
         recurrence: None,
         schedule_source: ScheduleSource::Uniform,
         ssm_v_head_reordered: false,
+        recurrent_output_gate: GdnOutputGate::default(),
     }
 }
 

@@ -17,8 +17,8 @@ use alloc::string::{String, ToString};
 use core::fmt::Debug;
 
 use proxima_tensor::spec::{
-    Activation, EmbeddingScale, ExpertGatingFunc, FamilyProfile, FfnCombination, LayerFfnConfig,
-    RecurrenceProfile, RopeLayout,
+    Activation, EmbeddingScale, ExpertGatingFunc, FamilyProfile, FfnCombination, GdnOutputGate,
+    LayerFfnConfig, RecurrenceProfile, RopeLayout,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -56,6 +56,7 @@ pub struct ArchFacts {
     pub routed_gating: Option<ExpertGatingFunc>,
     pub recurrence: Option<RecurrenceProfile>,
     pub ssm_v_head_reordered: Option<bool>,
+    pub recurrent_output_gate: Option<GdnOutputGate>,
 }
 
 impl ArchFacts {
@@ -71,6 +72,7 @@ impl ArchFacts {
             self.routed_gating.is_some(),
             self.recurrence.is_some(),
             self.ssm_v_head_reordered.is_some(),
+            self.recurrent_output_gate.is_some(),
         ]
         .into_iter()
         .filter(|set| *set)
@@ -190,6 +192,12 @@ impl ProfileFacts {
                 "ssm_v_head_reordered",
                 architecture,
             )?,
+            recurrent_output_gate: settle_one(
+                self.recurrent_output_gate,
+                facts.recurrent_output_gate,
+                "recurrent_output_gate",
+                architecture,
+            )?,
             ..self
         })
     }
@@ -236,6 +244,7 @@ impl ProfileFacts {
             recurrence: known(self.recurrence, None),
             schedule_source: known(self.schedule_source, Default::default()),
             ssm_v_head_reordered: known(self.ssm_v_head_reordered, false),
+            recurrent_output_gate: known(self.recurrent_output_gate, GdnOutputGate::default()),
         })
     }
 }

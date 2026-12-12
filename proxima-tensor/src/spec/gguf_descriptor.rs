@@ -302,6 +302,7 @@ pub fn sliding_pattern_descriptor_from_gguf(
         ssm_epsilon: 0.0,
         v_head_reordered: false,
         ssm_out_head_major: false,
+        recurrent_output_gate: GdnOutputGate::default(),
         hadamard_block: 0,
         hadamard_gdn_v_grouped: false,
         hadamard_latent_embedding: false,

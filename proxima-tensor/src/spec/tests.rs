@@ -17172,6 +17172,7 @@ mod gemma4_synthetic_parity {
             ssm_epsilon: 0.0,
             v_head_reordered: false,
             ssm_out_head_major: false,
+            recurrent_output_gate: GdnOutputGate::default(),
             hadamard_block: 0,
             hadamard_gdn_v_grouped: false,
             hadamard_latent_embedding: false,
@@ -19886,6 +19887,7 @@ mod head_repeats {
             ssm_epsilon: 0.0,
             v_head_reordered: false,
             ssm_out_head_major: false,
+            recurrent_output_gate: GdnOutputGate::default(),
             hadamard_block: 0,
             hadamard_gdn_v_grouped: false,
             hadamard_latent_embedding: false,
@@ -19982,6 +19984,7 @@ mod directory_less_parse {
             recurrence: None,
             schedule_source: ScheduleSource::SlidingPattern,
             ssm_v_head_reordered: false,
+            recurrent_output_gate: GdnOutputGate::default(),
         }
     }
 
@@ -21618,6 +21621,7 @@ mod hybrid_dense_descriptor {
             ssm_epsilon: 1e-5,
             v_head_reordered: false,
             ssm_out_head_major: false,
+            recurrent_output_gate: GdnOutputGate::default(),
             hadamard_block: 0,
             hadamard_gdn_v_grouped: false,
             hadamard_latent_embedding: false,
@@ -21642,6 +21646,66 @@ mod hybrid_dense_descriptor {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The gate is the one op the sigmoid selection drops relative to silu:
+    /// silu appends a final `Multiply`, so every later node id shifts by one.
+    const GATE_OPS_DIFFERING: usize = 1;
+
+    fn elementwise_bodies(program: &[Op]) -> Vec<Option<ScalarOp>> {
+        program
+            .iter()
+            .map(|op| match op {
+                Op::Elementwise { body, .. } => Some(*body),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_difference(left: &[Op], right: &[Op]) -> usize {
+        left.iter()
+            .zip(right)
+            .position(|(silu, sigmoid)| silu != sigmoid)
+            .expect("the two programs differ at the gate")
+    }
+
+    fn gate_program(gate: GdnOutputGate) -> Vec<Op> {
+        let model = ModelDescriptor {
+            recurrent_output_gate: gate,
+            ..descriptor(&[LayerKind::Gdn])
+        };
+        build_forward(&model)
+            .expect("the hybrid with an explicit gate lowers")
+            .program
+    }
+
+    fn sigmoid_gate_bodies() -> [Option<ScalarOp>; 4] {
+        [
+            Some(ScalarOp::Negate),
+            Some(ScalarOp::Exponential),
+            Some(ScalarOp::Add),
+            Some(ScalarOp::Reciprocal),
+        ]
+    }
+
+    #[test]
+    fn the_recurrent_output_gate_selects_sigmoid_or_silus_own_op() {
+        let silu = gate_program(GdnOutputGate::Silu);
+        let sigmoid = gate_program(GdnOutputGate::Sigmoid);
+        let extra = first_difference(&silu, &sigmoid);
+        assert_eq!(silu.len(), sigmoid.len() + GATE_OPS_DIFFERING);
+        assert_eq!(silu[..extra], sigmoid[..extra], "before gate");
+        let sigmoid_bodies = elementwise_bodies(&sigmoid);
+        assert_eq!(
+            sigmoid_bodies[extra - 4..extra],
+            sigmoid_gate_bodies(),
+            "the sigmoid gate is 1/(1+e^-z), with no final multiply"
+        );
+        let silu_bodies = elementwise_bodies(&silu);
+        assert_eq!(silu_bodies[extra], Some(ScalarOp::Multiply), "silu scales");
+        let mut expected = sigmoid_bodies;
+        expected.insert(extra, Some(ScalarOp::Multiply));
+        assert_eq!(silu_bodies, expected, "only the gate body differs");
     }
 
     #[test]
@@ -21919,6 +21983,7 @@ mod hybrid_routed_descriptor {
             ssm_epsilon: 1e-6,
             v_head_reordered: false,
             ssm_out_head_major: false,
+            recurrent_output_gate: GdnOutputGate::default(),
             hadamard_block: 0,
             hadamard_gdn_v_grouped: false,
             hadamard_latent_embedding: false,
@@ -22011,6 +22076,43 @@ mod hybrid_routed_descriptor {
                 site.layer
             );
         }
+    }
+
+    fn program_fingerprint(program: &[Op]) -> (usize, u64) {
+        let debug = alloc::format!("{program:?}");
+        let hash = debug.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        (program.len(), hash)
+    }
+
+    fn sigmoid_routed_program() -> Vec<Op> {
+        build_forward(&ModelDescriptor {
+            recurrent_output_gate: GdnOutputGate::Sigmoid,
+            ..descriptor(&[LayerKind::Gdn, LayerKind::Attention])
+        })
+        .expect("the routed hybrid with the sigmoid gate lowers")
+        .program
+    }
+
+    /// Measured at bd7957e38 in 1-hash-base-routed.log.
+    const BASE_ROUTED_FINGERPRINT: (usize, u64) = (498, 0x1a7d_70ff_b38d_bddf);
+
+    #[test]
+    fn the_routed_program_with_the_default_gate_matches_its_base_fingerprint() {
+        let routed = build_forward(&descriptor(&[LayerKind::Gdn, LayerKind::Attention]))
+            .expect("the routed hybrid lowers")
+            .program;
+        assert_eq!(
+            program_fingerprint(&routed),
+            BASE_ROUTED_FINGERPRINT,
+            "the default gate reproduces b33b2ce97's program"
+        );
+        assert_ne!(
+            program_fingerprint(&sigmoid_routed_program()),
+            BASE_ROUTED_FINGERPRINT,
+            "the control must see a gate change"
+        );
     }
 
     #[test]

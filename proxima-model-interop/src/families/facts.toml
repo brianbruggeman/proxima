@@ -92,6 +92,9 @@ score_scale_inverse_sqrt_head_dim = true
 embedding_scale = "None"
 # for a header that omits `ssm.v_head_reordered`; an explicit key must agree
 ssm_v_head_reordered = true
+# source: llama.cpp rev f1ea20621 src/models/qwen35.cpp:249-251 gates the
+# recurrent norm with silu
+recurrent_output_gate = "Silu"
 routed_gating = "Softmax"
 
 [qwen35moe]
@@ -104,6 +107,9 @@ routed_gating = "Softmax"
 # llama.cpp conversion/qwen.py:884: Qwen3_5MoeTextModel inherits _LinearAttentionVReorderBase,
 # which reorders V heads grouped->tiled without writing the key; ggml reads tiled
 ssm_v_head_reordered = true
+# source: llama.cpp rev f1ea20621 src/models/qwen35.cpp:249-251 gates the
+# recurrent norm with silu
+recurrent_output_gate = "Silu"
 
 [lfm2]
 activation = "Silu"
