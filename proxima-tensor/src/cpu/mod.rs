@@ -183,7 +183,7 @@ use half::{bf16, f16};
 use proxima_gguf::quant::{iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q4_k, q5_1, q5_k, q6_k, q8_0};
 
 use crate::bind::{
-    self, BoundOp, BoundOpKind, ComposedBody, Executes, Form, MoeWeighting, ReadyBatch, StepArg,
+    self, BoundOp, BoundOpKind, ComposedBody, Executes, MoeWeighting, ReadyBatch, StepArg,
     block_node_ids, dead_resolved_nodes, index_node_ids, index_subgraph_ids, node_retirement,
     push_indices_node, read_nodes,
 };
@@ -284,17 +284,6 @@ pub use run_reduce_scan::*;
 pub use step_plan::{CpuStepPlan, probe_kv_padding, probe_kv_padding_for};
 pub use typed_eval::*;
 use width_kernels::*;
-
-/// The CPU grant for one evaluation: every fused schedule, minus the activation-quantized dot
-/// when the caller asked for exact activations. Declining a form only reroutes to the generic
-/// `decode_blocks` + dense path.
-pub(super) const fn cpu_executes(exact_activations: bool) -> Executes {
-    if exact_activations {
-        Executes::CPU.without(Form::ActivationQuantizedDot)
-    } else {
-        Executes::CPU
-    }
-}
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

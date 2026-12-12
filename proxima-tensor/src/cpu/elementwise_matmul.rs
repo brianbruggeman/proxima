@@ -1668,7 +1668,6 @@ pub(super) fn run_staged_batch(
                         Some(quantized_weights),
                         expert_sources,
                         None,
-                        cpu_executes(false),
                         output,
                     )
                 }

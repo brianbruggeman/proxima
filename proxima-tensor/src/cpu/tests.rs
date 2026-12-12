@@ -262,7 +262,6 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
         weight_node,
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect_err("a composed body wider than a bare product must be a typed rejection");
@@ -404,7 +403,6 @@ fn run_reduce_quantized_honors_a_weight_whose_contraction_strides_oppose_iterati
         weight_node,
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("a permuted-stride packed weight is a lowerable matmul");
@@ -1065,7 +1063,6 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
                 None,
                 None,
                 None,
-                cpu_executes(false),
                 &mut output,
                 None,
                 None,
@@ -2573,7 +2570,6 @@ fn cached_attention_bound_step_runs_online_softmax() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("cached attention bound step runs");
@@ -2642,7 +2638,6 @@ fn cached_attention_reads_each_key_half_through_its_own_base_of_a_one_row_key() 
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("cached attention over one-row keys runs");
@@ -2713,7 +2708,6 @@ fn cached_attention_window_bounds_the_new_range_too() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut windowed,
     )
     .expect("a windowed cached attention step runs");
@@ -2732,7 +2726,6 @@ fn cached_attention_window_bounds_the_new_range_too() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut unwindowed,
     )
     .expect("an unwindowed cached attention step runs");
@@ -3136,7 +3129,6 @@ fn cached_attention_bound_step_scores_the_partial_rotary_pass_plane() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("partial-rotary cached attention bound step runs");
@@ -7128,7 +7120,6 @@ fn a_lowered_int32_index_block_above_the_word_mantissa_scatters_to_its_exact_row
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
         None,
         None,
@@ -7165,7 +7156,6 @@ fn a_word_index_above_the_word_mantissa_scatters_to_the_rounded_row() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
         None,
         None,
@@ -7217,7 +7207,6 @@ fn scatter_reads_an_exact_int32_target_index_above_the_word_mantissa() {
             None,
             None,
             None,
-            cpu_executes(false),
             &mut output,
             None,
             None,
@@ -7286,7 +7275,6 @@ fn quantized_embedding_gather_reads_an_exact_int32_index_above_the_word_mantissa
             Some(&huge_weights),
             None,
             None,
-            cpu_executes(false),
             &mut output,
             None,
             None,
@@ -7359,7 +7347,6 @@ fn an_elementwise_add_over_an_exact_int32_block_refuses_by_format() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
         None,
         None,
@@ -7509,7 +7496,6 @@ fn splitting_an_elementwise_node_and_running_its_chunks_matches_the_unsplit_resu
             None,
             None,
             None,
-            cpu_executes(false),
             this_chunk,
         )
         .expect("chunk runs");
@@ -7554,7 +7540,6 @@ fn splitting_a_fused_matmul_reduction_and_running_its_chunks_matches_the_unsplit
             None,
             None,
             None,
-            cpu_executes(false),
             this_chunk,
         )
         .expect("chunk runs");
@@ -12549,7 +12534,6 @@ fn expert_source_matches_stack_gather() {
         weight_node,
         Some(source),
         None,
-        cpu_executes(false),
         &mut via_source,
     )
     .expect("ExpertSource-backed gather evaluates");
@@ -12563,7 +12547,6 @@ fn expert_source_matches_stack_gather() {
         weight_node,
         None,
         None,
-        cpu_executes(false),
         &mut via_stack,
     )
     .expect("the plain stack gather evaluates");
@@ -12636,7 +12619,6 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
         NodeId(0),
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect_err("an ungathered reduce cannot honour a stride");
@@ -12690,7 +12672,6 @@ fn an_expert_source_entry_that_is_strided_is_refused() {
         weight_node,
         Some(ExpertSource::new(&entries)),
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect_err("an expert source entry cannot be strided");
@@ -12784,7 +12765,6 @@ fn expert_source_resolves_each_entry_through_its_own_codec() {
         weight_node,
         Some(source),
         None,
-        cpu_executes(false),
         &mut actual,
     )
     .expect("mixed-codec ExpertSource evaluates");
@@ -12899,7 +12879,6 @@ fn expert_source_instrumentation_attributes_to_the_dispatched_codec() {
         weight_node,
         Some(source),
         None,
-        cpu_executes(false),
         &mut actual,
     )
     .expect("mixed-codec ExpertSource evaluates");
@@ -12986,7 +12965,6 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
         weight_node,
         Some(ExpertSource::new(&entries_q4k)),
         None,
-        cpu_executes(false),
         &mut first,
     )
     .expect("the first (Q4_K) evaluation succeeds");
@@ -13010,7 +12988,6 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
         weight_node,
         Some(ExpertSource::new(&entries_swapped)),
         None,
-        cpu_executes(false),
         &mut second,
     )
     .expect("the second (Q2_K) evaluation, over a NEW borrowed table, succeeds");
@@ -13179,7 +13156,6 @@ fn expert_source_rejects_an_entry_whose_shape_disagrees_with_the_program() {
         weight_node,
         Some(ExpertSource::new(&entries)),
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect_err("a shape-mismatched entry must be rejected, not silently dotted");
@@ -13535,7 +13511,6 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
         Some(&quantized_weights),
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect_err(
@@ -13570,7 +13545,6 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
         Some(&quantized_weights),
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("evaluation succeeds once the epilogue's quantized operand is materialized");
@@ -15675,7 +15649,6 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut reference0,
     )
     .expect("round0 runs standalone as a plain Reduce");
@@ -15686,7 +15659,6 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut reference1,
     )
     .expect("round1 runs standalone as a plain Reduce");
@@ -15740,7 +15712,6 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         None,
         None,
         None,
-        cpu_executes(false),
         &mut merged_output,
         None,
         None,
@@ -16204,7 +16175,6 @@ fn packed_gather_preserves_noncanonical_layout_fallback() {
         Some(&weights),
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("the ordinary evaluator follows the strided lookup");
@@ -16353,7 +16323,6 @@ fn packed_gather_expert_slab_is_one_definition_for_dispatch_and_materialization(
         Some(&weights),
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("the packed executor reads the routed expert straight from the stack");
@@ -17682,7 +17651,6 @@ fn end_aligned_attention_output(
         None,
         None,
         None,
-        cpu_executes(false),
         &mut output,
     )
     .expect("a one-range cached attention with query_rows < new_key_rows runs");
@@ -18124,7 +18092,6 @@ mod whole_attention_tests {
             None,
             None,
             None,
-            cpu_executes(false),
             &mut output,
         )
         .expect("the whole-plane step runs");

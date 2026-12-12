@@ -1214,7 +1214,6 @@ pub fn evaluate_named_with_arena_masked(
             None,
             None,
             None,
-            cpu_executes(false),
             &mut output,
         )?;
         arena.buffers[node_index] = Some(output);

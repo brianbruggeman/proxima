@@ -6604,7 +6604,6 @@ impl BackendRuntime {
             named,
             &mut self.free_buffers,
             expert_sources,
-            self.exact_activations,
         )?;
         debug!(
             program_hash = program_hash,

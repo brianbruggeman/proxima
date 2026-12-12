@@ -44,7 +44,7 @@ fn the_wide_fold_output_equals_the_registered_kernel_called_directly_for_every_r
             (&program, &[], &blocks, &[output]),
             (&mut BufferPools::default(), &mut None),
             None,
-            (Executes::CPU, true, true, policy, None, None),
+            (true, true, policy, None, None),
             bind_step_ops,
         )
         .unwrap_or_else(|error| panic!("{format:?} evaluates: {error:?}"));
@@ -159,4 +159,22 @@ fn a_lowered_activation_with_no_registered_row_is_refused_by_the_staged_batch() 
         refused,
         Err(TensorError::ActivationDotUnregistered { .. })
     ));
+}
+
+#[test]
+fn the_quantized_reduce_body_reads_no_codec_name_and_no_device_grant() {
+    let source = include_str!("run_reduce_scan.rs");
+    let start = source
+        .find("fn run_reduce_quantized<")
+        .expect("the quantized reduce is in its module");
+    let rest = &source[start..];
+    let end = rest.find("\n}\n").expect("the function body closes");
+    let code: Vec<&str> = rest[..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    assert!(code.len() > 100, "the scan reads the whole body, not {} lines", code.len());
+    let by_name = code.iter().filter(|line| line.contains("Codec::")).count();
+    let by_grant = code.iter().filter(|line| line.contains("executes.forms")).count();
+    assert_eq!((by_name, by_grant), (0, 0));
 }

@@ -1053,7 +1053,6 @@ pub(super) fn build_static_arena_with_packed(
             None,
             None,
             None,
-            cpu_executes(false),
             &mut output,
         )?;
         let mut build_pool = Vec::new();
@@ -1568,7 +1567,6 @@ pub(super) fn run_resolved_nodes_in_arena(
                     quantized,
                     None,
                     session.as_ref(),
-                    cpu_executes(false),
                     &mut output,
                     Some(&mut gdn_state),
                     Some(&mut moe_topk_extra),

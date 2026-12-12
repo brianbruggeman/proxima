@@ -3,6 +3,7 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::Form;
 use proxima_numeric::{NumericFormat, NumericPolicy, decode_blocks, encode_blocks};
 
 pub(super) const TOKENS: usize = 3;
@@ -53,6 +54,23 @@ pub(super) fn weight_bytes(format: NumericFormat) -> Vec<u8> {
     encode_blocks(&format, &values, &mut bytes)
         .unwrap_or_else(|error| panic!("{format:?} encode: {error:?}"));
     bytes
+}
+
+/// The step bind with `executes`' fused-decode and position folds written into each op's
+/// lowered schedule, the way `lower` writes them for a device with those grants.
+fn bind_under(
+    executes: &Executes,
+    program: &[Op],
+    shapes: &shape::Shapes,
+    outputs: &[NodeId],
+    options: StepOptions,
+    formats: &bind::LeafFormats,
+) -> Result<Vec<BoundOp>, TensorError> {
+    let mut bound = bind_step_ops(program, shapes, outputs, options, formats)?;
+    for op in &mut bound {
+        op.cpu_packed_dot = bind::packed_dot_schedule(op, options.numeric_policy, executes);
+    }
+    Ok(bound)
 }
 
 #[test]
@@ -122,8 +140,10 @@ fn every_format_fuses_decode_then_fold_bit_equal_to_the_reference() {
                 (&program, &[], &blocks, &[output]),
                 (&mut BufferPools::default(), &mut None),
                 None,
-                (executes, true, true, NumericPolicy::bit_exact(), None, None),
-                bind_step_ops,
+                (true, true, NumericPolicy::bit_exact(), None, None),
+                |program, shapes, outputs, options, formats| {
+                    bind_under(&executes, program, shapes, outputs, options, formats)
+                },
             )
             .unwrap_or_else(|error| panic!("{format:?} {path} path failed: {error:?}"));
             let produced = evaluated
@@ -175,14 +195,11 @@ fn a_packed_reduce_bound_without_lowering_refuses_with_the_not_lowered_reason() 
             bytes: &weights,
         },
     ];
-    let executes = Executes::CPU
-        .without(Form::ActivationQuantizedDot)
-        .without(Form::PositionTiledPacked);
     let evaluated = evaluate_quantized_with_policy(
         (&program, &[], &blocks, &[output]),
         (&mut BufferPools::default(), &mut None),
         None,
-        (executes, true, true, NumericPolicy::bit_exact(), None, None),
+        (true, true, NumericPolicy::bit_exact(), None, None),
         |program, shapes, outputs, options, formats| {
             let mut bound = bind_step_ops(program, shapes, outputs, options, formats)?;
             for op in bound

@@ -626,7 +626,6 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     weight_node: NodeId,
     expert_source: Option<ExpertSource<'_>>,
     session: Option<&MatmulSession<'_>>,
-    _executes: Executes,
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     // proxima-debugger diagnostic: whole-function timer, once per matmul
@@ -1062,8 +1061,6 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             .get(activation_start..activation_start + k)
             .ok_or_else(shape_error)?;
         let mut expert_entry: Option<ExpertEntry<'_>> = None;
-        #[cfg(feature = "instrument")]
-        let mut selected_expert_index = None;
         let weights: &[u8] = if let Some(gather) = weight_gather.as_ref() {
             let expert_indices = index_source(buffers, exact, gather.indices)?;
             let index_offset = usize::try_from(gather.index_layout.offset_of(&full_coordinate))
@@ -1071,10 +1068,6 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             let expert_index = expert_indices
                 .gathered(index_offset, (gather.indices, resolved.node), gather.extent)?
                 .ok_or_else(shape_error)?;
-            #[cfg(feature = "instrument")]
-            {
-                selected_expert_index = Some(expert_index as u32);
-            }
             record_expert_selection(resolved.node, expert_index as u32);
             #[cfg(feature = "instrument")]
             debug!(
@@ -1182,20 +1175,6 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                     |row| run_position_dot!(row, weights, rows, activation_row, session),
                 )?,
             QuantizedBlock::Packed { codec, .. } => {
-                #[cfg(feature = "instrument")]
-                if let Some(expert_index) = selected_expert_index
-                    && let QuantizedBlock::Packed { codec, .. } = dispatch_block
-                    && matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1)
-                {
-                    debug!(
-                        event = "packed_brain_float_dispatch",
-                        position = position,
-                        expert_index = expert_index,
-                        codec = ?codec,
-                        selected_packed_bytes = ?weights,
-                        "cpu dispatched the selected packed brain-float expert span"
-                    );
-                }
                 if fused_dot {
                     fused_decode_rows(
                         plan_for(&mut plan_slot, &codec)?,
@@ -1249,14 +1228,10 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             // `dispatch_block`'s own definition above), and attributing to
             // `weight_block` would count e.g. a `Q2_K` expert's macs/ticks
             // as `Q4_K` whenever the stack's OWN declared codec was `Q4_K`.
-            match dispatch_block {
-                QuantizedBlock::Float32(_)
-                | QuantizedBlock::Int32(_)
-                | QuantizedBlock::PackedStrided { .. } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Q4K,
-                    bytes: _,
-                } => {
+            // keyed by the bound block layout; a layout with no dedicated counter gets none
+            if let QuantizedBlock::Packed { codec, .. } = dispatch_block {
+                let layout = codec.block_layout();
+                if layout == Some(BlockLayout::Q4_K) {
                     counter!(instrument::MATMUL_Q4K_MACS, diag_call_macs);
                     counter!(instrument::MATMUL_Q4K_CALL_TICKS, diag_call_ticks);
                     instrument::record_q4k_shape_call(
@@ -1265,67 +1240,13 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                         diag_call_macs,
                         diag_call_ticks,
                     );
-                }
-                QuantizedBlock::Packed {
-                    codec: Codec::Q5K,
-                    bytes: _,
-                } => {
+                } else if layout == Some(BlockLayout::Q5_K) {
                     counter!(instrument::MATMUL_Q5K_MACS, diag_call_macs);
                     counter!(instrument::MATMUL_Q5K_CALL_TICKS, diag_call_ticks);
-                }
-                QuantizedBlock::Packed {
-                    codec: Codec::Q6K,
-                    bytes: _,
-                } => {
+                } else if layout == Some(BlockLayout::Q6_K) {
                     counter!(instrument::MATMUL_Q6K_MACS, diag_call_macs);
                     counter!(instrument::MATMUL_Q6K_CALL_TICKS, diag_call_ticks);
                 }
-                QuantizedBlock::Packed {
-                    codec: Codec::Q3K,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Q2K,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Q8_0,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Q4_0,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Q5_1,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Q5_0,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Iq4Nl,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Iq2Xs,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Iq3Xxs,
-                    bytes: _,
-                } => {}
-                QuantizedBlock::Packed {
-                    codec: Codec::Float16,
-                    bytes: _,
-                }
-                | QuantizedBlock::Packed {
-                    codec: Codec::BFloat16,
-                    bytes: _,
-                } => {}
-                // codecs with no dedicated counter simply get no instrumentation
-                QuantizedBlock::Packed { .. } => {}
             }
         }
         let output_row = &mut output[position * rows..(position + 1) * rows];
@@ -1374,7 +1295,6 @@ pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
-    executes: Executes,
     output: &mut [f32],
     numeric_policy: NumericPolicy,
 ) -> Result<(), TensorError> {
@@ -1402,7 +1322,6 @@ pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
             weight_node,
             expert_source,
             session,
-            executes,
             output,
         );
     }

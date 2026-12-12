@@ -1218,7 +1218,6 @@ fn plan_cpu_configured(
             step: cpu_step_plan(
                 NumericPolicy::bit_exact().with_activation_quantization(!config.exact_activations),
             ),
-            exact_activations: config.exact_activations,
             execution_config: Some(execution),
             input_contract,
             bind_memo: None,
@@ -1621,14 +1620,6 @@ pub struct CpuPlan {
     /// The bound step this plan retains between calls: bound on the first call and then
     /// only patched when [`refit_cpu_symbols`] moves the symbols.
     step: CpuStepPlan,
-    // `false` for every existing `plan_named`/`plan_named_cpu` caller --
-    // routes through the SAME `q{4,5,6}k-int8-dot` fast path this plan
-    // always has. `true` only for a plan built via `plan_named_cpu_exact`
-    // (`plan_named_exact`'s `Engine::Cpu` arm): the CPU reference a
-    // cross-backend parity harness compares Metal's exact kernels against
-    // must itself be exact -- see `proxima_tensor::cpu::evaluate_quantized_exact`'s
-    // own doc for the finding this exists to fix.
-    exact_activations: bool,
     execution_config: Option<TensorExecutionConfig>,
     input_contract: Vec<CpuInputContract>,
     /// The last bind-and-lower the configured path ran: the shapes, effective outputs, step
@@ -1798,7 +1789,7 @@ pub(crate) type Front<'program> = (
 fn plan_driver_named(
     driver: Driver,
     (program, symbols, named, outputs): PlanInputs<'_>,
-    policy: NumericPolicy,
+    numeric: NumericPolicy,
     exact: bool,
     submission: Submission,
 ) -> Result<Plan, BackendError> {
@@ -1810,7 +1801,7 @@ fn plan_driver_named(
             symbols,
             &blocks,
             outputs,
-            (driver.under(policy, exact), NAMED_FUSES_CACHED_ATTENTION),
+            (driver.under(numeric, exact), NAMED_FUSES_CACHED_ATTENTION),
             (None, &[]),
         );
         (blocks, front)
@@ -1818,7 +1809,7 @@ fn plan_driver_named(
     match driver {
         Driver::Cpu => plan_cpu_named(
             (program, symbols, named, outputs),
-            (policy, exact),
+            (numeric, exact),
             staged.ok().and_then(|(_, front)| front.ok()),
         ),
         Driver::Gpu(gpu) => {
@@ -1826,7 +1817,7 @@ fn plan_driver_named(
             plan_gpu_named(
                 gpu,
                 (program, symbols),
-                policy,
+                numeric,
                 &blocks,
                 front?,
                 submission,
@@ -1852,8 +1843,7 @@ fn plan_driver_named(
     }
 }
 
-/// The CPU half of [`plan_driver_named`]. `front` is the lowered program when every named block
-/// was present at plan time; a plan without one binds on its first execute.
+/// The CPU half of [`plan_driver_named`]; a `front` of `None` binds on the first execute.
 #[cfg(feature = "cpu")]
 fn plan_cpu_named(
     (program, symbols, named, outputs): PlanInputs<'_>,
@@ -1871,7 +1861,8 @@ fn plan_cpu_named(
     } else {
         plan_named_cpu(program, symbols, named, outputs, numeric_policy)?
     };
-    Ok(Plan::Cpu(Box::new(plan.seeded(front, numeric_policy))))
+    let bound = Driver::Cpu.under(numeric_policy, exact_activations);
+    Ok(Plan::Cpu(Box::new(plan.seeded(front, bound))))
 }
 
 #[cfg(all(
@@ -2632,7 +2623,6 @@ fn plan_named_cpu(
         free_buffers: BufferPools::default(),
         validated_weight_nodes: None,
         step: cpu_step_plan(NumericPolicy::bit_exact().with_activation_quantization(true)),
-        exact_activations: false,
         execution_config: (numeric_policy != NumericPolicy::default()).then(|| {
             TensorExecutionConfig::builder()
                 .numeric(numeric_policy)
@@ -2644,10 +2634,8 @@ fn plan_named_cpu(
 }
 
 /// [`plan_named_cpu`]'s exact-activation counterpart -- the ONLY
-/// difference is [`CpuPlan::exact_activations`], read back by
-/// [`execute_plan_named_cpu`] to pick
-/// [`evaluate_quantized_named_exact_with_scratch_and_experts`] over
-/// [`evaluate_quantized_named_with_scratch_and_experts`]. A sibling function
+/// difference is the plan's numeric policy, which leaves activation quantization off so
+/// `lower` writes no quantized activation dot. A sibling function
 /// rather
 /// than a parameter on [`plan_named_cpu`] itself so every one of that
 /// function's existing callers (`plan_named`'s `Engine::Cpu` arm) is
@@ -2668,7 +2656,6 @@ fn plan_named_cpu_exact(
         free_buffers: BufferPools::default(),
         validated_weight_nodes: None,
         step: cpu_step_plan(NumericPolicy::bit_exact().with_flash_narrowing(flash_narrowing)),
-        exact_activations: true,
         execution_config: None,
         input_contract: Vec::new(),
         bind_memo: None,
@@ -2775,7 +2762,7 @@ impl CpuPlan {
             let options = StepOptions {
                 fuse_cached_attention: true,
                 allow_fusion: true,
-                numeric_policy: Driver::Cpu.under(numeric_policy, self.exact_activations),
+                numeric_policy,
             };
             let step = self.step;
             self.step = step.with_bound(
@@ -2864,7 +2851,6 @@ fn execute_plan_named_cpu(
             named,
             &mut plan.free_buffers,
             expert_sources,
-            plan.exact_activations,
         )?
     };
     Ok(evaluated)
@@ -3869,7 +3855,6 @@ mod tests {
             })
         });
         let mut plan = planned.expect("plans the rows program with exact activations");
-        assert!(cpu_plan(&mut plan).exact_activations);
         let ((_, first_binds), first_infers) = infers_during(|| execute_rows(&mut plan, &named));
 
         assert_eq!((plan_binds, plan_infers), (1, 1));

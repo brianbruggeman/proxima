@@ -171,7 +171,6 @@ impl CpuStepPlan {
         named: &[(&str, QuantizedBlock<'_>)],
         scratch: &mut BufferPools,
         expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-        exact_activations: bool,
     ) -> Result<Evaluated, TensorError> {
         let (ops, program_key) = program;
         let (symbols, outputs) = shape;
@@ -186,7 +185,7 @@ impl CpuStepPlan {
             inputs,
             scratch,
             expert_sources,
-            (cpu_executes(exact_activations), None),
+            None,
             #[cfg(feature = "instrument")]
             0,
         )
@@ -626,7 +625,6 @@ mod tests {
             &named,
             &mut BufferPools::default(),
             None,
-            false,
         )
     }
 
@@ -956,7 +954,6 @@ mod tests {
                     &named,
                     &mut BufferPools::default(),
                     None,
-                    false,
                 )
                 .expect("the sum of exponentials runs");
             evaluated.get(sum).expect("sum present").0.to_vec()
@@ -1012,7 +1009,6 @@ mod tests {
             &named,
             &mut BufferPools::default(),
             None,
-            false,
         );
 
         assert!(

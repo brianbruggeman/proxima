@@ -408,9 +408,7 @@ pub fn evaluate_quantized_with_scratch_impl_with_fusion(
         (program, symbols, blocks, outputs),
         (pools, validated_weight_nodes),
         expert_sources,
-        (
-            cpu_executes(exact_activations),
-            fuse_cached_attention,
+        (            fuse_cached_attention,
             true,
             NumericPolicy::bit_exact().with_activation_quantization(!exact_activations),
             None,
@@ -442,9 +440,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
         (program, symbols, &blocks, outputs),
         scratch,
         expert_sources,
-        (
-            cpu_executes(exact_activations),
-            true,
+        (            true,
             true,
             NumericPolicy::bit_exact().with_activation_quantization(!exact_activations),
             None,
@@ -517,9 +513,7 @@ pub fn evaluate_quantized_named_with_shapes<'block>(
         inferred,
         scratch,
         expert_sources,
-        (
-            cpu_executes(config.exact_activations),
-            true,
+        (            true,
             config.allow_fusion,
             config.numeric.with_activation_quantization(!config.exact_activations),
             config.max_host_tensor_bytes,
@@ -580,7 +574,6 @@ pub(super) fn evaluate_quantized_with_policy(
     scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     options: (
-        Executes,
         bool,
         bool,
         NumericPolicy,
@@ -606,7 +599,6 @@ pub(super) fn evaluate_quantized_with_shapes(
     scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     options: (
-        Executes,
         bool,
         bool,
         NumericPolicy,
@@ -624,7 +616,6 @@ pub(super) fn evaluate_quantized_with_shapes(
     let (program, symbols, blocks, outputs) = inputs;
     let (pools, validated_weight_nodes) = scratch;
     let (
-        executes,
         fuse_cached_attention,
         allow_fusion,
         numeric_policy,
@@ -692,7 +683,7 @@ pub(super) fn evaluate_quantized_with_shapes(
         inputs,
         pools,
         expert_sources,
-        (executes, max_host_tensor_bytes),
+        max_host_tensor_bytes,
         #[cfg(feature = "instrument")]
         setup_ticks,
     )
@@ -1004,11 +995,10 @@ pub(super) fn run_prepared_step(
     inputs: StepInputs<'_>,
     pools: &mut BufferPools,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-    mode: (Executes, Option<u64>),
+    max_host_tensor_bytes: Option<u64>,
     #[cfg(feature = "instrument")] setup_ticks: u64,
 ) -> Result<Evaluated, TensorError> {
     let (free_buffers, typed_pool) = pools;
-    let (executes, max_host_tensor_bytes) = mode;
     let StepInputs {
         mut buffers,
         mut exact,
@@ -1231,7 +1221,6 @@ pub(super) fn run_prepared_step(
                     Some(&quantized_weights),
                     expert_sources,
                     session.as_ref(),
-                    executes,
                     &mut output,
                     Some(&mut gdn_state),
                     Some(&mut moe_topk_extra),
@@ -2196,7 +2185,6 @@ pub(super) fn evaluate_pooled(
                     None,
                     None,
                     None,
-                    cpu_executes(false),
                     &mut output,
                 )?;
                 #[cfg(feature = "instrument")]
@@ -2686,7 +2674,6 @@ pub(super) fn evaluate_node_parallel<B: Deref<Target = [f32]> + Sync>(
                 None,
                 None,
                 None,
-                cpu_executes(false),
                 &mut output,
                 Some(&mut gdn_state),
                 Some(&mut moe_topk_extra),
@@ -2781,7 +2768,7 @@ pub(super) fn run_chunks_threaded<B: Deref<Target = [f32]> + Sync>(
     if chunks.len() < 2 {
         return match (chunks.first(), slices.into_iter().next()) {
             (Some(chunk), Some(slice)) => {
-                run_node_into(chunk, buffers, None, None, None, cpu_executes(false), slice)
+                run_node_into(chunk, buffers, None, None, None, slice)
             }
             _ => Ok(()),
         };
@@ -2970,7 +2957,6 @@ pub(super) fn claim_and_run<B: Deref<Target = [f32]> + Sync>(
             None,
             None,
             None,
-            cpu_executes(false),
             chunk_output,
         );
         #[cfg(feature = "instrument")]

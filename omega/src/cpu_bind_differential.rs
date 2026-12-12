@@ -752,7 +752,6 @@ mod step_plan {
             &named,
             &mut BufferPools::default(),
             None,
-            false,
         )
         .expect("the plan runs")
     }
