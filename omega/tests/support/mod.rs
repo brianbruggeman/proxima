@@ -559,7 +559,7 @@ pub fn qwen35_partial_rotary_forward_fixture_with_group(
         None,
         ROTARY_DIM,
         ATTN_HEAD_DIM,
-        attn_norm_weight,
+        Some(attn_norm_weight),
         q_norm_weight,
         k_norm_weight,
         wq_gate,

@@ -1,5 +1,6 @@
 use super::*;
 use conflaguration::Validate;
+use proxima_numeric::Numerics;
 use proxima_numeric::codec::Codec;
 
 #[test]
@@ -6776,7 +6777,7 @@ mod dilated_conv {
 
     #[test]
     fn a_unit_dilation_program_is_unchanged() {
-        let tip = super::hybrid_routed_descriptor::program_fingerprint(&unit_dilation_program());
+        let tip = super::program_fingerprint(&unit_dilation_program());
         assert_eq!(
             tip,
             BASE_UNIT_DILATION_FINGERPRINT,
@@ -12550,39 +12551,42 @@ fn evaluate_dense_attention_test_program(
     )
 }
 
+struct DenseAttentionInputs {
+    x: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    ones: NodeId,
+    inv_sqrt_attn_head_dim: NodeId,
+    inv_attn_head_dim: NodeId,
+    cos_new: NodeId,
+    sin_new: NodeId,
+    group_ones: NodeId,
+    is_future: NodeId,
+    cached_len: NodeId,
+    attn_norm_weight: NodeId,
+    q_norm_weight: NodeId,
+    k_norm_weight: NodeId,
+    wq_gate: NodeId,
+    wk: NodeId,
+    wv: NodeId,
+    wo: NodeId,
+    k_first_cache: NodeId,
+    k_second_cache: NodeId,
+    k_pass_cache: NodeId,
+    v_cache: NodeId,
+}
+
 /// Builds [`append_gated_attention_only`]'s (or its `_with_taps`
 /// sibling's) own tiny fixture inputs, at the same fixed dims
 /// [`evaluate_dense_attention_test_program`] hand-computes against
 /// (`embedding = 1`, `attn_head_dim = 4`, `rotary_dim = 2`,
 /// `kv_heads = query_heads = 1`), so the same input NodeIds and byte
 /// values feed both builders under test.
-#[allow(clippy::type_complexity)]
-fn dense_attention_only_test_inputs(
-    program: &mut Vec<Op>,
-) -> (
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-    NodeId,
-) {
+fn dense_attention_only_test_inputs(program: &mut Vec<Op>) -> DenseAttentionInputs {
+    let dtype = Numerics::default()
+        .activation
+        .to_dtype()
+        .expect("the reference activation is a scalar format");
     let scalar_shape = alloc::vec![Extent::Symbolic(0), Extent::Static(1)];
     let rotary_shape = alloc::vec![Extent::Symbolic(0), Extent::Static(1)];
     let head4_shape = alloc::vec![Extent::Static(1), Extent::Static(1), Extent::Static(4)];
@@ -12592,44 +12596,39 @@ fn dense_attention_only_test_inputs(
     let cache_v_shape = alloc::vec![Extent::Symbolic(1), Extent::Static(1), Extent::Static(4)];
     let norm_shape = alloc::vec![Extent::Static(4)];
 
-    let x = input_leaf(program, DType::FLOAT32, scalar_shape, "x");
+    let x = input_leaf(program, dtype, scalar_shape, "x");
     let inv_dim = count_constant(program, 1);
-    let eps = input_leaf(
-        program,
-        DType::FLOAT32,
-        alloc::vec![Extent::Symbolic(0)],
-        "eps",
-    );
+    let eps = input_leaf(program, dtype, alloc::vec![Extent::Symbolic(0)], "eps");
     let ones = scalar_constant(program, 1.0);
     let inv_sqrt_attn_head_dim = scalar_constant(program, 0.5);
     let inv_attn_head_dim = count_constant(program, 4);
-    let cos_new = input_leaf(program, DType::FLOAT32, rotary_shape.clone(), "cos");
-    let sin_new = input_leaf(program, DType::FLOAT32, rotary_shape, "sin");
+    let cos_new = input_leaf(program, dtype, rotary_shape.clone(), "cos");
+    let sin_new = input_leaf(program, dtype, rotary_shape, "sin");
     let group_ones = op::append(
         program,
         Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype,
             shape: alloc::vec![Extent::Static(1), Extent::Static(1)],
             value: 1.0,
         },
     );
     let (is_future, _neg_infinity) = causal_mask(program).expect("causal mask lowers");
-    let cached_len = input_leaf(program, DType::FLOAT32, Vec::new(), "cached_len");
+    let cached_len = input_leaf(program, dtype, Vec::new(), "cached_len");
 
     let attn_norm_weight = input_leaf(
         program,
-        DType::FLOAT32,
+        dtype,
         alloc::vec![Extent::Static(1)],
         "attn_norm_weight",
     );
-    let q_norm_weight = input_leaf(program, DType::FLOAT32, norm_shape.clone(), "q_norm_weight");
-    let k_norm_weight = input_leaf(program, DType::FLOAT32, norm_shape, "k_norm_weight");
-    let wq_gate = input_leaf(program, DType::FLOAT32, head8_shape, "wq_gate");
-    let wk = input_leaf(program, DType::FLOAT32, head4_shape.clone(), "wk");
-    let wv = input_leaf(program, DType::FLOAT32, head4_shape, "wv");
+    let q_norm_weight = input_leaf(program, dtype, norm_shape.clone(), "q_norm_weight");
+    let k_norm_weight = input_leaf(program, dtype, norm_shape, "k_norm_weight");
+    let wq_gate = input_leaf(program, dtype, head8_shape, "wq_gate");
+    let wk = input_leaf(program, dtype, head4_shape.clone(), "wk");
+    let wv = input_leaf(program, dtype, head4_shape, "wv");
     let wo = input_leaf(
         program,
-        DType::FLOAT32,
+        dtype,
         alloc::vec![
             Extent::Static(1),
             Extent::Static(1),
@@ -12638,17 +12637,12 @@ fn dense_attention_only_test_inputs(
         ],
         "wo",
     );
-    let k_first_cache = input_leaf(
-        program,
-        DType::FLOAT32,
-        cache4_shape.clone(),
-        "k_first_cache",
-    );
-    let k_second_cache = input_leaf(program, DType::FLOAT32, cache4_shape, "k_second_cache");
-    let k_pass_cache = input_leaf(program, DType::FLOAT32, cache_pass_shape, "k_pass_cache");
-    let v_cache = input_leaf(program, DType::FLOAT32, cache_v_shape, "v_cache");
+    let k_first_cache = input_leaf(program, dtype, cache4_shape.clone(), "k_first_cache");
+    let k_second_cache = input_leaf(program, dtype, cache4_shape, "k_second_cache");
+    let k_pass_cache = input_leaf(program, dtype, cache_pass_shape, "k_pass_cache");
+    let v_cache = input_leaf(program, dtype, cache_v_shape, "v_cache");
 
-    (
+    DenseAttentionInputs {
         x,
         inv_dim,
         eps,
@@ -12671,7 +12665,7 @@ fn dense_attention_only_test_inputs(
         k_second_cache,
         k_pass_cache,
         v_cache,
-    )
+    }
 }
 
 /// [`append_gated_attention_only_with_taps`] must build the
@@ -12684,115 +12678,69 @@ fn dense_attention_only_test_inputs(
 #[test]
 fn dense_attention_only_and_with_taps_produce_the_same_program() {
     let mut plain_program = Vec::new();
-    let (
-        x,
-        inv_dim,
-        eps,
-        ones,
-        inv_sqrt_attn_head_dim,
-        inv_attn_head_dim,
-        cos_new,
-        sin_new,
-        group_ones,
-        is_future,
-        cached_len,
-        attn_norm_weight,
-        q_norm_weight,
-        k_norm_weight,
-        wq_gate,
-        wk,
-        wv,
-        wo,
-        k_first_cache,
-        k_second_cache,
-        k_pass_cache,
-        v_cache,
-    ) = dense_attention_only_test_inputs(&mut plain_program);
+    let inputs = dense_attention_only_test_inputs(&mut plain_program);
     let (plain_residual, plain_roots) = append_gated_attention_only(
         &mut plain_program,
-        x,
-        inv_dim,
-        eps,
-        ones,
-        inv_sqrt_attn_head_dim,
-        inv_attn_head_dim,
-        cos_new,
-        sin_new,
-        group_ones,
-        is_future,
-        cached_len,
+        inputs.x,
+        inputs.inv_dim,
+        inputs.eps,
+        inputs.ones,
+        inputs.inv_sqrt_attn_head_dim,
+        inputs.inv_attn_head_dim,
+        inputs.cos_new,
+        inputs.sin_new,
+        inputs.group_ones,
+        inputs.is_future,
+        inputs.cached_len,
         1,
         None,
         2,
         4,
-        attn_norm_weight,
-        q_norm_weight,
-        k_norm_weight,
-        wq_gate,
-        wk,
-        wv,
-        wo,
-        k_first_cache,
-        k_second_cache,
-        k_pass_cache,
-        v_cache,
+        inputs.attn_norm_weight,
+        inputs.q_norm_weight,
+        inputs.k_norm_weight,
+        inputs.wq_gate,
+        inputs.wk,
+        inputs.wv,
+        inputs.wo,
+        inputs.k_first_cache,
+        inputs.k_second_cache,
+        inputs.k_pass_cache,
+        inputs.v_cache,
         None,
     )
     .expect("plain dense attention program lowers");
 
     let mut taps_program = Vec::new();
-    let (
-        x,
-        inv_dim,
-        eps,
-        ones,
-        inv_sqrt_attn_head_dim,
-        inv_attn_head_dim,
-        cos_new,
-        sin_new,
-        group_ones,
-        is_future,
-        cached_len,
-        attn_norm_weight,
-        q_norm_weight,
-        k_norm_weight,
-        wq_gate,
-        wk,
-        wv,
-        wo,
-        k_first_cache,
-        k_second_cache,
-        k_pass_cache,
-        v_cache,
-    ) = dense_attention_only_test_inputs(&mut taps_program);
+    let inputs = dense_attention_only_test_inputs(&mut taps_program);
     let (taps_residual, taps) = append_gated_attention_only_with_taps(
         &mut taps_program,
-        x,
-        inv_dim,
-        eps,
-        ones,
-        inv_sqrt_attn_head_dim,
-        inv_attn_head_dim,
-        cos_new,
-        sin_new,
-        group_ones,
-        is_future,
-        cached_len,
+        inputs.x,
+        inputs.inv_dim,
+        inputs.eps,
+        inputs.ones,
+        inputs.inv_sqrt_attn_head_dim,
+        inputs.inv_attn_head_dim,
+        inputs.cos_new,
+        inputs.sin_new,
+        inputs.group_ones,
+        inputs.is_future,
+        inputs.cached_len,
         1,
         None,
         2,
         4,
-        attn_norm_weight,
-        q_norm_weight,
-        k_norm_weight,
-        wq_gate,
-        wk,
-        wv,
-        wo,
-        k_first_cache,
-        k_second_cache,
-        k_pass_cache,
-        v_cache,
+        Some(inputs.attn_norm_weight),
+        inputs.q_norm_weight,
+        inputs.k_norm_weight,
+        inputs.wq_gate,
+        inputs.wk,
+        inputs.wv,
+        inputs.wo,
+        inputs.k_first_cache,
+        inputs.k_second_cache,
+        inputs.k_pass_cache,
+        inputs.v_cache,
         None,
     )
     .expect("taps dense attention program lowers");
@@ -12811,6 +12759,272 @@ fn dense_attention_only_and_with_taps_produce_the_same_program() {
             taps.k_pass,
             taps.v_new
         )
+    );
+}
+
+fn dense_attention_program(with_input_norm: bool) -> Vec<Op> {
+    let mut program = Vec::new();
+    let inputs = dense_attention_only_test_inputs(&mut program);
+    let norm = with_input_norm.then_some(inputs.attn_norm_weight);
+    append_dense_attention(&mut program, &inputs, norm);
+    program
+}
+
+fn append_dense_attention(
+    program: &mut Vec<Op>,
+    inputs: &DenseAttentionInputs,
+    norm: Option<NodeId>,
+) {
+    append_gated_attention_only_with_taps(
+        program,
+        inputs.x,
+        inputs.inv_dim,
+        inputs.eps,
+        inputs.ones,
+        inputs.inv_sqrt_attn_head_dim,
+        inputs.inv_attn_head_dim,
+        inputs.cos_new,
+        inputs.sin_new,
+        inputs.group_ones,
+        inputs.is_future,
+        inputs.cached_len,
+        1,
+        None,
+        2,
+        4,
+        norm,
+        inputs.q_norm_weight,
+        inputs.k_norm_weight,
+        inputs.wq_gate,
+        inputs.wk,
+        inputs.wv,
+        inputs.wo,
+        inputs.k_first_cache,
+        inputs.k_second_cache,
+        inputs.k_pass_cache,
+        inputs.v_cache,
+        None,
+    )
+    .expect("the dense attention block lowers");
+}
+
+/// The input RMSNorm is the only reduction between the two programs.
+const WITH_INPUT_NORM_REDUCES: usize = 23;
+const WITHOUT_INPUT_NORM_REDUCES: usize = 22;
+
+/// `Some` norms the block input first; `None` reads it as already normed,
+/// so the input RMSNorm's one `Reduce` is absent from the program.
+#[test]
+fn an_unnormed_gated_attention_block_has_no_input_norm() {
+    let reduces = |program: &[Op]| {
+        program
+            .iter()
+            .filter(|op| matches!(op, Op::Reduce(_)))
+            .count()
+    };
+    let with_norm = reduces(&dense_attention_program(true));
+    let without_norm = reduces(&dense_attention_program(false));
+
+    assert_eq!(
+        (with_norm, without_norm),
+        (WITH_INPUT_NORM_REDUCES, WITHOUT_INPUT_NORM_REDUCES),
+        "the only reduction the norm contributes is the input RMSNorm's"
+    );
+}
+
+const MOE_LAYER: u32 = 2;
+const MOE_DIM: u32 = 2;
+const MOE_EXPERTS: u32 = 2;
+const MOE_WIDTH: u32 = 2;
+
+struct MoeLeaves {
+    mixer_out: NodeId,
+    norm_weight: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    one: NodeId,
+    gate_inp: NodeId,
+    expert_w_gate: NodeId,
+    expert_w_up: NodeId,
+    expert_w_down: NodeId,
+    gate_inp_shexp: NodeId,
+    gate_shexp: NodeId,
+    up_shexp: NodeId,
+    down_shexp: NodeId,
+}
+
+fn moe_stream_leaves(
+    program: &mut Vec<Op>,
+    dtype: DType,
+) -> (NodeId, NodeId, NodeId, NodeId, NodeId) {
+    let mixer_out = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Symbolic(0), Extent::Static(MOE_DIM)],
+        "post_mixer",
+    );
+    let norm_weight = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Static(MOE_DIM)],
+        "norm_weight",
+    );
+    let eps = symbolic_leaf(program, dtype, "eps");
+    let (one, inv_dim) = (scalar_constant(program, 1.0), count_constant(program, MOE_DIM));
+    (mixer_out, norm_weight, eps, one, inv_dim)
+}
+
+fn moe_expert_leaves(program: &mut Vec<Op>, dtype: DType) -> (NodeId, NodeId, NodeId, NodeId) {
+    let gate_inp = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Static(MOE_DIM), Extent::Static(MOE_EXPERTS)],
+        "gate_inp",
+    );
+    let shape = alloc::vec![
+        Extent::Static(MOE_EXPERTS),
+        Extent::Static(MOE_DIM),
+        Extent::Static(MOE_WIDTH)
+    ];
+    let expert_w_gate = input_leaf(program, dtype, shape.clone(), "expert_w_gate");
+    let expert_w_up = input_leaf(program, dtype, shape.clone(), "expert_w_up");
+    let expert_w_down = input_leaf(program, dtype, shape, "expert_w_down");
+    (gate_inp, expert_w_gate, expert_w_up, expert_w_down)
+}
+
+fn moe_shared_leaves(program: &mut Vec<Op>, dtype: DType) -> (NodeId, NodeId, NodeId, NodeId) {
+    let gate_inp_shexp = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Static(MOE_DIM)],
+        "gate_inp_shexp",
+    );
+    let shexp_shape = alloc::vec![Extent::Static(MOE_DIM), Extent::Static(MOE_WIDTH)];
+    let gate_shexp = input_leaf(program, dtype, shexp_shape.clone(), "gate_shexp");
+    let up_shexp = input_leaf(program, dtype, shexp_shape, "up_shexp");
+    let down_shexp = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Static(MOE_WIDTH), Extent::Static(MOE_DIM)],
+        "down_shexp",
+    );
+    (gate_inp_shexp, gate_shexp, up_shexp, down_shexp)
+}
+
+fn moe_leaves(program: &mut Vec<Op>, dtype: DType) -> MoeLeaves {
+    let (mixer_out, norm_weight, eps, one, inv_dim) = moe_stream_leaves(program, dtype);
+    let (gate_inp, expert_w_gate, expert_w_up, expert_w_down) = moe_expert_leaves(program, dtype);
+    let (gate_inp_shexp, gate_shexp, up_shexp, down_shexp) = moe_shared_leaves(program, dtype);
+    MoeLeaves {
+        mixer_out,
+        norm_weight,
+        inv_dim,
+        eps,
+        one,
+        gate_inp,
+        expert_w_gate,
+        expert_w_up,
+        expert_w_down,
+        gate_inp_shexp,
+        gate_shexp,
+        up_shexp,
+        down_shexp,
+    }
+}
+
+fn moe_ffn(
+    program: &mut Vec<Op>,
+    input: NodeId,
+    norm: Option<NodeId>,
+    leaves: &MoeLeaves,
+) -> (NodeId, NodeId) {
+    let (ffn, _, normed, _, _, _) = super::hybrid_forward::append_shared_expert_moe_ffn(
+        program,
+        MOE_LAYER,
+        input,
+        norm,
+        leaves.inv_dim,
+        leaves.eps,
+        leaves.one,
+        leaves.gate_inp,
+        leaves.expert_w_gate,
+        leaves.expert_w_up,
+        leaves.expert_w_down,
+        MOE_EXPERTS,
+        1,
+        Some(leaves.gate_inp_shexp),
+        leaves.gate_shexp,
+        leaves.up_shexp,
+        leaves.down_shexp,
+        Activation::Silu,
+    )
+    .expect("the shared-expert MoE lowers");
+    (ffn, normed)
+}
+
+fn moe_residual(program: &mut Vec<Op>, ffn: NodeId, mixer_out: NodeId) -> NodeId {
+    elementwise_like(
+        program,
+        ffn,
+        ScalarOp::Add,
+        &[(ffn, "sd->sd"), (mixer_out, "sd->sd")],
+    )
+    .expect("the residual add lowers")
+}
+
+fn unnormed_moe_program() -> (Vec<Op>, NodeId, NodeId) {
+    let mut program = Vec::new();
+    let dtype = Numerics::default()
+        .activation
+        .to_dtype()
+        .expect("the reference activation is a scalar format");
+    let moe = moe_leaves(&mut program, dtype);
+    let (ffn_some, normed) = moe_ffn(&mut program, moe.mixer_out, Some(moe.norm_weight), &moe);
+    let (ffn_none, _) = moe_ffn(&mut program, normed, None, &moe);
+    let residual_some = moe_residual(&mut program, ffn_some, moe.mixer_out);
+    let residual_none = moe_residual(&mut program, ffn_none, moe.mixer_out);
+    (program, residual_some, residual_none)
+}
+
+fn evaluate_moe_residuals(program: &[Op], outputs: &[NodeId]) -> crate::cpu::Evaluated {
+    let named: &[(&str, &[_])] = &[
+        ("post_mixer", &[0.5, -1.0]),
+        ("norm_weight", &[2.0, 0.5]),
+        ("eps", &[1.0e-6]),
+        ("gate_inp", &[1.0, 0.5, 0.25, 1.0]),
+        ("expert_w_gate", &[1.0, 0.25, 0.5, 2.0, 0.25, 1.0, 1.0, 0.5]),
+        ("expert_w_up", &[1.0, 0.5, 0.25, 1.0, 2.0, 1.0, 0.5, 2.0]),
+        ("expert_w_down", &[1.0, 0.5, 0.0, 1.0, 0.5, 1.0, 1.0, 0.5]),
+        ("gate_inp_shexp", &[1.0, 0.5]),
+        ("gate_shexp", &[1.0, 0.25, 0.5, 1.0]),
+        ("up_shexp", &[1.0, 0.75, 0.25, 1.0]),
+        ("down_shexp", &[1.0, 0.5, 0.0, 1.0]),
+    ];
+    crate::cpu::evaluate_named(program, &[1], named, outputs)
+        .expect("the MoE block evaluates")
+}
+
+/// `None` plus a caller-side add reproduces the `Some` path bit for bit
+/// when the input is pre-normed by the same weight -- which also pins the
+/// builder's return as the FFN output, before the residual.
+#[test]
+fn an_unnormed_moe_returns_the_block_output_before_the_residual() {
+    let (program, residual_some, residual_none) = unnormed_moe_program();
+    let evaluated = evaluate_moe_residuals(&program, &[residual_some, residual_none]);
+    let some = evaluated.get(residual_some).expect("the normed residual").0;
+    let none = evaluated
+        .get(residual_none)
+        .expect("the unnormed residual")
+        .0;
+    let differing = some
+        .iter()
+        .zip(none)
+        .filter(|(left, right)| left.to_bits() != right.to_bits())
+        .count();
+
+    assert_eq!(
+        differing, 0,
+        "the pre-normed none path must match the some path bit for bit: {some:?} vs {none:?}"
     );
 }
 
@@ -21799,8 +22013,31 @@ mod layer_roots {
     }
 }
 
+fn program_fingerprint(program: &[Op]) -> (usize, u64) {
+    let debug = alloc::format!("{program:?}");
+    let hash = debug.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    (program.len(), hash)
+}
+
 mod hybrid_dense_descriptor {
     use super::*;
+
+    /// Measured at bd7957e38 in 1-hash-base.log.
+    const BASE_DENSE_FINGERPRINT: (usize, u64) = (438, 0x3e9a_ffc2_30a6_b5fb);
+
+    #[test]
+    fn the_dense_program_matches_its_base_fingerprint() {
+        let dense = build_forward(&descriptor(&[LayerKind::Gdn, LayerKind::Attention]))
+            .expect("the dense hybrid lowers")
+            .program;
+        assert_eq!(
+            program_fingerprint(&dense),
+            BASE_DENSE_FINGERPRINT,
+            "the dense program reproduces bd7957e38's program"
+        );
+    }
 
     #[test]
     fn every_layer_kind_has_a_cache_builder_so_a_short_conv_hybrid_selects_the_cached_strategy() {
@@ -22342,14 +22579,6 @@ mod hybrid_routed_descriptor {
                 site.layer
             );
         }
-    }
-
-    pub(super) fn program_fingerprint(program: &[Op]) -> (usize, u64) {
-        let debug = alloc::format!("{program:?}");
-        let hash = debug.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-        (program.len(), hash)
     }
 
     fn sigmoid_routed_program() -> Vec<Op> {

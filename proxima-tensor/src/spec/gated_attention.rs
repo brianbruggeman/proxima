@@ -477,7 +477,7 @@ pub fn append_gated_attention_only(
         attention_sink,
         rotary_dim,
         attn_head_dim,
-        attn_norm_weight,
+        Some(attn_norm_weight),
         q_norm_weight,
         k_norm_weight,
         wq_gate,
@@ -601,7 +601,7 @@ pub fn append_gated_attention_only_with_taps(
     attention_sink: Option<NodeId>,
     rotary_dim: u32,
     attn_head_dim: u32,
-    attn_norm_weight: NodeId,
+    attn_norm_weight: Option<NodeId>,
     q_norm_weight: NodeId,
     k_norm_weight: NodeId,
     wq_gate: NodeId,
@@ -616,7 +616,10 @@ pub fn append_gated_attention_only_with_taps(
 ) -> Result<(NodeId, DenseAttentionTaps), TensorError> {
     let pass_dim = attn_head_dim - rotary_dim;
 
-    let normed = rmsnorm(program, x, attn_norm_weight, inv_dim, eps)?;
+    let normed = match attn_norm_weight {
+        Some(weight) => rmsnorm(program, x, weight, inv_dim, eps)?,
+        None => x,
+    };
 
     // Single full-width `q_proj` reduce against the packed `wq_gate` leaf --
     // `is_quantized_matmul_operand`'s recognizer (`cpu.rs`) only fires

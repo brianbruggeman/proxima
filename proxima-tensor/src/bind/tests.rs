@@ -1085,7 +1085,7 @@ pub(super) fn qwen35_partial_rotary_attention_fixture() -> (
         None,
         ROTARY_DIM as u32,
         ATTN_HEAD_DIM as u32,
-        attn_norm_weight,
+        Some(attn_norm_weight),
         q_norm_weight,
         k_norm_weight,
         wq_gate,

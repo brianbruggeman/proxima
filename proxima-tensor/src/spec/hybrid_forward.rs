@@ -898,12 +898,15 @@ pub fn append_sigmoid_gated_shared_expert(
 fn append_shared_expert_router(
     program: &mut Vec<Op>,
     mixer_out: NodeId,
-    post_attention_norm_weight: NodeId,
+    norm_weight: Option<NodeId>,
     inv_dim: NodeId,
     eps: NodeId,
     gate_inp: NodeId,
 ) -> Result<(NodeId, NodeId), TensorError> {
-    let normed = rmsnorm(program, mixer_out, post_attention_norm_weight, inv_dim, eps)?;
+    let normed = match norm_weight {
+        Some(weight) => rmsnorm(program, mixer_out, weight, inv_dim, eps)?,
+        None => mixer_out,
+    };
     let gate_product = elementwise(
         program,
         DType::FLOAT32,
@@ -922,20 +925,22 @@ fn append_shared_expert_router(
     Ok((normed, router_logits))
 }
 
-/// Runs `x`'s post-attention-norm hidden state through the routed
-/// [`append_moe_ffn`] plus the shared expert, and adds the result back
-/// onto `mixer_out` (the pre-FFN residual stream) -- the one FFN sub-block
-/// shape every `recurrent-routed` layer shares, dense-attention or GDN alike.
+/// Runs `mixer_out` through the optional post-attention norm, the routed
+/// [`append_moe_ffn`] plus the shared expert, and returns that FFN output
+/// before the residual add -- the caller adds it back onto `mixer_out` (the
+/// pre-FFN residual stream) itself, so a hyper-connection layer can combine
+/// the block output its own way. The one FFN sub-block shape every
+/// `recurrent-routed` layer shares, dense-attention or GDN alike.
 /// `gate_inp_shexp` is `Some` for a checkpoint whose directory carries
 /// `blk.{layer}.ffn_gate_inp_shexp.weight` ([`append_sigmoid_gated_shared_expert`])
 /// and `None` for one whose shared expert is added unscaled
 /// ([`append_swiglu_ffn`], the captured sliding-pattern checkpoint's shape).
 #[allow(clippy::too_many_arguments)]
-fn append_shared_expert_moe_ffn(
+pub(super) fn append_shared_expert_moe_ffn(
     program: &mut Vec<Op>,
     layer: u32,
     mixer_out: NodeId,
-    post_attention_norm_weight: NodeId,
+    norm_weight: Option<NodeId>,
     inv_dim: NodeId,
     eps: NodeId,
     one: NodeId,
@@ -953,14 +958,8 @@ fn append_shared_expert_moe_ffn(
 ) -> Result<(NodeId, MoeSite, NodeId, NodeId, NodeId, NodeId), TensorError> {
     // `append_moe_ffn`'s own leading two ops, shared with the batched GDN
     // prefill route so both paths select experts from the same algebra.
-    let (normed, router_logits) = append_shared_expert_router(
-        program,
-        mixer_out,
-        post_attention_norm_weight,
-        inv_dim,
-        eps,
-        gate_inp,
-    )?;
+    let (normed, router_logits) =
+        append_shared_expert_router(program, mixer_out, norm_weight, inv_dim, eps, gate_inp)?;
 
     let moe_spec = MoeFfnSpec {
         router: MoeRouter::Logits(router_logits),
@@ -1007,14 +1006,8 @@ fn append_shared_expert_moe_ffn(
         ScalarOp::Add,
         &[(routed_out, "sd->sd"), (shared_out, "sd->sd")],
     )?;
-    let residual = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        &[(ffn_out, "sd->sd"), (mixer_out, "sd->sd")],
-    )?;
     Ok((
-        residual,
+        ffn_out,
         moe_site,
         normed,
         router_logits,
@@ -1470,7 +1463,7 @@ pub(super) fn hybrid_routed_forward(
                     attention_sink,
                     rope_dims,
                     attn_head_dim,
-                    attn_norm_weight,
+                    Some(attn_norm_weight),
                     q_norm_weight,
                     k_norm_weight,
                     wq_gate,
@@ -1704,7 +1697,7 @@ pub(super) fn hybrid_routed_forward(
         );
 
         let (
-            residual,
+            ffn_out,
             moe_site,
             post_attention_norm_output,
             router_logits,
@@ -1714,7 +1707,7 @@ pub(super) fn hybrid_routed_forward(
             &mut program,
             layer,
             mixer_out,
-            post_attention_norm_weight,
+            Some(post_attention_norm_weight),
             inv_dim,
             eps,
             one,
@@ -1729,6 +1722,12 @@ pub(super) fn hybrid_routed_forward(
             up_shexp,
             down_shexp,
             schedule.ffn.activation,
+        )?;
+        let residual = elementwise(
+            &mut program,
+            DType::FLOAT32,
+            ScalarOp::Add,
+            &[(ffn_out, "sd->sd"), (mixer_out, "sd->sd")],
         )?;
         layer_diagnostics.push(MoeLayerDiagnostics {
             block_input,
