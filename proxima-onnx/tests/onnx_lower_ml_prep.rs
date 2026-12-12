@@ -1,7 +1,7 @@
 //! `Normalizer` lowers through a function body. Each worked example is computed by hand from
 //! `op_normalizer.py:13-29` (`x / np.maximum(norm, 1e-30)` per row) with inputs whose row norms
 //! are powers of two, so every quotient is exact, and carries an altered expectation that must
-//! not match.
+//! not match. `Scaler` follows the same shape from `op_scaler.py:11-12`.
 
 // the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
 #![allow(clippy::expect_used)]
@@ -214,5 +214,140 @@ fn a_wide_input_is_refused_naming_shape_and_floor() {
     assert!(
         message.contains("[3, 4]") && message.contains("1e-30 floor"),
         "names the shape: {message}"
+    );
+}
+
+fn listed(name: &'static str, values: &[ConstantLiteral]) -> AttributeProto<'static> {
+    AttributeProto {
+        name,
+        floats: values.to_vec(),
+        ..AttributeProto::default()
+    }
+}
+
+fn scaler_graph<'a>(
+    attribute: Vec<AttributeProto<'a>>,
+    dims: &[i64],
+    element: i32,
+) -> GraphProto<'a> {
+    let mut graph = normalizer_graph(attribute, dims, element);
+    graph.node[0].op_type = "Scaler";
+    graph.node[0].name = "scaler";
+    graph
+}
+
+const SCALER_INPUT: [ConstantLiteral; 6] = [3.0, 5.0, 9.0, 1.0, -1.0, 0.5];
+
+fn assert_scaled(attribute: Vec<AttributeProto<'_>>, element: i32, expected: &[ConstantLiteral]) {
+    let graph = scaler_graph(attribute, &[2, 3], element);
+    let got = evaluate(&graph, &SCALER_INPUT);
+    assert_eq!(got, expected, "scaled rows");
+    let mut altered = expected.to_vec();
+    altered[0] += 1.0;
+    assert_ne!(got, altered, "an altered expectation must not match");
+}
+
+fn scaler_refusal(attribute: Vec<AttributeProto<'_>>, element: i32) -> String {
+    let graph = scaler_graph(attribute, &[2, 3], element);
+    let error: LowerError = lower_graph(&graph).expect_err("the scaler is refused");
+    error.to_string()
+}
+
+#[test]
+fn scaler_subtracts_each_feature_offset_then_multiplies_by_its_scale() {
+    // op_scaler.py:11-12 row 0: (3-1)*0.5, (5-2)*0.25, (9-4)*2; row 1: (1-1)*0.5, (-1-2)*0.25, (0.5-4)*2
+    let attribute = vec![
+        listed("offset", &[1.0, 2.0, 4.0]),
+        listed("scale", &[0.5, 0.25, 2.0]),
+    ];
+    assert_scaled(
+        attribute,
+        NARROW_ELEMENT,
+        &[1.0, 0.75, 10.0, 0.0, -0.75, -7.0],
+    );
+}
+
+#[test]
+fn scaler_broadcasts_one_offset_and_one_scale_over_every_feature() {
+    // op_scaler.py:11-12 with offset 1 and scale 2: (x-1)*2 per word
+    let attribute = vec![listed("offset", &[1.0]), listed("scale", &[2.0])];
+    assert_scaled(
+        attribute,
+        NARROW_ELEMENT,
+        &[4.0, 8.0, 16.0, 0.0, -4.0, -1.0],
+    );
+}
+
+#[test]
+fn scaler_mixes_per_feature_offsets_with_one_scale() {
+    // op_scaler.py:11-12 with offsets 1,2,4 and scale 2: row 0 is 4, 6, 10; row 1 is 0, -6, -7
+    let attribute = vec![listed("offset", &[1.0, 2.0, 4.0]), listed("scale", &[2.0])];
+    assert_scaled(
+        attribute,
+        NARROW_ELEMENT,
+        &[4.0, 6.0, 10.0, 0.0, -6.0, -7.0],
+    );
+}
+
+#[test]
+fn scaler_wide_input_widens_the_constants_and_gives_the_same_words() {
+    // op_run.py:111 makes the lists single-width; a wider x widens them exactly
+    let attribute = vec![
+        listed("offset", &[1.0, 2.0, 4.0]),
+        listed("scale", &[0.5, 0.25, 2.0]),
+    ];
+    assert_scaled(
+        attribute,
+        WIDE_ELEMENT,
+        &[1.0, 0.75, 10.0, 0.0, -0.75, -7.0],
+    );
+}
+
+#[test]
+fn scaling_before_offsetting_would_not_match() {
+    let attribute = vec![
+        listed("offset", &[1.0, 2.0, 4.0]),
+        listed("scale", &[0.5, 0.25, 2.0]),
+    ];
+    let got = evaluate(
+        &scaler_graph(attribute, &[2, 3], NARROW_ELEMENT),
+        &SCALER_INPUT,
+    );
+    let swapped = [0.5, -0.75, 14.0, -0.5, -2.25, -3.0];
+    assert_ne!(
+        got, swapped,
+        "the offset comes off before the scale applies"
+    );
+}
+
+#[test]
+fn scaler_integer_input_is_refused_naming_shape_and_element() {
+    let attribute = vec![listed("offset", &[1.0]), listed("scale", &[2.0])];
+    let message = scaler_refusal(attribute, INTEGER_ELEMENT);
+    assert!(
+        message.contains("[2, 3]") && message.contains("not fractional"),
+        "names the shape: {message}"
+    );
+}
+
+#[test]
+fn scaler_offset_of_the_wrong_length_is_refused_naming_counts() {
+    let attribute = vec![listed("offset", &[1.0, 2.0]), listed("scale", &[2.0])];
+    let message = scaler_refusal(attribute, NARROW_ELEMENT);
+    assert!(
+        message.contains("offset")
+            && message.contains("2 values")
+            && message.contains("3 features"),
+        "names the attribute: {message}"
+    );
+}
+
+#[test]
+fn scaler_absent_scale_is_refused_naming_the_attribute() {
+    let attribute = vec![listed("offset", &[1.0])];
+    let message = scaler_refusal(attribute, NARROW_ELEMENT);
+    assert!(
+        message.contains("scale") && message.contains("0 values"),
+        "names the attribute: {message}"
     );
 }
