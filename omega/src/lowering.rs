@@ -29,6 +29,7 @@ use proxima_tensor::{
 use crate::render::lowers;
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
+pub(crate) mod block_launch;
 pub(crate) mod packed_row;
 pub(crate) mod token_split;
 pub(crate) mod tiled_tile;
@@ -212,6 +213,9 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_epilogue_unroll = reduce_epilogue_unroll(op, limits.as_ref());
         op.reduce_lane_run = reduce_lane_run(op, executes);
         op.reduce_width = lane_run_width(op, executes);
+        op.reduce_lane_major = block_launch::reduce_lane_major(op, executes);
+        op.reduce_width = block_launch::lane_major_width(op, executes);
+        op.attention_tile_rows = block_launch::attention_tile_rows(op, policy, executes);
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.as_ref().map(|(rows, _, _, _)| *rows);
         op.staged_matvec_in_group_memory =
@@ -297,6 +301,10 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
             executes.reduce_wide_cap,
             *cached_key_rows,
         ),
+        BoundOpKind::MoeTopK { .. } => return block_launch::moe_block_width(op, executes),
+        BoundOpKind::CachedAttention { .. } => {
+            return block_launch::attention_block_width(op, executes);
+        }
         _ => return None,
     };
     let per_lane = executes.reduce_elements_per_lane.filter(|per| *per > 0);
@@ -452,6 +460,9 @@ fn attention_splits(op: &BoundOp, policy: NumericPolicy, executes: &Executes) ->
     else {
         return None;
     };
+    if block_launch::states_split_fill(executes) {
+        return block_launch::fill_splits(op, executes);
+    }
     let small = u64::from(executes.attention_keys_per_split?);
     let at_scale = u64::from(executes.attention_keys_per_split_at_scale?);
     let max = executes.attention?.splits_max.max(1);

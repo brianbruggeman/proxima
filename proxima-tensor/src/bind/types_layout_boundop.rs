@@ -277,6 +277,13 @@ pub struct BoundOp {
     /// loop: the reduce is admitted, folds exactly one axis, and every operand's reach fits a 32-bit
     /// index. `false` until `lower` runs. Written by `lower`; stale if `extents` change after `lower` ran.
     pub reduce_unit_stride: bool,
+    /// Whether a tree-folded reduce lays its lanes along the last output axis and splits the
+    /// reduction across the block's warps (the device's `Executes::reduce_lane_major_warps`): a
+    /// broadcast-epilogue reduce over one strided reduction axis, every operand strided along it
+    /// and an operand contiguous on the last output axis, with plain operands and no gather. Its
+    /// `reduce_width` is then the warps times the wave. `false` until `lower` runs, and for a
+    /// device that states no warps. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub reduce_lane_major: bool,
     /// Elements per lane a cooperative reduce's accumulate loop batches before its first fold, e.g.
     /// `Some(8)` where the device states an unroll: the reduce is admitted and no operand carries a
     /// format or reads through a gather. `None` is the one-load-per-trip loop. Written by `lower`;
@@ -332,6 +339,12 @@ pub struct BoundOp {
     /// states no split facts. Read by the form, the scratch sizing and the uniforms packing alike.
     /// Written by `lower`; stale if the key extents change after `lower` ran; `None` until then.
     pub attention_splits: Option<u32>,
+    /// Query rows one block of a row-tiled cached attention covers, e.g. `Some(32)` for one query
+    /// group: the device's `attention_tile_items` over `query_groups`, when the head width and
+    /// plane layout fit the tiled body and the op has at least `attention_tile_min_rows` rows.
+    /// `None` keeps one block per query vector, and for a device that states no tile facts.
+    /// Written by `lower`; stale if `query_rows` change after `lower` ran; `None` until then.
+    pub attention_tile_rows: Option<u64>,
     /// The dispatch form a cached attention takes under the Legacy row schedule, decided from the
     /// op shape, the numeric policy and the device's `Executes::attention`, e.g.
     /// `Some(TwoRangeRowTiled { .. })` for an eight-row verify step. `None` when the op is not a
@@ -1126,6 +1139,7 @@ impl BoundOp {
             reduce_folds_as_tree: false,
             reduce_width: None,
             reduce_unit_stride: false,
+            reduce_lane_major: false,
             reduce_unroll: None,
             reduce_epilogue_unroll: None,
             reduce_lane_run: None,
@@ -1136,6 +1150,7 @@ impl BoundOp {
             activation_rows_per_fold: None,
             attention_per_query_head_grid: false,
             attention_splits: None,
+            attention_tile_rows: None,
             attention_form: None,
             attention_row_decision: None,
             quantize_groups: None,
@@ -1736,6 +1751,7 @@ impl BoundOp {
             reduce_folds_as_tree: self.reduce_folds_as_tree,
             reduce_width: self.reduce_width,
             reduce_unit_stride: self.reduce_unit_stride,
+            reduce_lane_major: self.reduce_lane_major,
             reduce_unroll: self.reduce_unroll,
             reduce_epilogue_unroll: self.reduce_epilogue_unroll,
             reduce_lane_run: self.reduce_lane_run,
@@ -1746,6 +1762,7 @@ impl BoundOp {
             activation_rows_per_fold: self.activation_rows_per_fold,
             attention_per_query_head_grid: self.attention_per_query_head_grid,
             attention_splits: self.attention_splits,
+            attention_tile_rows: self.attention_tile_rows,
             attention_form: self.attention_form,
             attention_row_decision: self.attention_row_decision,
             quantize_groups: self.quantize_groups,

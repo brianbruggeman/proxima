@@ -77,7 +77,9 @@ use crate::backend::cuda::dialect::{
 use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
 };
-use crate::cuda_cached_attention_tiled::{ATTENTION_TILE_MIN_ROWS, cached_attention_tile_rows};
+use crate::cuda_cached_attention_tiled::{
+    ATTENTION_TILE_ITEMS, ATTENTION_TILE_MIN_ROWS, cached_attention_tile_rows,
+};
 use crate::epilogue::epilogue_operand_is_loop_invariant;
 use crate::error::EmitError;
 use crate::grid::checked_product;
@@ -122,7 +124,8 @@ use mma_gemm::{
 };
 use row_tile::{ROW_TILE, lowered_row_tile, push_row_tiled_cooperative_body};
 use split_attention::{
-    render_combine, split_chunks, split_pass, split_scratch_len, split_scratch_node,
+    MAX_SPLIT_CHUNKS, MIN_CHUNK_KEYS, SPLIT_WAVES, render_combine, split_chunks, split_pass,
+    split_scratch_len, split_scratch_node,
 };
 use staged_matvec::{
     STAGED_THREADS, StagedMatvec, push_staged_matvec_body, staged_matvec_text_token,
@@ -4126,7 +4129,7 @@ pub fn executes(target: &Target) -> Executes {
         base
     };
     let (rows, word) = hardware_facts(&Cuda { target: *target });
-    forms
+    launch_facts(target, forms)
         .with_memory(DeviceMemory::Separate)
         .with_hardware_rows(rows)
         .with_word_layout(word)
@@ -4143,6 +4146,29 @@ pub fn executes(target: &Target) -> Executes {
                 .card_asm
                 .then(|| u32::try_from(ROW_TILE).ok())
                 .flatten(),
+        )
+}
+
+/// `facts` with the block shapes `lower` writes this target's launch fields from: the lane-major
+/// warps on every dialect, and the attention block, tile and split-fill facts only where the
+/// inline-`mma` attention bodies render (`card_asm`).
+fn launch_facts(target: &Target, facts: Executes) -> Executes {
+    let lane_major = facts
+        .with_reduce_lane_major_warps(u32::try_from(LANE_MAJOR_WARPS).ok())
+        .with_moe_block_rounded_to_wave(true);
+    if !target.card_asm {
+        return lane_major;
+    }
+    lane_major
+        .with_attention_warps(u32::try_from(ATTENTION_WARPS).ok())
+        .with_attention_tile(
+            u32::try_from(ATTENTION_TILE_ITEMS).ok(),
+            u32::try_from(ATTENTION_TILE_MIN_ROWS).ok(),
+        )
+        .with_attention_split_fill(
+            u32::try_from(SPLIT_WAVES).ok(),
+            u32::try_from(MAX_SPLIT_CHUNKS).ok(),
+            Some(MIN_CHUNK_KEYS),
         )
 }
 
@@ -4259,6 +4285,8 @@ mod tests {
     #[cfg(feature = "metal-attn-split-decode")]
     use crate::msl::{CachedAttentionForm, cached_attention_form};
     use proxima_tensor::test_support::Lcg;
+
+    mod launch_field_tests;
 
     #[test]
     fn cuda_and_hip_hardware_rows_are_the_rows_the_dialect_spells_and_the_word_is_its_wide_row() {

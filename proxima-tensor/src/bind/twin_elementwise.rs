@@ -91,6 +91,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         reduce_folds_as_tree: first.reduce_folds_as_tree,
         reduce_width: first.reduce_width,
         reduce_unit_stride: first.reduce_unit_stride,
+        reduce_lane_major: first.reduce_lane_major,
         reduce_unroll: first.reduce_unroll,
         reduce_epilogue_unroll: first.reduce_epilogue_unroll,
         reduce_lane_run: first.reduce_lane_run,

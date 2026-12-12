@@ -1,6 +1,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 
 use proxima_numeric::codec::Codec;
 use proxima_tensor::{BoundOp, BoundOpKind, NodeId, ScorePlanes};
@@ -14,12 +15,12 @@ use crate::cuda_cached_attention_tiled::ATTENTION_TILE_MIN_ROWS;
 use crate::lowering::dispatch_bindings;
 
 /// Blocks per multiprocessor the split pass should launch so the device stays fed.
-const SPLIT_WAVES: u64 = 4;
+pub(super) const SPLIT_WAVES: u64 = 4;
 
-const MAX_SPLIT_CHUNKS: u64 = 32;
+pub(super) const MAX_SPLIT_CHUNKS: u64 = 32;
 
 /// Keys one chunk holds at least, so a chunk is never split finer than a block's four warps can use.
-const MIN_CHUNK_KEYS: u64 = 16;
+pub(super) const MIN_CHUNK_KEYS: NonZeroU32 = NonZeroU32::new(16).expect("16 is nonzero");
 
 const ODD_GUARD_TOKEN: &str = "@ODD_GUARD@";
 
@@ -47,7 +48,9 @@ pub(super) fn split_chunks(kind: &BoundOpKind, device: EmitDevice) -> Option<u64
         Some(CudaAttentionClass::Static)
             if *planes == ScorePlanes::Whole && *query_rows < ATTENTION_TILE_MIN_ROWS =>
         {
-            new_key_rows.div_ceil(MIN_CHUNK_KEYS).min(MAX_SPLIT_CHUNKS)
+            new_key_rows
+                .div_ceil(u64::from(MIN_CHUNK_KEYS.get()))
+                .min(MAX_SPLIT_CHUNKS)
         }
         _ => return None,
     };

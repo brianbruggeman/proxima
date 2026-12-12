@@ -1,3 +1,5 @@
+use core::num::NonZeroU32;
+
 use proxima_numeric::NumericFormat;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::{FloatLayout, HARDWARE, HARDWARE_COUNT};
@@ -976,6 +978,28 @@ pub struct Executes {
     /// Rows one tile folds when a backend tiles a cooperative packed reduce along an output
     /// axis, e.g. `Some(8)`; `None` when the backend keeps the one-warp-per-output body.
     pub row_tile_rows: Option<u32>,
+    /// Warps a lane-major reduce splits its reduction across, e.g. `Some(4)`; `None` when the
+    /// backend lays no reduce out lane-major.
+    pub reduce_lane_major_warps: Option<u32>,
+    /// Warps that share one cached-attention vector, so a block is this many waves wide, e.g.
+    /// `Some(4)`; `None` when the backend states no attention block shape.
+    pub attention_warps: Option<u32>,
+    /// Query-group slots one tiled attention block holds, e.g. `Some(32)`; `None` when the
+    /// backend renders no row-tiled attention.
+    pub attention_tile_items: Option<u32>,
+    /// Query rows at and above which a cached attention takes the tiled body, e.g. `Some(16)`.
+    pub attention_tile_min_rows: Option<u32>,
+    /// Blocks per multiprocessor a split attention pass launches, e.g. `Some(4)`; `None` when
+    /// the backend sizes splits by key count instead.
+    pub attention_split_waves: Option<u32>,
+    /// Most chunks a split attention cuts a key range into, e.g. `Some(32)`.
+    pub attention_split_ceiling: Option<u32>,
+    /// Keys one split chunk holds at least, e.g. `Some(16)`.
+    pub attention_min_chunk_keys: Option<NonZeroU32>,
+    /// Whether the backend launches a `MoeTopK` block as `expert_count` rounded up to whole
+    /// waves, so `lower` states that width on the op. A backend that sizes the block by
+    /// `expert_count` itself leaves it `false` and its op carries no width it does not run.
+    pub moe_block_rounds_to_wave: bool,
 }
 
 const _: () = assert!(HARDWARE_COUNT > 0 && HARDWARE_COUNT <= u32::BITS as usize);
@@ -1060,6 +1084,14 @@ impl Executes {
         top_fraction_min_rows: None,
         block_quantize_width: None,
         row_tile_rows: None,
+        reduce_lane_major_warps: None,
+        attention_warps: None,
+        attention_tile_items: None,
+        attention_tile_min_rows: None,
+        attention_split_waves: None,
+        attention_split_ceiling: None,
+        attention_min_chunk_keys: None,
+        moe_block_rounds_to_wave: false,
         attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
@@ -1104,6 +1136,14 @@ impl Executes {
         top_fraction_min_rows: None,
         block_quantize_width: None,
         row_tile_rows: None,
+        reduce_lane_major_warps: None,
+        attention_warps: None,
+        attention_tile_items: None,
+        attention_tile_min_rows: None,
+        attention_split_waves: None,
+        attention_split_ceiling: None,
+        attention_min_chunk_keys: None,
+        moe_block_rounds_to_wave: false,
         attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
@@ -1149,6 +1189,14 @@ impl Executes {
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
             row_tile_rows: self.row_tile_rows,
+            reduce_lane_major_warps: self.reduce_lane_major_warps,
+            attention_warps: self.attention_warps,
+            attention_tile_items: self.attention_tile_items,
+            attention_tile_min_rows: self.attention_tile_min_rows,
+            attention_split_waves: self.attention_split_waves,
+            attention_split_ceiling: self.attention_split_ceiling,
+            attention_min_chunk_keys: self.attention_min_chunk_keys,
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1195,6 +1243,14 @@ impl Executes {
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
             row_tile_rows: self.row_tile_rows,
+            reduce_lane_major_warps: self.reduce_lane_major_warps,
+            attention_warps: self.attention_warps,
+            attention_tile_items: self.attention_tile_items,
+            attention_tile_min_rows: self.attention_tile_min_rows,
+            attention_split_waves: self.attention_split_waves,
+            attention_split_ceiling: self.attention_split_ceiling,
+            attention_min_chunk_keys: self.attention_min_chunk_keys,
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1242,6 +1298,14 @@ impl Executes {
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
             row_tile_rows: self.row_tile_rows,
+            reduce_lane_major_warps: self.reduce_lane_major_warps,
+            attention_warps: self.attention_warps,
+            attention_tile_items: self.attention_tile_items,
+            attention_tile_min_rows: self.attention_tile_min_rows,
+            attention_split_waves: self.attention_split_waves,
+            attention_split_ceiling: self.attention_split_ceiling,
+            attention_min_chunk_keys: self.attention_min_chunk_keys,
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1290,6 +1354,14 @@ impl Executes {
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
             row_tile_rows: self.row_tile_rows,
+            reduce_lane_major_warps: self.reduce_lane_major_warps,
+            attention_warps: self.attention_warps,
+            attention_tile_items: self.attention_tile_items,
+            attention_tile_min_rows: self.attention_tile_min_rows,
+            attention_split_waves: self.attention_split_waves,
+            attention_split_ceiling: self.attention_split_ceiling,
+            attention_min_chunk_keys: self.attention_min_chunk_keys,
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1337,6 +1409,14 @@ impl Executes {
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
             row_tile_rows: self.row_tile_rows,
+            reduce_lane_major_warps: self.reduce_lane_major_warps,
+            attention_warps: self.attention_warps,
+            attention_tile_items: self.attention_tile_items,
+            attention_tile_min_rows: self.attention_tile_min_rows,
+            attention_split_waves: self.attention_split_waves,
+            attention_split_ceiling: self.attention_split_ceiling,
+            attention_min_chunk_keys: self.attention_min_chunk_keys,
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1674,6 +1754,64 @@ impl Executes {
         }
     }
 
+    /// Sets the warps a lane-major reduce splits its reduction across; `None` lays no reduce
+    /// out lane-major.
+    #[must_use]
+    pub const fn with_reduce_lane_major_warps(self, warps: Option<u32>) -> Self {
+        Self {
+            reduce_lane_major_warps: warps,
+            ..self
+        }
+    }
+
+    /// Sets the warps sharing one cached-attention vector; `None` states no attention block.
+    #[must_use]
+    pub const fn with_attention_warps(self, warps: Option<u32>) -> Self {
+        Self {
+            attention_warps: warps,
+            ..self
+        }
+    }
+
+    /// Sets the row tiling of a cached attention: the query-group slots one block holds and the
+    /// query rows at and above which the tiled body is taken; `None` renders no tiled body.
+    #[must_use]
+    pub const fn with_attention_tile(self, items: Option<u32>, min_rows: Option<u32>) -> Self {
+        Self {
+            attention_tile_items: items,
+            attention_tile_min_rows: min_rows,
+            ..self
+        }
+    }
+
+    /// Sets the fill rule a split attention follows: blocks per multiprocessor, the most chunks
+    /// a key range is cut into, and the fewest keys one chunk holds; `None` for any of the three
+    /// leaves the fill rule unstated.
+    #[must_use]
+    pub const fn with_attention_split_fill(
+        self,
+        waves: Option<u32>,
+        ceiling: Option<u32>,
+        min_chunk_keys: Option<NonZeroU32>,
+    ) -> Self {
+        Self {
+            attention_split_waves: waves,
+            attention_split_ceiling: ceiling,
+            attention_min_chunk_keys: min_chunk_keys,
+            ..self
+        }
+    }
+
+    /// Sets whether a `MoeTopK` block is `expert_count` rounded up to whole waves; `false` for a
+    /// backend that sizes it by `expert_count` itself.
+    #[must_use]
+    pub const fn with_moe_block_rounded_to_wave(self, rounded: bool) -> Self {
+        Self {
+            moe_block_rounds_to_wave: rounded,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -1760,6 +1898,14 @@ impl Executes {
             top_fraction_min_rows: self.top_fraction_min_rows,
             block_quantize_width: self.block_quantize_width,
             row_tile_rows: self.row_tile_rows,
+            reduce_lane_major_warps: self.reduce_lane_major_warps,
+            attention_warps: self.attention_warps,
+            attention_tile_items: self.attention_tile_items,
+            attention_tile_min_rows: self.attention_tile_min_rows,
+            attention_split_waves: self.attention_split_waves,
+            attention_split_ceiling: self.attention_split_ceiling,
+            attention_min_chunk_keys: self.attention_min_chunk_keys,
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
         }
     }
@@ -1917,6 +2063,48 @@ impl Executes {
                 (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
             },
+            reduce_lane_major_warps: match (
+                self.reduce_lane_major_warps,
+                other.reduce_lane_major_warps,
+            ) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_warps: match (self.attention_warps, other.attention_warps) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_tile_items: match (self.attention_tile_items, other.attention_tile_items) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_tile_min_rows: match (
+                self.attention_tile_min_rows,
+                other.attention_tile_min_rows,
+            ) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_split_waves: match (self.attention_split_waves, other.attention_split_waves) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_split_ceiling: match (
+                self.attention_split_ceiling,
+                other.attention_split_ceiling,
+            ) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_min_chunk_keys: match (
+                self.attention_min_chunk_keys,
+                other.attention_min_chunk_keys,
+            ) {
+                (Some(left), Some(right)) if left.get() == right.get() => Some(left),
+                _ => None,
+            },
+            moe_block_rounds_to_wave: self.moe_block_rounds_to_wave
+                && other.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule.intersect(other.attention_schedule),
         }
     }

@@ -6,7 +6,7 @@ use proxima_tensor::{BoundOpKind, ScorePlanes};
 
 use crate::cuda::target::Target;
 
-const ATTENTION_TILE_ITEMS: u64 = 32;
+pub(crate) const ATTENTION_TILE_ITEMS: u64 = 32;
 
 pub(crate) const ATTENTION_TILE_MIN_ROWS: u64 = 16;
 

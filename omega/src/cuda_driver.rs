@@ -3120,6 +3120,8 @@ where
             };
             next[position] = patched;
         }
+        // the one lower after the row template rewrote the extents, under the runtime's own facts
+        crate::lowering::lower(&mut next, numeric_policy, &self.driver.runtime.executes());
         let apply_us = elapsed_micros(apply_started);
         let mut follow = FollowMicros::default();
         for (position, bound) in next.iter().enumerate() {
@@ -3446,6 +3448,12 @@ where
         let mut lengths_moved = false;
         for (position, bound) in patches {
             let previous = std::mem::replace(&mut self.resolved[position], bound);
+            // a patched key range moves the split and tile decisions `lower` wrote
+            crate::lowering::lower(
+                core::slice::from_mut(&mut self.resolved[position]),
+                numeric_policy,
+                &self.driver.runtime.executes(),
+            );
             lengths_moved |= previous.output_len() != self.resolved[position].output_len();
             let operand_dtypes = program_operand_dtypes(
                 &self.program,

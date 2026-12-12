@@ -7,9 +7,9 @@
 
 use omega::cuda::executes;
 use omega::cuda::target::Target;
-use omega::{EmitDevice, emit_cuda_reusing, emit_cuda_with_policy};
+use omega::{EmitDevice, emit_cuda_on_device, emit_cuda_reusing, emit_cuda_with_policy};
 use proxima_tensor::spec::qk_norm_cached_forward_program;
-use proxima_tensor::{BoundOp, NodeId, bind_with_fusion, infer, prune_dead};
+use proxima_tensor::{BoundOp, BoundOpKind, NodeId, bind_with_fusion, infer, prune_dead};
 use proxima_numeric::{NumericPolicy};
 
 const VOCAB: u32 = 64;
@@ -120,4 +120,70 @@ fn reused_cooperative_kernels_equal_fresh_emit_across_cached_length_jumps() {
             );
         }
     }
+}
+
+const PROBED: EmitDevice = EmitDevice {
+    multiprocessors: 36,
+};
+
+fn fused_resolved_at(cached_len: u64, policy: NumericPolicy) -> Vec<BoundOp> {
+    let (program, logits, _) = qk_norm_cached_forward_program(
+        VOCAB,
+        EMBEDDING,
+        FEED_FORWARD,
+        QUERY_HEADS,
+        KV_HEADS,
+        HEAD_DIM,
+        LAYERS,
+    )
+    .expect("the gqa decode program builds");
+    let shapes = infer(&program, &[1, cached_len]).expect("the decode program infers");
+    let outputs: Vec<NodeId> = vec![logits];
+    let bound = bind_with_fusion(&program, &shapes, &outputs, true, policy)
+        .expect("the decode program binds with its attention fused");
+    prune_dead(bound, &outputs)
+}
+
+#[test]
+fn reused_kernels_equal_fresh_emit_on_a_36_multiprocessor_device_with_attention_split() {
+    let policy = NumericPolicy::default()
+        .with_reassociation(true)
+        .with_accumulator_narrowing()
+        .with_flash_narrowing(true);
+    let mut split_attentions = 0_usize;
+    for (from, to) in [(31, 33), (33, 2), (2, 40), (0, 1), (1, 7)] {
+        let previous = fused_resolved_at(from, policy);
+        let resolved = fused_resolved_at(to, policy);
+        let previous_kernels = previous
+            .iter()
+            .map(|bound| {
+                emit_cuda_on_device(bound, policy, PROBED).expect("previous op emits")
+            })
+            .collect::<Vec<_>>();
+        let (kernels, _) = emit_cuda_reusing(
+            &previous,
+            previous_kernels,
+            &resolved,
+            policy,
+            PROBED,
+            &executes(&Target::CUDA),
+        )
+        .expect("reuse succeeds");
+        for (bound, kernel) in resolved.iter().zip(&kernels) {
+            let fresh = emit_cuda_on_device(bound, policy, PROBED).expect("fresh op emits");
+            assert!(
+                kernel == &fresh,
+                "reused kernel for node {:?} moving {from} -> {to} on 36 multiprocessors differs from a fresh emit",
+                bound.node
+            );
+            split_attentions += usize::from(
+                matches!(bound.kind, BoundOpKind::CachedAttention { .. })
+                    && !kernel.prologue.is_empty(),
+            );
+        }
+    }
+    assert!(
+        split_attentions > 0,
+        "no cached attention split on 36 multiprocessors, so the split fields went unexercised"
+    );
 }
