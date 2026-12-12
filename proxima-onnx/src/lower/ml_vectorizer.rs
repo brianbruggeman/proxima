@@ -10,7 +10,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use proxima_tensor::Op;
@@ -119,7 +119,7 @@ fn branch_steps(node: &NodeProto<'_>, index: usize, branch: &Branch) -> Vec<Body
     let name = |local: &str| scope_name(node, "feature_vectorizer", &format!("{local}{index}"));
     let input = node.input.get(index).copied().unwrap_or("");
     let mut steps = Vec::new();
-    let mut source = input.to_owned();
+    let mut source = input.to_string();
     if branch.rank == 1 {
         source = name("Rows");
         steps.push(BodyStep::ints_constant(&name("Column"), &[-1, 1]));
