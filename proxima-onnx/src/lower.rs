@@ -126,6 +126,7 @@ mod recurrence;
 mod requantize;
 mod resize;
 mod roi_align;
+mod roi_pool;
 mod rotary;
 mod scatter;
 mod seeded;
@@ -1467,6 +1468,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "GridSample",
     "DeformConv",
     "RoiAlign",
+    "MaxRoiPool",
     "ThresholdedRelu",
     "Shrink",
     "PRelu",
@@ -1725,6 +1727,7 @@ fn lower_node(
         "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "DeformConv" => deform_conv::lower_deform_conv(program, values, fold, node),
         "RoiAlign" => roi_align::lower_roi_align(program, values, fold, node),
+        "MaxRoiPool" => roi_pool::lower_max_roi_pool(program, values, fold, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),
