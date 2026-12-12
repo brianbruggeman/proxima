@@ -115,7 +115,14 @@ fn recurrent_checkpoint_keyed(
                     0.0,
                     &mut random,
                 ),
-                spec(&name("ssm_dt"), &[RANK], 0.1, 0.1, &mut random),
+                // the routed engine reads the dialect's name; the dense fixture keeps the bare spelling its alias bridges
+                spec(
+                    &name(if routed { "ssm_dt.bias" } else { "ssm_dt" }),
+                    &[RANK],
+                    0.1,
+                    0.1,
+                    &mut random,
+                ),
                 spec(&name("ssm_a"), &[RANK], 0.1, -0.5, &mut random),
                 spec(
                     &name("ssm_beta.weight"),

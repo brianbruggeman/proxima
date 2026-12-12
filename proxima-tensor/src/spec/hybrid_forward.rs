@@ -1555,7 +1555,7 @@ pub(super) fn hybrid_routed_forward(
                     &mut program,
                     DType::FLOAT32,
                     alloc::vec![Extent::Static(descriptor.ssm_time_step_rank)],
-                    &alloc::format!("blk.{layer}.ssm_dt"),
+                    &alloc::format!("blk.{layer}.ssm_dt.bias"),
                 );
                 let ssm_a = input_leaf(
                     &mut program,
