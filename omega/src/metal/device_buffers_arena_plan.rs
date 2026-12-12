@@ -908,7 +908,7 @@ pub struct Plan {
     pub(super) attention_row_schedule: crate::msl::AttentionRowSchedule,
     /// Which [`MTLDispatchType`] [`execute_plan_with_placements`] opens its
     /// compute encoder with -- [`DispatchType::default`] (`Concurrent`)
-    /// until a caller overrides it with [`Plan::set_dispatch_type`]. See
+    /// until the plan's [`crate::backend::Submission`] names another. See
     /// [`DispatchType`]'s own doc for the measured rationale (ROW 311/312).
     pub(super) dispatch_type: DispatchType,
     /// This plan's default `MTLCommandBuffer` split count for
@@ -924,7 +924,7 @@ pub struct Plan {
     pub(super) command_buffer_chunks: u32,
     /// Whether THIS plan is decode-shaped (new-token count == 1) -- set
     /// alongside [`Self::command_buffer_chunks`] at the same call site
-    /// (`Plan::set_command_buffer_chunks`'s own doc), from the plan-cache
+    /// (`Submission::command_buffer_chunks`'s own doc), from the plan-cache
     /// key's own `new_count` the caller already resolved
     /// (`residency_caches.rs`'s `shape = (symbols[0] as usize, ...)`
     /// convention). `false` (this field's default) means "unmarked" --
@@ -2505,29 +2505,8 @@ impl Plan {
         positions.into_iter().zip(ops).collect()
     }
 
-    /// Overrides this plan's [`DispatchType`] from [`DispatchType::default`]
-    /// (`Concurrent`). Safe to call any time before an `execute_plan*` call
-    /// -- unlike [`Self::set_math_mode`], this never invalidates
-    /// `resolved_steps`: a plan's compiled pipelines are the same regardless
-    /// of which encoder dispatch mode runs them.
-    pub fn set_dispatch_type(&mut self, dispatch_type: DispatchType) {
-        self.dispatch_type = dispatch_type;
-    }
-
-    /// Overrides this plan's default `MTLCommandBuffer` split count from
-    /// `1`, and marks whether this plan is decode-shaped (`new_count == 1`
-    /// at the caller's own plan-cache key). See [`Self::command_buffer_chunks`]/
-    /// `command_buffer_chunks_decode_shaped`'s own field docs for
-    /// how these reach `execute_plan_with_placements`'s chunk loop, and
-    /// `PROXIMA_COMMAND_BUFFER_CHUNKS`'s own precedence over both.
-    pub fn set_command_buffer_chunks(&mut self, chunks: u32, decode_shaped: bool) {
-        self.command_buffer_chunks = chunks;
-        self.command_buffer_chunks_decode_shaped = decode_shaped;
-    }
-
-    /// This plan's currently applied command-buffer split count --
-    /// [`Self::dispatch_type`]'s counterpart for
-    /// [`Self::set_command_buffer_chunks`].
+    /// This plan's command-buffer split count, as its [`crate::backend::Submission`] stated at
+    /// creation -- [`Self::dispatch_type`]'s counterpart.
     #[must_use]
     pub fn command_buffer_chunks(&self) -> u32 {
         self.command_buffer_chunks
@@ -2543,7 +2522,7 @@ impl Plan {
     }
 
     /// This plan's currently applied [`DispatchType`] -- [`Self::math_mode`]'s
-    /// counterpart for [`Self::set_dispatch_type`].
+    /// counterpart for the dispatch type its submission named at creation.
     #[must_use]
     pub fn dispatch_type(&self) -> DispatchType {
         self.dispatch_type

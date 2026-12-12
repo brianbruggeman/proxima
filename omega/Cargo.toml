@@ -125,7 +125,7 @@ metal-core = ["alloc"]
 # ROW 285's bake-off found `computeCommandEncoderWithDispatchType(Concurrent)`
 # plus a `HazardTracker` inserting `memoryBarrierWithScope(Buffers)` only at a
 # genuine RAW/WAW/WAR hazard beat a plain `Serial` encoder. ROW 312 made that
-# choice a runtime `Plan::set_dispatch_type`/`metal::DispatchType` value
+# choice a runtime `backend::Submission`/`metal::DispatchType` value
 # instead of a build-time feature (cargo could not express "metal without
 # it"), so both arms are reachable from one build -- see that type's own doc
 # for the current default and rationale.

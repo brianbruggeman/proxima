@@ -415,8 +415,26 @@ impl GpuDriver {
     }
 }
 
+/// What a plan is created with for submission, read once at creation by the backend that has the
+/// setting and ignored by one that does not. It rides every plan entry
+/// (`plan_named_submitted`, `plan_named_exact_submitted`, `plan_named_with_config_submitted`),
+/// so no backend-specific call runs after the plan exists. A new type because the entries share
+/// no options value: `plan_named` takes positional arguments and `RuntimeConfig` is a settings
+/// file the unconfigured entries never see.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Submission {
+    /// Metal compute-encoder dispatch type; `Concurrent` unless the caller names `Serial`.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub dispatch_type: metal::DispatchType,
+    /// Default command-buffer split count of a decode-shaped plan; `0` reads as one buffer, and
+    /// `PROXIMA_COMMAND_BUFFER_CHUNKS` still overrides it per process.
+    pub command_buffer_chunks: u32,
+    /// Whether the plan is decode-shaped (one new token); the split count above applies only then.
+    pub decode_shaped: bool,
+}
+
 /// The program, symbols, named blocks and outputs an entry plans over.
-type PlanInputs<'a> = (
+pub type PlanInputs<'a> = (
     &'a [Op],
     &'a [u64],
     &'a [(&'a str, QuantizedBlock<'a>)],
@@ -789,14 +807,35 @@ pub fn plan_named_with_config(
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
 ) -> Result<(Plan, Vec<CandidateMeasurement>), BackendError> {
+    plan_named_with_config_submitted(
+        config,
+        (program, symbols, named, outputs),
+        Submission::default(),
+    )
+}
+
+/// [`plan_named_with_config`] with the submission settings the plan is created with.
+///
+/// # Errors
+/// Same as [`plan_named_with_config`].
+pub fn plan_named_with_config_submitted(
+    config: &RuntimeConfig,
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    submission: Submission,
+) -> Result<(Plan, Vec<CandidateMeasurement>), BackendError> {
     config.validate()?;
     if config.selection.mode == SelectionMode::Configured {
         let engine = config.engine.parse()?;
         let driver = configured_driver(config, engine)?;
         let mut measurement = CandidateMeasurement::new(engine, driver);
         let started = Instant::now();
-        let mut plan =
-            plan_configured_candidate(config, engine, driver, program, symbols, named, outputs)?;
+        let mut plan = plan_configured_candidate(
+            config,
+            engine,
+            driver,
+            (program, symbols, named, outputs),
+            submission,
+        )?;
         measurement.cold_plan_ns = Some(started.elapsed().as_nanos());
         fill_candidate_identity(
             &mut plan,
@@ -828,10 +867,8 @@ pub fn plan_named_with_config(
                 config,
                 configured_engine,
                 driver,
-                program,
-                symbols,
-                named,
-                outputs,
+                (program, symbols, named, outputs),
+                submission,
             )
             .err()
             .map(|error| error.to_string());
@@ -844,8 +881,13 @@ pub fn plan_named_with_config(
     for (engine, driver) in ordered {
         let mut measurement = CandidateMeasurement::new(engine, driver);
         let started = Instant::now();
-        let planned =
-            plan_configured_candidate(config, engine, driver, program, symbols, named, outputs);
+        let planned = plan_configured_candidate(
+            config,
+            engine,
+            driver,
+            (program, symbols, named, outputs),
+            submission,
+        );
         measurement.cold_plan_ns = Some(started.elapsed().as_nanos());
         match planned {
             Ok(mut plan) => {
@@ -1041,10 +1083,8 @@ fn plan_configured_candidate(
     config: &RuntimeConfig,
     engine: Engine,
     driver: Option<GpuDriver>,
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    submission: Submission,
 ) -> Result<Plan, BackendError> {
     plan_driver_configured(
         config,
@@ -1053,6 +1093,7 @@ fn plan_configured_candidate(
         symbols,
         named,
         outputs,
+        submission,
     )
 }
 
@@ -1064,6 +1105,7 @@ fn plan_driver_configured(
     _symbols: &[u64],
     _named: &[(&str, QuantizedBlock<'_>)],
     _outputs: &[NodeId],
+    _submission: Submission,
 ) -> Result<Plan, BackendError> {
     match driver {
         Driver::Cpu => Err(BackendError::NotCompiled {
@@ -1084,6 +1126,7 @@ fn plan_driver_configured(
     symbols: &[u64],
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
+    submission: Submission,
 ) -> Result<Plan, BackendError> {
     let staged = resolve_named_blocks(program, named).map(|blocks| {
         let front = lower_front(
@@ -1105,7 +1148,7 @@ fn plan_driver_configured(
         }
         Driver::Gpu(gpu) => {
             let (blocks, front) = staged?;
-            plan_gpu_configured(config, gpu, (program, symbols), &blocks, front?)
+            plan_gpu_configured(config, gpu, (program, symbols), &blocks, front?, submission)
         }
     }
 }
@@ -1217,6 +1260,7 @@ fn plan_gpu_configured(
     _inputs: (&[Op], &[u64]),
     _blocks: &[QuantizedBlock<'_>],
     _front: Front<'_>,
+    _submission: Submission,
 ) -> Result<Plan, BackendError> {
     Err(BackendError::NoGpuDriver)
 }
@@ -1233,8 +1277,9 @@ fn plan_gpu_configured(
     (program, symbols): (&[Op], &[u64]),
     blocks: &[QuantizedBlock<'_>],
     front: Front<'_>,
+    submission: Submission,
 ) -> Result<Plan, BackendError> {
-    let _ = (program, symbols);
+    let _ = (program, symbols, submission);
     match driver {
         GpuDriver::Metal => {
             #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1243,6 +1288,7 @@ fn plan_gpu_configured(
                     placed_input_nodes: &[],
                     has_output_placements: false,
                     fuse_cached_attention: true,
+                    submission,
                 };
                 Ok(Plan::Metal(
                     metal::plan_configured_lowered(
@@ -1619,11 +1665,32 @@ pub fn plan_named(
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
 ) -> Result<Plan, BackendError> {
+    plan_named_submitted(
+        engine,
+        gpu_driver,
+        (program, symbols, named, outputs),
+        numeric_policy,
+        Submission::default(),
+    )
+}
+
+/// [`plan_named`] with the [`Submission`] the plan is created with.
+///
+/// # Errors
+/// Same as [`plan_named`].
+pub fn plan_named_submitted(
+    engine: Engine,
+    gpu_driver: Option<GpuDriver>,
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    numeric_policy: NumericPolicy,
+    submission: Submission,
+) -> Result<Plan, BackendError> {
     plan_driver_named(
         Driver::named(engine, gpu_driver)?,
         (program, symbols, named, outputs),
         numeric_policy,
         false,
+        submission,
     )
 }
 
@@ -1733,6 +1800,7 @@ fn plan_driver_named(
     (program, symbols, named, outputs): PlanInputs<'_>,
     policy: NumericPolicy,
     exact: bool,
+    submission: Submission,
 ) -> Result<Plan, BackendError> {
     let staged = resolve_named_blocks(program, named).map(|blocks| {
         let front = lower_front(
@@ -1755,7 +1823,14 @@ fn plan_driver_named(
         ),
         Driver::Gpu(gpu) => {
             let (blocks, front) = staged?;
-            plan_gpu_named(gpu, (program, symbols), policy, &blocks, front?)
+            plan_gpu_named(
+                gpu,
+                (program, symbols),
+                policy,
+                &blocks,
+                front?,
+                submission,
+            )
         }
     }
 }
@@ -1766,6 +1841,7 @@ fn plan_driver_named(
     _inputs: PlanInputs<'_>,
     _numeric_policy: NumericPolicy,
     _exact_activations: bool,
+    _submission: Submission,
 ) -> Result<Plan, BackendError> {
     match driver {
         Driver::Cpu => Err(BackendError::NotCompiled {
@@ -1831,6 +1907,7 @@ fn plan_gpu_named(
     _numeric_policy: NumericPolicy,
     _blocks: &[QuantizedBlock<'_>],
     _front: Front<'_>,
+    _submission: Submission,
 ) -> Result<Plan, BackendError> {
     Err(BackendError::NoGpuDriver)
 }
@@ -1847,8 +1924,9 @@ fn plan_gpu_named(
     numeric_policy: NumericPolicy,
     blocks: &[QuantizedBlock<'_>],
     front: Front<'_>,
+    submission: Submission,
 ) -> Result<Plan, BackendError> {
-    let _ = (program, symbols, numeric_policy);
+    let _ = (program, symbols, numeric_policy, submission);
     match driver {
         GpuDriver::Metal => {
             #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1860,6 +1938,7 @@ fn plan_gpu_named(
                     (numeric_policy, None),
                     (&[], (NAMED_FUSES_CACHED_ATTENTION, false)),
                     front,
+                    submission,
                 )?;
                 Ok(Plan::Metal(plan.into()))
             }
@@ -2362,35 +2441,6 @@ pub fn probe_pads_kv(
     }
 }
 
-/// Sets [`metal::DispatchType`] on [`Plan::Metal`] -- see that type's own
-/// doc for the measured rationale (`proxima-tensor/docs/discipline.md` ROW
-/// 311/312). A no-op on every other arm: `Plan::Cpu`'s interpreter has no
-/// compute encoder to open, and v1's `wgpu_driver::WgpuPlan` has no
-/// analogous knob. Gated on `metal`+macos (unlike [`mark_resident`]) because
-/// its own parameter, [`metal::DispatchType`], only exists in that build.
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub fn set_dispatch_type(plan: &mut Plan, dispatch_type: metal::DispatchType) {
-    match plan {
-        #[cfg(feature = "cpu")]
-        Plan::Cpu(_) => {}
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        Plan::Metal(metal_plan) => metal_plan.set_dispatch_type(dispatch_type),
-        #[cfg(feature = "wgpu-backend")]
-        Plan::Wgpu(_) => {}
-        #[cfg(feature = "cuda-driver")]
-        Plan::Cuda(_) => {}
-        #[cfg(feature = "cuda-driver")]
-        Plan::Rocm(_) => {}
-        #[cfg(not(any(
-            feature = "cpu",
-            all(feature = "metal", target_os = "macos"),
-            feature = "wgpu-backend",
-            feature = "cuda-driver"
-        )))]
-        _ => match *plan {},
-    }
-}
-
 /// Applies the selected cached-attention axes to a Metal plan before its
 /// attention pipelines resolve.
 #[cfg(all(
@@ -2413,33 +2463,6 @@ pub fn set_attention_variant(
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(_) => Err(BackendError::AttentionVariantRequiresMetal),
         #[cfg(not(any(feature = "cpu", feature = "wgpu-backend", feature = "cuda-driver")))]
-        _ => match *plan {},
-    }
-}
-
-/// Sets [`metal::Plan::command_buffer_chunks`] on [`Plan::Metal`] --
-/// `ServingConfig::command_buffer_chunks`'s own doc for the config-sourced
-/// default this feeds `execute_plan_with_placements`'s chunked-submission
-/// loop. A no-op on every other arm, same scoping as [`set_dispatch_type`].
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub fn set_command_buffer_chunks(plan: &mut Plan, chunks: u32, decode_shaped: bool) {
-    match plan {
-        #[cfg(feature = "cpu")]
-        Plan::Cpu(_) => {}
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        Plan::Metal(metal_plan) => metal_plan.set_command_buffer_chunks(chunks, decode_shaped),
-        #[cfg(feature = "wgpu-backend")]
-        Plan::Wgpu(_) => {}
-        #[cfg(feature = "cuda-driver")]
-        Plan::Cuda(_) => {}
-        #[cfg(feature = "cuda-driver")]
-        Plan::Rocm(_) => {}
-        #[cfg(not(any(
-            feature = "cpu",
-            all(feature = "metal", target_os = "macos"),
-            feature = "wgpu-backend",
-            feature = "cuda-driver"
-        )))]
         _ => match *plan {},
     }
 }
@@ -2673,11 +2696,32 @@ pub fn plan_named_exact(
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
 ) -> Result<Plan, BackendError> {
+    plan_named_exact_submitted(
+        engine,
+        gpu_driver,
+        (program, symbols, named, outputs),
+        numeric_policy,
+        Submission::default(),
+    )
+}
+
+/// [`plan_named_exact`] with the [`Submission`] the plan is created with.
+///
+/// # Errors
+/// Same as [`plan_named`].
+pub fn plan_named_exact_submitted(
+    engine: Engine,
+    gpu_driver: Option<GpuDriver>,
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    numeric_policy: NumericPolicy,
+    submission: Submission,
+) -> Result<Plan, BackendError> {
     plan_driver_named(
         Driver::named(engine, gpu_driver)?,
         (program, symbols, named, outputs),
         numeric_policy,
         true,
+        submission,
     )
 }
 
@@ -3792,10 +3836,8 @@ mod tests {
                 &config,
                 Engine::Cpu,
                 None,
-                &program,
-                &[2],
-                &named,
-                &[output],
+                (&program, &[2], &named, &[output]),
+                super::Submission::default(),
             )
         });
 

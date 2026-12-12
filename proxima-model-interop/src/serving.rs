@@ -922,7 +922,7 @@ pub struct ServingConfig<'model> {
     /// Not an upstream llama-server flag -- `omega::metal::DispatchType` for
     /// the one compute encoder every call's `Plan`s dispatch through on the
     /// Metal backend (`generate.rs`'s `BackendRuntime::new` reads this once
-    /// per call and sets it via `Plan::set_dispatch_type`). No effect when
+    /// per call and creates every `Plan` with it through `omega::backend::Submission`). No effect when
     /// `gpu_layers` selects the Cpu engine. `Serial` is the serving default
     /// because the current concurrent hazard schedule has not been proven
     /// for the recurrent/MoE graph; callers may opt into `Concurrent` only
@@ -1097,7 +1097,7 @@ pub struct ServingConfig<'model> {
     /// `command_buffer_chunk_count` doc) splits one decode step's dispatch
     /// sequence into, threaded the same way as [`Self::plan_time_constants`]
     /// above: `BackendRuntime::new` reads this once per call and applies it
-    /// via `omega::backend::set_command_buffer_chunks`. `1` (this field's
+    /// through `omega::backend::Submission` at plan creation. `1` (this field's
     /// default) never splits, matching every call before Intervention 6.
     /// `PROXIMA_COMMAND_BUFFER_CHUNKS=K` still overrides this per-process
     /// when set -- the same A/B escape hatch this field now supplies a

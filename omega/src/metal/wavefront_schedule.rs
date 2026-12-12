@@ -304,6 +304,7 @@ mod real_fixture_tests {
             (NumericPolicy::default(), None),
             placed,
             (true, wavefront),
+            crate::backend::Submission::default(),
         )
     }
 
@@ -404,6 +405,7 @@ mod real_fixture_tests {
                 (NumericPolicy::default(), None),
                 &[],
                 (true, wavefront),
+                crate::backend::Submission::default(),
             )
             .expect("the real fixture plans")
         };

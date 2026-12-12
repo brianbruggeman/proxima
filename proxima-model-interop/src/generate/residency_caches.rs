@@ -770,16 +770,28 @@ fn reject_bounded_placed_execution(
 #[cfg(feature = "gpu")]
 fn plan_with_omega_config(
     config: &RuntimeConfig,
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
+    inputs: omega::backend::PlanInputs<'_>,
+    submission: omega::backend::Submission,
 ) -> Result<omega::backend::Plan, InteropError> {
     let (plan, candidates) =
-        omega::backend::plan_named_with_config(config, program, symbols, named, outputs)?;
+        omega::backend::plan_named_with_config_submitted(config, inputs, submission)?;
     debug!(candidates = ?candidates, "configured plan built through shared omega lowering");
     Ok(plan)
 }
+/// The submission settings of a plan about to be created; a plan is decode-shaped when its new-token count (`symbols[0]`) is one.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn submission_for(
+    dispatch_type: omega::metal::DispatchType,
+    command_buffer_chunks: u32,
+    symbols: &[u64],
+) -> omega::backend::Submission {
+    omega::backend::Submission {
+        dispatch_type,
+        command_buffer_chunks,
+        decode_shaped: symbols.first().copied() == Some(1),
+    }
+}
+
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 fn resident_source_identity(block: QuantizedBlock<'_>) -> (usize, usize) {
     match block {
@@ -3344,8 +3356,8 @@ pub(super) struct PlanNumerics<'config> {
     pub(super) plan_time_constants: bool,
     /// `ServingConfig::command_buffer_chunks` -- reaches
     /// [`omega::metal::Plan::command_buffer_chunks`] through
-    /// `omega::backend::set_command_buffer_chunks`, applied the same call
-    /// site as `plan_time_constants`/`dispatch_type` above.
+    /// `omega::backend::Submission`, created with the plan like
+    /// `dispatch_type` above.
     pub(super) command_buffer_chunks: u32,
     /// Forwarded to `proxima_tensor::bind::bind_with_fusion`'s
     /// `fuse_cached_attention` argument -- see that function's own doc for
@@ -3487,8 +3499,7 @@ pub struct BackendRuntime {
     ))]
     pub(super) attention_variant: Option<omega::AttentionVariant>,
     /// `ServingConfig::dispatch_type`, read once at construction and applied
-    /// to every freshly-built [`Plan`] below (`set_dispatch_type`'s own call
-    /// sites) -- same pattern as `math_mode` immediately above.
+    /// to every freshly-built [`Plan`] below (through its `Submission`) -- same pattern as `math_mode` immediately above.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(super) dispatch_type: omega::metal::DispatchType,
     /// `ServingConfig::wavefront_schedule`, read once at construction like
@@ -4231,27 +4242,27 @@ impl BackendRuntime {
                         return Ok(near);
                     }
                 }
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                let submission = submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                let submission = omega::backend::Submission::default();
                 let mut plan = if let Some(config) = &self.omega_runtime {
-                    plan_with_omega_config(config, program, symbols, named, outputs)?
+                    plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
                 } else if exact_activations {
-                    plan_named_exact(
+                    plan_named_exact_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        outputs,
+                        (program, symbols, named, outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 } else {
-                    plan_named(
+                    plan_named_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        outputs,
+                        (program, symbols, named, outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 };
                 #[cfg(all(
@@ -4270,20 +4281,7 @@ impl BackendRuntime {
                     mark_plan_time_constants_resident(&mut plan);
                 }
                 #[cfg(all(feature = "metal", target_os = "macos"))]
-                {
-                    set_math_mode(&mut plan, self.math_mode)?;
-                    // The backend-polymorphic executor historically opens a
-                    // serial Metal encoder. Its stable-buffer implementation
-                    // must preserve that ordering: the concurrent hazard
-                    // schedule is proven only for the placed single-range
-                    // program, not hybrid recurrent graphs.
-                    set_dispatch_type(&mut plan, self.dispatch_type);
-                    set_command_buffer_chunks(
-                        &mut plan,
-                        self.command_buffer_chunks,
-                        symbols.first().copied() == Some(1),
-                    );
-                }
+                set_math_mode(&mut plan, self.math_mode)?;
                 Ok(plan)
             },
         )?;
@@ -4798,27 +4796,27 @@ impl BackendRuntime {
             &mut self.plan_misses,
             shape,
             || {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                let submission = submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                let submission = omega::backend::Submission::default();
                 let mut plan = if let Some(config) = &self.omega_runtime {
-                    plan_with_omega_config(config, program, symbols, named, outputs)?
+                    plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
                 } else if exact_activations {
-                    plan_named_exact(
+                    plan_named_exact_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        outputs,
+                        (program, symbols, named, outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 } else {
-                    plan_named(
+                    plan_named_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        outputs,
+                        (program, symbols, named, outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 };
                 #[cfg(all(
@@ -4837,15 +4835,7 @@ impl BackendRuntime {
                     mark_plan_time_constants_resident(&mut plan);
                 }
                 #[cfg(all(feature = "metal", target_os = "macos"))]
-                {
-                    set_math_mode(&mut plan, self.math_mode)?;
-                    set_dispatch_type(&mut plan, self.dispatch_type);
-                    set_command_buffer_chunks(
-                        &mut plan,
-                        self.command_buffer_chunks,
-                        symbols.first().copied() == Some(1),
-                    );
-                }
+                set_math_mode(&mut plan, self.math_mode)?;
                 Ok(plan)
             },
         )?;
@@ -5005,27 +4995,35 @@ impl BackendRuntime {
                 self.numeric_policy.epilogue_sources,
             ),
             || {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                let submission = submission_for(
+                    omega::metal::DispatchType::Serial,
+                    self.command_buffer_chunks,
+                    symbols,
+                );
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                let submission = omega::backend::Submission::default();
                 let mut plan = if let Some(config) = &self.omega_runtime {
-                    plan_with_omega_config(config, program, symbols, named, &profile_outputs)?
+                    plan_with_omega_config(
+                        config,
+                        (program, symbols, named, &profile_outputs),
+                        submission,
+                    )?
                 } else if exact_activations {
-                    plan_named_exact(
+                    plan_named_exact_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        &profile_outputs,
+                        (program, symbols, named, &profile_outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 } else {
-                    plan_named(
+                    plan_named_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        &profile_outputs,
+                        (program, symbols, named, &profile_outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 };
                 #[cfg(all(
@@ -5044,12 +5042,6 @@ impl BackendRuntime {
                     mark_plan_time_constants_resident(&mut plan);
                 }
                 set_math_mode(&mut plan, self.math_mode)?;
-                set_dispatch_type(&mut plan, omega::metal::DispatchType::Serial);
-                set_command_buffer_chunks(
-                    &mut plan,
-                    self.command_buffer_chunks,
-                    symbols.first().copied() == Some(1),
-                );
                 Ok(plan)
             },
         )?;
@@ -5526,7 +5518,7 @@ impl BackendRuntime {
     /// fix for the defect ROW 329's slice found: `evaluate_op_timed_with_placements`
     /// and `evaluate_dispatch_timed_with_placements` used to build their own
     /// `plan_named_placed` + `mark_resident` inline, never calling
-    /// `set_math_mode`/`set_dispatch_type`, so a shape first resolved through
+    /// `set_math_mode`/a dispatch type, so a shape first resolved through
     /// either diagnostic path entered the cache carrying the DEFAULT math
     /// mode / dispatch type, and a later hit from [`Self::evaluate_with_placements`]
     /// (the production path) silently served that wrong mode. Folding all
@@ -5562,6 +5554,8 @@ impl BackendRuntime {
         let output_placements = placed.output;
         let placed_input_nodes: Vec<NodeId> =
             input_placements.iter().map(|(node, _, _)| *node).collect();
+        let submission =
+            submission_for(numerics.dispatch_type, numerics.command_buffer_chunks, symbols);
         let mut plan = if let Some(config) = numerics.omega_runtime {
             omega::metal::plan_named_with_config_and_placed_inputs(
                 program,
@@ -5573,6 +5567,7 @@ impl BackendRuntime {
                     placed_input_nodes: &placed_input_nodes,
                     has_output_placements: !output_placements.is_empty(),
                     fuse_cached_attention: numerics.fuse_cached_attention,
+                    submission,
                 },
             )?
         } else {
@@ -5584,6 +5579,7 @@ impl BackendRuntime {
                 (numerics.numeric_policy, numerics.dense_mma_input_layout),
                 &placed_input_nodes,
                 (numerics.fuse_cached_attention, numerics.wavefront_schedule),
+                submission,
             )?
         };
         plan.mark_resident(resident_names);
@@ -5599,15 +5595,6 @@ impl BackendRuntime {
             plan.set_attention_variant(variant)
                 .map_err(omega::backend::BackendError::from)?;
         }
-        plan.set_dispatch_type(numerics.dispatch_type);
-        // Decode-shaped: this plan's own new-token count (`symbols[0]`, the
-        // same convention `resolve_cached_plan`'s own `shape` key reads) is
-        // exactly `1`. The owner's own integration scoping: the measured
-        // chunked-submission win covers only this shape, never prefill.
-        plan.set_command_buffer_chunks(
-            numerics.command_buffer_chunks,
-            symbols.first().copied() == Some(1),
-        );
         Ok(plan)
     }
 
@@ -6242,17 +6229,17 @@ impl BackendRuntime {
             &mut self.plan_misses,
             shape,
             || {
+                let submission =
+                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
-                    plan_with_omega_config(config, program, symbols, named, outputs)?
+                    plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
                 } else {
-                    plan_named(
+                    plan_named_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        outputs,
+                        (program, symbols, named, outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 };
                 #[cfg(all(
@@ -6271,12 +6258,6 @@ impl BackendRuntime {
                     mark_plan_time_constants_resident(&mut plan);
                 }
                 set_math_mode(&mut plan, self.math_mode)?;
-                set_dispatch_type(&mut plan, self.dispatch_type);
-                set_command_buffer_chunks(
-                    &mut plan,
-                    self.command_buffer_chunks,
-                    symbols.first().copied() == Some(1),
-                );
                 Ok(plan)
             },
         )?;
@@ -6327,17 +6308,21 @@ impl BackendRuntime {
             &mut self.plan_misses,
             shape,
             || {
+                let submission =
+                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
                 let mut plan = if let Some(config) = &self.omega_runtime {
-                    plan_with_omega_config(config, program, symbols, named, &profile_outputs)?
+                    plan_with_omega_config(
+                        config,
+                        (program, symbols, named, &profile_outputs),
+                        submission,
+                    )?
                 } else {
-                    plan_named(
+                    plan_named_submitted(
                         self.engine,
                         None,
-                        program,
-                        symbols,
-                        named,
-                        &profile_outputs,
+                        (program, symbols, named, &profile_outputs),
                         self.numeric_policy,
+                        submission,
                     )?
                 };
                 #[cfg(all(
@@ -6356,12 +6341,6 @@ impl BackendRuntime {
                     mark_plan_time_constants_resident(&mut plan);
                 }
                 set_math_mode(&mut plan, self.math_mode)?;
-                set_dispatch_type(&mut plan, self.dispatch_type);
-                set_command_buffer_chunks(
-                    &mut plan,
-                    self.command_buffer_chunks,
-                    symbols.first().copied() == Some(1),
-                );
                 Ok(plan)
             },
         )?;

@@ -111,7 +111,7 @@ use omega::backend::mark_plan_time_constants_resident;
 #[cfg(feature = "gpu")]
 use omega::backend::{
     Engine, Plan, clear_expert_source_cache, execute_plan_named_with_expert_sources, mark_resident,
-    plan_named, plan_named_exact,
+    plan_named_exact_submitted, plan_named_submitted,
 };
 // only the metal-gated `SharedWeights` drop calls these; ungated, they are unused on cuda-only builds.
 #[cfg(feature = "cuda")]
@@ -123,24 +123,14 @@ use omega::backend::{release_resident_names, unregister_checkpoint_mapping};
 // `metal`+macos gate that type itself lives behind.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use omega::backend::set_math_mode;
-// `set_dispatch_type` (unlike `mark_resident` above) takes `metal::DispatchType`
-// in its own signature, so it needs the same `metal`+macos gate that type
-// itself lives behind -- same reasoning as `set_math_mode` above.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use omega::backend::refit_symbols;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use omega::backend::set_dispatch_type;
-// `set_command_buffer_chunks` -- same `metal`+macos gate as `set_dispatch_type`
-// immediately above, same reasoning: its own signature is ungated but it
-// only means anything on a build carrying `omega::metal::Plan`.
 #[cfg(all(
     feature = "metal",
     feature = "metal-attn-variants",
     target_os = "macos"
 ))]
 use omega::backend::set_attention_variant;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use omega::backend::set_command_buffer_chunks;
 #[cfg(all(
     feature = "instrument",
     any(feature = "cuda", all(feature = "metal", target_os = "macos"))

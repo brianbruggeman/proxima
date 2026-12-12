@@ -5619,9 +5619,20 @@ pub(super) mod arena_tests {
             .collect();
         let cpu_oracle = cpu::evaluate(&program, &[], &host_inputs, &outputs)
             .expect("the CPU oracle evaluates the same diamonds");
-        let mut resolved_plan = plan(&program, &[], &blocks, &outputs, NumericPolicy::default())
-            .expect("plans the diamonds");
-        resolved_plan.set_dispatch_type(DispatchType::Serial);
+        let resolved_plan = crate::metal::execute_and_hazards::plan_with_placed_inputs(
+            &program,
+            &[],
+            &blocks,
+            &outputs,
+            (NumericPolicy::default(), None),
+            &[],
+            (true, false),
+            crate::backend::Submission {
+                dispatch_type: DispatchType::Serial,
+                ..crate::backend::Submission::default()
+            },
+        )
+        .expect("plans the diamonds");
 
         let packed =
             execute_plan_with_placements(&resolved_plan, &blocks, &[], &[], &mut Vec::new())
@@ -5673,10 +5684,20 @@ pub(super) mod arena_tests {
         let input: Vec<f32> = (0..24).map(|index| (index as f32).sin()).collect();
         let blocks = [QuantizedBlock::Float32(&input)];
         let run = |dispatch_type: DispatchType| {
-            let mut resolved_plan =
-                plan(&program, &[], &blocks, &outputs, NumericPolicy::default())
-                    .expect("plans the diamond");
-            resolved_plan.set_dispatch_type(dispatch_type);
+            let resolved_plan = crate::metal::execute_and_hazards::plan_with_placed_inputs(
+                &program,
+                &[],
+                &blocks,
+                &outputs,
+                (NumericPolicy::default(), None),
+                &[],
+                (true, false),
+                crate::backend::Submission {
+                    dispatch_type,
+                    ..crate::backend::Submission::default()
+                },
+            )
+            .expect("plans the diamond");
             execute_plan_with_placements(&resolved_plan, &blocks, &[], &[], &mut Vec::new())
                 .expect("runs the diamond")
         };

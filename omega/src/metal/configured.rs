@@ -24,6 +24,7 @@ pub fn plan_named_with_config(
             placed_input_nodes: &[],
             has_output_placements: false,
             fuse_cached_attention: true,
+            submission: crate::backend::Submission::default(),
         },
     )
 }
@@ -37,6 +38,8 @@ pub struct PlacedPlanOptions<'a> {
     pub has_output_placements: bool,
     /// whether cached-attention fusion is permitted for this plan
     pub fuse_cached_attention: bool,
+    /// the submission settings the plan is created with, such as a serial dispatch type
+    pub submission: crate::backend::Submission,
 }
 
 /// prepares a configured plan whose selected inputs are already device resident.
@@ -52,6 +55,7 @@ pub fn plan_named_with_config_and_placed_inputs(
         placed_input_nodes,
         has_output_placements,
         fuse_cached_attention,
+        submission,
     } = placement;
     config
         .validate()
@@ -95,6 +99,7 @@ pub fn plan_named_with_config_and_placed_inputs(
             placed_input_nodes,
             has_output_placements,
             fuse_cached_attention,
+            submission,
         },
         front,
     )
@@ -135,6 +140,7 @@ pub(crate) fn plan_configured_lowered(
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics: config.metal_diagnostics.clone(),
             facts,
+            submission: placement.submission,
             learned_shapes: None,
         },
     );

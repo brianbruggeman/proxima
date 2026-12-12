@@ -2304,6 +2304,7 @@ pub fn plan_named(
         (numeric_policy, None),
         &[],
         (true, false),
+        crate::backend::Submission::default(),
     )
 }
 
@@ -2361,6 +2362,7 @@ pub fn plan_named_with_placed_inputs_scheduled(
         (numeric_policy, None),
         placed_input_nodes,
         options,
+        crate::backend::Submission::default(),
     )
 }
 
@@ -2372,6 +2374,7 @@ pub fn plan_named_with_placed_inputs_scheduled(
 /// # Errors
 /// Propagates name-resolution and planning failures.
 #[cfg(feature = "metal-output-placement")]
+#[allow(clippy::too_many_arguments)] // one context per argument, as `lower_front`; a bundle would only relocate them
 pub fn plan_named_with_placed_inputs_laid_out(
     program: &[Op],
     symbols: &[u64],
@@ -2380,6 +2383,7 @@ pub fn plan_named_with_placed_inputs_laid_out(
     numeric: (NumericPolicy, Option<DenseMmaInputLayout>),
     placed_input_nodes: &[NodeId],
     options: (bool, bool),
+    submission: crate::backend::Submission,
 ) -> Result<Plan, MetalError> {
     let blocks = resolve_named_blocks_with_placed_nodes(program, named, |node| {
         placed_input_nodes.contains(&node)
@@ -2392,6 +2396,7 @@ pub fn plan_named_with_placed_inputs_laid_out(
         numeric,
         placed_input_nodes,
         options,
+        submission,
     )
 }
 

@@ -144,7 +144,7 @@ pub(super) const fn metal_math_mode_as_numeric_policy(mode: MathMode) -> Numeric
 
 /// [`MTLComputeCommandEncoder`]'s dispatch-scheduling mode, narrowed to the
 /// two values [`objc2_metal::MTLDispatchType`] exposes to a compute encoder.
-/// A [`Plan`] carries one of these ([`Plan::set_dispatch_type`]); it decides
+/// A [`Plan`] carries one of these ([`crate::backend::Submission`]); it decides
 /// which encoder [`execute_plan_with_placements`] opens and whether its loop
 /// runs `HazardTracker` at all.
 ///

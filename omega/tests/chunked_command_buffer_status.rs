@@ -61,7 +61,7 @@ fn sibling_ops_program(extent: u32) -> (Vec<Op>, Vec<NodeId>) {
         Op::Input {
             dtype: DType::FLOAT32,
             shape: vec![Extent::Static(extent)],
-            name: None,
+            name: Some(String::from("input")),
         },
     );
     let outputs = OPS
@@ -110,16 +110,25 @@ fn chunked_command_buffers_match_the_unsplit_run_bitwise_and_check_every_status(
         .expect("cpu evaluates all six sibling ops as the independent oracle");
     let cpu_output = gather(&cpu, &outputs);
 
-    let mut plan = omega::plan(
-        &program,
-        &[],
-        &[QuantizedBlock::Float32(&input)],
-        &outputs,
-        NumericPolicy::default(),
-    )
-    .expect("plans the six sibling ops once, reused by both the K=1 and K=3 runs below");
+    let plan_with_chunks = |chunks: u32| {
+        omega::plan_named_with_placed_inputs_laid_out(
+            &program,
+            &[],
+            &[("input", QuantizedBlock::Float32(&input))],
+            &outputs,
+            (NumericPolicy::default(), None),
+            &[],
+            (true, false),
+            omega::backend::Submission {
+                command_buffer_chunks: chunks,
+                decode_shaped: true,
+                ..omega::backend::Submission::default()
+            },
+        )
+        .expect("plans the six sibling ops for the K=1 and K=3 runs below")
+    };
 
-    plan.set_command_buffer_chunks(1, true);
+    let plan = plan_with_chunks(1);
     let checks_before_k1 = omega::metal::COMMAND_BUFFER_STATUS_CHECKS.get();
     let unsplit = omega::execute_plan_with_placements(
         &plan,
@@ -138,7 +147,7 @@ fn chunked_command_buffers_match_the_unsplit_run_bitwise_and_check_every_status(
     );
     assert_close("k1_unsplit_vs_cpu", &cpu_output, &unsplit_output);
 
-    plan.set_command_buffer_chunks(3, true);
+    let plan = plan_with_chunks(3);
     let checks_before_k3 = omega::metal::COMMAND_BUFFER_STATUS_CHECKS.get();
     let split = omega::execute_plan_with_placements(
         &plan,

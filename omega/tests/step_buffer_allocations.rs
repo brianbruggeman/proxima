@@ -270,15 +270,29 @@ mod routed_moe {
     fn a_warm_serial_routed_moe_step_allocates_no_device_buffers_and_matches_the_concurrent_step() {
         let step = routed_decode_step();
         let blocks = blocks(&step);
-        let mut serial = omega::plan(
-            &step.program,
-            &[],
-            &blocks,
-            &[step.output],
+        let [x_block, logits_block, gate_block, up_block, down_block] = blocks;
+        let named = [
+            ("x", x_block),
+            ("logits", logits_block),
+            ("expert_w_gate", gate_block),
+            ("expert_w_up", up_block),
+            ("expert_w_down", down_block),
+        ];
+        let planned = omega::backend::plan_named_submitted(
+            omega::backend::Engine::Gpu,
+            Some(omega::backend::GpuDriver::Metal),
+            (&step.program, &[], &named, &[step.output]),
             NumericPolicy::default(),
+            omega::backend::Submission {
+                dispatch_type: DispatchType::Serial,
+                ..omega::backend::Submission::default()
+            },
         )
         .expect("plans the full routed moe step");
-        serial.set_dispatch_type(DispatchType::Serial);
+        let omega::backend::Plan::Metal(serial) = planned else {
+            panic!("the metal driver plans the routed moe step");
+        };
+        let serial: &omega::metal::Plan = &serial;
         let concurrent = omega::plan(
             &step.program,
             &[],
@@ -291,11 +305,11 @@ mod routed_moe {
         let (cold, cold_totals, warm, warm_totals) = Counter::isolated(|| {
             let _ = metal_stage_totals();
             let cold =
-                omega::execute_plan_with_placements(&serial, &blocks, &[], &[], &mut Vec::new())
+                omega::execute_plan_with_placements(serial, &blocks, &[], &[], &mut Vec::new())
                     .expect("cold serial step builds the packed arena and runs");
             let cold_totals = metal_stage_totals();
             let warm =
-                omega::execute_plan_with_placements(&serial, &blocks, &[], &[], &mut Vec::new())
+                omega::execute_plan_with_placements(serial, &blocks, &[], &[], &mut Vec::new())
                     .expect("warm serial step runs against the packed arena");
             (cold, cold_totals, warm, metal_stage_totals())
         });

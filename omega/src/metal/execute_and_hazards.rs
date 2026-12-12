@@ -26,6 +26,7 @@ pub fn plan(
         (numeric_policy, None),
         &[],
         (true, false),
+        crate::backend::Submission::default(),
     )
 }
 
@@ -35,6 +36,7 @@ pub fn plan(
 /// `numeric` is the caller's policy plus the configured dense MMA layout; `None` is
 /// unconfigured (no grant, plan layout left to the emitter), `Some` goes through
 /// [`DenseMmaInputLayout::apply_to`] and [`DenseMmaInputLayout::plan_layout`].
+#[allow(clippy::too_many_arguments)] // one context per argument, as `lower_front`; a bundle would only relocate them
 pub(super) fn plan_with_placed_inputs(
     program: &[Op],
     symbols: &[u64],
@@ -43,6 +45,7 @@ pub(super) fn plan_with_placed_inputs(
     numeric: (NumericPolicy, Option<DenseMmaInputLayout>),
     placed_input_nodes: &[NodeId],
     options: (bool, bool),
+    submission: crate::backend::Submission,
 ) -> Result<Plan, MetalError> {
     let front = crate::backend::lower_front(
         crate::backend::GpuDriver::Metal,
@@ -64,6 +67,7 @@ pub(super) fn plan_with_placed_inputs(
         numeric,
         (placed_input_nodes, options),
         front,
+        submission,
     )
 }
 
@@ -77,6 +81,7 @@ pub(crate) fn plan_lowered_for_entry(
     numeric: (NumericPolicy, Option<DenseMmaInputLayout>),
     placement_and_options: (&[NodeId], (bool, bool)),
     front: crate::backend::Front<'_>,
+    submission: crate::backend::Submission,
 ) -> Result<Plan, MetalError> {
     let (requested_policy, layout) = numeric;
     let (placed_input_nodes, options) = placement_and_options;
@@ -105,6 +110,7 @@ pub(crate) fn plan_lowered_for_entry(
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics,
             facts,
+            submission,
             learned_shapes: None,
         },
     );
@@ -182,9 +188,9 @@ pub(super) fn plan_from_prepared(
         dense_mma_input_layout: None,
         attention_mma_selection: crate::msl::AttentionMmaSelection::Legacy,
         attention_row_schedule: crate::msl::AttentionRowSchedule::legacy(),
-        dispatch_type: DispatchType::default(),
-        command_buffer_chunks: 0,
-        command_buffer_chunks_decode_shaped: false,
+        dispatch_type: rebind.submission.dispatch_type,
+        command_buffer_chunks: rebind.submission.command_buffer_chunks,
+        command_buffer_chunks_decode_shaped: rebind.submission.decode_shaped,
         bind_row_count: plan_bind_row_count(symbols),
         bound_symbols: symbols.to_vec(),
         row_capacity: core::cell::Cell::new(plan_bind_row_count(symbols)),

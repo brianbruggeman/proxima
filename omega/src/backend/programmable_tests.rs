@@ -84,7 +84,13 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
     let config = cpu_config();
 
     let (planned, plan_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
-        plan_configured_candidate(&config, Engine::Cpu, None, &program, &[], &named, &outputs)
+        plan_configured_candidate(
+            &config,
+            Engine::Cpu,
+            None,
+            (&program, &[], &named, &outputs),
+            crate::backend::Submission::default(),
+        )
     });
     let mut seeded = planned.expect("the CPU candidate must plan");
     assert_eq!(
@@ -100,8 +106,13 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
     );
 
     let (measured, binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
-        let mut plan =
-            plan_configured_candidate(&config, Engine::Cpu, None, &program, &[], &named, &outputs)?;
+        let mut plan = plan_configured_candidate(
+            &config,
+            Engine::Cpu,
+            None,
+            (&program, &[], &named, &outputs),
+            crate::backend::Submission::default(),
+        )?;
         let mut measurement = CandidateMeasurement::new(Engine::Cpu, None);
         fill_candidate_identity(
             &mut plan,

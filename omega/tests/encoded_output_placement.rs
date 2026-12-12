@@ -16,7 +16,7 @@ fn identity_program() -> (Vec<Op>, proxima_tensor::NodeId) {
     let mut program = Vec::new();
     let source = append(
         &mut program,
-        Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(WIDTH as u32)], name: None },
+        Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(WIDTH as u32)], name: Some(String::from("source")) },
     );
     let identity = append(
         &mut program,
@@ -42,9 +42,17 @@ fn attention_row() -> Vec<f32> {
 fn stored_rows_equal_the_host_codec(format: NumericFormat, dispatch: DispatchType) {
     let (program, node) = identity_program();
     let row = attention_row();
-    let mut plan = omega::plan(&program, &[], &[QuantizedBlock::Float32(&row)], &[], NumericPolicy::default())
-        .expect("plans the identity program");
-    plan.set_dispatch_type(dispatch);
+    let mut plan = omega::plan_named_with_placed_inputs_laid_out(
+        &program,
+        &[],
+        &[("source", QuantizedBlock::Float32(&row))],
+        &[],
+        (NumericPolicy::default(), None),
+        &[],
+        (true, false),
+        omega::backend::Submission { dispatch_type: dispatch, ..omega::backend::Submission::default() },
+    )
+    .expect("plans the identity program");
     plan.set_encoded_outputs([(node, format)]).expect("the format renders");
     let row_bytes = format.packed_len(WIDTH).expect("whole blocks");
     let buffer = omega::allocate_placed_buffer(row_bytes * (ROWS_BEFORE + 2)).expect("allocates the cache");

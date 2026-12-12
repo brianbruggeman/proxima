@@ -4422,8 +4422,7 @@ pub(super) mod memory_fit_gate_tests {
 
         /// `run_decode_loop_observed_seeded` applies `runtime.dispatch_type`
         /// to EVERY freshly-built `Plan` (`build_placed_plan`'s own
-        /// `plan.set_dispatch_type(runtime.dispatch_type)`, `residency_caches.rs:4179,
-        /// 4737, 4942, 6166, 6251`), and a prefill step is just `new_count > 1`'s own
+        /// the `Submission` carrying `runtime.dispatch_type`), and a prefill step is just `new_count > 1`'s own
         /// pass through the SAME plan cache and dispatch-type application --
         /// there is no separate "prefill mode" that pins `Serial`
         /// regardless of `serving_config.dispatch_type`. `PROXIMA_DISPATCH`

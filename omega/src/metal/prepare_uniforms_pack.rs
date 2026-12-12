@@ -1935,6 +1935,8 @@ pub(crate) struct RebindContext {
     pub(crate) diagnostics: MetalDiagnostics,
     /// The facts the plan was bound and lowered under; every rebind and refit reads these, never the ambient grant.
     pub(crate) facts: proxima_tensor::Executes,
+    /// The submission settings the plan is created with: dispatch type and command-buffer split.
+    pub(crate) submission: crate::backend::Submission,
     /// The extents of every node as a line in the symbols, learned once at the plan's first refit:
     /// `None` until then, `Some(None)` once the extents were proven not affine, so that proof is
     /// paid once. A plan that never refits never pays for it.

@@ -1057,6 +1057,7 @@ mod inverted_entry {
                 placed_input_nodes: Vec::new(),
                 diagnostics,
                 facts,
+                submission: crate::backend::Submission::default(),
                 learned_shapes: None,
             },
         );

@@ -16,8 +16,8 @@ cross-driver contract assertions. Do not edit
 SERVING). Root owns source integration if a shared signature must change.
 
 **Existing APIs:** `RuntimeConfig`, configured planner entry points,
-`Plan` concrete variants and `backend::set_dispatch_type` /
-`set_command_buffer_chunks`; existing bind `Program`/`Op`, `NumericPolicy`,
+`Plan` concrete variants and `backend::Submission` (dispatch type and
+command-buffer split, fixed at plan creation); existing bind `Program`/`Op`, `NumericPolicy`,
 allocation owners and dependency/hazard maps. Backend candidate measurement
 selects a plan; it is not distributed execution. CPU worker count currently
 reads `PROXIMA_MATMUL_WORKERS` in `proxima-tensor/src/cpu/gemm_q8k.rs`.

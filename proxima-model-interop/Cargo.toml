@@ -120,7 +120,7 @@ instrument-metrics = ["instrument", "proxima-telemetry/instrument-metrics"]
 # keep a less-work change when output is identical and wall clock is not
 # worse beyond noise, even if wall clock does not visibly move.
 # The encoder dispatch type (ROW 285's bake-off, then ROW 312) is a runtime
-# `Plan::set_dispatch_type`/`omega::DispatchType` value, not a feature -- see
+# `omega::backend::Submission`/`omega::DispatchType` value fixed at plan creation, not a feature -- see
 # that type's own doc for the current default and rationale.
 # `metal-packed-row-nsg2` joins per ROW 311: halves the packed-row matvec
 # threadgroup count (`omega/Cargo.toml`'s own comment carries the mechanism),

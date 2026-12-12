@@ -70,6 +70,7 @@ fn router_plan_source(layout: Option<DenseMmaInputLayout>) -> (String, Option<Fl
         (serving, layout),
         &[],
         (true, false),
+        crate::backend::Submission::default(),
     )
     .expect("the router plans");
     let bound = plan.prepared.resolved.first().expect("one fused router op");
@@ -126,6 +127,7 @@ fn named_router_source_under_env_layout(layout: &str) -> String {
         (serving, Some(runtime.dense_mma_input_layout)),
         &[],
         (true, false),
+        crate::backend::Submission::default(),
     )
     .expect("the router plans through the serving entry point");
     let bound = plan.prepared.resolved.first().expect("one fused router op");
