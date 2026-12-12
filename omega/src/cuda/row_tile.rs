@@ -1,12 +1,11 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use proxima_tensor::{BoundOp, BoundOpKind, Keep};
+use proxima_tensor::{BoundOp, BoundOpKind};
 
 use super::{
     Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name, cooperative_identity,
-    flat_packed_rows, gather_count, push_chunk_decode, push_reduction_coord_carry,
-    push_reduction_coord_decompose, reduction_dims,
+    push_chunk_decode, push_reduction_coord_carry, push_reduction_coord_decompose, reduction_dims,
 };
 use crate::backend::cuda::dialect::{
     Cuda, fold_init_tokens, operand_read, push_packed_matmul_offset, scalar_op_expr,
@@ -18,45 +17,25 @@ use crate::render::Dialect;
 /// Activation rows one warp folds against a weight run it decodes once.
 pub(super) const ROW_TILE: usize = 8;
 
-/// The output-axis position a cooperative packed reduce tiles `ROW_TILE` rows
-/// along, or `None` when the op keeps the one-warp-per-output-element body.
-/// The axis is one every packed operand ignores (stride 0) and some unpacked
-/// operand varies along, so a decoded weight run serves every row of the tile.
-/// Decided from strides and operand kinds only -- never extents -- so the
-/// emitted text stays extent-independent and a reused kernel stays valid.
-pub(super) fn row_tile_axis(resolved: &BoundOp, quantized: &[Option<Codec>]) -> Option<usize> {
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        output_axes,
-        epilogue_broadcast_axes,
-        ..
-    } = &resolved.kind
-    else {
-        return None;
-    };
-    let eligible = epilogue_broadcast_axes.is_empty()
-        && gather_count(resolved) == 0
-        && quantized.iter().any(Option::is_some)
-        && !reduction_dims(resolved, output_axes).is_empty()
-        && flat_packed_rows(resolved, quantized)
-        && resolved.reduce_folds_as_tree;
-    if !eligible {
-        return None;
+pub(super) fn lowered_row_tile(
+    resolved: &BoundOp,
+) -> Result<Option<(usize, usize)>, EmitError> {
+    match (resolved.row_tile_position, resolved.row_tile_rows) {
+        (Some(position), Some(rows)) => {
+            let tile_rows = usize::try_from(rows).map_err(|_| {
+                EmitError::CudaUnsupportedOpKind {
+                    node: resolved.node,
+                    kind: "row_tile_not_lowered",
+                }
+            })?;
+            Ok(Some((usize::from(position), tile_rows)))
+        }
+        (None, None) => Ok(None),
+        _ => Err(EmitError::CudaUnsupportedOpKind {
+            node: resolved.node,
+            kind: "row_tile_not_lowered",
+        }),
     }
-    let operands = resolved.operands();
-    output_axes.iter().rposition(|&axis| {
-        let packed_ignores = quantized
-            .iter()
-            .zip(operands)
-            .filter(|(codec, _)| codec.is_some())
-            .all(|(_, (_, layout, _, _))| layout.stride(axis) == 0);
-        let unpacked_varies = quantized
-            .iter()
-            .zip(operands)
-            .filter(|(codec, _)| codec.is_none())
-            .any(|(_, (_, layout, _, _))| layout.stride(axis) != 0);
-        packed_ignores && unpacked_varies && resolved.extents[axis as usize] > 1
-    })
 }
 
 pub(super) fn push_row_tiled_cooperative_body(
@@ -66,6 +45,7 @@ pub(super) fn push_row_tiled_cooperative_body(
     quantized: &[Option<Codec>],
     element_type: &str,
     tile_index: usize,
+    tile_rows: usize,
 ) -> Result<(), EmitError> {
     let BoundOpKind::Reduce {
         reduce_op,
@@ -99,7 +79,7 @@ pub(super) fn push_row_tiled_cooperative_body(
         "    long long row_extent = u.output_extents[{tile_index}];\n"
     ));
     source.push_str(&format!(
-        "    long long row_tiles = (row_extent + {ROW_TILE} - 1) / {ROW_TILE};\n"
+        "    long long row_tiles = (row_extent + {tile_rows} - 1) / {tile_rows};\n"
     ));
     source.push_str("    long long warp_total = u.output_total / row_extent * row_tiles;\n");
     source.push_str("    if (output_index >= warp_total) { return; }\n");
@@ -126,20 +106,20 @@ pub(super) fn push_row_tiled_cooperative_body(
         source.push_str(&format!("    full_coord[{dim}] = output_coord[{index}];\n"));
     }
     source.push_str(&format!(
-        "    long long row_first = output_coord[{tile_index}] * {ROW_TILE};\n"
+        "    long long row_first = output_coord[{tile_index}] * {tile_rows};\n"
     ));
     source.push_str(&format!(
-        "    long long rows_here = min((long long){ROW_TILE}, row_extent - row_first);\n"
+        "    long long rows_here = min((long long){tile_rows}, row_extent - row_first);\n"
     ));
 
     for (index, &codec) in quantized.iter().enumerate() {
         if codec.is_some() {
             continue;
         }
-        source.push_str(&format!("    long long row_off{index}[{ROW_TILE}];\n"));
+        source.push_str(&format!("    long long row_off{index}[{tile_rows}];\n"));
         source.push_str("    #pragma unroll\n");
         source.push_str(&format!(
-            "    for (int slot = 0; slot < {ROW_TILE}; slot++) {{\n"
+            "    for (int slot = 0; slot < {tile_rows}; slot++) {{\n"
         ));
         source.push_str(&format!(
             "        long long row_coord = row_first + slot;\n        row_off{index}[slot] = u.operand_base[{index}];\n"
@@ -157,13 +137,13 @@ pub(super) fn push_row_tiled_cooperative_body(
         source.push_str("    }\n");
     }
 
-    source.push_str(&format!("    {element_type} accumulator[{ROW_TILE}];\n"));
+    source.push_str(&format!("    {element_type} accumulator[{tile_rows}];\n"));
     source.push_str("    bool seeded = (lane == 0u) ? ");
     source.push_str(seeded_init);
     source.push_str(" : true;\n");
     source.push_str("    #pragma unroll\n");
     source.push_str(&format!(
-        "    for (int slot = 0; slot < {ROW_TILE}; slot++) {{\n"
+        "    for (int slot = 0; slot < {tile_rows}; slot++) {{\n"
     ));
     source.push_str(&format!(
         "        accumulator[slot] = (lane == 0u) ? {init_expr} : {identity};\n"
@@ -202,7 +182,7 @@ pub(super) fn push_row_tiled_cooperative_body(
     }
     source.push_str("            #pragma unroll\n");
     source.push_str(&format!(
-        "            for (int slot = 0; slot < {ROW_TILE}; slot++) {{\n"
+        "            for (int slot = 0; slot < {tile_rows}; slot++) {{\n"
     ));
     source.push_str("                if (slot >= rows_here) { continue; }\n");
     source.push_str(&format!(
@@ -241,7 +221,7 @@ pub(super) fn push_row_tiled_cooperative_body(
 
     source.push_str("    #pragma unroll\n");
     source.push_str(&format!(
-        "    for (int slot = 0; slot < {ROW_TILE}; slot++) {{\n"
+        "    for (int slot = 0; slot < {tile_rows}; slot++) {{\n"
     ));
     source.push_str("        if (slot >= rows_here) { continue; }\n");
     let width = u32::try_from(WARP_SIZE).unwrap_or(u32::MAX);
@@ -257,7 +237,7 @@ pub(super) fn push_row_tiled_cooperative_body(
     source.push_str("    if (lane != 0u) { return; }\n");
     source.push_str("    #pragma unroll\n");
     source.push_str(&format!(
-        "    for (int slot = 0; slot < {ROW_TILE}; slot++) {{\n"
+        "    for (int slot = 0; slot < {tile_rows}; slot++) {{\n"
     ));
     source.push_str("        if (slot >= rows_here) { continue; }\n");
     source.push_str(&format!(

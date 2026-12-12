@@ -3,8 +3,9 @@ use alloc::vec::Vec;
 use proxima_numeric::NumericPolicy;
 use proxima_tensor::{BoundOp, BoundOpKind, ScalarOp};
 
-use super::row_tile::{ROW_TILE, row_tile_axis};
+use super::row_tile::ROW_TILE;
 use super::target::Target;
+use super::{EmitError, render_reduce};
 use super::tests::{matmul_reduce_op, q4_0_matvec_op, stacked_expert_op};
 use super::executes;
 use crate::fixture_format::reading_packed;
@@ -85,18 +86,11 @@ fn row_tile_lowering_matches_the_cuda_decision_over_the_packed_reduce_families()
     let mut admitted = 0_u32;
     let mut declined = 0_u32;
     for case in &cases {
-        let quantized: Vec<Option<Codec>> = case.operand_formats().collect();
         let mut lowered_cuda = case.clone();
         lower(
             core::slice::from_mut(&mut lowered_cuda),
             policy,
             &cuda_facts,
-        );
-        let oracle = row_tile_axis(&lowered_cuda, &quantized);
-        let expected_position = oracle.and_then(|position| u16::try_from(position).ok());
-        assert_eq!(
-            lowered_cuda.row_tile_position, expected_position,
-            "case {compared}"
         );
         if lowered_cuda.row_tile_position.is_some() {
             admitted += 1;
@@ -122,5 +116,66 @@ fn row_tile_lowering_matches_the_cuda_decision_over_the_packed_reduce_families()
         (compared, admitted, declined),
         (26, 14, 12),
         "compared={compared} admitted={admitted} declined={declined}"
+    );
+}
+
+#[test]
+fn a_row_tile_position_without_rows_refuses_the_reduce_and_no_tile_renders_untiled() {
+    let cuda_facts = executes(&Target::CUDA);
+    let policy = NumericPolicy::llama_relaxed();
+    let mut lowered_op = batched_q4_0(8, true);
+    lower(core::slice::from_mut(&mut lowered_op), policy, &cuda_facts);
+    let tile_position = lowered_op
+        .row_tile_position
+        .expect("the batched q4_0 case lowers a row tile");
+    let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
+
+    let mut refused_op = lowered_op.clone();
+    refused_op.row_tile_position = Some(tile_position);
+    refused_op.row_tile_rows = None;
+    let refused_node = refused_op.node;
+    let error = render_reduce(
+        Target::CUDA,
+        &refused_op,
+        "entry",
+        &quantized,
+        policy,
+        &cuda_facts,
+        None,
+        &[],
+    )
+    .expect_err("a position without its rows was not lowered");
+    assert!(
+        matches!(
+            error,
+            EmitError::CudaUnsupportedOpKind {
+                node,
+                kind: "row_tile_not_lowered"
+            } if node == refused_node
+        ),
+        "refused error: {error:?}"
+    );
+
+    let mut untiled_op = lowered_op;
+    untiled_op.row_tile_position = None;
+    untiled_op.row_tile_rows = None;
+    let (source, _) = render_reduce(
+        Target::CUDA,
+        &untiled_op,
+        "entry",
+        &quantized,
+        policy,
+        &cuda_facts,
+        None,
+        &[],
+    )
+    .expect("no row tile renders the untiled body");
+    assert!(
+        source.contains("__global__ void entry"),
+        "untiled body missing the kernel:\n{source}"
+    );
+    assert!(
+        !source.contains("row_tiles"),
+        "untiled body carries the row tile:\n{source}"
     );
 }
