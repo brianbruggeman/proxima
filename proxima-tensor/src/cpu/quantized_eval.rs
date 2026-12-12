@@ -1113,11 +1113,10 @@ pub(super) fn run_prepared_step(
     let mut position = 0usize;
     while position < resolved.len() {
         #[cfg(feature = "cohort-staged-graph")]
-        if executes.forms.contains(Form::ActivationQuantizedDot)
-            && activation_layouts.is_empty()
+        if activation_layouts.is_empty()
             && let Some(session_ref) = session.as_ref()
         {
-            let run_end = staged_batch_run_end(resolved, position, &quantized_weights);
+            let run_end = staged_batch_run_end(resolved, position, &quantized_weights)?;
             if run_end - position >= STAGED_BATCH_MIN_LEN {
                 #[cfg(feature = "instrument")]
                 let batch_started = instrument::read_ticks();

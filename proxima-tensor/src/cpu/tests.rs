@@ -281,7 +281,7 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
 /// the reduce node 2. The activation is iteration-ordered
 /// (`position = joints * u + j`); the weight is too unless `opposed`, in
 /// which case it strides `slot = units * j + u` (u fastest).
-fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed: bool) -> BoundOp {
+pub(super) fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed: bool) -> BoundOp {
     let contraction = (units * joints) as i64;
     let weight_strides = if opposed {
         smallvec::smallvec![contraction, 1, units as i64]
@@ -455,8 +455,15 @@ fn build_matmul_stage_plan_declines_a_weight_whose_contraction_strides_oppose_it
     let mut quantize_cache: Vec<Option<Arc<[u8]>>> = vec![None; 3];
 
     let mut plan_for = |opposed: bool| {
+        let mut resolved = two_dim_contraction_reduce(ROWS, UNITS, JOINTS, opposed);
+        resolved.cpu_packed_dot = Some(crate::PackedDotSchedule {
+            activation: Some(proxima_numeric::NumericFormat::Block(
+                proxima_numeric::block_layout::BlockLayout::Q8_K,
+            )),
+            fused_decode: false,
+        });
         build_matmul_stage_plan(
-            &two_dim_contraction_reduce(ROWS, UNITS, JOINTS, opposed),
+            &resolved,
             &buffers,
             QuantizedBlock::Packed {
                 codec: Codec::Q4K,

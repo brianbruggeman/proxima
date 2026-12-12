@@ -1097,50 +1097,45 @@ pub(super) use crate::sized::STAGED_BATCH_MIN_LEN;
 
 /// One codec's row-dot kernel: `(weight_row, activation_q8k) -> dot`. Every
 /// `Q4_K`/`Q5_K`/`Q6_K` kernel (`dot_q4k_q8k`/`dot_q5k_q8k`/`dot_q6k_q8k`)
-/// shares this exact signature, which is what makes [`dot_fn_for`]'s return
+/// shares this exact signature, which is what makes [`staged_dot_fn`]'s return
 /// type — and therefore [`MatmulStagePlan::dot_fn`] — the same concrete type
 /// regardless of which codec a given matmul node uses.
 #[cfg(feature = "cohort-staged-graph")]
 pub(super) type MatmulRowDotFn = fn(&[u8], &[u8]) -> Result<f32, TensorError>;
 
-/// Selects the row-dot kernel for one quantized-matmul-reduce node's own
-/// codec as a plain `fn` pointer rather than naming a distinct codec
-/// function at a distinct closure-literal source location -- what makes a
-/// `Q4_K` node's own row-chunk work and a `Q5_K` or `Q6_K` node's the exact
-/// same concrete Rust type: the ONE thing `docs/discipline.md` ROW 96 named
-/// as the actual blocker to folding matmul stages into a shared round
-/// ("each codec's closure is a distinct type") does not apply once the
-/// codec choice is a captured VALUE ([`MatmulStagePlan::dot_fn`]) instead of
-/// a name baked into the closure body. `None` for `Q8_0` (no shared
-/// `Q8_K`-activation wide-fold path exists for it — see
-/// [`run_reduce_quantized`]'s own per-position loop, which dequantizes
-/// `Q8_0` row-by-row instead) and for `Float32` (not a quantized weight at
-/// all); either leaves that node on the existing unbatched path via
-/// [`is_staged_batch_eligible`].
+/// The staged row-dot kernel for one quantized-matmul-reduce node, read from the layout-keyed
+/// registry ([`ACTIVATION_DOT_ROWS`]) by the node's weight layout and the activation `lower`
+/// wrote into [`BoundOp::cpu_packed_dot`]. `None` when the node lowered no activation dot (the
+/// policy denied it) or its row is not a super-block kernel (the block-sized family runs on the
+/// per-node path); a lowered activation with no row is
+/// [`TensorError::ActivationDotUnregistered`].
 #[cfg(feature = "cohort-staged-graph")]
-pub(super) fn dot_fn_for(weight_block: QuantizedBlock<'_>) -> Option<MatmulRowDotFn> {
-    match weight_block {
-        #[cfg(feature = "q4k-int8-dot")]
-        QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: _,
-        } => Some(dot_q4k_q8k),
-        #[cfg(feature = "q5k-int8-dot")]
-        QuantizedBlock::Packed {
-            codec: Codec::Q5K,
-            bytes: _,
-        } => Some(dot_q5k_q8k),
-        #[cfg(feature = "q6k-int8-dot")]
-        QuantizedBlock::Packed {
-            codec: Codec::Q6K,
-            bytes: _,
-        } => Some(dot_q6k_q8k),
-        _ => None,
-    }
+pub(super) fn staged_dot_fn(
+    resolved: &BoundOp,
+    weight_block: QuantizedBlock<'_>,
+) -> Result<Option<MatmulRowDotFn>, TensorError> {
+    let Some(activation) = lowered_activation_dot(resolved)? else {
+        return Ok(None);
+    };
+    let QuantizedBlock::Packed { codec, bytes: _ } = weight_block else {
+        return Ok(None);
+    };
+    let row = activation_dot_row(resolved.node, &codec, &activation)?;
+    Ok(match row.kernels {
+        ActivationDotKernels::SuperBlock(kernel) => Some(match kernel {
+            #[cfg(feature = "q4k-int8-dot")]
+            SuperBlockDot::First => dot_q4k_q8k as MatmulRowDotFn,
+            #[cfg(feature = "q5k-int8-dot")]
+            SuperBlockDot::Second => dot_q5k_q8k as MatmulRowDotFn,
+            #[cfg(feature = "q6k-int8-dot")]
+            SuperBlockDot::Third => dot_q6k_q8k as MatmulRowDotFn,
+        }),
+        ActivationDotKernels::Staged(_) => None,
+    })
 }
 
 /// Whether `resolved` belongs in a [`run_staged_batch`] run: ONLY a
-/// quantized-weight matmul fold whose own codec has a [`dot_fn_for`] entry
+/// quantized-weight matmul fold whose lowered activation dot has a [`staged_dot_fn`] entry
 /// (`Q4_K`/`Q5_K`/`Q6_K` built with that codec's own `-int8-dot` feature).
 /// Every other kind — elementwise, dense f32 reduce, scan, iota, constant —
 /// is deliberately NOT eligible here, unlike `docs/discipline.md` ROW 96's
@@ -1158,7 +1153,7 @@ pub(super) fn dot_fn_for(weight_block: QuantizedBlock<'_>) -> Option<MatmulRowDo
 pub(super) fn is_staged_batch_eligible(
     resolved: &BoundOp,
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
-) -> bool {
+) -> Result<bool, TensorError> {
     // A reduce-epilogue-fused node reads its epilogue operand's buffer
     // (`apply_reduce_epilogue`) at the SAME position it computes its own
     // fold — but `run_staged_batch` commits every stage's output into
@@ -1180,13 +1175,14 @@ pub(super) fn is_staged_batch_eligible(
     } = &resolved.kind
         && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
     {
-        return false;
+        return Ok(false);
     }
-    match quantized_operand(resolved, quantized_weights) {
-        None => false,
-        Some(weight_node) => quantized_weights
-            .get(&weight_node)
-            .is_some_and(|block| dot_fn_for(*block).is_some()),
+    let Some(weight_node) = quantized_operand(resolved, quantized_weights) else {
+        return Ok(false);
+    };
+    match quantized_weights.get(&weight_node) {
+        None => Ok(false),
+        Some(block) => Ok(staged_dot_fn(resolved, *block)?.is_some()),
     }
 }
 
@@ -1211,9 +1207,9 @@ pub(super) fn staged_batch_run_end(
     resolved: &[BoundOp],
     start: usize,
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
-) -> usize {
+) -> Result<usize, TensorError> {
     let mut end = start;
-    while end < resolved.len() && is_staged_batch_eligible(&resolved[end], quantized_weights) {
+    while end < resolved.len() && is_staged_batch_eligible(&resolved[end], quantized_weights)? {
         let reads_from_this_run = resolved[end].all_read_sources().any(|(operand, _, _, _)| {
             resolved[start..end]
                 .iter()
@@ -1224,7 +1220,7 @@ pub(super) fn staged_batch_run_end(
         }
         end += 1;
     }
-    end
+    Ok(end)
 }
 
 /// One quantized-matmul-reduce node's own row-parallel work, prepared
@@ -1308,7 +1304,7 @@ impl MatmulStagePlan<'_> {
 /// session did not have budget to verify against every one of
 /// `run_reduce_quantized`'s own edge cases (the `Q8_0` growable-cache
 /// `output.is_empty()` early return among them — moot here since `Q8_0` is
-/// never [`dot_fn_for`]-eligible, but a reason to keep the two copies
+/// never [`staged_dot_fn`]-eligible, but a reason to keep the two copies
 /// separate rather than partially shared).
 #[cfg(feature = "cohort-staged-graph")]
 pub(super) fn build_matmul_stage_plan<'weights>(
@@ -1370,7 +1366,7 @@ pub(super) fn build_matmul_stage_plan<'weights>(
     // (`run_stage_chunk`'s own dispatch). Rather than duplicate
     // `run_reduce_quantized`'s gather resolution a second time in this
     // already-deliberately-duplicated shape derivation, bail to `None`: the
-    // same fallback this function already takes for `dot_fn_for`/
+    // same fallback this function already takes for `staged_dot_fn`/
     // `quantized_matmul_workers` ineligibility, which routes back through
     // `run_node_into`'s plain (gather-aware) path.
     if resolved
@@ -1462,7 +1458,7 @@ pub(super) fn build_matmul_stage_plan<'weights>(
         return Ok(None);
     }
 
-    let Some(dot_fn) = dot_fn_for(weight_block) else {
+    let Some(dot_fn) = staged_dot_fn(resolved, weight_block)? else {
         return Ok(None);
     };
     let Some(workers) = quantized_matmul_workers(rows, activation.len()) else {

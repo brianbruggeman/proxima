@@ -586,7 +586,7 @@ macro_rules! run_position_dot {
 // it into a params struct here would cost every existing positional call
 // site (there is exactly one) more churn than the eight arguments cost a
 // reader.
-fn lowered_activation_dot(resolved: &BoundOp) -> Result<Option<NumericFormat>, TensorError> {
+pub(super) fn lowered_activation_dot(resolved: &BoundOp) -> Result<Option<NumericFormat>, TensorError> {
     resolved
         .cpu_packed_dot
         .map(|schedule| schedule.activation)

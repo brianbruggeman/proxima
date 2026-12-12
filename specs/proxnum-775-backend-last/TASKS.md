@@ -58,7 +58,7 @@ Counts from `omega/tests/backend_last_counts.rs` at HEAD (baseline -> now -> tar
 | render | open: kernel-body files 39 -> 18 as barriers, heads, fragments, shuffles and probe keywords spell through the dialects (`e3d11ac07`, `c4b7f7855`, `5184d1193`, `83f13cb9d`, `aa17c8a7a`, `5d925a006`, `12806587e`, `dd4d0faf1`), and the wgsl dialect counts as a dialect (`32c3ee9b8`); block quantize renders once through the dialect from `omega/src/render/block_quantize.rs` (`e03d7990c`, `436dc6ae2`), and `omega/src/cuda/block_quantize.rs` no longer writes kernel text |
 | driver.run | open: 4.1, 4.2; no commit in this range moved it |
 
-Remaining 21 decision rows by TASKS id: 2.4 has 6 (tiled gemm, dense batched gemm, mma gemm, int8 gemm, row tile axis, grouped gemm), 2.3 has 2 (`PackedBodySelect`, `staged_matvec_plan`), 2.5 has 3 (grid spec tile height, `metal_specialization`, CUDA `extent_fields`), 2.6 has 4 (attention row schedule, dispatch type, attention variant, command buffer chunks), 2.7 has 2 (q4_0 multi-row hoist, `index_family`), 2.8 has 0, 2.1 has 1 (`reduce_is_cooperative_dispatch`), 2.10 has 3 (`run_reduce_quantized`, `dot_fn_for`, `fused_quant_dot`).
+Remaining 20 decision rows by TASKS id: 2.4 has 6 (tiled gemm, dense batched gemm, mma gemm, int8 gemm, row tile axis, grouped gemm), 2.3 has 2 (`PackedBodySelect`, `staged_matvec_plan`), 2.5 has 3 (grid spec tile height, `metal_specialization`, CUDA `extent_fields`), 2.6 has 4 (attention row schedule, dispatch type, attention variant, command buffer chunks), 2.7 has 2 (q4_0 multi-row hoist, `index_family`), 2.8 has 0, 2.1 has 1 (`reduce_is_cooperative_dispatch`), 2.10 has 2 (`run_reduce_quantized`, `fused_quant_dot`).
 
 ## Status at 651787887e5 (origin main, 2026-12-03)
 
@@ -209,7 +209,7 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
   - [ ] 2.10c2 the wide fold reads the field; the three K-quant name arms (`:709-817`) become one.
   - [ ] 2.10d per-position arms (`:1041-1134`) read the field; a mixed Q2_K/Q4_K `ExpertSource` test (the entry's own format still picks its kernel per position).
   - [x] 2.10e Q8_0/Q5_0 arms read the field through the layout-keyed registry; the codec-name kernel match and its `_ =>` default are deleted.
-  - [ ] 2.10f `dot_fn_for` and `fused_quant_dot` read the field.
+  - [ ] 2.10f `fused_quant_dot` reads the field (the staged batch reads it through the registry; `dot_fn_for` is deleted).
   - [ ] 2.10g1 CPU driver facts probe FMA once; g2 the position-tiled admission (`:843-860`) reads the lowered field.
 - [ ] 2.11 R-S5b cooperative reduce on one shared fold. Every backend renders the fold from `render::lane_fold` (`omega/src/render/reduce.rs`); each Metal schedule decision moves into `lower` (`omega/src/lowering.rs`) as a `BoundOp` field every backend reads.
   - [x] R-S5b-1 `5a72f7940ee` wgsl cooperative fold renders on `render::lane_fold`.
