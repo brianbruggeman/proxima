@@ -7999,6 +7999,7 @@ fn a_gathered_expert_product_above_the_grouped_minimum_takes_the_grouped_kernel_
     let (experts, rows, depth) = (8, 128, 512);
     let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
         .expect("the minimum fits a count")
+        * experts
         + 16;
     let route: Vec<_> = (0..tokens)
         .map(|token| ((token * 5 + token / 3) % experts) as _)
@@ -8119,6 +8120,7 @@ fn a_gathered_expert_product_under_activation_quantization_takes_the_int8_groupe
     let (experts, rows, depth) = (8, 128, 512);
     let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
         .expect("the minimum fits a count")
+        * experts
         + 16;
     let route: Vec<_> = (0..tokens)
         .map(|token| ((token * 5 + token / 3) % experts) as _)
