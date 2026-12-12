@@ -107,6 +107,7 @@ mod loss;
 mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
+mod ml_classifier;
 mod ml_imputer;
 mod ml_linear;
 mod ml_normalizer;
@@ -1521,6 +1522,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Binarizer",
     "ArrayFeatureExtractor",
     "LinearRegressor",
+    "LinearClassifier",
     "Normalizer",
     "Scaler",
     "Imputer",
@@ -1788,6 +1790,7 @@ fn lower_node(
         "Binarizer" => ml::lower_binarizer(program, values, fold, node),
         "ArrayFeatureExtractor" => ml::lower_feature_extractor(program, values, fold, node),
         "LinearRegressor" => ml_linear::lower_linear_regressor(program, values, fold, node),
+        "LinearClassifier" => ml_classifier::lower_linear_classifier(program, values, fold, node),
         "Normalizer" => ml_normalizer::lower_normalizer(program, values, fold, node),
         "Scaler" => ml_scaler::lower_scaler(program, values, fold, node),
         "Imputer" => ml_imputer::lower_imputer(program, values, fold, node),

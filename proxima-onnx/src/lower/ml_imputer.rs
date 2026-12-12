@@ -24,7 +24,7 @@ use super::string_tensor::refuse;
 use super::{FoldState, LowerError, Value, attr_float, attr_int, find_attr, lookup};
 use crate::messages::NodeProto;
 
-const EXACT_LIMIT: i64 = 16_777_216;
+pub(super) const EXACT_LIMIT: i64 = 16_777_216;
 
 enum Fill<'node> {
     Floats(&'node [ConstantLiteral]),
