@@ -3,9 +3,12 @@
 //! the inverse (token ids back to bytes).
 
 use alloc::collections::BinaryHeap;
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use crate::byte_level::byte_to_char;
 use crate::error::TokenizerError;
 use crate::vocab::Vocab;
 
@@ -21,6 +24,12 @@ use crate::vocab::Vocab;
 /// base token) but is threaded through in case a future vocab
 /// construction path relaxes that guarantee.
 pub fn encode_pretoken(bytes: &[u8], vocab: &Vocab) -> Result<Vec<u32>, TokenizerError> {
+    if vocab.ignores_merges() {
+        let text: String = bytes.iter().copied().map(byte_to_char).collect();
+        if let Some(token_id) = vocab.token_id(&text) {
+            return Ok(vec![token_id]);
+        }
+    }
     let mut ids: Vec<u32> = bytes
         .iter()
         .map(|&byte| vocab.base_byte_token(byte))
@@ -195,6 +204,18 @@ pub fn decode_ids(ids: &[u32], vocab: &Vocab) -> Result<Vec<u8>, TokenizerError>
 mod tests {
     use super::*;
     use crate::vocab::tests::tiny_vocab;
+
+    #[test]
+    fn ignored_merges_take_a_whole_pretoken_the_vocabulary_holds() {
+        let mut tokens: Vec<String> = (0..=255u8)
+            .map(|byte| String::from(crate::byte_level::byte_to_char(byte)))
+            .collect();
+        tokens.push(String::from("hello"));
+        let vocab = Vocab::new(tokens, &[], None, None, None).expect("byte vocabulary");
+        assert_eq!(encode_pretoken(b"hello", &vocab).expect("encode").len(), 5);
+        let vocab = vocab.with_ignore_merges(true);
+        assert_eq!(encode_pretoken(b"hello", &vocab).expect("encode"), [256]);
+    }
 
     #[test]
     fn encode_pretoken_merges_h_and_i_into_hi() {

@@ -280,3 +280,146 @@ fn flint_keeps_possessives_and_marks_on_the_word_like_llama() {
     let vocab = load_vocab(&path);
     assert_family_matches_llama(&vocab, PreType::Flint, &family_cases!("flint"));
 }
+
+macro_rules! bench_case {
+    ($family:literal, $name:literal) => {
+        (
+            $name,
+            include_str!(concat!(
+                "fixtures/llama-pre-tokenize/texts_bench_prompts/",
+                $name,
+                ".txt"
+            )),
+            include_str!(concat!(
+                "fixtures/llama-pre-tokenize/",
+                $family,
+                "/",
+                $name,
+                ".ids"
+            )),
+        )
+    };
+}
+
+macro_rules! bench_cases {
+    ($family:literal) => {
+        [
+            bench_case!($family, "bench_short"),
+            bench_case!($family, "bench_long"),
+        ]
+    };
+}
+
+macro_rules! whole_token_case {
+    ($family:literal, $name:literal) => {
+        (
+            $name,
+            include_str!(concat!(
+                "fixtures/llama-pre-tokenize/texts_whole_tokens/",
+                $name,
+                ".txt"
+            )),
+            include_str!(concat!(
+                "fixtures/llama-pre-tokenize/",
+                $family,
+                "/",
+                $name,
+                ".ids"
+            )),
+        )
+    };
+}
+
+fn assert_ignore_merges_cases(vocab: &Vocab, cases: &[(&str, &str, &str)]) {
+    assert_eq!(cases.len(), 16, "every vendored text is exercised");
+    let mismatched: Vec<&str> = cases
+        .iter()
+        .filter(|(_, text, expected_ids)| {
+            encode(text, vocab).expect("encodes") != parse_ids(expected_ids)
+        })
+        .map(|(name, _, _)| *name)
+        .collect();
+    assert!(mismatched.is_empty(), "ids differ on {mismatched:?}");
+    assert_eq!(
+        vocab.pre_type(),
+        PreType::SingleDigitMarks,
+        "pre type read from the gguf"
+    );
+    assert!(
+        vocab.ignores_merges(),
+        "ignore_merges read from the gguf pre value"
+    );
+}
+
+#[test]
+#[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF: a 35 GB checkpoint not vendored"]
+fn whole_vocabulary_pretokens_skip_merges_like_llama() {
+    let named = std::env::var_os("PROXIMA_HYPER_CONNECTION_GGUF")
+        .expect("PROXIMA_HYPER_CONNECTION_GGUF names the checkpoint to load");
+    let vocab = load_vocab(&PathBuf::from(named));
+    let mut cases = family_cases!("single_digit_marks_ignore_merges").to_vec();
+    cases.extend(bench_cases!("single_digit_marks_ignore_merges"));
+    cases.push(whole_token_case!(
+        "single_digit_marks_ignore_merges",
+        "merges_unreachable"
+    ));
+    assert_ignore_merges_cases(&vocab, &cases);
+}
+
+#[test]
+#[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF: a 35 GB checkpoint not vendored"]
+fn whole_tokens_differ_from_llama_without_ignore_merges() {
+    let named = std::env::var_os("PROXIMA_HYPER_CONNECTION_GGUF")
+        .expect("PROXIMA_HYPER_CONNECTION_GGUF names the checkpoint to load");
+    let vocab = load_vocab(&PathBuf::from(named)).with_ignore_merges(false);
+    let text =
+        include_str!("fixtures/llama-pre-tokenize/texts_whole_tokens/merges_unreachable.txt");
+    let expected_ids = include_str!(
+        "fixtures/llama-pre-tokenize/single_digit_marks_ignore_merges/merges_unreachable.ids"
+    );
+    assert_ne!(
+        encode(text, &vocab).expect("encodes"),
+        parse_ids(expected_ids),
+        "without ignore_merges the ids differ from llama.cpp: the flag is necessary"
+    );
+}
+
+const MERGES_UNREACHABLE_WHOLE_TOKENS: usize = 201;
+
+fn single_piece_token(vocab: &Vocab, token_id: u32) -> Option<(&[u8], &str)> {
+    let bytes = vocab.token_bytes(token_id)?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let pieces = proxima_tokenizer::pretokenize::pretokenize(text, vocab.pre_type());
+    (pieces.len() == 1).then_some((bytes, text))
+}
+
+fn merge_unreachable_tokens(vocab: &Vocab, merge_only: &Vocab) -> Vec<(u32, String, Vec<u32>)> {
+    (0..vocab.len() as u32)
+        .filter_map(|token_id| {
+            let (bytes, text) = single_piece_token(vocab, token_id)?;
+            let flagged = proxima_tokenizer::bpe::encode_pretoken(bytes, vocab).expect("encodes");
+            let unflagged =
+                proxima_tokenizer::bpe::encode_pretoken(bytes, merge_only).expect("encodes");
+            (flagged != unflagged).then(|| (token_id, text.to_owned(), unflagged))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF: a 35 GB checkpoint not vendored"]
+fn vocabulary_tokens_merges_cannot_reach_are_counted() {
+    let named = std::env::var_os("PROXIMA_HYPER_CONNECTION_GGUF")
+        .expect("PROXIMA_HYPER_CONNECTION_GGUF names the checkpoint to load");
+    let vocab = load_vocab(&PathBuf::from(named));
+    let merge_only = vocab.clone().with_ignore_merges(false);
+    let differing = merge_unreachable_tokens(&vocab, &merge_only);
+    println!("merges-unreachable whole tokens: {}", differing.len());
+    for (token_id, text, ids) in differing.iter().take(40) {
+        println!("{token_id}\t{}\t{ids:?}", text.escape_debug());
+    }
+    assert_eq!(
+        differing.len(),
+        MERGES_UNREACHABLE_WHOLE_TOKENS,
+        "whole tokens whose ids the merges cannot reach"
+    );
+}

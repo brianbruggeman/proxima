@@ -148,6 +148,7 @@ fn pre_value_selects_the_pre_split_the_way_llama_cpp_maps_it() {
         ("qwen2", PreType::SingleDigit),
         ("deepseek-r1-qwen", PreType::SingleDigit),
         ("qwen35", PreType::SingleDigitMarks),
+        ("qwen4", PreType::SingleDigitMarks),
         ("default", PreType::Default),
         ("flint", PreType::Flint),
         ("minicpm5", PreType::MiniCpm5),
@@ -155,6 +156,34 @@ fn pre_value_selects_the_pre_split_the_way_llama_cpp_maps_it() {
         let vocab = vocab_from_metadata(&byte_level_metadata(Some(pre)))
             .expect("a mapped pre value builds a vocab");
         assert_eq!(vocab.pre_type(), expected, "pre value {pre:?}");
+    }
+}
+
+#[test]
+fn gguf_name_ignores_merges_matches_the_upstream_branches() {
+    for name in [
+        "llama3",
+        "llama-v3",
+        "llama-bpe",
+        "falcon3",
+        "falcon-h1",
+        "pixtral",
+        "midm-2.0",
+        "lfm2",
+        "jina-v5-nano",
+        "minicpm5",
+        "qwen4",
+    ] {
+        assert!(
+            crate::gguf_names::gguf_name_ignores_merges(name),
+            "pre value {name:?} sets ignore_merges upstream"
+        );
+    }
+    for name in ["qwen35", "qwen2", "glm4", "gpt-2", "default"] {
+        assert!(
+            !crate::gguf_names::gguf_name_ignores_merges(name),
+            "pre value {name:?} leaves ignore_merges unset upstream"
+        );
     }
 }
 

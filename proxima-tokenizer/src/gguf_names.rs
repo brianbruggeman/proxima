@@ -22,11 +22,11 @@ pub(crate) const MODEL_BYTE_LEVEL_BPE: &str = "gpt2";
 impl PreType {
     /// Maps a `tokenizer.ggml.pre` value exactly as llama.cpp's
     /// `llama_vocab::impl::load` does (`llama-vocab.cpp:2168-2425` at f1ea20621;
-    /// `"flint"` is that file's `:2472-2474` at cd959bae9), for the pre types
-    /// whose rule this scanner expresses. `None` for every other
-    /// value, including ones llama.cpp itself accepts. Names whose branch also
-    /// sets an encode-affecting flag this crate does not model (`add_sep` on
-    /// jina-v1-en, jina-v2-code and roberta-bpe) are not mapped.
+    /// `"flint"` is that file's `:2472-2474` at cd959bae9; `"qwen4"` is
+    /// `:2586-2589` at 5e01c729), for the pre types whose rule this scanner
+    /// expresses. `None` for every other value, including ones llama.cpp itself
+    /// accepts. Names whose branch sets `add_sep` (`jina-v1-en`, `jina-v2-code`
+    /// and `roberta-bpe`) are not mapped.
     #[must_use]
     pub fn from_gguf_name(name: &str) -> Option<Self> {
         match name {
@@ -35,7 +35,7 @@ impl PreType {
             | "chatglm-bpe" => Some(Self::GroupedDigits),
             "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "megrez" | "stablelm2"
             | "hunyuan" | "solar-open" | "grok-2" => Some(Self::SingleDigit),
-            "qwen35" => Some(Self::SingleDigitMarks),
+            "qwen35" | "qwen4" => Some(Self::SingleDigitMarks),
             "default" => Some(Self::Default),
             "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es"
             | "jina-v2-de" | "a.x-4.0" | "mellum" | "modern-bert" | "exaone4" | "mpt" | "olmo"
@@ -48,6 +48,30 @@ impl PreType {
             _ => None,
         }
     }
+}
+
+/// Whether llama.cpp's branch for a `tokenizer.ggml.pre` value sets
+/// `ignore_merges`: the llama3 branch at f1ea20621 (`llama-vocab.cpp:2173-2185`,
+/// which maps them to the grouped-digits split), `"minicpm5"` at `:2170-2172`,
+/// and `"qwen4"` at 5e01c729 (`:2586-2589`). Only names
+/// [`PreType::from_gguf_name`] also maps are listed.
+#[cfg(feature = "gguf")]
+#[must_use]
+pub fn gguf_name_ignores_merges(name: &str) -> bool {
+    matches!(
+        name,
+        "llama3"
+            | "llama-v3"
+            | "llama-bpe"
+            | "falcon3"
+            | "falcon-h1"
+            | "pixtral"
+            | "midm-2.0"
+            | "lfm2"
+            | "jina-v5-nano"
+            | "minicpm5"
+            | "qwen4"
+    )
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ pub(crate) struct Pipeline {
 pub(crate) fn pipeline_of(vocab: &Vocab) -> Result<Pipeline, TokenizerError> {
     match vocab.is_char_level_bpe() {
         true => Ok(char_level(vocab)),
-        false => byte_level(vocab.pre_type()),
+        false => byte_level(vocab.pre_type(), vocab.ignores_merges()),
     }
 }
 
@@ -82,7 +82,7 @@ fn char_level(vocab: &Vocab) -> Pipeline {
     }
 }
 
-fn byte_level(pre_type: PreType) -> Result<Pipeline, TokenizerError> {
+fn byte_level(pre_type: PreType, ignore_merges: bool) -> Result<Pipeline, TokenizerError> {
     let word_split = json!({
         "type": "ByteLevel",
         "add_prefix_space": false,
@@ -123,7 +123,7 @@ fn byte_level(pre_type: PreType) -> Result<Pipeline, TokenizerError> {
             "end_of_word_suffix": "",
             "fuse_unk": false,
             "byte_fallback": false,
-            "ignore_merges": false,
+            "ignore_merges": ignore_merges,
         }),
     })
 }

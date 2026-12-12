@@ -8,6 +8,8 @@ then `cmake --build <build> --target llama-tokenize`). `tools/tokenize/tokenize.
 
 The `flint` family is the exception: its pre type first appears at b12110/cd959bae9, so those ids come from
 that build (`llama-b12110-bin-macos-arm64`, the release asset for the commit), captured with the same command.
+The `single_digit_marks_ignore_merges` family is likewise captured from release b13101
+(`llama-b13101-bin-macos-arm64`, its libllama holds the `qwen4` pre string), with the same command.
 
 Command per fixture, no BOS (the Rust tests call `encode`, which adds none):
 
@@ -23,12 +25,18 @@ Command per fixture, no BOS (the Rust tests call `encode`, which adds none):
 | granite_moe | Ollama blob sha256 cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80 (granite3.1-moe:1b) | `refact` | REFACT |
 | deepseek_coder_33b_no_pre | `~/.lmstudio/models/TheBloke/deepseek-coder-33B-instruct-GGUF/deepseek-coder-33b-instruct.Q4_K_S.gguf` (vocab only; the file carries no `tokenizer.ggml.pre`, llama.cpp logs "missing pre-tokenizer type, using: 'default'") | none | DEFAULT (four-pass regex) |
 | flint | `/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf` (sha256 63c2ecc4…, 25 GB; `llama-tokenize` reads its metadata region only) | `flint` | FLINT |
+| single_digit_marks_ignore_merges | `~/.ragd/models/qwen4-35b-a3b.gguf` (35,184,586,848 bytes) | `qwen4` | QWEN35 + ignore_merges |
 
 `texts/*.txt` are the exact input bytes, shared by every family: prices, dates and times, phone-like numbers,
 version strings, 1..8 digit runs (2 vs 3 digit boundary), large and decimal numbers, code and CSV with numbers,
 contractions beside digits, non-ASCII digits, combining marks beside digits, Devanagari/Thai/Arabic with marks
 beside digits, and roman numerals, circled letters and circled digits. Used only to generate these vendored
 files; llama.cpp is not a runtime dependency.
+
+`texts_whole_tokens/merges_unreachable.txt` holds 40 vocabulary tokens that are whole pretokens yet that BPE
+merges cannot reach: with `ignore_merges` on each line encodes to that one token, with it off the merges split
+it. Its ids are captured with the same command into the `single_digit_marks_ignore_merges` family dir; they are
+what makes that family's flag necessary rather than incidental.
 
 `src/unicode_tables.rs` is not hand-written: `cargo run -p proxima-tokenizer --example gen_unicode_tables -- <llama.cpp>/src/unicode-data.cpp f1ea206218210afb913ae2f5d2c51faed35915da proxima-tokenizer/src/unicode_tables.rs`
 regenerates it from llama.cpp's `unicode-data.cpp` at the same commit.

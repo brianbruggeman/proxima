@@ -1,0 +1,156 @@
+Summarize the following document in exactly five bullet points.
+
+# shape
+
+Foundational design for the proxima host-language bindings (Python, TypeScript, and any future peer). This is the contract that every binding must satisfy, and the rule book for what they are allowed to expose.
+
+For the Rust feature inventory see [`FEATURES.md`](FEATURES.md); for the runtime model see [`README.md`](README.md). This doc is one level above both — it decides *what shape* the bindings take and *why that shape is non-negotiable*.
+
+## table of contents
+
+- [premise](#premise)
+- [three layers, one vocabulary](#three-layers-one-vocabulary)
+- [one api, multiple transports](#one-api-multiple-transports)
+- [primitives — the shared vocabulary](#primitives--the-shared-vocabulary)
+- [python — fastapi-shaped sugar](#python--fastapi-shaped-sugar)
+- [typescript — equivalent shape](#typescript--equivalent-shape)
+- [the middleware discipline](#the-middleware-discipline)
+- [the composability test](#the-composability-test)
+- [what this rules out](#what-this-rules-out)
+- [open questions](#open-questions)
+
+---
+
+## premise
+
+`Pipe` is universal. Every binding exposes it as a first-class trait. A Python coroutine and a Rust `HttpUpstream` are peer citizens — both implement `Pipe`, both are `PipeHandle`s, both compose into specs by name, both hot-swap, both record, both `check_determinism`, both surface in `explain`.
+
+If a TOML spec can say `http = "..."`, it must equally be able to say `pipe = "scoring"` and have that resolve to a Python class without anyone noticing.
+
+Anything weaker than this — callbacks, second-class handlers, "advanced" surfaces — breaks the recursive composition story that proxima is built on.
+
+---
+
+## three layers, one vocabulary
+
+```
+                       ┌────────────────────────────────────────┐
+                       │   Layer 2: host-language Pipe          │  per-request boundary cost
+                       │   (ML model, stateful handler, tests)  │  same API as Rust pipes
+                       ├────────────────────────────────────────┤
+host-language API ──▶  │   Layer 1: orchestration (App, Spec,   │  one-time boundary cost
+                       │   Mount, apply, record, explain)       │  request path is pure Rust
+                       ├────────────────────────────────────────┤
+                       │   Layer 0: core (runtime,              │  always Rust
+                       │   listeners, registries, recording,    │  invariant across bindings
+                       │   causal, determinism, hot-swap)       │
+                       └────────────────────────────────────────┘
+```
+
+| layer | who runs it | who pays | example |
+| --- | --- | --- | --- |
+| 0 — core | Rust, always | nobody (core cost) | per-core runtime, listeners, `ArcSwap` registries, `Causal`, `Tee`, `Isolate` |
+| 1 — orchestration | host calls into Rust | setup-time boundary cost | `App.open`, `app.pipe`, `app.mount`, `app.apply`, `app.record`, `app.metrics` |
+| 2 — peer pipe | host implements `Pipe` | per-request boundary cost | Python ML model, TS handler with closure-state, integration test fixture |
+
+The primitives (`Pipe`, `Request`, `Response`, `Body`, `Spec`, `Mount`, `PipeHandle`, `ProximaError`) span Layers 1 and 2 unchanged. That is what makes Layer 2 a peer instead of a callback.
+
+---
+
+## one api, multiple transports
+
+There is no "daemon client SDK" separate from the "embedded SDK". There is one `App`, and it has transports:
+
+| transport | constructor | use |
+| --- | --- | --- |
+| in-process | `App.local()` | the embedding host runs the core itself |
+| local daemon | `App.open("ipc:///run/proxima.sock")` | controller talks to a long-running daemon over UDS |
+| remote daemon | `App.open("mcp+tcp://host:port")` | controller talks to a remote daemon over MCP/TCP/TLS |
+
+The methods on `App` are identical across transports. The wire is a deployment detail; the API surface is not.
+
+---
+
+## primitives — the shared vocabulary
+
+Every binding exposes exactly this set, with identical names. No language-specific synonyms.
+
+| primitive | role |
+| --- | --- |
+| `Pipe` | the unit of composition — in Rust an async `In -> Result<Out, Err>`; a binding exposes the `Request`/`Response` instantiation of it, which is the shape a host-language handler wants |
+| `PipeHandle` | type-erased reference to a Pipe; what factories produce |
+| `Request` / `Response` | typed I/O envelopes |
+| `Body` | streaming bytes-or-buffer with explicit backpressure |
+| `RequestContext` | telemetry, deadline, trace_id, cancel token, path params, capture sidecar |
+| `Spec` | declarative pipe description: `Spec.file(path)`, `Spec.inline(value)`, `Spec.handle(svc)` |
+| `Mount` / `MountTarget` | route → pipe binding with method filter |
+| `App` / `AppBuilder` | lifecycle, registries, run, shutdown |
+| `RunConfig` | `Http(addr)`, `Https(addr, cert, key)`, `Unix(path)`, `Mcp(...)`, etc. |
+| `Shutdown` | graceful drain handle |
+| `ProximaError` | structured error type with the same variants as Rust |
+| middleware values | `Auth.*`, `RateLimit.*`, `Retry.*`, `Transform.*`, `WriteBack.*`, `Tee`, `Diff`, `Isolate` |
+
+Generated, not hand-written: JSON Schema is the source of truth for `Spec`. Pydantic models (Python), `zod` schemas (TS), and `TypedDict`/TS types fall out of the schema in CI. Drift is impossible by construction.
+
+---
+
+## python — fastapi-shaped sugar
+
+The decorator façade is a strict projection of the foundation. Every decorator produces a real `Pipe` and a real `Mount`; nothing parallel exists underneath.
+
+### canonical form
+
+```python
+import asyncio
+from proxima import App, Mount, Https, Spec
+
+async def main():
+    app = await App.local()
+    backend = await app.pipe("backend", Spec.file("backend.toml"))
+    app.mount("/{*path}", Mount.handle(backend))
+    shutdown = await app.run(Https("0.0.0.0:443", cert="cert.pem", key="key.pem"))
+    await shutdown.until_signal()
+
+asyncio.run(main())
+```
+
+The request path is pure Rust. Python is a controller.
+
+### fastapi-shaped form
+
+```python
+from proxima import App, Depends
+from proxima.middleware import RateLimit, Retry, Auth
+from pydantic import BaseModel
+
+app = App()
+
+class ScoreIn(BaseModel):
+    text: str
+    weights: dict[str, float] = {}
+
+class ScoreOut(BaseModel):
+    score: float
+
+@app.post("/score", response_model=ScoreOut)
+@app.use(RateLimit.per_ip(rps=100))         # rust middleware, configured from python
+@app.use(Retry.exponential(max_attempts=3)) # never implemented in python
+async def score(req: ScoreIn, db=Depends(get_db)) -> ScoreOut:
+    return ScoreOut(score=compute(req.text))
+
+@app.get("/health")
+async def health() -> dict:
+    return {"ok": True}
+
+if __name__ == "__main__":
+    app.run("0.0.0.0:443", tls=("cert.pem", "key.pem"))
+```
+
+Each piece of sugar desugars to a core construct:
+
+| sugar | desugars to |
+| --- | --- |
+| `@app.post("/score")` | wrap fn in a `Pipe`, register as factory `"score"`, `Mount.handle("score")` at `POST /score` |
+| `@app.use(RateLimit.per_ip(...))` | wrap the resulting handle with the Rust `RateLimit` middleware |
+| `Depends(get_db)` | per-request DI, resolved before `Pipe.call` invokes the user function |
+| `response_model=ScoreOut` | pydantic encode at the boundary; failure → `ProximaError::Internal` |

@@ -37,7 +37,7 @@ use proxima_gguf::{MetadataArray, MetadataValue, ParsedGguf};
 use crate::config::TokenizerConfig;
 use crate::eog::EogEvidence;
 use crate::error::TokenizerError;
-use crate::gguf_names::{MODEL_BYTE_LEVEL_BPE, MODEL_UNIGRAM};
+use crate::gguf_names::{MODEL_BYTE_LEVEL_BPE, MODEL_UNIGRAM, gguf_name_ignores_merges};
 use crate::pretokenize::PreType;
 use crate::vocab::{TokenType, Vocab};
 
@@ -122,7 +122,10 @@ pub fn vocab_from_metadata_with(
             if vocab.is_char_level_bpe() {
                 vocab
             } else {
-                vocab.with_pre_type(pre_type_from_metadata(metadata)?)
+                let (pre_type, pre_name) = pre_type_from_metadata(metadata)?;
+                vocab
+                    .with_pre_type(pre_type)
+                    .with_ignore_merges(gguf_name_ignores_merges(&pre_name))
             }
         }
         (MODEL_BYTE_LEVEL_BPE, None) => {
@@ -173,29 +176,34 @@ fn flag_eog_gaps(vocab: &Vocab, evidence: &EogEvidence, has_template: bool, conf
 }
 
 /// Selects the byte-level pre-split from `tokenizer.ggml.pre`, mapped as
-/// llama.cpp maps it ([`PreType::from_gguf_name`]).
+/// llama.cpp maps it ([`PreType::from_gguf_name`]), and returns the value
+/// beside it so the caller can read [`gguf_name_ignores_merges`].
 ///
 /// A missing or empty value is llama.cpp's `default` pre type with a warning
 /// (`llama-vocab.cpp:2159-2167`), so it is [`PreType::Default`] here with the
-/// same warning, naming the file's `general.architecture`. An unmapped value
-/// is an error carrying that value: llama.cpp throws on a name it does not
-/// know (`llama-vocab.cpp:2423`), and for the names it does know but this
-/// crate has no exact rule for, any stand-in would be silent wrong output.
+/// same warning, naming the file's `general.architecture`, and the flag is
+/// false. An unmapped value is an error carrying that value: llama.cpp throws
+/// on a name it does not know (`llama-vocab.cpp:2423`), and for the names it
+/// does know but this crate has no exact rule for, any stand-in would be
+/// silent wrong output.
 ///
 /// # Errors
 ///
 /// [`TokenizerError::UnsupportedPreTokenizer`] for a value with no exact
 /// mapping; [`TokenizerError::WrongMetadataType`] for a non-string value.
-fn pre_type_from_metadata(metadata: &ParsedGguf) -> Result<PreType, TokenizerError> {
+fn pre_type_from_metadata(metadata: &ParsedGguf) -> Result<(PreType, String), TokenizerError> {
     let Some(name) = string_scalar(metadata, PRE_KEY)?.filter(|name| !name.is_empty()) else {
         let architecture = string_scalar(metadata, ARCHITECTURE_KEY)?;
         proxima_telemetry::warn!(
             architecture = ?architecture,
             "missing tokenizer.ggml.pre, using the default pre-tokenizer; generation quality may be degraded, consider regenerating the model"
         );
-        return Ok(PreType::Default);
+        return Ok((PreType::Default, String::from("default")));
     };
-    PreType::from_gguf_name(&name).ok_or(TokenizerError::UnsupportedPreTokenizer { pre: name })
+    let Some(pre_type) = PreType::from_gguf_name(&name) else {
+        return Err(TokenizerError::UnsupportedPreTokenizer { pre: name });
+    };
+    Ok((pre_type, name))
 }
 
 /// Reads `tokenizer.ggml.token_type` (`array<i32>`, parallel to

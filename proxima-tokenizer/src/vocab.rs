@@ -116,6 +116,7 @@ pub struct Vocab {
     space_marker: SpaceMarker,
     char_level_bpe: bool,
     pre_type: PreType,
+    ignore_merges: bool,
 }
 
 impl Vocab {
@@ -353,6 +354,7 @@ impl Vocab {
             space_marker,
             char_level_bpe,
             pre_type: PreType::GroupedDigits,
+            ignore_merges: false,
         })
     }
 
@@ -404,6 +406,21 @@ impl Vocab {
     #[must_use]
     pub fn pre_type(&self) -> PreType {
         self.pre_type
+    }
+
+    /// Sets whether a whole pretoken already in the vocab skips merges
+    /// (llama.cpp's `ignore_merges` flag, read off `tokenizer.ggml.pre` by
+    /// `gguf::vocab_from_metadata`). Every other constructor keeps `false`.
+    #[must_use]
+    pub fn with_ignore_merges(mut self, ignore_merges: bool) -> Self {
+        self.ignore_merges = ignore_merges;
+        self
+    }
+
+    /// Whether a whole pretoken already in the vocab skips merges.
+    #[must_use]
+    pub fn ignores_merges(&self) -> bool {
+        self.ignore_merges
     }
 
     /// Attaches the checkpoint's own BOS/EOS auto-add policy
