@@ -427,10 +427,16 @@ pub fn narrow_code(
 /// # Errors
 /// [`NumericError::UnsupportedEncode`] naming the reason when either layout is not a signed
 /// layout with an exponent field of at most 64 bits, or the source reserves no infinity.
-pub const fn narrow_supported(source: &FloatLayout, target: &FloatLayout) -> Result<(), NumericError> {
+pub const fn narrow_supported(
+    source: &FloatLayout,
+    target: &FloatLayout,
+) -> Result<(), NumericError> {
     match narrow_fields::pair_refusal(source, target) {
         None => Ok(()),
-        Some(reason) => Err(NumericError::UnsupportedEncode { format: "wide code", reason }),
+        Some(reason) => Err(NumericError::UnsupportedEncode {
+            format: "wide code",
+            reason,
+        }),
     }
 }
 
@@ -515,7 +521,11 @@ const fn prefix_code(bits: u32, layout: &FloatLayout) -> u32 {
         NanNarrow::Canonical => 1 << 31,
     };
     let nan = ((bits & kept) | F32_INFINITY_BITS | F32_QUIET_BIT) >> shift;
-    if (bits << 1) > F32_INFINITY_BITS << 1 { nan } else { rounded }
+    if (bits << 1) > F32_INFINITY_BITS << 1 {
+        nan
+    } else {
+        rounded
+    }
 }
 
 // a layout with no mantissa bit rounds every normal tie up, which the fpu's tie-to-even add does not; every built constant must be a normal f32
@@ -542,13 +552,17 @@ macro_rules! magic_add_lane {
             let mantissa = layout.mantissa_bits as u32;
             let shift = F32_FRACTION_BITS - mantissa;
             let magnitude_width = layout.exponent_bits as u32 + mantissa;
-            let cap = ((F32_BIAS + exponent_ones(layout) as i32 - bias) as u32) << F32_FRACTION_BITS;
+            let cap =
+                ((F32_BIAS + exponent_ones(layout) as i32 - bias) as u32) << F32_FRACTION_BITS;
             let min_normal = ((F32_BIAS + 1 - bias) as u32) << F32_FRACTION_BITS;
             let rebias = ((F32_BIAS + 1 - bias) as u32 + shift) << mantissa;
             let magnitude = bits & 0x7fff_ffff;
             let capped = if magnitude < cap { magnitude } else { cap };
-            let exponent =
-                (if capped > min_normal { capped } else { min_normal }) & F32_INFINITY_BITS;
+            let exponent = (if capped > min_normal {
+                capped
+            } else {
+                min_normal
+            }) & F32_INFINITY_BITS;
             let magic = exponent + (shift << F32_FRACTION_BITS);
             let sum = (f32::from_bits(capped) + f32::from_bits(magic)).to_bits();
             let code = (sum as $lane)
@@ -560,9 +574,14 @@ macro_rules! magic_add_lane {
                 NanNarrow::Canonical => 0,
             };
             let nan = nan_kept | infinity_code(layout) as $lane | quiet_bit(layout) as $lane;
-            let selected = if magnitude > F32_INFINITY_BITS { nan } else { code };
+            let selected = if magnitude > F32_INFINITY_BITS {
+                nan
+            } else {
+                code
+            };
             let magnitude_mask = ((1u32 << magnitude_width) - 1) as $lane;
-            (selected & magnitude_mask) | ((bits >> (31 - magnitude_width)) as $lane & !magnitude_mask)
+            (selected & magnitude_mask)
+                | ((bits >> (31 - magnitude_width)) as $lane & !magnitude_mask)
         }
     };
 }
@@ -604,17 +623,29 @@ const fn straight_line_magnitude_code(abs_bits: u32, layout: &FloatLayout, limit
         let subnormal = (f32::from_bits(abs_bits) + magic)
             .to_bits()
             .wrapping_sub(magic.to_bits());
-        if abs_bits < min_normal_bits { subnormal } else { normal }
+        if abs_bits < min_normal_bits {
+            subnormal
+        } else {
+            normal
+        }
     };
     let reaches_limit =
         rounded_shifted(F32_INFINITY_BITS.wrapping_sub(rebias), shift, mantissa == 0) > limit;
-    if reaches_limit && code > limit { limit } else { code }
+    if reaches_limit && code > limit {
+        limit
+    } else {
+        code
+    }
 }
 
 // with no mantissa bits a normal value's implicit one is the code's low bit, so every tie rounds up, as the field-by-field path does
 #[inline(always)]
 const fn rounded_shifted(shifted: u32, shift: u32, implicit_one_is_low_bit: bool) -> u32 {
-    let tie = if implicit_one_is_low_bit { 1 } else { (shifted >> shift) & 1 };
+    let tie = if implicit_one_is_low_bit {
+        1
+    } else {
+        (shifted >> shift) & 1
+    };
     shifted.wrapping_add((1u32 << (shift - 1)) - 1 + tie) >> shift
 }
 
@@ -762,7 +793,8 @@ macro_rules! embedded_lane {
             let magnitude = code & (((1u64 << sign_shift(layout)) - 1) as $lane);
             let is_nan = magnitude > (F32_INFINITY_BITS >> widen) as $lane;
             let quiet_code = (F32_QUIET_BIT >> widen) as $lane;
-            let canonical_code = (code ^ magnitude) | ((F32_INFINITY_BITS | F32_QUIET_BIT) >> widen) as $lane;
+            let canonical_code =
+                (code ^ magnitude) | ((F32_INFINITY_BITS | F32_QUIET_BIT) >> widen) as $lane;
             let quieted = match (is_nan, drops_nan_payload(layout)) {
                 (false, _) => code,
                 (true, false) => code | quiet_code,
@@ -871,7 +903,11 @@ fn read_bits(data: &[u8], bit: usize, width: u32) -> u32 {
 #[inline(always)]
 pub(crate) fn write_bits(out: &mut [u8], bit: usize, width: u32, code: u32) {
     let shifted = (u64::from(code) & ((1u64 << width) - 1)) << (bit % 8);
-    for (lane, byte) in out[bit / 8..].iter_mut().take((bit % 8 + width as usize).div_ceil(8)).enumerate() {
+    for (lane, byte) in out[bit / 8..]
+        .iter_mut()
+        .take((bit % 8 + width as usize).div_ceil(8))
+        .enumerate()
+    {
         *byte |= (shifted >> (8 * lane)) as u8;
     }
 }
@@ -880,7 +916,8 @@ pub(crate) fn write_bits(out: &mut [u8], bit: usize, width: u32, code: u32) {
 #[inline(always)]
 fn encode_run(layout: FloatLayout, values: &[f32], out: &mut [u8]) -> Result<(), SliceFault> {
     let whole = stream_bytes(&layout, values.len());
-    let expected = whole.unwrap_or_else(|| (values.len() * usize::from(layout.width())).div_ceil(8));
+    let expected =
+        whole.unwrap_or_else(|| (values.len() * usize::from(layout.width())).div_ceil(8));
     if whole != Some(out.len()) {
         return Err(SliceFault::Output {
             found: out.len(),
@@ -898,7 +935,10 @@ fn exact_chunks<const WIDTH: usize>(bytes: &[u8], count: usize) -> Option<&[[u8;
 }
 
 #[inline(always)]
-fn exact_chunks_mut<const WIDTH: usize>(bytes: &mut [u8], count: usize) -> Option<&mut [[u8; WIDTH]]> {
+fn exact_chunks_mut<const WIDTH: usize>(
+    bytes: &mut [u8],
+    count: usize,
+) -> Option<&mut [[u8; WIDTH]]> {
     bytes.as_chunks_mut::<WIDTH>().0.get_mut(..count)
 }
 
@@ -913,7 +953,12 @@ pub(crate) fn encode_body(layout: FloatLayout, values: &[f32], out: &mut [u8]) {
         };
         window.fill(0);
         for (index, value) in values.iter().enumerate() {
-            write_bits(window, index * width as usize, width, encode(*value, layout));
+            write_bits(
+                window,
+                index * width as usize,
+                width,
+                encode(*value, layout),
+            );
         }
         return;
     }
@@ -980,7 +1025,10 @@ pub(crate) fn decode_body<Slot>(
             return;
         }
         for (index, slot) in out.iter_mut().enumerate() {
-            write(slot, decode(read_bits(data, index * width as usize, width), layout));
+            write(
+                slot,
+                decode(read_bits(data, index * width as usize, width), layout),
+            );
         }
         return;
     }
@@ -1010,7 +1058,10 @@ pub(crate) fn decode_body<Slot>(
             return;
         };
         for (pair, value) in pairs.iter().zip(out.iter_mut()) {
-            write(value, decode_fields(u32::from(u16::from_le_bytes(*pair)), layout));
+            write(
+                value,
+                decode_fields(u32::from(u16::from_le_bytes(*pair)), layout),
+            );
         }
         return;
     }
@@ -1036,11 +1087,17 @@ impl SliceFault {
     // cold, so it may resolve the format's name and re-ask for the layout error
     pub(crate) fn into_error(self, layout: &FloatLayout, format: &'static str) -> NumericError {
         match self {
-            Self::Layout => layout_supported(layout).err().unwrap_or(NumericError::InvalidGeometry {
-                format,
-                reason: "a scalar with no bits",
-            }),
-            Self::Output { found, expected } => NumericError::OutputSizeMismatch { found, expected },
+            Self::Layout => {
+                layout_supported(layout)
+                    .err()
+                    .unwrap_or(NumericError::InvalidGeometry {
+                        format,
+                        reason: "a scalar with no bits",
+                    })
+            }
+            Self::Output { found, expected } => {
+                NumericError::OutputSizeMismatch { found, expected }
+            }
             Self::NotMultiple { found, block_bytes } => NumericError::InputNotBlockMultiple {
                 format,
                 found,
@@ -1194,12 +1251,19 @@ mod tests {
 
         decode_slice(&FloatLayout::BF32, &signalling.to_le_bytes(), &mut sliced)
             .expect("binary32 decodes");
-        encode_slice(&FloatLayout::BF32, &[f32::from_bits(signalling)], &mut stored)
-            .expect("binary32 encodes");
+        encode_slice(
+            &FloatLayout::BF32,
+            &[f32::from_bits(signalling)],
+            &mut stored,
+        )
+        .expect("binary32 encodes");
 
         assert_eq!(decode(signalling, FloatLayout::BF32).to_bits(), signalling);
         assert_eq!(sliced[0].to_bits(), signalling);
-        assert_eq!(encode(f32::from_bits(signalling), FloatLayout::BF32), signalling);
+        assert_eq!(
+            encode(f32::from_bits(signalling), FloatLayout::BF32),
+            signalling
+        );
         assert_eq!(u32::from_le_bytes(stored), signalling);
     }
 
@@ -1260,10 +1324,17 @@ mod tests {
     fn straight_line_encode_matches_the_field_by_field_path_on_every_stride_of_f32() {
         for layout in FLOAT_LAYOUTS {
             let limit = overflow_for(&layout, Overflow::Format);
-            for abs_bits in (0..=F32_INFINITY_BITS).step_by(257).chain([F32_INFINITY_BITS]) {
+            for abs_bits in (0..=F32_INFINITY_BITS)
+                .step_by(257)
+                .chain([F32_INFINITY_BITS])
+            {
                 let fast = straight_line_magnitude_code(abs_bits, &layout, limit);
-                let reference =
-                    magnitude_code(abs_bits, &layout, Rounding::NearestTiesEven, Overflow::Format);
+                let reference = magnitude_code(
+                    abs_bits,
+                    &layout,
+                    Rounding::NearestTiesEven,
+                    Overflow::Format,
+                );
                 assert_eq!(fast, reference, "{layout:?} {abs_bits:#010x}");
             }
         }
@@ -1337,24 +1408,43 @@ mod tests {
     fn magic_add_narrowing_matches_the_field_by_field_path_on_every_stride_of_all_f32_patterns() {
         for layout in infinity_layouts() {
             assert!(magic_add_applies(&layout), "{layout:?}");
-            for bits in (0..=u32::MAX).step_by(4099).chain([0x7f80_0000, 0xff80_0000, 0x7f80_0001]) {
+            for bits in (0..=u32::MAX)
+                .step_by(4099)
+                .chain([0x7f80_0000, 0xff80_0000, 0x7f80_0001])
+            {
                 let abs_bits = bits & 0x7fff_ffff;
                 let expected = if abs_bits > F32_INFINITY_BITS {
                     nan_code(bits, &layout)
                 } else {
-                    let magnitude =
-                        magnitude_code(abs_bits, &layout, Rounding::NearestTiesEven, Overflow::Format);
+                    let magnitude = magnitude_code(
+                        abs_bits,
+                        &layout,
+                        Rounding::NearestTiesEven,
+                        Overflow::Format,
+                    );
                     ((bits >> 31) << sign_shift(&layout)) | magnitude
                 };
-                assert_eq!(magic_add_code(bits, &layout), expected, "{layout:?} {bits:#010x}");
+                assert_eq!(
+                    magic_add_code(bits, &layout),
+                    expected,
+                    "{layout:?} {bits:#010x}"
+                );
             }
         }
     }
 
     #[test]
     fn sixteen_bit_lane_narrowing_matches_the_u32_pipeline_on_every_stride_of_all_f32_patterns() {
-        for layout in infinity_layouts().into_iter().filter(|layout| layout.width() <= 16) {
-            for bits in (0..=u32::MAX).step_by(997).chain([0x7f80_0000, 0xff80_0000, 0x7f80_0001, 0xffc0_0000]) {
+        for layout in infinity_layouts()
+            .into_iter()
+            .filter(|layout| layout.width() <= 16)
+        {
+            for bits in (0..=u32::MAX).step_by(997).chain([
+                0x7f80_0000,
+                0xff80_0000,
+                0x7f80_0001,
+                0xffc0_0000,
+            ]) {
                 assert_eq!(
                     u32::from(magic_add_code_narrow(bits, &layout)),
                     magic_add_code(bits, &layout),
@@ -1371,9 +1461,17 @@ mod tests {
             let representable = encode_to_f32_bits(code & 0x7fff, &layout);
             for offset in [0u32, 1, 0xfff, 0x1000, 0x1001, 0x1fff] {
                 let abs_bits = representable.saturating_add(offset).min(F32_INFINITY_BITS);
-                let expected =
-                    magnitude_code(abs_bits, &layout, Rounding::NearestTiesEven, Overflow::Format);
-                assert_eq!(magic_add_code(abs_bits, &layout), expected, "{abs_bits:#010x}");
+                let expected = magnitude_code(
+                    abs_bits,
+                    &layout,
+                    Rounding::NearestTiesEven,
+                    Overflow::Format,
+                );
+                assert_eq!(
+                    magic_add_code(abs_bits, &layout),
+                    expected,
+                    "{abs_bits:#010x}"
+                );
             }
         }
     }
@@ -1384,14 +1482,22 @@ mod tests {
 
         assert_eq!(
             prefixes,
-            [false, true, false, false, false, false, false, false, false, false]
+            [
+                false, true, false, false, false, false, false, false, false, false
+            ]
         );
-        assert!(FloatLayout::BF32.is_mantissa_prefix_of(&SOURCE_LAYOUT), "binary32 is its own prefix");
+        assert!(
+            FloatLayout::BF32.is_mantissa_prefix_of(&SOURCE_LAYOUT),
+            "binary32 is its own prefix"
+        );
     }
 
     #[test]
     fn an_ieee_nan_policy_on_e5m2_keeps_the_top_payload_bits_per_element_and_per_slice() {
-        let layout = FloatLayout { nan: NanPolicy::IEEE, ..FloatLayout::E5M2 };
+        let layout = FloatLayout {
+            nan: NanPolicy::IEEE,
+            ..FloatLayout::E5M2
+        };
         let input = f32::from_bits(0x7ff0_8983);
         let mut stored = [0u8; 1];
 
@@ -1403,7 +1509,10 @@ mod tests {
 
     #[test]
     fn a_float8_nan_policy_on_binary16_widens_to_the_canonical_quiet_nan() {
-        let layout = FloatLayout { nan: NanPolicy::FLOAT8, ..FloatLayout::F16 };
+        let layout = FloatLayout {
+            nan: NanPolicy::FLOAT8,
+            ..FloatLayout::F16
+        };
 
         let widened = [0x7c01, 0xfe55].map(|code| decode(code, layout).to_bits());
 
@@ -1423,11 +1532,24 @@ mod tests {
 
         let fingerprints: Vec<u64> = policies
             .iter()
-            .map(|nan| FloatLayout { nan: *nan, ..FloatLayout::F16 }.fingerprint())
+            .map(|nan| {
+                FloatLayout {
+                    nan: *nan,
+                    ..FloatLayout::F16
+                }
+                .fingerprint()
+            })
             .collect();
 
         for (index, fingerprint) in fingerprints.iter().enumerate() {
-            assert_eq!(fingerprints.iter().filter(|other| *other == fingerprint).count(), 1, "policy {index}");
+            assert_eq!(
+                fingerprints
+                    .iter()
+                    .filter(|other| *other == fingerprint)
+                    .count(),
+                1,
+                "policy {index}"
+            );
         }
     }
 
@@ -1451,10 +1573,17 @@ mod tests {
     #[test]
     fn truncating_narrow_matches_the_field_by_field_path_on_every_stride_of_f32() {
         let layout = FloatLayout::BF16;
-        for abs_bits in (0..=F32_INFINITY_BITS).step_by(251).chain([F32_INFINITY_BITS]) {
+        for abs_bits in (0..=F32_INFINITY_BITS)
+            .step_by(251)
+            .chain([F32_INFINITY_BITS])
+        {
             let truncated = prefix_code(abs_bits, &layout);
-            let reference =
-                magnitude_code(abs_bits, &layout, Rounding::NearestTiesEven, Overflow::Format);
+            let reference = magnitude_code(
+                abs_bits,
+                &layout,
+                Rounding::NearestTiesEven,
+                Overflow::Format,
+            );
             assert_eq!(truncated, reference, "{abs_bits:#010x}");
         }
     }
@@ -1465,22 +1594,41 @@ mod tests {
         for code in 0..0x7f80u32 {
             let exponent = code >> 7;
             let reference = finite_magnitude_bits(exponent, code & 0x7f, &layout);
-            assert_eq!(embedded_f32(code, &layout).to_bits(), reference, "{code:#06x}");
+            assert_eq!(
+                embedded_f32(code, &layout).to_bits(),
+                reference,
+                "{code:#06x}"
+            );
         }
     }
 
     #[test]
     fn float8_policy_widens_every_nan_code_to_the_canonical_quiet_nan_keeping_the_sign() {
-        let widened = [0x7d, 0x7e, 0x7f, 0xfd, 0xfe, 0xff].map(|code| decode(code, FloatLayout::E5M2).to_bits());
+        let widened = [0x7d, 0x7e, 0x7f, 0xfd, 0xfe, 0xff]
+            .map(|code| decode(code, FloatLayout::E5M2).to_bits());
 
-        assert_eq!(widened, [0x7fc0_0000, 0x7fc0_0000, 0x7fc0_0000, 0xffc0_0000, 0xffc0_0000, 0xffc0_0000]);
+        assert_eq!(
+            widened,
+            [
+                0x7fc0_0000,
+                0x7fc0_0000,
+                0x7fc0_0000,
+                0xffc0_0000,
+                0xffc0_0000,
+                0xffc0_0000
+            ]
+        );
     }
 
     #[test]
     fn binary32_identity_holds_for_every_rounding_and_overflow_argument() {
         let signalling = f32::from_bits(0x7f80_0001);
 
-        for rounding in [Rounding::NearestTiesEven, Rounding::TowardZero, Rounding::AwayFromZero] {
+        for rounding in [
+            Rounding::NearestTiesEven,
+            Rounding::TowardZero,
+            Rounding::AwayFromZero,
+        ] {
             for overflow in [Overflow::Saturate, Overflow::Format] {
                 let code = encode_with(signalling, FloatLayout::BF32, rounding, overflow, &mut 0);
                 assert_eq!(code, 0x7f80_0001, "{rounding:?} {overflow:?}");
@@ -1492,8 +1640,13 @@ mod tests {
     fn narrowing_binary32_through_binary32_is_the_identity_under_a_non_default_rounding() {
         let signalling = f32::from_bits(0x7f80_0001);
 
-        let narrowed = crate::convert::narrow_to_layout(signalling, FloatLayout::BF32, Rounding::TowardZero, Overflow::Saturate)
-            .expect("binary32 is within the codec domain");
+        let narrowed = crate::convert::narrow_to_layout(
+            signalling,
+            FloatLayout::BF32,
+            Rounding::TowardZero,
+            Overflow::Saturate,
+        )
+        .expect("binary32 is within the codec domain");
 
         assert_eq!(narrowed.to_bits(), 0x7f80_0001);
     }
@@ -1504,7 +1657,13 @@ mod tests {
 
         let fault = encode_slice(&FloatLayout::BF16, &[1.0, 2.0], &mut out);
 
-        assert_eq!(fault, Err(SliceFault::Output { found: 3, expected: 4 }));
+        assert_eq!(
+            fault,
+            Err(SliceFault::Output {
+                found: 3,
+                expected: 4
+            })
+        );
     }
 
     #[test]
@@ -1517,23 +1676,37 @@ mod tests {
     }
 
     fn unnamed_e8m3() -> FloatLayout {
-        FloatLayout { mantissa_bits: 3, ..FloatLayout::BF16 }
+        FloatLayout {
+            mantissa_bits: 3,
+            ..FloatLayout::BF16
+        }
     }
 
     #[test]
     fn an_unnamed_mantissa_prefix_layout_truncates_and_skips_the_magic_add() {
         let e8m3 = unnamed_e8m3();
 
-        assert!(truncates_f32(&e8m3, Rounding::NearestTiesEven, Overflow::Format));
+        assert!(truncates_f32(
+            &e8m3,
+            Rounding::NearestTiesEven,
+            Overflow::Format
+        ));
         assert!(!magic_add_selected(&e8m3));
     }
 
     #[test]
     fn a_layout_that_is_not_a_prefix_of_binary32_takes_the_magic_add_even_when_respelled() {
-        let respelled_f16 = FloatLayout { bias_override: Some(FloatLayout::F16.bias()), ..FloatLayout::F16 };
+        let respelled_f16 = FloatLayout {
+            bias_override: Some(FloatLayout::F16.bias()),
+            ..FloatLayout::F16
+        };
 
         assert!(magic_add_selected(&respelled_f16));
-        assert!(!truncates_f32(&respelled_f16, Rounding::NearestTiesEven, Overflow::Format));
+        assert!(!truncates_f32(
+            &respelled_f16,
+            Rounding::NearestTiesEven,
+            Overflow::Format
+        ));
     }
 
     #[test]
@@ -1543,14 +1716,20 @@ mod tests {
 
     #[test]
     fn a_respelled_f16_does_not_widen_by_embedding() {
-        let respelled_f16 = FloatLayout { bias_override: Some(FloatLayout::F16.bias()), ..FloatLayout::F16 };
+        let respelled_f16 = FloatLayout {
+            bias_override: Some(FloatLayout::F16.bias()),
+            ..FloatLayout::F16
+        };
 
         assert!(!widens_by_embedding(&respelled_f16));
     }
 
     #[test]
     fn a_respelled_f16_is_binary16_and_its_neighbouring_formats_are_not() {
-        let respelled_f16 = FloatLayout { bias_override: Some(FloatLayout::F16.bias()), ..FloatLayout::F16 };
+        let respelled_f16 = FloatLayout {
+            bias_override: Some(FloatLayout::F16.bias()),
+            ..FloatLayout::F16
+        };
 
         assert!(is_binary16(&FloatLayout::F16));
         assert!(is_binary16(&respelled_f16));
@@ -1563,25 +1742,49 @@ mod tests {
     fn only_the_default_rounding_and_overflow_encode_binary16_natively() {
         let f16_layout = FloatLayout::F16;
 
-        assert!(encodes_as_binary16(&f16_layout, Rounding::NearestTiesEven, Overflow::Format));
-        assert!(!encodes_as_binary16(&f16_layout, Rounding::TowardZero, Overflow::Format));
-        assert!(!encodes_as_binary16(&f16_layout, Rounding::NearestTiesEven, Overflow::Saturate));
+        assert!(encodes_as_binary16(
+            &f16_layout,
+            Rounding::NearestTiesEven,
+            Overflow::Format
+        ));
+        assert!(!encodes_as_binary16(
+            &f16_layout,
+            Rounding::TowardZero,
+            Overflow::Format
+        ));
+        assert!(!encodes_as_binary16(
+            &f16_layout,
+            Rounding::NearestTiesEven,
+            Overflow::Saturate
+        ));
     }
 
     #[test]
     fn the_native_binary16_decode_equals_the_field_arithmetic_for_every_code() {
         let mismatches = (0..=u32::from(u16::MAX))
-            .filter(|&code| decode(code, FloatLayout::F16).to_bits() != decode_fields(code, FloatLayout::F16).to_bits())
+            .filter(|&code| {
+                decode(code, FloatLayout::F16).to_bits()
+                    != decode_fields(code, FloatLayout::F16).to_bits()
+            })
             .count();
 
-        assert_eq!(mismatches, 0, "codes where the cpu conversion and the field arithmetic differ");
+        assert_eq!(
+            mismatches, 0,
+            "codes where the cpu conversion and the field arithmetic differ"
+        );
     }
 
     #[test]
     fn a_saturating_f16_encode_keeps_the_field_arithmetic_and_clamps_an_overflow() {
         let mut nan_count = 0;
 
-        let code = encode_with(1.0e6, FloatLayout::F16, Rounding::NearestTiesEven, Overflow::Saturate, &mut nan_count);
+        let code = encode_with(
+            1.0e6,
+            FloatLayout::F16,
+            Rounding::NearestTiesEven,
+            Overflow::Saturate,
+            &mut nan_count,
+        );
 
         assert_eq!(code, 0x7bff, "the largest finite binary16, 65504.0");
     }
@@ -1597,13 +1800,29 @@ mod tests {
     fn assert_matches_oracle(code: u32, got: f32, route: &str) {
         let want = e8m3_oracle(code);
         if e8m3_exponent_is_all_ones(code) {
-            assert_eq!(got.is_nan(), want.is_nan(), "{route}: nan class of code {code:#05x}");
-            assert_eq!(got.is_infinite(), want.is_infinite(), "{route}: inf class of code {code:#05x}");
+            assert_eq!(
+                got.is_nan(),
+                want.is_nan(),
+                "{route}: nan class of code {code:#05x}"
+            );
+            assert_eq!(
+                got.is_infinite(),
+                want.is_infinite(),
+                "{route}: inf class of code {code:#05x}"
+            );
             if want.is_infinite() {
-                assert_eq!(got.is_sign_negative(), want.is_sign_negative(), "{route}: inf sign of code {code:#05x}");
+                assert_eq!(
+                    got.is_sign_negative(),
+                    want.is_sign_negative(),
+                    "{route}: inf sign of code {code:#05x}"
+                );
             }
         } else {
-            assert_eq!(got.to_bits(), want.to_bits(), "{route}: bits of code {code:#05x}");
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{route}: bits of code {code:#05x}"
+            );
         }
     }
 
@@ -1636,7 +1855,11 @@ mod tests {
     fn a_non_default_rounding_disables_the_truncation_route() {
         let e8m3 = unnamed_e8m3();
 
-        assert!(!truncates_f32(&e8m3, Rounding::TowardZero, Overflow::Format));
+        assert!(!truncates_f32(
+            &e8m3,
+            Rounding::TowardZero,
+            Overflow::Format
+        ));
     }
 
     fn dense_layout(unit: (usize, usize)) -> FloatLayout {
@@ -1648,7 +1871,10 @@ mod tests {
     }
 
     fn decoded_codes(layout: FloatLayout, codes: &[u32]) -> Vec<u32> {
-        codes.iter().map(|code| decode(*code, layout).to_bits()).collect()
+        codes
+            .iter()
+            .map(|code| decode(*code, layout).to_bits())
+            .collect()
     }
     #[test]
     fn a_four_bit_scalar_decodes_two_elements_per_byte_low_nibble_first() {
@@ -1668,7 +1894,10 @@ mod tests {
         let value = decode(0b1000, dense_layout((2, 1)));
 
         assert_eq!(value, 0.0);
-        assert!(value.is_sign_negative(), "OCP MX v1.0: sign bit set on a zero magnitude is -0.0");
+        assert!(
+            value.is_sign_negative(),
+            "OCP MX v1.0: sign bit set on a zero magnitude is -0.0"
+        );
     }
 
     #[test]
@@ -1688,7 +1917,10 @@ mod tests {
     #[test]
     fn a_six_bit_scalar_encodes_back_to_the_hand_written_bytes() {
         let sextets = dense_layout((4, 3));
-        let values: Vec<_> = [0x01_u32, 0x2A, 0x15, 0x3F].iter().map(|code| decode(*code, sextets)).collect();
+        let values: Vec<_> = [0x01_u32, 0x2A, 0x15, 0x3F]
+            .iter()
+            .map(|code| decode(*code, sextets))
+            .collect();
         let mut out = [0u8; 3];
 
         assert!(encode_slice(&sextets, &values, &mut out).is_ok());

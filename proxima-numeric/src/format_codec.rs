@@ -29,7 +29,9 @@
 
 use core::mem::MaybeUninit;
 
-use crate::block_codec::{BlockDecodeFn, BlockEncodeFn, BlockRuledEncodeFn, DecodeFn, EncodeFn, is_float_rule};
+use crate::block_codec::{
+    BlockDecodeFn, BlockEncodeFn, BlockRuledEncodeFn, DecodeFn, EncodeFn, is_float_rule,
+};
 use crate::block_layout::BlockLayout;
 use crate::convert::{Overflow, Rounding};
 use crate::decode::decode_blocks;
@@ -113,7 +115,11 @@ pub struct FormatCodec {
 }
 
 impl FormatCodec {
-    pub(crate) const fn scalar_table(encode: Option<EncodeFn>, decode: DecodeFn, unit: (usize, usize)) -> Self {
+    pub(crate) const fn scalar_table(
+        encode: Option<EncodeFn>,
+        decode: DecodeFn,
+        unit: (usize, usize),
+    ) -> Self {
         Self {
             route: Route::Scalar { encode, decode },
             elements: unit.0,
@@ -131,7 +137,11 @@ impl FormatCodec {
         block_bytes: usize,
     ) -> Self {
         Self {
-            route: Route::Block { encode, ruled, decode },
+            route: Route::Block {
+                encode,
+                ruled,
+                decode,
+            },
             elements,
             block_bytes,
             format: UNNAMED,
@@ -160,7 +170,10 @@ impl FormatCodec {
     #[must_use]
     pub fn scalar(layout: &FloatLayout) -> Option<Self> {
         let codec = Self::scalar_route(layout)?;
-        Some(Self { layout: Some(*layout), ..codec })
+        Some(Self {
+            layout: Some(*layout),
+            ..codec
+        })
     }
 
     fn wide_route(layout: &FloatLayout) -> Option<Self> {
@@ -212,13 +225,24 @@ impl FormatCodec {
     #[must_use]
     pub fn block_with_rule(layout: &BlockLayout, rule: EncodeRule) -> Option<Self> {
         let table = crate::block_codec::resolve_block(layout)?;
-        let Route::Block { ruled: Some(run), decode, .. } = table.route else {
+        let Route::Block {
+            ruled: Some(run),
+            decode,
+            ..
+        } = table.route
+        else {
             return None;
         };
         if is_float_rule(&rule) {
             return None;
         }
-        Some(Self { route: Route::Ruled { run, rule, decode }, ..table }.named_as(&NumericFormat::Block(*layout)))
+        Some(
+            Self {
+                route: Route::Ruled { run, rule, decode },
+                ..table
+            }
+            .named_as(&NumericFormat::Block(*layout)),
+        )
     }
 
     /// The codec for a float-coded block layout encoded by `rule`, `None` unless `rule` is a float
@@ -234,7 +258,9 @@ impl FormatCodec {
     #[must_use]
     pub fn coded(layout: &BlockLayout, rule: EncodeRule) -> Option<Self> {
         let exponent_only_scale = layout.scale.layout.mantissa_bits == 0;
-        let valid = layout.encode_rule().is_some_and(|fill| is_float_rule(&fill))
+        let valid = layout
+            .encode_rule()
+            .is_some_and(|fill| is_float_rule(&fill))
             && is_float_rule(&rule)
             && matches!(rule.statistic, ScaleStatistic::PeakMagnitude)
             && (matches!(rule.scale_rounding, ScaleRounding::Stored) || exponent_only_scale)
@@ -243,7 +269,8 @@ impl FormatCodec {
         if !valid {
             return None;
         }
-        let table_decode = match crate::block_codec::resolve_block(layout).map(|table| table.route) {
+        let table_decode = match crate::block_codec::resolve_block(layout).map(|table| table.route)
+        {
             Some(Route::Block { decode, .. }) => Some(decode),
             _ => None,
         };
@@ -252,7 +279,11 @@ impl FormatCodec {
                 layout: *layout,
                 rule,
                 // a stated divisor replaces the reach, so a wide code is never walked for one
-                reach: if rule.divisor == 0 { code_reach(layout).ok()? } else { rule.divisor as f32 },
+                reach: if rule.divisor == 0 {
+                    code_reach(layout).ok()?
+                } else {
+                    rule.divisor as f32
+                },
                 decode: table_decode,
             },
             elements: usize::from(layout.elements),
@@ -268,7 +299,9 @@ impl FormatCodec {
     #[must_use]
     pub fn for_format(format: &NumericFormat) -> Option<Self> {
         match format {
-            NumericFormat::Scalar(layout) => Self::scalar(layout).or_else(|| Self::wide_route(layout)),
+            NumericFormat::Scalar(layout) => {
+                Self::scalar(layout).or_else(|| Self::wide_route(layout))
+            }
             NumericFormat::Block(_) | NumericFormat::Levels(_) => {
                 crate::block_codec::block_for_format(format)
             }
@@ -297,7 +330,10 @@ impl FormatCodec {
     /// Whether this format has an encode instantiation.
     #[must_use]
     pub const fn can_encode(&self) -> bool {
-        !matches!(self.route, Route::Scalar { encode: None, .. } | Route::Block { encode: None, .. } | Route::Wide)
+        !matches!(
+            self.route,
+            Route::Scalar { encode: None, .. } | Route::Block { encode: None, .. } | Route::Wide
+        )
     }
 
     /// Packed bytes for `elements` values, `None` when `elements` is not whole blocks. A scalar
@@ -330,7 +366,9 @@ impl FormatCodec {
         // a scalar route's width is at most four bytes, so the product of a slice length and the
         // width cannot wrap
         match &self.route {
-            Route::Scalar { encode: Some(run), .. } => {
+            Route::Scalar {
+                encode: Some(run), ..
+            } => {
                 let Some(bytes) = self.packed_len(values.len()) else {
                     return Err(self.encode_fault(values.len(), out.len()));
                 };
@@ -340,7 +378,9 @@ impl FormatCodec {
                 run(values, window);
                 Ok(bytes)
             }
-            Route::Block { encode: Some(run), .. } => self.encode_block(*run, values, out),
+            Route::Block {
+                encode: Some(run), ..
+            } => self.encode_block(*run, values, out),
             Route::Ruled { run, rule, .. } => self.encode_ruled(*run, rule, values, out),
             Route::Identity => {
                 let bytes = values.len() * element_bytes(&SOURCE_LAYOUT);
@@ -351,8 +391,15 @@ impl FormatCodec {
                 Ok(bytes)
             }
             Route::Layout(layout) => self.encode_layout(layout, values, out),
-            Route::Coded { layout, rule, reach, .. } => self.encode_coded(layout, rule, *reach, values, out),
-            Route::Scalar { encode: None, .. } | Route::Block { encode: None, .. } => Err(self.unsupported_encode()),
+            Route::Coded {
+                layout,
+                rule,
+                reach,
+                ..
+            } => self.encode_coded(layout, rule, *reach, values, out),
+            Route::Scalar { encode: None, .. } | Route::Block { encode: None, .. } => {
+                Err(self.unsupported_encode())
+            }
             Route::Wide => Err(self.wide_only()),
         }
     }
@@ -368,16 +415,30 @@ impl FormatCodec {
     /// refused by [`crate::float_layout_codec::narrow_supported`], or when the layout is not a whole
     /// number of bytes wide; [`NumericError::OutputSizeMismatch`] when `out` is too short.
     #[must_use = "an error leaves the output unwritten"]
-    pub fn encode_wide(&self, codes: &[u64], source: &FloatLayout, out: &mut [u8]) -> Result<usize, NumericError> {
+    pub fn encode_wide(
+        &self,
+        codes: &[u64],
+        source: &FloatLayout,
+        out: &mut [u8],
+    ) -> Result<usize, NumericError> {
         let target = self.wide_target(source)?;
         let width = self.block_bytes;
         let bytes = codes.len() * width;
         let found = out.len();
         let window = out
             .get_mut(..bytes)
-            .ok_or(NumericError::OutputSizeMismatch { found, expected: bytes })?;
+            .ok_or(NumericError::OutputSizeMismatch {
+                found,
+                expected: bytes,
+            })?;
         for (code, chunk) in codes.iter().zip(window.chunks_exact_mut(width)) {
-            let narrowed = narrow_code(*code, source, target, Rounding::NearestTiesEven, Overflow::Format);
+            let narrowed = narrow_code(
+                *code,
+                source,
+                target,
+                Rounding::NearestTiesEven,
+                Overflow::Format,
+            );
             chunk.copy_from_slice(&narrowed.to_le_bytes()[..width]);
         }
         Ok(bytes)
@@ -427,7 +488,12 @@ impl FormatCodec {
     }
 
     #[inline(never)]
-    fn decode_coded(&self, layout: &BlockLayout, data: &[u8], out: &mut [MaybeUninit<f32>]) -> Result<usize, NumericError> {
+    fn decode_coded(
+        &self,
+        layout: &BlockLayout,
+        data: &[u8],
+        out: &mut [MaybeUninit<f32>],
+    ) -> Result<usize, NumericError> {
         let Some(bytes) = self.packed_len(out.len()) else {
             return Err(self.decode_fault(data.len(), out.len()));
         };
@@ -437,7 +503,10 @@ impl FormatCodec {
         let format = NumericFormat::Block(*layout);
         let mut staged = [0.0f32; MAX_CODED_ELEMENTS as usize];
         let elements = self.elements;
-        for (block, slots) in window.chunks_exact(self.block_bytes).zip(out.chunks_exact_mut(elements)) {
+        for (block, slots) in window
+            .chunks_exact(self.block_bytes)
+            .zip(out.chunks_exact_mut(elements))
+        {
             decode_blocks(&format, block, &mut staged[..elements])?;
             for (slot, value) in slots.iter_mut().zip(&staged) {
                 slot.write(*value);
@@ -449,24 +518,45 @@ impl FormatCodec {
     // the instantiation sizes and checks the window against literals, so no divide runs here; the fault
     // is built on the cold path from the lengths this call saw
     #[inline(always)]
-    fn encode_ruled(&self, run: BlockRuledEncodeFn, rule: &EncodeRule, values: &[f32], out: &mut [u8]) -> Result<usize, NumericError> {
+    fn encode_ruled(
+        &self,
+        run: BlockRuledEncodeFn,
+        rule: &EncodeRule,
+        values: &[f32],
+        out: &mut [u8],
+    ) -> Result<usize, NumericError> {
         let window_len = out.len();
         run(rule, values, out).ok_or_else(|| self.encode_fault(values.len(), window_len))
     }
 
     #[inline(always)]
-    fn encode_block(&self, run: BlockEncodeFn, values: &[f32], out: &mut [u8]) -> Result<usize, NumericError> {
+    fn encode_block(
+        &self,
+        run: BlockEncodeFn,
+        values: &[f32],
+        out: &mut [u8],
+    ) -> Result<usize, NumericError> {
         let window_len = out.len();
         run(values, out).ok_or_else(|| self.encode_fault(values.len(), window_len))
     }
 
     #[inline(always)]
-    fn decode_block(&self, run: BlockDecodeFn, data: &[u8], out: &mut [MaybeUninit<f32>]) -> Result<usize, NumericError> {
+    fn decode_block(
+        &self,
+        run: BlockDecodeFn,
+        data: &[u8],
+        out: &mut [MaybeUninit<f32>],
+    ) -> Result<usize, NumericError> {
         run(data, out).ok_or_else(|| self.decode_fault(data.len(), out.len()))
     }
 
     #[inline(never)]
-    fn encode_layout(&self, layout: &FloatLayout, values: &[f32], out: &mut [u8]) -> Result<usize, NumericError> {
+    fn encode_layout(
+        &self,
+        layout: &FloatLayout,
+        values: &[f32],
+        out: &mut [u8],
+    ) -> Result<usize, NumericError> {
         // a layout is a scalar of at most four bytes, so the product cannot wrap
         let Some(bytes) = self.packed_len(values.len()) else {
             return Err(self.encode_fault(values.len(), out.len()));
@@ -517,14 +607,27 @@ impl FormatCodec {
                 Ok(bytes)
             }
             Route::Layout(layout) => self.decode_layout_general(layout, data, out),
-            Route::Coded { decode: Some(run), .. } => self.decode_block(*run, data, out),
-            Route::Coded { layout, decode: None, .. } => self.decode_coded(layout, data, out),
-            Route::Wide => Err(NumericError::NoDecoder { format: self.format }),
+            Route::Coded {
+                decode: Some(run), ..
+            } => self.decode_block(*run, data, out),
+            Route::Coded {
+                layout,
+                decode: None,
+                ..
+            } => self.decode_coded(layout, data, out),
+            Route::Wide => Err(NumericError::NoDecoder {
+                format: self.format,
+            }),
         }
     }
 
     #[inline(never)]
-    fn decode_layout_general(&self, layout: &FloatLayout, data: &[u8], out: &mut [MaybeUninit<f32>]) -> Result<usize, NumericError> {
+    fn decode_layout_general(
+        &self,
+        layout: &FloatLayout,
+        data: &[u8],
+        out: &mut [MaybeUninit<f32>],
+    ) -> Result<usize, NumericError> {
         // a layout is a scalar of at most four bytes, so the product cannot wrap
         let Some(bytes) = self.packed_len(out.len()) else {
             return Err(self.decode_fault(data.len(), out.len()));
@@ -571,7 +674,10 @@ impl FormatCodec {
     #[inline(never)]
     fn encode_fault(&self, values: usize, out: usize) -> NumericError {
         match self.packed_len(values) {
-            Some(expected) => NumericError::OutputSizeMismatch { found: out, expected },
+            Some(expected) => NumericError::OutputSizeMismatch {
+                found: out,
+                expected,
+            },
             None => NumericError::InputNotElementMultiple {
                 format: self.format,
                 found: values,
@@ -661,7 +767,13 @@ mod tests {
         let refused = codec.decode(&packed, &mut more);
 
         assert_eq!(read, Ok(1998));
-        assert_eq!(refused, Err(NumericError::OutputSizeMismatch { found: 1001, expected: 1000 }));
+        assert_eq!(
+            refused,
+            Err(NumericError::OutputSizeMismatch {
+                found: 1001,
+                expected: 1000
+            })
+        );
     }
 
     #[test]
@@ -672,12 +784,15 @@ mod tests {
             ..FloatLayout::F16
         };
         let named = FormatCodec::scalar(&FloatLayout::F16).expect("f16 resolves");
-        let respelled = FormatCodec::scalar(&unnamed).expect("an unnamed supported layout resolves");
+        let respelled =
+            FormatCodec::scalar(&unnamed).expect("an unnamed supported layout resolves");
         let mut from_named = vec![0u8; values.len() * 2];
         let mut from_respelled = vec![0u8; values.len() * 2];
 
         named.encode(&values, &mut from_named).expect("sizes match");
-        respelled.encode(&values, &mut from_respelled).expect("sizes match");
+        respelled
+            .encode(&values, &mut from_respelled)
+            .expect("sizes match");
 
         assert_eq!(from_respelled, from_named);
         assert_eq!(respelled.format_name(), UNNAMED);
@@ -701,12 +816,15 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_that_is_the_source_layout_encodes_as_a_byte_copy_and_keeps_a_signalling_nan_payload() {
+    fn a_layout_that_is_the_source_layout_encodes_as_a_byte_copy_and_keeps_a_signalling_nan_payload()
+     {
         let codec = FormatCodec::scalar(&SOURCE_LAYOUT).expect("the source layout resolves");
         let signalling = f32::from_bits(0x7fa0_1234);
         let mut packed = [0u8; 8];
 
-        codec.encode(&[1.5, signalling], &mut packed).expect("sizes match");
+        codec
+            .encode(&[1.5, signalling], &mut packed)
+            .expect("sizes match");
 
         assert!(matches!(codec.route, Route::Identity));
         assert_eq!(packed[..4], 1.5_f32.to_le_bytes());
@@ -719,10 +837,22 @@ mod tests {
             ..FloatLayout::F16
         };
         vec![
-            ("identity", FormatCodec::scalar(&SOURCE_LAYOUT).expect("the source layout resolves")),
-            ("named scalar", FormatCodec::scalar(&FloatLayout::BF16).expect("bf16 resolves")),
-            ("layout as data", FormatCodec::scalar(&respelled).expect("a respelled f16 resolves")),
-            ("block", FormatCodec::block(&BlockLayout::Q4_0).expect("q4_0 resolves")),
+            (
+                "identity",
+                FormatCodec::scalar(&SOURCE_LAYOUT).expect("the source layout resolves"),
+            ),
+            (
+                "named scalar",
+                FormatCodec::scalar(&FloatLayout::BF16).expect("bf16 resolves"),
+            ),
+            (
+                "layout as data",
+                FormatCodec::scalar(&respelled).expect("a respelled f16 resolves"),
+            ),
+            (
+                "block",
+                FormatCodec::block(&BlockLayout::Q4_0).expect("q4_0 resolves"),
+            ),
         ]
     }
 
@@ -733,20 +863,39 @@ mod tests {
             let packed_len = codec.packed_len(values.len()).expect("whole blocks");
             let mut exact = vec![0u8; packed_len];
             let mut window = vec![0xAB_u8; packed_len + 17];
-            let exact_written = codec.encode(&values, &mut exact).expect("the buffer is the packed range");
+            let exact_written = codec
+                .encode(&values, &mut exact)
+                .expect("the buffer is the packed range");
 
-            let window_written = codec.encode(&values, &mut window).expect("the window holds the packed range");
+            let window_written = codec
+                .encode(&values, &mut window)
+                .expect("the window holds the packed range");
 
-            assert_eq!((exact_written, window_written), (packed_len, packed_len), "{route} encode count");
+            assert_eq!(
+                (exact_written, window_written),
+                (packed_len, packed_len),
+                "{route} encode count"
+            );
             assert_eq!(window[..packed_len], exact, "{route} encode bytes");
-            assert!(window[packed_len..].iter().all(|byte| *byte == 0xAB), "{route} encode tail");
+            assert!(
+                window[packed_len..].iter().all(|byte| *byte == 0xAB),
+                "{route} encode tail"
+            );
             let mut from_exact = vec![MaybeUninit::<f32>::uninit(); values.len()];
             let mut from_window = vec![MaybeUninit::<f32>::uninit(); values.len()];
 
-            let exact_read = codec.decode(&exact, &mut from_exact).expect("the buffer is the packed range");
-            let window_read = codec.decode(&window, &mut from_window).expect("the window holds the packed range");
+            let exact_read = codec
+                .decode(&exact, &mut from_exact)
+                .expect("the buffer is the packed range");
+            let window_read = codec
+                .decode(&window, &mut from_window)
+                .expect("the window holds the packed range");
 
-            assert_eq!((exact_read, window_read), (packed_len, packed_len), "{route} decode count");
+            assert_eq!(
+                (exact_read, window_read),
+                (packed_len, packed_len),
+                "{route} decode count"
+            );
         }
     }
 
@@ -765,8 +914,14 @@ mod tests {
                 matches!(encode_refused, Err(NumericError::OutputSizeMismatch { found, expected }) if found == packed_len - 1 && expected == packed_len),
                 "{route} encode: {encode_refused:?}"
             );
-            assert!(window.iter().all(|byte| *byte == 0xAB), "{route} wrote into a refused window");
-            assert!(decode_refused.is_err(), "{route} decode: {decode_refused:?}");
+            assert!(
+                window.iter().all(|byte| *byte == 0xAB),
+                "{route} wrote into a refused window"
+            );
+            assert!(
+                decode_refused.is_err(),
+                "{route} decode: {decode_refused:?}"
+            );
         }
     }
 
@@ -780,8 +935,22 @@ mod tests {
         let encode_refused = codec.encode(&values, &mut window);
         let decode_refused = codec.decode(&window, &mut slots);
 
-        assert!(matches!(encode_refused, Err(NumericError::InputNotElementMultiple { found: 33, elements: 32, .. })));
-        assert!(matches!(decode_refused, Err(NumericError::InputNotElementMultiple { found: 33, elements: 32, .. })));
+        assert!(matches!(
+            encode_refused,
+            Err(NumericError::InputNotElementMultiple {
+                found: 33,
+                elements: 32,
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_refused,
+            Err(NumericError::InputNotElementMultiple {
+                found: 33,
+                elements: 32,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -822,19 +991,27 @@ mod tests {
 
         assert_eq!(
             refused,
-            Err(NumericError::InputNotElementMultiple { format: "q4_0", found: 33, elements: 32 })
+            Err(NumericError::InputNotElementMultiple {
+                format: "q4_0",
+                found: 33,
+                elements: 32
+            })
         );
         assert_eq!(codec.format_name(), "q4_0");
     }
 
     #[test]
     fn a_block_format_with_no_encode_names_itself_in_the_unsupported_encode_error() {
-        let codec = FormatCodec::for_format(&NumericFormat::Block(BlockLayout::Q8_K)).expect("q8_k resolves");
+        let codec = FormatCodec::for_format(&NumericFormat::Block(BlockLayout::Q8_K))
+            .expect("q8_k resolves");
         let mut out = [0u8; 292];
 
         let refused = codec.encode(&kv_values(256), &mut out);
 
-        assert!(!codec.can_encode(), "q8_k fits by its own sum, so it resolves for decode only");
+        assert!(
+            !codec.can_encode(),
+            "q8_k fits by its own sum, so it resolves for decode only"
+        );
         assert_eq!(
             refused,
             Err(NumericError::UnsupportedEncode {
@@ -853,7 +1030,11 @@ mod tests {
 
         assert_eq!(
             refused,
-            Err(NumericError::InputNotBlockMultiple { format: "q4_0", found: 17, block_bytes: 18 })
+            Err(NumericError::InputNotBlockMultiple {
+                format: "q4_0",
+                found: 17,
+                block_bytes: 18
+            })
         );
     }
 
@@ -911,8 +1092,14 @@ mod tests {
     fn the_scan_sees_a_format_name_when_one_is_present() {
         let planted = "fn f(format: &Codec) -> bool { *format == Codec::BFloat16 || NumericFormat::Float32 == *format }";
 
-        assert_eq!(format_name_tokens(planted), ["NumericFormat::Float32", "Codec::BFloat16"]);
-        assert_eq!(layout_constants("FloatLayout::E5M2 FloatLayout::from_name"), ["E5M2"]);
+        assert_eq!(
+            format_name_tokens(planted),
+            ["NumericFormat::Float32", "Codec::BFloat16"]
+        );
+        assert_eq!(
+            layout_constants("FloatLayout::E5M2 FloatLayout::from_name"),
+            ["E5M2"]
+        );
     }
 
     #[test]
