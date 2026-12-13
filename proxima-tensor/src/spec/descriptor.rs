@@ -342,8 +342,8 @@ pub struct ModelDescriptor {
     pub fused_recurrent_projections: bool,
     /// The checkpoint's hyper-connection streams
     /// (`<family>.hyper_connection.count` and `.low_rank`); `None` is the
-    /// plain residual every engine lowers today. A `Some` needs the stream
-    /// mixing a later card adds, so [`build_forward`] refuses it by name.
+    /// plain residual. The hybrid routed engine lowers a `Some`; every other
+    /// engine refuses it by name.
     #[cfg_attr(feature = "config", setting(skip))]
     #[serde(default)]
     pub hyper_connection: Option<HyperConnection>,
@@ -898,9 +898,10 @@ pub(super) fn refuse_when(
     Ok(())
 }
 
-/// Refuses a [`ModelDescriptor::hyper_connection`]: no engine lowers the
-/// stream mixing yet, so a checkpoint that carries it must not build as a plain
-/// residual silently. One check before the engine dispatch, not one per arm.
+/// Refuses a [`ModelDescriptor::hyper_connection`] on every engine but the
+/// hybrid routed one, which lowers the stream mixing: a checkpoint that
+/// carries it must not build as a plain residual silently. One check before
+/// each engine dispatch, not one per arm.
 fn refuse_hyper_connection(descriptor: &ModelDescriptor) -> Result<(), TensorError> {
     refuse_when(
         descriptor.hyper_connection.is_some(),
@@ -1066,7 +1067,6 @@ pub fn build_forward_with_row_cut_and_key_pad(
     key_pad_id: Option<u32>,
 ) -> Result<ForwardProgram, TensorError> {
     validate_recurrence(descriptor)?;
-    refuse_hyper_connection(descriptor)?;
     if descriptor.gated_attention
         || descriptor
             .layers
@@ -1092,9 +1092,11 @@ pub fn build_forward_with_row_cut_and_key_pad(
         {
             hybrid_routed_forward(descriptor)
         } else {
+            refuse_hyper_connection(descriptor)?;
             hybrid_dense_forward(descriptor)
         };
     }
+    refuse_hyper_connection(descriptor)?;
     match (descriptor.cache_strategy, descriptor.cache_mask) {
         (CacheStrategy::Cached, CacheMask::Padded) => {
             refuse_when(

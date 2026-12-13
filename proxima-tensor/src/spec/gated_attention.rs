@@ -47,7 +47,7 @@ pub(super) mod hyper_connection_tests {
     /// is flat in the file's ggml order: element `(k, n)` of a `[K, N]`
     /// tensor sits at `k + K*n`.
     #[allow(clippy::too_many_arguments)]
-    fn hc_mix_f64_reference(
+    fn hc_mix_reference(
         tokens: usize,
         hc: usize,
         embedding: usize,
@@ -117,7 +117,7 @@ pub(super) mod hyper_connection_tests {
         (mixed, inject)
     }
 
-    fn hc_combine_f64_reference(
+    fn hc_combine_reference(
         tokens: usize,
         hc: usize,
         embedding: usize,
@@ -194,7 +194,7 @@ pub(super) mod hyper_connection_tests {
 
     /// Builds a program exercising just [`append_hyper_connection_mix`] at
     /// `(tokens, hc, embedding, low_rank)`, evaluates it on random inputs,
-    /// and asserts every output element matches [`hc_mix_f64_reference`]'s
+    /// and asserts every output element matches [`hc_mix_reference`]'s
     /// independent f64 loop within `1e-5`. Returns whether the builder
     /// produced an inject block.
     fn assert_mix_matches_reference(
@@ -231,7 +231,7 @@ pub(super) mod hyper_connection_tests {
 
     /// [`assert_mix_matches_reference`]'s program, evaluated: the mix at
     /// `(tokens, hc, embedding, low_rank, inject_rows)` on seeded inputs,
-    /// beside [`hc_mix_f64_reference`]'s independent f64 loop. Each weight is
+    /// beside [`hc_mix_reference`]'s independent f64 loop. Each weight is
     /// the file's flat ggml order transposed into the program's row-major
     /// `[K, N]` buffer (the binder's own copy); `swap_inject` exchanges the lo
     /// and inject column blocks of the fused down weight in the program only,
@@ -353,7 +353,7 @@ pub(super) mod hyper_connection_tests {
             .expect("hyper-connection mix evaluates");
 
         let (mixed_values, _) = evaluated.get(mixed).expect("mixed output present");
-        let (expected_mixed, expected_inject) = hc_mix_f64_reference(
+        let (expected_mixed, expected_inject) = hc_mix_reference(
             tokens,
             hc,
             embedding,
@@ -399,7 +399,7 @@ pub(super) mod hyper_connection_tests {
 
     /// The combine program at `(tokens, hc, embedding)`, fed the builder's
     /// `inject` scatter weight and compared against
-    /// [`hc_combine_f64_reference`] fed `expected_inject`: the largest
+    /// [`hc_combine_reference`] fed `expected_inject`: the largest
     /// absolute difference and how many elements exceed
     /// [`HYPER_CONNECTION_TOLERANCE`].
     fn combine_against_reference(
@@ -469,7 +469,7 @@ pub(super) mod hyper_connection_tests {
         let evaluated = crate::cpu::evaluate_named(&program, &[tokens as u64], &named, &[combined])
             .expect("combine evaluates");
         let (combined_values, _) = evaluated.get(combined).expect("combined output present");
-        let expected = hc_combine_f64_reference(
+        let expected = hc_combine_reference(
             tokens,
             hc,
             embedding,
@@ -557,6 +557,270 @@ pub(super) mod hyper_connection_tests {
     fn a_head_mix_has_no_inject() {
         let inject_present = assert_mix_matches_reference(2, 4, 8, 3, false, 0xd1b5_4a32_d192_ed03);
         assert!(!inject_present, "inject_rows 0 must return no inject");
+    }
+
+    /// The dot product of two same-format rows: the element type comes from
+    /// the operands, so a reference needs no format of its own.
+    fn dot<Value>(left: &[Value], right: &[Value]) -> Value
+    where
+        Value: Copy + core::iter::Sum + core::ops::Mul<Output = Value>,
+    {
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| *left * *right)
+            .sum()
+    }
+
+    /// The element count of a declared extent list with every symbol bound.
+    fn leaf_len(shape: &[Extent], symbols: &[u64]) -> usize {
+        shape
+            .iter()
+            .map(|extent| match extent {
+                Extent::Static(value) => *value as usize,
+                Extent::Symbolic(axis) => symbols[*axis as usize] as usize,
+            })
+            .product()
+    }
+
+    /// The routed hybrid with its streams on: 2 layers (recurrent then
+    /// attention) at the tiny descriptor's extents, 2 streams at rank 3, every
+    /// leaf seeded. Evaluated on the CPU, then walked by the compositional
+    /// reference: the embedding broadcast, each layer's mix and combine around
+    /// the CPU-evaluated mixer and MoE, the head mix and the output projection.
+    /// Returns the head and logits comparisons as (max abs difference, count
+    /// beyond tolerance), the difference formatted so the report can quote it.
+    fn streamed_routed_case(swap_layer0_inject: bool) -> (String, usize, String, usize) {
+        let tokens = 3usize;
+        // symbol 0 is the token axis, symbol 1 the decode cache length
+        let symbols = [tokens as u64, 1];
+        let mut descriptor = crate::spec::tests::hybrid_routed_descriptor::descriptor(&[
+            LayerKind::Gdn,
+            LayerKind::Attention,
+        ]);
+        let connection = HyperConnection {
+            streams: 2,
+            rank: 3,
+        };
+        descriptor.hyper_connection = Some(connection);
+        let streams = connection.streams;
+        let rank = connection.rank;
+        let embedding = descriptor.embedding as usize;
+        let vocab = descriptor.vocab as usize;
+        let lowered = build_forward(&descriptor).expect("the streamed routed hybrid lowers");
+        let hidden = lowered.hidden.expect("the head mix is the hidden root");
+        let logits = lowered.logits;
+
+        // every leaf gets seeded data in the program's row-major order; a
+        // stream weight keeps its flat ggml order for the reference beside the
+        // transposed copy the program binds.
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        let mut named = Vec::new();
+        let mut reference_weights = Vec::new();
+        for operation in &lowered.program {
+            let Op::Input {
+                name: Some(name),
+                shape,
+                ..
+            } = operation
+            else {
+                continue;
+            };
+            let mut data = filled(&mut state, leaf_len(shape, &symbols));
+            match name.as_str() {
+                "ids" => data = (0..tokens).map(|token| token as _).collect(),
+                "eps" => data = alloc::vec![1e-6; tokens],
+                "cached_len" => data = alloc::vec![0.0; 1],
+                "lm_head_row" => data = alloc::vec![(tokens - 1) as _],
+                _ => {}
+            }
+            if name.contains(".hc_") || name.starts_with("output_hc_") {
+                reference_weights.push((name.clone(), data.clone()));
+                let rows = leaf_len(&shape[..1], &symbols);
+                let columns = leaf_len(&shape[1..], &symbols);
+                if swap_layer0_inject && name == "blk.0.hc_attn_down_inject.weight" {
+                    swap_inject_block(&mut data, rows, rank, streams);
+                }
+                named.push((name.clone(), transposed(&data, rows, columns)));
+            } else {
+                named.push((name.clone(), data));
+            }
+        }
+        let borrowed: Vec<_> = named
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let mut outputs = alloc::vec![hidden, logits];
+        for diagnostic in &lowered.layer_diagnostics {
+            outputs.extend([
+                diagnostic.mixer_output,
+                diagnostic.routed_output,
+                diagnostic.shared_output,
+            ]);
+        }
+        let evaluated = crate::cpu::evaluate_named(&lowered.program, &symbols, &borrowed, &outputs)
+            .expect("the streamed routed program evaluates on the cpu");
+
+        let leaf = |name: &str| {
+            named.iter().find(|(leaf, _)| leaf == name).map_or_else(
+                || panic!("{name} is a leaf of the routed program"),
+                |(_, data)| data.as_slice(),
+            )
+        };
+        let weight = |name: &str| {
+            reference_weights
+                .iter()
+                .find(|(leaf, _)| leaf == name)
+                .map_or_else(
+                    || panic!("{name} is a stream weight of the routed program"),
+                    |(_, data)| data.as_slice(),
+                )
+        };
+        let ids: Vec<_> = leaf("ids").iter().map(|value| *value as usize).collect();
+        let table = leaf("token_embd.weight");
+        let lm_head = leaf("output.weight");
+        let eps = 1e-6;
+
+        let mut residual: Vec<_> = (0..tokens)
+            .flat_map(|token| {
+                let row = &table[ids[token] * embedding..][..embedding];
+                (0..streams).flat_map(move |_| row.iter().copied())
+            })
+            .collect();
+        for (layer, diagnostic) in lowered.layer_diagnostics.iter().enumerate() {
+            let mixer = evaluated
+                .get(diagnostic.mixer_output)
+                .expect("the mixer output is a requested output")
+                .0;
+            // the recurrent pre-residual tap is rank-one in the symbolic
+            // single-step program; the combine reads it broadcast over tokens.
+            let block_out: Vec<_> = if mixer.len() == embedding {
+                (0..tokens).flat_map(|_| mixer.iter().copied()).collect()
+            } else {
+                mixer.to_vec()
+            };
+            let routed = evaluated
+                .get(diagnostic.routed_output)
+                .expect("the routed output is a requested output")
+                .0;
+            let shared = evaluated
+                .get(diagnostic.shared_output)
+                .expect("the shared output is a requested output")
+                .0;
+            let ffn: Vec<_> = routed
+                .iter()
+                .zip(shared)
+                .map(|(routed, shared)| routed + shared)
+                .collect();
+
+            let (_, inject) = hc_mix_reference(
+                tokens,
+                streams,
+                embedding,
+                rank,
+                streams,
+                &residual,
+                weight(&alloc::format!("blk.{layer}.hc_attn_norm.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_attn_down_inject.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_attn_up.weight")),
+                eps,
+            );
+            let inject = inject.expect("a layer mix carries an inject block");
+            let residual_after_mixer =
+                hc_combine_reference(tokens, streams, embedding, &residual, &block_out, &inject);
+            let narrowed: Vec<_> = residual_after_mixer
+                .iter()
+                .map(|value| *value as _)
+                .collect();
+
+            let (_, ffn_inject) = hc_mix_reference(
+                tokens,
+                streams,
+                embedding,
+                rank,
+                streams,
+                &narrowed,
+                weight(&alloc::format!("blk.{layer}.hc_ffn_norm.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_ffn_down_inject.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_ffn_up.weight")),
+                eps,
+            );
+            let ffn_inject = ffn_inject.expect("a layer mix carries an inject block");
+            let combined =
+                hc_combine_reference(tokens, streams, embedding, &narrowed, &ffn, &ffn_inject);
+            // the program carries the residual at the activation format, so
+            // the next layer reads the narrowed combine, not its f64 form
+            residual = combined.iter().map(|value| *value as _).collect();
+        }
+        let (head, no_inject) = hc_mix_reference(
+            tokens,
+            streams,
+            embedding,
+            rank,
+            0,
+            &residual,
+            weight("output_hc_norm.weight"),
+            weight("output_hc_down.weight"),
+            weight("output_hc_up.weight"),
+            eps,
+        );
+        assert!(no_inject.is_none(), "the head mix carries no inject rows");
+        let head_last: Vec<_> = head[(tokens - 1) * embedding..][..embedding]
+            .iter()
+            .map(|value| *value as _)
+            .collect();
+        // the head leaf is [embedding, vocab] row-major, so a vocab column is strided
+        let expected_logits: Vec<_> = (0..vocab)
+            .map(|vocab_index| {
+                let column: Vec<_> = (0..embedding)
+                    .map(|embedding_index| lm_head[embedding_index * vocab + vocab_index])
+                    .collect();
+                dot(&head_last, &column)
+            })
+            .collect();
+
+        let hidden_values = evaluated
+            .get(hidden)
+            .expect("the hidden root is a requested output")
+            .0;
+        let logits_values = evaluated
+            .get(logits)
+            .expect("the logits root is a requested output")
+            .0;
+        let (hidden_max, hidden_beyond) = max_abs_and_beyond(hidden_values, &head, 1e-5);
+        let (logits_max, logits_beyond) = max_abs_and_beyond(logits_values, &expected_logits, 1e-5);
+        (
+            alloc::format!("{hidden_max:.3e}"),
+            hidden_beyond,
+            alloc::format!("{logits_max:.3e}"),
+            logits_beyond,
+        )
+    }
+
+    /// The routed stream program against the compositional reference: the
+    /// mixers and the MoE are already tested on their own, so only the stream
+    /// wiring is compared here.
+    #[test]
+    fn a_two_layer_stream_program_matches_the_reference() {
+        let (hidden_max, hidden_beyond, logits_max, logits_beyond) = streamed_routed_case(false);
+        assert_eq!(
+            hidden_beyond, 0,
+            "hidden count beyond tolerance, max abs difference {hidden_max}"
+        );
+        assert_eq!(
+            logits_beyond, 0,
+            "logits count beyond tolerance, max abs difference {logits_max}"
+        );
+    }
+
+    /// The control: layer 0's fused down weight has its two inject columns
+    /// exchanged, so the stream program must leave the reference.
+    #[test]
+    fn a_stream_program_without_the_combine_weight_differs() {
+        let (hidden_max, hidden_beyond, _, _) = streamed_routed_case(true);
+        assert!(
+            hidden_beyond > 0,
+            "a swapped inject block must move the streams, max abs difference {hidden_max}"
+        );
     }
 }
 

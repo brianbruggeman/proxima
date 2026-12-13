@@ -22775,10 +22775,10 @@ mod hybrid_dense_descriptor {
     }
 }
 
-mod hybrid_routed_descriptor {
+pub(super) mod hybrid_routed_descriptor {
     use super::*;
 
-    pub(super) fn descriptor(kinds: &[LayerKind]) -> ModelDescriptor {
+    pub(crate) fn descriptor(kinds: &[LayerKind]) -> ModelDescriptor {
         let attention = LayerAttentionConfig {
             head_dim: 4,
             kv_heads: 1,
@@ -22975,6 +22975,44 @@ mod hybrid_routed_descriptor {
             program_fingerprint(&sigmoid_routed_program()),
             BASE_ROUTED_FINGERPRINT,
             "the control must see a gate change"
+        );
+    }
+
+    /// Measured at B (the commit this card starts from) on the
+    /// routed hybrid schedule: three GDN layers then one attention layer.
+    #[cfg(not(feature = "moe-stacked-experts"))]
+    const BASE_ROUTED_STREAMS_NONE_FINGERPRINT: (usize, u64) = (1012, 0x17cb_7272_97c0_3345);
+
+    /// Ops that differ from the base pin: none when it matches, else every op
+    /// is suspect because one hash cannot localize a difference.
+    #[cfg(not(feature = "moe-stacked-experts"))]
+    fn differing_op_count(tip: (usize, u64)) -> usize {
+        if tip == BASE_ROUTED_STREAMS_NONE_FINGERPRINT {
+            0
+        } else {
+            tip.0
+        }
+    }
+
+    /// A descriptor with no streams lowers exactly the program it lowered at
+    /// B: the hyper-connection branch is data-guarded, never a rewritten path.
+    #[test]
+    #[cfg(not(feature = "moe-stacked-experts"))]
+    fn a_routed_program_without_streams_is_unchanged() {
+        let program = build_forward(&descriptor(&[
+            LayerKind::Gdn,
+            LayerKind::Gdn,
+            LayerKind::Gdn,
+            LayerKind::Attention,
+        ]))
+        .expect("the routed hybrid lowers")
+        .program;
+        let tip = program_fingerprint(&program);
+        assert_eq!(
+            tip,
+            BASE_ROUTED_STREAMS_NONE_FINGERPRINT,
+            "differing-op count={} tip={tip:?}",
+            differing_op_count(tip)
         );
     }
 
@@ -23221,19 +23259,13 @@ mod hybrid_routed_descriptor {
 mod hyper_connection_descriptor {
     use super::*;
 
-    /// The dense and the routed hybrid engine, the two the descriptor tests
-    /// already build.
+    /// The dense hybrid engine, the one the routed engine's stream support
+    /// does not extend to.
     fn engines() -> Vec<(&'static str, ModelDescriptor)> {
-        alloc::vec![
-            (
-                "dense",
-                hybrid_dense_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]),
-            ),
-            (
-                "routed",
-                hybrid_routed_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]),
-            ),
-        ]
+        alloc::vec![(
+            "dense",
+            hybrid_dense_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]),
+        )]
     }
 
     #[test]
@@ -23259,6 +23291,24 @@ mod hyper_connection_descriptor {
                 "{label}: {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_routed_engine_lowers_hyper_connection_streams() {
+        let mut descriptor =
+            hybrid_routed_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]);
+        descriptor.hyper_connection = Some(HyperConnection {
+            streams: 4,
+            rank: 256,
+        });
+
+        let lowered = build_forward(&descriptor).expect("the routed engine lowers streams");
+
+        assert!(
+            lowered.hidden.is_some(),
+            "the head mix is the output norm, so it is the hidden root"
+        );
+        assert_eq!(lowered.layer_diagnostics.len(), 2);
     }
 }
 

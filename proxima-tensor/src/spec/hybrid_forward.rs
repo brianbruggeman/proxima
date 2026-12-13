@@ -1109,6 +1109,185 @@ fn gdn_fused_projection_leaves(
     }
 }
 
+/// The stream geometry and scalar constants one hyper-connection schedule
+/// threads through the routed engine.
+struct HyperConnectionGeometry {
+    streams: u32,
+    rank: u32,
+    embedding: u32,
+    inv_dim: NodeId,
+    eps: NodeId,
+    inv_hc: NodeId,
+    one: NodeId,
+    two: NodeId,
+    dtype: DType,
+}
+
+/// Broadcasts the embedding into `streams` identical residual copies: one
+/// elementwise against a ones constant over the new stream axis.
+fn hyper_connection_entry(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    streams: u32,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let ones = op::append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: alloc::vec![Extent::Static(streams)],
+            value: 1.0,
+        },
+    );
+    elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(x, "si->shi"), (ones, "h->shi")],
+    )
+}
+
+/// The three hyper-connection weights of one module, at the checkpoint's
+/// ggml extents: the grouped norm, the fused down/inject and the up.
+fn hyper_connection_weight_leaves(
+    program: &mut Vec<Op>,
+    names: (&str, &str, &str),
+    geometry: &HyperConnectionGeometry,
+    inject_rows: u32,
+) -> (NodeId, NodeId, NodeId) {
+    let embedding = geometry.embedding;
+    let streams = geometry.streams;
+    let norm = input_leaf(
+        program,
+        geometry.dtype,
+        alloc::vec![Extent::Static(embedding), Extent::Static(streams)],
+        names.0,
+    );
+    let down = input_leaf(
+        program,
+        geometry.dtype,
+        alloc::vec![
+            Extent::Static(streams * embedding),
+            Extent::Static(geometry.rank + inject_rows)
+        ],
+        names.1,
+    );
+    let up = input_leaf(
+        program,
+        geometry.dtype,
+        alloc::vec![
+            Extent::Static(geometry.rank),
+            Extent::Static(streams * embedding)
+        ],
+        names.2,
+    );
+    (norm, down, up)
+}
+
+/// One layer module's mix: the three `blk.{layer}.hc_{prefix}_*` leaves, then
+/// the shared builder. The inject block is always requested (one row per
+/// stream), so its absence is a builder defect, not a supported shape.
+fn hyper_connection_layer_mix(
+    program: &mut Vec<Op>,
+    residual: NodeId,
+    layer: u32,
+    prefix: &str,
+    geometry: &HyperConnectionGeometry,
+) -> Result<(NodeId, NodeId), TensorError> {
+    let norm_name = alloc::format!("blk.{layer}.{prefix}_norm.weight");
+    let down_name = alloc::format!("blk.{layer}.{prefix}_down_inject.weight");
+    let up_name = alloc::format!("blk.{layer}.{prefix}_up.weight");
+    let (norm, down, up) = hyper_connection_weight_leaves(
+        program,
+        (&norm_name, &down_name, &up_name),
+        geometry,
+        geometry.streams,
+    );
+    let (mixed, inject) = append_hyper_connection_mix(
+        program,
+        residual,
+        geometry.inv_dim,
+        geometry.eps,
+        geometry.inv_hc,
+        geometry.one,
+        norm,
+        down,
+        up,
+        geometry.streams,
+        geometry.embedding,
+        geometry.rank,
+        geometry.streams,
+        geometry.dtype,
+    )?;
+    match inject {
+        Some(inject) => Ok((mixed, inject)),
+        None => Err(TensorError::UnsupportedInBuilder {
+            builder: "build_forward(hybrid routed)",
+            feature: "a layer hyper-connection mix without an inject block",
+        }),
+    }
+}
+
+/// The oracle's `hc_stream_mean`: the residual's mean over streams, as one
+/// `Reduce(Add)` times `1/streams`.
+fn hyper_connection_stream_mean(
+    program: &mut Vec<Op>,
+    residual: NodeId,
+    geometry: &HyperConnectionGeometry,
+) -> Result<NodeId, TensorError> {
+    let summed = reduce(
+        program,
+        geometry.dtype,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        residual,
+        "shi->shi",
+        "si->shi",
+    )?;
+    elementwise(
+        program,
+        geometry.dtype,
+        ScalarOp::Multiply,
+        &[(summed, "si->si"), (geometry.inv_hc, "->si")],
+    )
+}
+
+/// The final mixer: it is the output norm, so it carries no inject rows and
+/// follows no separate `output_norm`.
+fn hyper_connection_head(
+    program: &mut Vec<Op>,
+    residual: NodeId,
+    geometry: &HyperConnectionGeometry,
+) -> Result<NodeId, TensorError> {
+    let (norm, down, up) = hyper_connection_weight_leaves(
+        program,
+        (
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+        ),
+        geometry,
+        0,
+    );
+    let (mixed, _) = append_hyper_connection_mix(
+        program,
+        residual,
+        geometry.inv_dim,
+        geometry.eps,
+        geometry.inv_hc,
+        geometry.one,
+        norm,
+        down,
+        up,
+        geometry.streams,
+        geometry.embedding,
+        geometry.rank,
+        0,
+        geometry.dtype,
+    )?;
+    Ok(mixed)
+}
+
 /// Gated-DeltaNet layers interleaved with gated dense attention over a routed
 /// FFN plus a shared expert, lowered from one [`ModelDescriptor`]: layer kinds
 /// from `layers[i].kind`, the recurrence shape from the `ssm_*` fields, the
@@ -1178,6 +1357,13 @@ pub(super) fn hybrid_routed_forward(
         BUILDER,
         "a recurrence shape with a zero extent",
     )?;
+    refuse_when(
+        descriptor
+            .hyper_connection
+            .is_some_and(|connection| connection.streams == 0),
+        BUILDER,
+        "hyper-connection streams of zero (1/streams is the mix scale)",
+    )?;
     let attention = hybrid_attention(descriptor, BUILDER)?;
     let embedding = descriptor.embedding;
     let attn_head_dim = attention.head_dim;
@@ -1199,11 +1385,36 @@ pub(super) fn hybrid_routed_forward(
         "token_embd.weight",
     );
     let mut x = embedding_lookup(&mut program, table, ids);
+    if let Some(connection) = descriptor.hyper_connection {
+        x = hyper_connection_entry(
+            &mut program,
+            x,
+            connection.streams as u32,
+            descriptor.activation_dtype(),
+        )?;
+    }
 
     let inv_dim = count_constant(&mut program, embedding);
     let eps = input_leaf(&mut program, DType::FLOAT32, alloc::vec![x_extent], "eps");
     let ones = scalar_constant(&mut program, 1.0);
     let one = ones;
+    let hyper = descriptor
+        .hyper_connection
+        .map(|connection| HyperConnectionGeometry {
+            streams: connection.streams as u32,
+            rank: connection.rank as u32,
+            embedding,
+            inv_dim,
+            eps,
+            inv_hc: scalar_constant_as(
+                &mut program,
+                1.0 / connection.streams as op::ConstantLiteral,
+                descriptor.activation_dtype(),
+            ),
+            one,
+            two: scalar_constant_as(&mut program, 2.0, descriptor.activation_dtype()),
+            dtype: descriptor.activation_dtype(),
+        });
 
     let inv_sqrt_attn_head_dim = scalar_constant(&mut program, attention.score_scale.multiplier());
     let inv_attn_head_dim = count_constant(&mut program, attn_head_dim);
@@ -1251,20 +1462,24 @@ pub(super) fn hybrid_routed_forward(
     for (layer, schedule) in descriptor.layers.iter().enumerate() {
         let kind = schedule.kind;
         let layer = layer as u32;
-        let block_input = x;
 
-        let attn_norm_weight = input_leaf(
-            &mut program,
-            DType::FLOAT32,
-            alloc::vec![Extent::Static(embedding)],
-            &alloc::format!("blk.{layer}.attn_norm.weight"),
-        );
-        let post_attention_norm_weight = input_leaf(
-            &mut program,
-            DType::FLOAT32,
-            alloc::vec![Extent::Static(embedding)],
-            &alloc::format!("blk.{layer}.post_attention_norm.weight"),
-        );
+        let (attn_norm_weight, post_attention_norm_weight) = match &hyper {
+            Some(_) => (None, None),
+            None => (
+                Some(input_leaf(
+                    &mut program,
+                    DType::FLOAT32,
+                    alloc::vec![Extent::Static(embedding)],
+                    &alloc::format!("blk.{layer}.attn_norm.weight"),
+                )),
+                Some(input_leaf(
+                    &mut program,
+                    DType::FLOAT32,
+                    alloc::vec![Extent::Static(embedding)],
+                    &alloc::format!("blk.{layer}.post_attention_norm.weight"),
+                )),
+            ),
+        };
         let gate_inp = input_leaf(
             &mut program,
             DType::FLOAT32,
@@ -1274,6 +1489,16 @@ pub(super) fn hybrid_routed_forward(
             ],
             &alloc::format!("blk.{layer}.ffn_gate_inp.weight"),
         );
+
+        let (mixer_input, attn_inject) = match &hyper {
+            Some(geometry) => {
+                let (mixed, inject) =
+                    hyper_connection_layer_mix(&mut program, x, layer, "hc_attn", geometry)?;
+                (mixed, Some(inject))
+            }
+            None => (x, None),
+        };
+        let block_input = mixer_input;
 
         let (mixer_out, ssm_taps, dense_attention_taps, mixer_output_pre_residual) = match kind {
             LayerKind::Attention => {
@@ -1512,7 +1737,7 @@ pub(super) fn hybrid_routed_forward(
                 // change, never a production behaviour change.
                 let (residual1, dense_taps) = append_gated_attention_only_with_taps(
                     &mut program,
-                    x,
+                    mixer_input,
                     inv_dim,
                     eps,
                     ones,
@@ -1527,7 +1752,7 @@ pub(super) fn hybrid_routed_forward(
                     attention_sink,
                     rope_dims,
                     attn_head_dim,
-                    Some(attn_norm_weight),
+                    attn_norm_weight,
                     q_norm_weight,
                     k_norm_weight,
                     wq_gate,
@@ -1653,14 +1878,14 @@ pub(super) fn hybrid_routed_forward(
                 // production behaviour change.
                 let (mixer_out, taps) = append_delta_net_mixer_with_taps_and_layout(
                     &mut program,
-                    x,
+                    mixer_input,
                     inv_dim,
                     eps,
                     head_eps,
                     one,
                     inv_sqrt_key_dim,
                     inv_head_v_dim,
-                    Some(attn_norm_weight),
+                    attn_norm_weight,
                     projections,
                     conv_weight,
                     conv_history_in,
@@ -1688,6 +1913,51 @@ pub(super) fn hybrid_routed_forward(
                 let ssm_out_result = taps.ssm_out_result;
                 (mixer_out, Some(taps), None, ssm_out_result)
             }
+        };
+
+        let residual_after_mixer = match (&hyper, attn_inject) {
+            (Some(geometry), Some(inject)) => {
+                // the mixer already adds its input back onto its output, and the
+                // recurrent pre-residual tap is rank-one in the symbolic
+                // single-step program ([embedding], not [tokens, embedding]):
+                // subtract the input to get the per-token delta the combine takes.
+                let mixer_delta = elementwise(
+                    &mut program,
+                    geometry.dtype,
+                    ScalarOp::Subtract,
+                    &[(mixer_out, "sd->sd"), (mixer_input, "sd->sd")],
+                )?;
+                append_hyper_connection_combine(
+                    &mut program,
+                    x,
+                    mixer_delta,
+                    inject,
+                    geometry.inv_hc,
+                    geometry.one,
+                    geometry.two,
+                    geometry.dtype,
+                )?
+            }
+            (None, None) => mixer_out,
+            _ => {
+                return Err(TensorError::UnsupportedInBuilder {
+                    builder: BUILDER,
+                    feature: "a hyper-connection mix without an inject block",
+                });
+            }
+        };
+        let (ffn_input, ffn_norm_weight, ffn_inject) = match &hyper {
+            Some(geometry) => {
+                let (mixed, inject) = hyper_connection_layer_mix(
+                    &mut program,
+                    residual_after_mixer,
+                    layer,
+                    "hc_ffn",
+                    geometry,
+                )?;
+                (mixed, None, Some(inject))
+            }
+            None => (residual_after_mixer, post_attention_norm_weight, None),
         };
 
         let expert_w_gate = input_leaf(
@@ -1766,8 +2036,8 @@ pub(super) fn hybrid_routed_forward(
         ) = append_shared_expert_moe_ffn(
             &mut program,
             layer,
-            mixer_out,
-            Some(post_attention_norm_weight),
+            ffn_input,
+            ffn_norm_weight,
             inv_dim,
             eps,
             one,
@@ -1783,35 +2053,66 @@ pub(super) fn hybrid_routed_forward(
             down_shexp,
             schedule.ffn.activation,
         )?;
-        let residual = elementwise(
-            &mut program,
-            DType::FLOAT32,
-            ScalarOp::Add,
-            &[(ffn_out, "sd->sd"), (mixer_out, "sd->sd")],
-        )?;
+        let residual = match (&hyper, ffn_inject) {
+            (Some(geometry), Some(inject)) => append_hyper_connection_combine(
+                &mut program,
+                residual_after_mixer,
+                ffn_out,
+                inject,
+                geometry.inv_hc,
+                geometry.one,
+                geometry.two,
+                geometry.dtype,
+            )?,
+            (None, None) => elementwise(
+                &mut program,
+                DType::FLOAT32,
+                ScalarOp::Add,
+                &[(ffn_out, "sd->sd"), (residual_after_mixer, "sd->sd")],
+            )?,
+            _ => {
+                return Err(TensorError::UnsupportedInBuilder {
+                    builder: BUILDER,
+                    feature: "a hyper-connection mix without an inject block",
+                });
+            }
+        };
+        let (block_input, post_mixer_residual, block_output) = match &hyper {
+            Some(geometry) => (
+                block_input,
+                hyper_connection_stream_mean(&mut program, residual_after_mixer, geometry)?,
+                hyper_connection_stream_mean(&mut program, residual, geometry)?,
+            ),
+            None => (block_input, mixer_out, residual),
+        };
         layer_diagnostics.push(MoeLayerDiagnostics {
             block_input,
             ssm_taps,
             dense_attention_taps,
             mixer_output: mixer_output_pre_residual,
-            post_mixer_residual: mixer_out,
+            post_mixer_residual,
             post_attention_norm_output,
             router_logits,
             routed_output,
             shared_output,
-            block_output: residual,
+            block_output,
         });
         x = residual;
         moe_sites.push(moe_site);
     }
 
-    let output_norm_weight = input_leaf(
-        &mut program,
-        DType::FLOAT32,
-        alloc::vec![Extent::Static(embedding)],
-        "output_norm.weight",
-    );
-    let normed_final = rmsnorm(&mut program, x, output_norm_weight, inv_dim, eps)?;
+    let normed_final = match &hyper {
+        Some(geometry) => hyper_connection_head(&mut program, x, geometry)?,
+        None => {
+            let output_norm_weight = input_leaf(
+                &mut program,
+                DType::FLOAT32,
+                alloc::vec![Extent::Static(embedding)],
+                "output_norm.weight",
+            );
+            rmsnorm(&mut program, x, output_norm_weight, inv_dim, eps)?
+        }
+    };
 
     let normed_last = gather_last_row(&mut program, normed_final, descriptor.last_row_only);
 

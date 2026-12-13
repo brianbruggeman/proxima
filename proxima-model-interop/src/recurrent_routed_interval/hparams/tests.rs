@@ -17,15 +17,13 @@ use crate::test_support::{
 };
 use proxima_tensor::spec::{FamilyProfile, HyperConnection};
 
-// blk.40 left the trunk: its 30 tensors are claimed as draft-layer tensors now,
-// so they no longer count as unclaimed, and layer 40's leaves no longer exist.
-// The 40 indexer tensors of the trunk attention layers are claimed under the
-// key-selection bound, so they leave unclaimed too.
-// The fused recurrent projections claim attn_qkv_gate and ssm_beta_alpha on
-// every GDN layer (60 unclaimed fewer) and replace the four split leaves (120
-// unbound fewer).
-const CENSUS_UNCLAIMED: usize = 250;
-const CENSUS_UNBOUND: usize = 81;
+// The 7 unclaimed are the hashed per-layer stage's tensors
+// (per_layer_token_embd.weight and the six blk.1.ple_*.weight), which a later
+// card lowers. No leaf is unbound. blk.40's 30 tensors are claimed as
+// draft-layer tensors, and the 40 indexer tensors of the trunk attention
+// layers are claimed under the key-selection bound.
+const CENSUS_UNCLAIMED: usize = 7;
+const CENSUS_UNBOUND: usize = 0;
 const CENSUS_DRAFT: usize = 30;
 const CENSUS_BOUNDED: usize = 40;
 
@@ -416,11 +414,8 @@ fn qwen35moe_header_with_v_head_reordered_true_makes_ssm_out_head_major() {
 fn routed_census(parsed: &ParsedGguf, binding: &BindingProfile) -> BindCensus {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(parsed, profile).expect("the routed header reads");
-    let mut descriptor =
-        crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
-            .expect("the routed descriptor builds");
-    // the census measures leaf binding; the stream-mixing lowering is a later card
-    descriptor.hyper_connection = None;
+    let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+        .expect("the routed descriptor builds");
     let forward =
         proxima_tensor::spec::build_forward(&descriptor).expect("the routed forward builds");
     bind_census(
@@ -502,11 +497,11 @@ fn a_hyper_connection_header_bind_census_is_measured() {
 }
 
 /// The real header states 4 streams at rank 256, and its `blk.0.hc_attn_up`
-/// columns are `4 * embedding`, so the reader accepts it; `build_forward`
-/// then refuses the descriptor by name because no engine lowers streams yet.
+/// columns are `4 * embedding`, so the reader accepts it; the routed engine
+/// lowers it, stream leaves and all.
 #[test]
 #[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
-fn a_hyper_connection_header_reads_streams_and_build_refuses_them() {
+fn a_hyper_connection_header_reads_streams_and_builds_them() {
     let parsed = parsed_gguf_header(&hyper_connection_gguf_path());
 
     assert_eq!(
@@ -516,9 +511,12 @@ fn a_hyper_connection_header_reads_streams_and_build_refuses_them() {
             rank: 256
         })
     );
-    let error = proxima_tensor::spec::build_forward(&routed_descriptor(&parsed))
-        .expect_err("no engine lowers hyper-connection streams yet");
-    assert!(error.to_string().contains("hyper-connection"), "{error}");
+    let forward = proxima_tensor::spec::build_forward(&routed_descriptor(&parsed))
+        .expect("the routed engine lowers hyper-connection streams");
+    assert!(
+        forward.hidden.is_some(),
+        "the head mix is the output norm, so it is the hidden root"
+    );
 }
 
 /// Every block of the routed recurrence header reads as a GDN layer: it
