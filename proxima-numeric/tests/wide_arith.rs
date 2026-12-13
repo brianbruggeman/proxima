@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_numeric::wide::{add, cmp, div, from_ratio, mul, neg, sqrt, sub, wide_supported};
+use proxima_numeric::wide::{add, cmp, div, from_ratio, ln, mul, neg, sqrt, sub, wide_supported};
 
 fn layout(name: &str) -> FloatLayout {
     let table: BTreeMap<String, FloatLayout> =
@@ -253,4 +253,52 @@ fn a_layout_the_arithmetic_cannot_run_is_refused_by_name() {
     );
     assert!(wide_supported(&layout("wide")).is_ok());
     assert!(wide_supported(&layout("narrow")).is_ok());
+}
+
+#[test]
+fn the_log_of_well_known_values_is_their_correctly_rounded_word() {
+    let wide = layout("wide");
+    expect_word(ln(&wide, wide_ratio(2, 1)), 0x3FE6_2E42_FEFA_39EF);
+    expect_word(ln(&wide, wide_ratio(10, 1)), 0x4002_6BB1_BBB5_5516);
+    expect_word(ln(&wide, wide_ratio(1, 2)), 0xBFE6_2E42_FEFA_39EF);
+    expect_word(ln(&wide, wide_ratio(3, 1)), 0x3FF1_93EA_7AAD_030B);
+}
+
+#[test]
+fn the_log_of_two_in_the_narrow_layout() {
+    let narrow = layout("narrow");
+    expect_word(ln(&narrow, from_ratio(&narrow, 2, 1)), 0x3F31_7218);
+}
+
+#[test]
+fn the_log_of_one_is_positive_zero() {
+    expect_word(ln(&layout("wide"), wide_ratio(1, 1)), 0);
+}
+
+#[test]
+fn the_log_next_to_one_keeps_every_significant_bit() {
+    let wide = layout("wide");
+    expect_word(ln(&wide, 0x3FF0_0000_0000_0001), 0x3CAF_FFFF_FFFF_FFFF);
+    expect_word(ln(&wide, 0x3FEF_FFFF_FFFF_FFFF), 0xBCA0_0000_0000_0000);
+}
+
+#[test]
+fn the_log_of_a_subnormal_matches_the_shortest_decimal_of_its_word() {
+    let wide = layout("wide");
+    let lowest = neg(&wide, wide_ratio(7_444_400_719_213_812, 10_000_000_000_000));
+    expect_word(ln(&wide, 1), lowest);
+    let smallest_normal = neg(&wide, wide_ratio(7_083_964_185_322_641, 10_000_000_000_000));
+    expect_word(ln(&wide, 0x0010_0000_0000_0000), smallest_normal);
+}
+
+#[test]
+fn the_log_of_the_specials_follows_ieee() {
+    let wide = layout("wide");
+    let infinity = wide_ratio(1, 0);
+    expect_word(ln(&wide, 0), 0xFFF0_0000_0000_0000);
+    expect_word(ln(&wide, neg(&wide, 0)), 0xFFF0_0000_0000_0000);
+    expect_word(ln(&wide, infinity), infinity);
+    assert!(cmp(&wide, ln(&wide, neg(&wide, wide_ratio(1, 1))), 0).is_none());
+    assert!(cmp(&wide, ln(&wide, neg(&wide, infinity)), 0).is_none());
+    assert!(cmp(&wide, ln(&wide, wide_ratio(0, 0)), 0).is_none());
 }

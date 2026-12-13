@@ -9,6 +9,7 @@
 //! arithmetic, the cold twin of the binary32 codec; check [`wide_supported`] first, as
 //! `narrow_supported` guards `narrow_code`.
 
+mod ln;
 mod pack;
 mod sum;
 
@@ -21,6 +22,7 @@ use pack::{
     signed_zero, unpack,
 };
 
+pub use ln::ln;
 pub use pack::wide_supported;
 pub use sum::add;
 
