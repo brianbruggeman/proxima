@@ -12,17 +12,17 @@ Two files in this crate pair are both named `generic_lowering.rs` — one in `pr
 
 | piece | function | what it does |
 |---|---|---|
-| log-mel front end | `stft_log_mel`, `proxima-tensor/src/spec/generic_lowering.rs:1375` | frames the signal, runs a DFT against precomputed tables, clamps and rescales |
-| its configuration | `StftLogMelConfig`, `generic_lowering.rs:1182` | window, `n_fft` (400), `hop` (160), floor, dynamic range, final scale/offset |
+| log-mel front end | `stft_log_mel`, `proxima-tensor/src/spec/generic_lowering.rs:1380` | frames the signal, runs a DFT against precomputed tables, clamps and rescales |
+| its configuration | `StftLogMelConfig`, `generic_lowering.rs:1187` | window, `n_fft` (400), `hop` (160), floor, dynamic range, final scale/offset |
 | cross-attention | `non_causal_attention_heads` (one builder, head-first), `generic_lowering.rs` | attention with no causal mask, for a decoder reading an encoder |
 | encoder convolution | `conv1d`, `proxima-autograd/src/conv.rs:205` | 1-D convolution with stride, padding and dilation, differentiable |
 | layer norm | `layer_norm`, `generic_lowering.rs:103` | affine normalisation |
-| rotary tables | `multi_axis_rope_tables`, `generic_lowering.rs:1080` | per-axis rotary position tables |
-| layer taps | `tap_layers`, `generic_lowering.rs:1122` | stack chosen intermediate layers as one tensor |
+| rotary tables | `multi_axis_rope_tables`, `generic_lowering.rs:1085` | per-axis rotary position tables |
+| layer taps | `tap_layers`, `generic_lowering.rs:1127` | stack chosen intermediate layers as one tensor |
 
-Each row's test lives beside its function in the same file, on a shape that is not a whisper model — for the front end, `stft_log_mel_matches_a_direct_dft_reference_on_a_64_sample_signal` (`generic_lowering.rs:1717`). The cross-attention test is in the other crate (`proxima-model-interop/src/generic_lowering.rs:82`), and the convolution's is `proxima-autograd/src/conv.rs:1931`.
+Each row's test lives beside its function in the same file, on a shape that is not a whisper model — for the front end, `stft_log_mel_matches_a_direct_dft_reference_on_a_64_sample_signal` (`generic_lowering.rs:1722`). The cross-attention test is in the other crate (`proxima-model-interop/src/generic_lowering.rs:82`), and the convolution's is `proxima-autograd/src/conv.rs:1931`.
 
-The front end is the part that is not a transformer at all, so here it is. `StftLogMelConfig` (`generic_lowering.rs:1182`) carries exactly five numbers: `n_fft` 400 (`:1186`), `hop` 160 (`:1188`), a floor of `1e-10` (`:1190`), a dynamic range of 8 decades (`:1192`), and the final affine rescale `(x + 4) / 4` (`:1194`, `:1196`). Those are the whole "family default" the spec allows; everything else comes from the checkpoint's tensor names and `config.json`. The tables are built by `stft_tables` (`:1327`), and padding the signal is the caller's job.
+The front end is the part that is not a transformer at all, so here it is. `StftLogMelConfig` (`generic_lowering.rs:1187`) carries exactly five numbers: `n_fft` 400 (`:1191`), `hop` 160 (`:1193`), a floor of `1e-10` (`:1195`), a dynamic range of 8 decades (`:1197`), and the final affine rescale `(x + 4) / 4` (`:1199`, `:1201`). Those are the whole "family default" the spec allows; everything else comes from the checkpoint's tensor names and `config.json`. The tables are built by `stft_tables` (`:1332`), and padding the signal is the caller's job.
 
 Run the front end's reference test. It compares the lowering against a direct DFT on 64 samples, the smallest input where a framing or bin error shows up:
 

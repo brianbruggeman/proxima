@@ -98,8 +98,8 @@ fn round_to_unit(significand: u128, shift: i64) -> u128 {
             let quotient = significand >> shift;
             let remainder = significand & ((1u128 << shift) - 1);
             let middle = 1u128 << (shift - 1);
-            let up = remainder > middle || (remainder == middle && quotient & 1 == 1);
-            quotient + u128::from(up)
+            let round_up = remainder > middle || (remainder == middle && quotient & 1 == 1);
+            quotient + u128::from(round_up)
         }
         _ => 0,
     }

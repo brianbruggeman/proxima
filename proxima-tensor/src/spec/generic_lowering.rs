@@ -203,52 +203,57 @@ pub fn project_rows(
 /// # Errors
 ///
 /// [`TensorError`] when a node is not part of `program`.
-pub fn gelu_tanh(program: &mut Vec<Op>, x: NodeId, full: &str) -> Result<NodeId, TensorError> {
-    let squared = elementwise_like(program, x, ScalarOp::Multiply, &[(x, full), (x, full)])?;
+pub fn gelu_tanh(program: &mut Vec<Op>, input: NodeId, full: &str) -> Result<NodeId, TensorError> {
+    let squared = elementwise_like(
+        program,
+        input,
+        ScalarOp::Multiply,
+        &[(input, full), (input, full)],
+    )?;
     let cubic = elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Multiply,
-        &[(squared, full), (x, full)],
+        &[(squared, full), (input, full)],
     )?;
-    let coefficient = scalar_constant_like(program, 0.044_715, x)?;
+    let coefficient = scalar_constant_like(program, 0.044_715, input)?;
     let scaled_cubic = elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Multiply,
         &[(cubic, full), (coefficient, broadcast(full).as_str())],
     )?;
     let inner = elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Add,
-        &[(x, full), (scaled_cubic, full)],
+        &[(input, full), (scaled_cubic, full)],
     )?;
-    let root = scalar_constant_like(program, 0.797_884_6, x)?;
+    let root = scalar_constant_like(program, 0.797_884_6, input)?;
     let argument = elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Multiply,
         &[(inner, full), (root, broadcast(full).as_str())],
     )?;
-    let turned = elementwise_like(program, x, ScalarOp::Tanh, &[(argument, full)])?;
-    let one = scalar_constant_like(program, 1.0, x)?;
+    let turned = elementwise_like(program, input, ScalarOp::Tanh, &[(argument, full)])?;
+    let one = scalar_constant_like(program, 1.0, input)?;
     let gate = elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Add,
         &[(turned, full), (one, broadcast(full).as_str())],
     )?;
-    let half = scalar_constant_like(program, 0.5, x)?;
+    let half = scalar_constant_like(program, 0.5, input)?;
     let scaled = elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Multiply,
-        &[(x, full), (half, broadcast(full).as_str())],
+        &[(input, full), (half, broadcast(full).as_str())],
     )?;
     elementwise_like(
         program,
-        x,
+        input,
         ScalarOp::Multiply,
         &[(scaled, full), (gate, full)],
     )
@@ -1796,7 +1801,7 @@ mod stft_log_mel_tests {
 pub fn non_causal_attention_heads(
     program: &mut Vec<Op>,
     terms: &[(NodeId, NodeId)],
-    v: NodeId,
+    value_node: NodeId,
     inv_sqrt_head_dim: NodeId,
     kept: &str,
     reduced: &str,
@@ -1804,7 +1809,7 @@ pub fn non_causal_attention_heads(
 ) -> Result<NodeId, TensorError> {
     let Some(&(first_query, _)) = terms.first() else {
         return Err(TensorError::NotLowerable {
-            node: v,
+            node: value_node,
             reason: "attention needs at least one (query, key) term",
         });
     };
@@ -1892,7 +1897,7 @@ pub fn non_causal_attention_heads(
         .map_or(first_query, |&(scaled_query, _)| scaled_query);
     let Some((&head, rest)) = term_scores.split_first() else {
         return Err(TensorError::NotLowerable {
-            node: v,
+            node: value_node,
             reason: "attention needs at least one (query, key) term",
         });
     };
@@ -1949,7 +1954,10 @@ pub fn non_causal_attention_heads(
         program,
         q_even,
         ScalarOp::Multiply,
-        &[(probabilities, broadcast.as_str()), (v, value_map.as_str())],
+        &[
+            (probabilities, broadcast.as_str()),
+            (value_node, value_map.as_str()),
+        ],
     )?;
     let attended = reduce_like(
         program,
@@ -2098,11 +2106,9 @@ mod window_and_group_norm_tests {
             })
             .collect();
         assert_eq!(constants, [expected]);
-        assert!(
-            program[before..]
-                .iter()
-                .all(|op| !matches!(op, Op::Constant { dtype, .. } if *dtype != host_dtype()))
-        );
+        assert!(program[before..].iter().all(
+            |emitted| !matches!(emitted, Op::Constant { dtype, .. } if *dtype != host_dtype())
+        ));
     }
 }
 

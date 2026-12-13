@@ -48,11 +48,11 @@ pub(crate) const fn quiet_bit(layout: &FloatLayout) -> u64 {
     (1u64 << layout.mantissa_bits) >> 1
 }
 
-const fn rescale(fraction: u64, from: u8, to: u8) -> u64 {
-    if from >= to {
-        fraction >> (from - to)
+const fn rescale(fraction: u64, from: u8, target_bits: u8) -> u64 {
+    if from >= target_bits {
+        fraction >> (from - target_bits)
     } else {
-        fraction << (to - from)
+        fraction << (target_bits - from)
     }
 }
 
@@ -87,14 +87,14 @@ const fn round_shift_wide(value: u64, shift: u32, rounding: Rounding) -> u64 {
     let quotient = value >> shift;
     let remainder = value & ((1u64 << shift) - 1);
     let halfway = 1u64 << (shift - 1);
-    let up = match rounding {
+    let round_up = match rounding {
         Rounding::NearestTiesEven => {
             remainder > halfway || (remainder == halfway && quotient & 1 == 1)
         }
         Rounding::TowardZero => false,
         Rounding::AwayFromZero => remainder != 0,
     };
-    quotient + up as u64
+    quotient + round_up as u64
 }
 
 const fn significand_and_exponent(magnitude: u64, source: &FloatLayout) -> (u64, i64) {

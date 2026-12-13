@@ -58,17 +58,18 @@ pub(super) fn lower_random_uniform(
     Ok(())
 }
 
-pub(super) fn shape_attribute(node: &NodeProto<'_>, op: &str) -> Result<Vec<u64>, LowerError> {
+pub(super) fn shape_attribute(node: &NodeProto<'_>, op_name: &str) -> Result<Vec<u64>, LowerError> {
     let dims = attr_ints(node, "shape")
-        .ok_or_else(|| extra::reject(node, format!("{op} has no shape attribute")))?;
+        .ok_or_else(|| extra::reject(node, format!("{op_name} has no shape attribute")))?;
     if dims.is_empty() {
-        let reason = format!("{op} shape cannot be empty, as the reference raises ValueError");
+        let reason = format!("{op_name} shape cannot be empty, as the reference raises ValueError");
         return Err(extra::reject(node, reason));
     }
     dims.iter()
         .map(|&dim| {
-            u64::try_from(dim)
-                .map_err(|_| extra::reject(node, format!("{op} shape dimension {dim} is negative")))
+            u64::try_from(dim).map_err(|_| {
+                extra::reject(node, format!("{op_name} shape dimension {dim} is negative"))
+            })
         })
         .collect()
 }

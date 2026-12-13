@@ -114,10 +114,10 @@ fn evaluate(graph: &GraphProto<'static>, output_type: i32) -> (Vec<u32>, Vec<u64
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let id = lowered.graph_outputs[0].1;
+    let output_id = lowered.graph_outputs[0].1;
     let evaluated =
-        evaluate_named(&lowered.program, &[], &named, &[id]).expect("evaluate the draws");
-    let (typed, shape) = evaluated.get_typed(id).expect("y present");
+        evaluate_named(&lowered.program, &[], &named, &[output_id]).expect("evaluate the draws");
+    let (typed, shape) = evaluated.get_typed(output_id).expect("y present");
     let declared = element_format(output_type)
         .expect("a known element type")
         .to_dtype()
