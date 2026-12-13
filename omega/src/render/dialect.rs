@@ -526,4 +526,55 @@ pub trait Dialect {
     fn encode_entry(&self, _name: &str, _input: &str, _storage: &str) -> Option<String> {
         None
     }
+    /// The uniforms struct holding `fields` on one line, each already a declaration from
+    /// [`Dialect::array`], newline terminated and followed by a blank line; the single-line twin of
+    /// [`Dialect::uniforms`].
+    fn uniforms_inline(&self, _fields: &[String]) -> Option<String> {
+        None
+    }
+    /// A device buffer parameter of element type `ty` named `name` at binding `slot`, read-only
+    /// when `constant` holds.
+    fn buffer_parameter(
+        &self,
+        _constant: bool,
+        _ty: &str,
+        _name: &str,
+        _slot: usize,
+    ) -> Option<String> {
+        None
+    }
+    /// The kernel parameter that binds the uniforms struct as `name` at binding `slot`.
+    fn uniforms_parameter(&self, _name: &str, _slot: usize) -> Option<String> {
+        None
+    }
+    /// A declaration of `name` as a workgroup-shared array of `ty` over `dims` (a scalar when
+    /// `dims` is empty), with no indent and its terminator.
+    fn shared_array(&self, _ty: &str, _name: &str, _dims: &[usize]) -> Option<String> {
+        None
+    }
+    /// The statement ordering device-memory writes across one workgroup, with its terminator.
+    fn device_barrier(&self) -> Option<String> {
+        None
+    }
+    /// `value` merged across every lane of the wave under `op`, as one expression every lane
+    /// holds, or `None` when the dialect spells no such builtin for `op`.
+    fn lane_reduce(&self, _op: ScalarOp, _value: &str) -> Option<String> {
+        None
+    }
+    /// The head of a counted loop declaring `counter` of type `ty` at `start`, running while it is
+    /// below `bound` and advancing by the statement `step`, through its opening brace.
+    fn for_loop(
+        &self,
+        _ty: &str,
+        _counter: &str,
+        _start: &str,
+        _bound: &str,
+        _step: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// The statement marking `name` used, with its terminator.
+    fn discard(&self, _name: &str) -> Option<String> {
+        None
+    }
 }

@@ -1266,7 +1266,9 @@ fn the_k_row_softmax_weights_kernel_rejects_a_layout_not_collapsed_to_the_row_ax
         .expect_err("a two-axis new-score layout cannot address the K-row kernel");
     assert_eq!(
         error,
-        EmitError::CachedSoftmaxWeightsNotSupported { node: op.node }
+        EmitError::MslLayoutRefused {
+            refusal: crate::render::Refusal::NoSpelling("cached softmax weights layout")
+        }
     );
 }
 
@@ -1293,6 +1295,31 @@ fn the_one_row_softmax_weights_kernel_is_unchanged_with_the_rows_feature_on() {
             "{name}: {GOLDEN_PREFIX} the K=1 kernel text must be byte-identical to main's"
         );
     }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn the_k_row_softmax_weights_kernel_text_matches_the_recorded_golden() {
+    use super::attn_golden_tests::{golden_dir, softmax_weights_rendered};
+
+    let mut compared = 0_u32;
+    for rows in VERIFY_ROWS {
+        for cached_key_rows in CAPACITIES {
+            let op = softmax_weights_rows_op(rows, cached_key_rows);
+            let path =
+                golden_dir().join(format!("main_csw_rows{rows}_cached{cached_key_rows}.msl"));
+            let golden = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                panic!("no recorded golden at {}: {error}", path.display())
+            });
+            assert_eq!(
+                softmax_weights_rendered(&op),
+                golden,
+                "rows {rows} cached {cached_key_rows}: the K-row kernel text must be byte-identical to the recorded one"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 12, "4 row counts x 3 capacities");
 }
 
 fn reading_cache_at(op: &BoundOp, indices: &[usize], codec: Codec) -> BoundOp {

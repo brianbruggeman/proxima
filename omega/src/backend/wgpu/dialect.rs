@@ -478,6 +478,10 @@ impl Dialect for Wgsl {
         Some(source)
     }
 
+    fn lane_reduce(&self, op: ScalarOp, value: &str) -> Option<String> {
+        Some(format!("{}({value})", subgroup_combine_fn(op)?))
+    }
+
     fn decodes_outermost_axis(&self) -> bool {
         true
     }
@@ -727,6 +731,18 @@ mod tests {
         let source = scalar_op_expr(ScalarOp::Equal, &["a", "b"]);
 
         assert_eq!(source, "select(0.0, 1.0, a == b)");
+    }
+
+    #[test]
+    fn wgsl_lane_reduce_spells_the_subgroup_builtin_and_leaves_add_to_the_shuffle_tree() {
+        let dialect = Wgsl::default();
+        assert_eq!(
+            dialect
+                .lane_reduce(ScalarOp::Maximum, "accumulator0")
+                .as_deref(),
+            Some("subgroupMax(accumulator0)")
+        );
+        assert_eq!(dialect.lane_reduce(ScalarOp::Add, "accumulator1"), None);
     }
 
     #[test]

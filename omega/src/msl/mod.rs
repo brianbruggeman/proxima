@@ -127,7 +127,6 @@ mod cached_attention_decode_split;
 mod cached_attention_flash_tiled;
 #[cfg(feature = "metal-attn-split-rows")]
 mod cached_attention_row_tiled;
-mod cached_softmax_weights_render;
 mod selection_render;
 #[macro_use]
 mod elementwise_reduce_core;
@@ -219,11 +218,6 @@ use cached_attention_render::{
 };
 #[cfg(feature = "metal-attn-split-rows")]
 use cached_attention_row_tiled::render_cached_attention_row_tiled;
-// Same "plain reexport for descendant modules" shape as
-// `render_cached_attention` immediately above -- `render_cached_softmax_
-// weights` is `pub(super)` on its own definition (`cached_softmax_weights_
-// render.rs`), and its only caller is `emit_and_classify::emit_inner`'s
-// `use super::*`.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use cached_attention_render::emit_cached_attention_merge;
 #[cfg(any(
@@ -241,7 +235,6 @@ pub use cached_attention_render::{
 pub use cached_attention_render::{
     cached_attention_row_tiled_kv_codec_for, cached_attention_row_tiled_reads,
 };
-use cached_softmax_weights_render::render_cached_softmax_weights;
 pub(crate) use elementwise_reduce_core::*;
 #[cfg(any(
     all(test, feature = "metal-grouped-gemm"),

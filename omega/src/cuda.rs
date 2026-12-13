@@ -445,10 +445,12 @@ pub(crate) fn emit_on_target(
             }
             other => EmitError::CudaLayoutRefused { refusal: other },
         })?,
+        BoundOpKind::CachedSoftmaxWeights { .. } => {
+            render_cached_softmax_weights(target, resolved, &entry, grant)?
+        }
         BoundOpKind::GatedDeltaNet { .. }
         | BoundOpKind::TopFractionSelect { .. }
         | BoundOpKind::RoundBatchedReduce { .. }
-        | BoundOpKind::CachedSoftmaxWeights { .. }
         | BoundOpKind::ElementwiseTwin { .. } => {
             return Err(EmitError::CudaUnsupportedOpKind {
                 node: resolved.node,
@@ -1684,6 +1686,24 @@ pub(crate) const MAX_BLOCK_WIDTH: u64 = 1024;
 ///
 /// Arguments after the `Uniforms` slot are the `2 * top_k` extra outputs, then
 /// the stacked pair when present, in `moe_topk_extra_outputs` order.
+/// The shared softmax-weights render over [`Cuda`]; a token the dialect does not spell refuses
+/// as the op kind, the way the form did before the render was shared.
+fn render_cached_softmax_weights(
+    target: Target,
+    resolved: &BoundOp,
+    entry: &str,
+    grant: &Executes,
+) -> Result<String, EmitError> {
+    let refused = || EmitError::CudaUnsupportedOpKind {
+        node: resolved.node,
+        kind: "cached_softmax_weights",
+    };
+    let wave = grant.wave_width.map(u64::from).ok_or_else(refused)?;
+    let width = resolved.reduce_width.map_or(wave, u64::from);
+    render::cached_softmax_weights(&Cuda { target }, resolved, entry, (width, wave), false)
+        .map_err(|_| refused())
+}
+
 fn render_moe_topk(target: Target, resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let BoundOpKind::MoeTopK {
         expert_count,
@@ -4803,6 +4823,43 @@ mod tests {
             ));
             assert!(refusal.to_string().contains("cuda emitter"), "{refusal}");
         }
+    }
+
+    #[test]
+    fn a_granted_cached_softmax_weights_reaches_the_shared_render_and_refuses_as_its_op_kind() {
+        let op = crate::render::softmax_weights_sample_op(8, 32, 256);
+        let target = Target::CUDA;
+        let grant = executes(&target).with(Form::CachedSoftmaxWeights);
+        assert_eq!(grant.admit(&op), Ok(()), "the grant admits the form");
+
+        let rendered = crate::render::cached_softmax_weights(
+            &Cuda { target },
+            &op,
+            "entry",
+            (32, 32),
+            false,
+        );
+        assert_eq!(
+            rendered,
+            Err(render::Refusal::NoSpelling("inline uniforms")),
+            "cuda spells none of the kernel's new tokens yet"
+        );
+
+        let error = emit_on_target(
+            target,
+            &lowered(&op, NumericPolicy::bit_exact(), &grant),
+            NumericPolicy::bit_exact(),
+            &OperandDtypes::new(),
+            &grant,
+        )
+        .expect_err("a dialect that spells no uniforms refuses the form");
+        assert_eq!(
+            error,
+            EmitError::CudaUnsupportedOpKind {
+                node: op.node,
+                kind: "cached_softmax_weights"
+            }
+        );
     }
 
     #[test]

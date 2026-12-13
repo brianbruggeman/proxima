@@ -37,6 +37,9 @@ pub enum Refusal {
     /// The shared block-quantize render was asked to render an op that is not a block quantize.
     #[error("the op is not a block quantize")]
     NotABlockQuantize,
+    /// The shared cached-softmax-weights render was asked to render another op.
+    #[error("the op is not a cached softmax weights")]
+    NotACachedSoftmaxWeights,
     /// `lower` refused the block-quantize schedule, for the layout, word size or source density
     /// it names, or left it unwritten.
     #[error("the block quantize is refused: {0}")]

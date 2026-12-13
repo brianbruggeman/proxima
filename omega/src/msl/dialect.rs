@@ -452,6 +452,58 @@ impl Dialect for Msl {
     fn encode_entry(&self, name: &str, input: &str, storage: &str) -> Option<String> {
         Some(format!("kernel void {name}_kernel(device const {input} *input [[buffer(0)]], device {storage} *output [[buffer(1)]], {}) {{\n", self.grid_position("uint", "gid").unwrap_or_default()))
     }
+
+    fn uniforms_inline(&self, fields: &[String]) -> Option<String> {
+        Some(format!("struct Uniforms {{ {} }};\n\n", fields.join(" ")))
+    }
+
+    fn buffer_parameter(
+        &self,
+        constant: bool,
+        ty: &str,
+        name: &str,
+        slot: usize,
+    ) -> Option<String> {
+        let qualifier = if constant { "device const" } else { "device" };
+        Some(format!("{qualifier} {ty}* {name} [[buffer({slot})]]"))
+    }
+
+    fn uniforms_parameter(&self, name: &str, slot: usize) -> Option<String> {
+        Some(format!("constant Uniforms& {name} [[buffer({slot})]]"))
+    }
+
+    fn shared_array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
+        let extents = dims
+            .iter()
+            .map(|dim| format!("[{dim}]"))
+            .collect::<String>();
+        Some(format!("threadgroup {ty} {name}{extents};"))
+    }
+
+    fn device_barrier(&self) -> Option<String> {
+        Some(String::from("threadgroup_barrier(mem_flags::mem_device);"))
+    }
+
+    fn lane_reduce(&self, op: ScalarOp, value: &str) -> Option<String> {
+        Some(format!("{}({value})", simd_combine_fn(op)?))
+    }
+
+    fn for_loop(
+        &self,
+        ty: &str,
+        counter: &str,
+        start: &str,
+        bound: &str,
+        step: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "for ({ty} {counter} = {start}; {counter} < {bound}; {step}) {{"
+        ))
+    }
+
+    fn discard(&self, name: &str) -> Option<String> {
+        Some(format!("(void){name};"))
+    }
 }
 
 /// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without an integer
@@ -821,6 +873,90 @@ pub(super) fn push_signature_bindings(
 #[cfg(test)]
 mod bitwise_tests {
     use super::*;
+
+    #[test]
+    fn msl_uniforms_inline_spells_the_one_line_struct() {
+        let fields = [
+            String::from("long total_elements;"),
+            String::from("long cached_key_rows;"),
+        ];
+        assert_eq!(
+            Msl.uniforms_inline(&fields).as_deref(),
+            Some("struct Uniforms { long total_elements; long cached_key_rows; };\n\n")
+        );
+    }
+
+    #[test]
+    fn msl_buffer_parameter_spells_a_device_buffer_at_a_slot() {
+        let element = Msl.scalar(Msl.word()).expect("msl spells its word row");
+        assert_eq!(
+            Msl.buffer_parameter(true, &element, "cached_scores", 0)
+                .as_deref(),
+            Some(format!("device const {element}* cached_scores [[buffer(0)]]").as_str())
+        );
+        assert_eq!(
+            Msl.buffer_parameter(false, &element, "out", 3).as_deref(),
+            Some(format!("device {element}* out [[buffer(3)]]").as_str())
+        );
+    }
+
+    #[test]
+    fn msl_uniforms_parameter_spells_the_constant_struct_reference() {
+        assert_eq!(
+            Msl.uniforms_parameter("u", 4).as_deref(),
+            Some("constant Uniforms& u [[buffer(4)]]")
+        );
+    }
+
+    #[test]
+    fn msl_shared_array_spells_a_threadgroup_array_or_scalar() {
+        let element = Msl.scalar(Msl.word()).expect("msl spells its word row");
+        assert_eq!(
+            Msl.shared_array(&element, "partials0", &[4]).as_deref(),
+            Some(format!("threadgroup {element} partials0[4];").as_str())
+        );
+        assert_eq!(
+            Msl.shared_array(&element, "reduced0_shared", &[])
+                .as_deref(),
+            Some(format!("threadgroup {element} reduced0_shared;").as_str())
+        );
+    }
+
+    #[test]
+    fn msl_device_barrier_orders_device_memory() {
+        assert_eq!(
+            Msl.device_barrier().as_deref(),
+            Some("threadgroup_barrier(mem_flags::mem_device);")
+        );
+    }
+
+    #[test]
+    fn msl_lane_reduce_spells_the_simd_builtin_and_declines_a_non_cooperative_op() {
+        assert_eq!(
+            Msl.lane_reduce(ScalarOp::Maximum, "accumulator0")
+                .as_deref(),
+            Some("simd_max(accumulator0)")
+        );
+        assert_eq!(
+            Msl.lane_reduce(ScalarOp::Add, "accumulator1").as_deref(),
+            Some("simd_sum(accumulator1)")
+        );
+        assert_eq!(Msl.lane_reduce(ScalarOp::Subtract, "accumulator1"), None);
+    }
+
+    #[test]
+    fn msl_for_loop_spells_a_counted_loop_head() {
+        assert_eq!(
+            Msl.for_loop("long", "key", "(long)local", "512", "key += 128")
+                .as_deref(),
+            Some("for (long key = (long)local; key < 512; key += 128) {")
+        );
+    }
+
+    #[test]
+    fn msl_discard_marks_a_name_used() {
+        assert_eq!(Msl.discard("u").as_deref(), Some("(void)u;"));
+    }
 
     #[test]
     fn msl_grid_position_spells_the_thread_position_in_grid_parameter() {

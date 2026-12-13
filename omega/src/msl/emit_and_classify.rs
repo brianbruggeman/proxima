@@ -103,6 +103,42 @@ pub fn emit_with_knobs(
     )
 }
 
+/// Metal's caller of [`render::cached_softmax_weights`]: the module preamble, the device's wave
+/// width from [`executes_for`], and the one refusal the render does not carry (a K-row op in a
+/// build without `metal-attn-split-rows`).
+pub(super) fn render_cached_softmax_weights(
+    resolved: &BoundOp,
+    entry: &str,
+    knobs: &EmitKnobs,
+) -> Result<String, EmitError> {
+    #[cfg(not(feature = "metal-attn-split-rows"))]
+    if matches!(&resolved.kind, BoundOpKind::CachedSoftmaxWeights { query_rows, .. } if *query_rows != 1)
+    {
+        return Err(EmitError::CachedSoftmaxWeightsNotSupported {
+            node: resolved.node,
+        });
+    }
+    let wave = executes_for(knobs)
+        .wave_width
+        .map(u64::from)
+        .ok_or(EmitError::MslLayoutRefused {
+            refusal: render::Refusal::NoSpelling("wave width"),
+        })?;
+    let width = resolved.reduce_width.map_or(wave, u64::from);
+    let mut source = String::new();
+    preamble(&mut source);
+    let kernel = render::cached_softmax_weights(
+        &Msl,
+        resolved,
+        entry,
+        (width, wave),
+        knobs.softmax_runtime_rows,
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+    source.push_str(&kernel);
+    Ok(source)
+}
+
 /// The op after [`lower`] under `numeric_policy` and Metal's [`executes_for`] the caller's
 /// `knobs`: the public emit entries take ops that may not have been lowered, so the reduce
 /// schedule the renderers read is written here once.
@@ -397,6 +433,7 @@ pub(crate) fn emit_with_unresolved_splices(
         BoundOpKind::CachedSoftmaxWeights { .. } => {
             render_cached_softmax_weights(resolved, &entry, knobs)
         }
+
         BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. } => {
             render_elementwise(resolved, &entry, &quantized, knobs)
         }

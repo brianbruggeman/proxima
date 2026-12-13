@@ -13,13 +13,15 @@ mod block_quantize;
 mod body_steps;
 mod dialect;
 mod dot;
-mod fragment;
 mod elementwise;
+mod fragment;
+mod group_fold;
 mod hardware;
 mod layout;
 mod leaf;
 mod reduce;
 mod refusal;
+mod softmax_weights;
 
 #[cfg(all(
     feature = "std",
@@ -42,10 +44,11 @@ pub use block::{
 pub use block_quantize::{block_quantize, quantize_device};
 pub use body_steps::{body_steps, epilogue_body_steps};
 pub use dialect::{Dialect, Intrinsic};
-pub use fragment::{FragmentShape, render_fragments};
 pub use dot::dot_tile;
 pub(crate) use elementwise::dimension_is_outermost;
 pub use elementwise::elementwise;
+pub use fragment::{FragmentShape, render_fragments};
+pub use group_fold::{group_fold, lane_accumulate};
 pub(crate) use hardware::HARDWARE_COUNT;
 pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};
@@ -55,3 +58,6 @@ pub use reduce::{
     reduce_epilogue_value, reduce_epilogue_write, reduce_serial, scan,
 };
 pub use refusal::Refusal;
+pub use softmax_weights::cached_softmax_weights;
+#[cfg(all(test, any(feature = "cuda", feature = "wgpu-backend")))]
+pub(crate) use softmax_weights::sample_op as softmax_weights_sample_op;

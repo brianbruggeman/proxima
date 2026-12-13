@@ -272,10 +272,14 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
             });
         }
         BoundOpKind::CachedSoftmaxWeights { .. } => {
-            return Err(EmitError::UnsupportedOpKind {
+            let refused = || EmitError::UnsupportedOpKind {
                 node: resolved.node,
                 kind: "cached_softmax_weights",
-            });
+            };
+            let wave = caps.subgroup_size.map(u64::from).ok_or_else(refused)?;
+            let width = resolved.reduce_width.map_or(wave, u64::from);
+            render::cached_softmax_weights(&dialect, resolved, &entry, (width, wave), false)
+                .map_err(|_| refused())?
         }
         BoundOpKind::BlockQuantize { .. } => {
             return Err(EmitError::UnsupportedOpKind {
@@ -1009,6 +1013,31 @@ mod tests {
         assert!(kernel.source.contains("tanh("));
         assert_eq!(kernel.bindings.len(), 3);
         assert_eq!(kernel.threads, 8);
+    }
+
+    #[test]
+    fn cached_softmax_weights_reaches_the_shared_render_and_refuses_as_its_op_kind() {
+        let op = crate::render::softmax_weights_sample_op(8, 32, 256);
+        let caps = WgslCaps {
+            subgroup_size: Some(32),
+            ..WgslCaps::default()
+        };
+        let rendered =
+            render::cached_softmax_weights(&dialect_of(caps), &op, "entry", (32, 32), false);
+        assert_eq!(
+            rendered,
+            Err(Refusal::NoSpelling("inline uniforms")),
+            "wgsl spells none of the kernel's new tokens yet"
+        );
+
+        let error = emit_wgsl(&op, caps).expect_err("a dialect that spells no uniforms refuses");
+        assert_eq!(
+            error,
+            EmitError::UnsupportedOpKind {
+                node: op.node,
+                kind: "cached_softmax_weights"
+            }
+        );
     }
 
     fn narrow_caps() -> WgslCaps {
