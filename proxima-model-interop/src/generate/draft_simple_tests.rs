@@ -249,8 +249,8 @@ fn assert_cache_state_equal(roundoff: f32, expected: &PrefixState, actual: &Pref
                 assert_payload(
                     roundoff,
                     &label("convolution"),
-                    &expected.conv_history,
-                    &actual.conv_history,
+                    expected.conv_history.as_slice(),
+                    actual.conv_history.as_slice(),
                 );
                 assert_payload(
                     roundoff,

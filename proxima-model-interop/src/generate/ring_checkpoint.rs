@@ -444,9 +444,7 @@ mod tests {
     #[test]
     fn speculative_checkpoint_restores_recurrent_and_dense_without_a_ring() {
         let mut recurrent = SsmLayerCache::new(4, 3);
-        recurrent
-            .conv_history
-            .copy_from_slice(&[4.0, 5.0, 6.0, 7.0]);
+        recurrent.conv_history.replace_from(&[4.0, 5.0, 6.0, 7.0]);
         recurrent.state.copy_from_slice(&[10.0, 20.0, 30.0]);
         let mut branch = PrefixState {
             ids: vec![1, 2],
@@ -475,7 +473,7 @@ mod tests {
         assert_eq!(branch.ids, [1, 2]);
         match &branch.layer_caches[0] {
             LayerCacheState::Ssm(cache) => {
-                assert_eq!(cache.conv_history, [4.0, 5.0, 6.0, 7.0]);
+                assert_eq!(cache.conv_history.as_slice(), [4.0, 5.0, 6.0, 7.0]);
                 assert_eq!(cache.state, [10.0, 20.0, 30.0]);
             }
             _ => panic!("the restored first layer remains recurrent"),
@@ -551,7 +549,7 @@ mod tests {
         assert_eq!(branch.cached_len, 0);
         match &branch.layer_caches[0] {
             LayerCacheState::Ssm(cache) => {
-                assert_eq!(cache.conv_history, [0.0; 4]);
+                assert_eq!(cache.conv_history.as_slice(), [0.0; 4]);
                 assert_eq!(cache.state, [0.0; 3]);
             }
             _ => panic!("the restored fixture layer is recurrent"),

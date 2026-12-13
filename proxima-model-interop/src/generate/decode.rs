@@ -174,11 +174,11 @@ where
 /// many positions the program ran, how many the caches advanced by, and per
 /// recurrent layer its index, `qkv_mixed` root, per-row state roots and the
 /// convolution history from before the step.
-type RetainedVerify = (
+type RetainedVerify<Value> = (
     Evaluated,
     usize,
     usize,
-    Vec<(usize, NodeId, Vec<NodeId>, Vec<f32>)>,
+    Vec<(usize, NodeId, Vec<NodeId>, RollingHistory<Value>)>,
 );
 
 /// The request-level `draft_n`/`draft_n_accepted` event: llama-server's own
@@ -3275,7 +3275,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         let mut recurrent_verify_programs: BTreeMap<usize, (ForwardProgram, u64)> = BTreeMap::new();
         // the last verify step's evaluation, kept by ownership so a stop inside
         // its accepted span can resume each recurrent layer from an earlier row
-        let mut retained_verify: Option<RetainedVerify> = None;
+        let mut retained_verify: Option<RetainedVerify<_>> = None;
         let mut validated_programs: BTreeSet<usize> = BTreeSet::new();
         // the two-layer cache checksum walks whole caches every step; only an enabled debug level pays for it
         #[cfg(feature = "instrument")]
@@ -4132,7 +4132,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     + host_slice_bytes(&cache.roll_indices)
                             }
                             LayerCacheState::Ssm(cache) => {
-                                host_slice_bytes(&cache.conv_history)
+                                host_slice_bytes(cache.conv_history.as_slice())
                                     + host_slice_bytes(&cache.state)
                             }
                             LayerCacheState::SharedFromLayer => 0,

@@ -160,8 +160,8 @@ fn assert_caches(reference: &PrefixState, candidate: &PrefixState) {
                 );
                 assert_payload(
                     &alloc::format!("layer {layer} convolution"),
-                    &expected.conv_history,
-                    &found.conv_history,
+                    expected.conv_history.as_slice(),
+                    found.conv_history.as_slice(),
                 );
             }
             (LayerCacheState::DenseAttention(expected), LayerCacheState::DenseAttention(found)) => {

@@ -2193,6 +2193,53 @@ impl DenseAttentionPadScratch {
     }
 }
 
+/// A fixed-size rolling window: `values` holds the most recent `keep`
+/// elements, oldest first, and [`Self::advance`] drops the oldest as each new
+/// row is appended.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RollingHistory<Value> {
+    values: Vec<Value>,
+}
+
+impl<Value: Copy + Default> RollingHistory<Value> {
+    pub(super) fn zeroed(len: usize) -> Self {
+        Self {
+            values: alloc::vec![Value::default(); len],
+        }
+    }
+
+    /// Appends `new_rows` and keeps only the most recent `keep` elements.
+    pub(super) fn advance(&mut self, new_rows: &[Value], keep: usize) {
+        self.values.extend_from_slice(new_rows);
+        let drop = self.values.len().saturating_sub(keep);
+        if drop != 0 {
+            let retained = self.values.len() - drop;
+            self.values.copy_within(drop.., 0);
+            self.values.truncate(retained);
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[Value] {
+        &self.values
+    }
+
+    #[cfg(feature = "instrument")]
+    pub(super) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    /// Overwrites the window in place, panicking on a length mismatch exactly
+    /// as the `Vec::copy_from_slice` this replaces did at each restore site.
+    #[cfg(test)]
+    pub(super) fn replace_from(&mut self, values: &[Value]) {
+        self.values.copy_from_slice(values);
+    }
+}
+
 /// [`LayerCache`]'s counterpart for a [`LayerCacheRoots::Ssm`] layer --
 /// `conv_history` is a fixed-size rolling window (the causal conv1d
 /// kernel's own left context, `conv_history_len` elements total, oldest row
@@ -2205,16 +2252,16 @@ impl DenseAttentionPadScratch {
 /// ([`cache_leaf_total_elements`]'s own doc on why this, not
 /// [`crate::lowering::step_state`], is authoritative).
 #[derive(Clone)]
-pub(super) struct SsmLayerCache {
-    pub(super) conv_history: Vec<f32>,
-    pub(super) state: Vec<f32>,
+pub(super) struct SsmLayerCache<Value = f32> {
+    pub(super) conv_history: RollingHistory<Value>,
+    pub(super) state: Vec<Value>,
 }
 
-impl SsmLayerCache {
+impl<Value: Copy + Default> SsmLayerCache<Value> {
     pub(super) fn new(conv_history_len: usize, state_len: usize) -> Self {
         Self {
-            conv_history: alloc::vec![0.0f32; conv_history_len],
-            state: alloc::vec![0.0f32; state_len],
+            conv_history: RollingHistory::zeroed(conv_history_len),
+            state: alloc::vec![Value::default(); state_len],
         }
     }
 
@@ -2225,8 +2272,8 @@ impl SsmLayerCache {
     /// read again.
     pub(super) fn advance(
         &mut self,
-        qkv_mixed_new: &[f32],
-        state_new: &[f32],
+        qkv_mixed_new: &[Value],
+        state_new: &[Value],
         conv_history_len: usize,
     ) {
         self.advance_conv_history(qkv_mixed_new, conv_history_len);
@@ -2238,16 +2285,12 @@ impl SsmLayerCache {
         }
     }
 
-    pub(super) fn advance_conv_history(&mut self, qkv_mixed_new: &[f32], conv_history_len: usize) {
-        self.conv_history.extend_from_slice(qkv_mixed_new);
-        let drop = self.conv_history.len().saturating_sub(conv_history_len);
-        if drop != 0 {
-            let retained = self.conv_history.len() - drop;
-            self.conv_history.copy_within(drop.., 0);
-            self.conv_history.truncate(retained);
-        }
+    pub(super) fn advance_conv_history(&mut self, qkv_mixed_new: &[Value], conv_history_len: usize) {
+        self.conv_history.advance(qkv_mixed_new, conv_history_len);
     }
+}
 
+impl SsmLayerCache {
     pub(super) fn named_blocks<'cache>(
         &'cache self,
         conv_history_name: &'cache str,
@@ -2406,7 +2449,7 @@ pub(super) fn layer_cache_checksum(cache: &LayerCacheState) -> (usize, f64) {
         LayerCacheState::ShortConv(cache) => (cache.history.len(), sum_abs(&cache.history)),
         LayerCacheState::Ssm(cache) => (
             cache.conv_history.len() + cache.state.len(),
-            sum_abs(&cache.conv_history) + sum_abs(&cache.state),
+            sum_abs(cache.conv_history.as_slice()) + sum_abs(&cache.state),
         ),
         LayerCacheState::SharedFromLayer => (0, 0.0),
     }

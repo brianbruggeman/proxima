@@ -406,9 +406,10 @@ impl PrefixState {
     /// Host bytes this state holds: its ids plus every layer's cache rows,
     /// counted by allocated capacity because that is what the heap keeps.
     pub(super) fn byte_len(&self) -> usize {
-        let float_bytes = |rows: &[&Vec<f32>]| -> usize {
-            rows.iter()
-                .map(|rows| rows.capacity() * size_of::<f32>())
+        let float_bytes = |capacities: &[usize]| -> usize {
+            capacities
+                .iter()
+                .map(|capacity| capacity * size_of::<f32>())
                 .sum()
         };
         let packed_bytes = |rows: &[&PackedRows]| -> usize {
@@ -431,10 +432,12 @@ impl PrefixState {
                     packed_bytes(&[&cache.k_first, &cache.k_second, &cache.k_pass, &cache.v])
                 }
                 LayerCacheState::ShortConv(cache) => {
-                    float_bytes(&[&cache.history])
+                    float_bytes(&[cache.history.capacity()])
                         + cache.roll_indices.capacity() * size_of::<i32>()
                 }
-                LayerCacheState::Ssm(cache) => float_bytes(&[&cache.conv_history, &cache.state]),
+                LayerCacheState::Ssm(cache) => {
+                    float_bytes(&[cache.conv_history.capacity(), cache.state.capacity()])
+                }
                 LayerCacheState::SharedFromLayer => 0,
             })
             .sum();

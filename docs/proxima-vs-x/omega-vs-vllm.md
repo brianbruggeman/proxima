@@ -29,7 +29,7 @@ repo's tooling.
 | content-only lookup | per-entry bloom over block content, position-free, `generate/block_bloom.rs:1-12`; it reports candidates, rows are not moved | not verified here |
 | rows moved after divergence | chunk shift with K re-rotation by the position delta, `generate/chunk_shift.rs:1-12` | not verified here |
 | cache key safety | `CacheKey::of` destructures `ServingConfig` with no `..`, `generate/prompt_cache_key.rs:1-12` | not verified here |
-| eviction | bounded LRU, `generate/prompt_cache.rs:1-10`; a cold-tier demote/promote trait, `ColdTier`, `generate/prompt_cache.rs:457-490` | LRU over free blocks, upstream docs, not verified here |
+| eviction | bounded LRU, `generate/prompt_cache.rs:1-10`; a cold-tier demote/promote trait, `ColdTier`, `generate/prompt_cache.rs:460-493` | LRU over free blocks, upstream docs, not verified here |
 | batching | `parallel_sequences` (`-np`), default 1, `serving.rs:765-766,1278`; `AdmissionSchedule.max_concurrent_requests` only rejects, `serving.rs:637-641,1411-1415`. Micro-batching of one prompt is `-b`/`-ub`, 2048/512, `serving.rs:135,143,780-792` | continuous batching, upstream docs, not verified here |
 | tensor parallelism | none found: grep for `nccl`, `tensor parallel`, `pipeline parallel` and `multi-gpu` (space, dash or underscore) over `omega/src`, `proxima-tensor/src`, `proxima-model-interop/src`, `TODO.md` and `docs/omega` returns 0 files | supported, upstream docs, not verified here |
 | backends | `Engine::{Cpu, Gpu}`, `omega/src/backend.rs:152-155`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}`, the last two behind `cuda-driver`, `omega/src/backend.rs:236-248` | CUDA first, others upstream, not verified here |
