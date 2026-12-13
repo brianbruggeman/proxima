@@ -13,7 +13,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
-use proxima_tensor::{Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, Shapes, TensorError, infer};
+use proxima_tensor::{Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, Shapes};
+
+use crate::writer::MilError;
 
 mod view;
 
@@ -250,26 +252,26 @@ impl fmt::Display for MilCensus {
     }
 }
 
-/// Classifies every node of `program`, resolving symbolic extents with `symbols`.
+/// Classifies every node of `program` against the `shapes` its caller inferred, so
+/// one program is inferred once however many stages read it
+/// ([`proxima_tensor::infer`] is the caller's single call).
 ///
 /// # Errors
-/// The [`TensorError`] shape inference raises for a malformed program.
-pub fn census(program: &[Op], symbols: &[u64]) -> Result<MilCensus, TensorError> {
-    census_shaped(program, symbols).map(|(tally, _)| tally)
-}
-
-/// [`census`], also handing back the [`Shapes`] it inferred so a caller that
-/// needs both does not infer the same program twice.
-///
-/// # Errors
-/// The [`TensorError`] shape inference raises for a malformed program.
-pub fn census_shaped(program: &[Op], symbols: &[u64]) -> Result<(MilCensus, Shapes), TensorError> {
-    let shapes = infer(program, symbols)?;
+/// [`MilError::ShapesShort`] naming both lengths when `shapes` covers fewer nodes
+/// than `program` has.
+pub fn census(program: &[Op], shapes: &Shapes) -> Result<MilCensus, MilError> {
+    let covered = shapes.extents().len();
+    if covered < program.len() {
+        return Err(MilError::ShapesShort {
+            program: program.len(),
+            shapes: covered,
+        });
+    }
     let mut tally = MilCensus::default();
     for (index, op) in (0_u32..).zip(program) {
-        tally.record(NodeId(index), classify(program, &shapes, NodeId(index), op));
+        tally.record(NodeId(index), classify(program, shapes, NodeId(index), op));
     }
-    Ok((tally, shapes))
+    Ok(tally)
 }
 
 fn classify(

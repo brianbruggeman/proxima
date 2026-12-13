@@ -39,7 +39,7 @@ scripts/guard-run.sh 900 -- cargo test -p proxima-omega --test mil_writer --test
 ```
 
 - `omega/tests/mil_writer.rs:1` states what it judges: `MilWriter` turns the lowered two-layer MLP into an `.mlpackage`, judged by `protoc` with the vendored Apple protos.
-- `omega/tests/mil_sink.rs:1` states the plain-function surface: `emit_lowered` refuses what MIL has no form for and `package_lowered` is `MilWriter`'s own bytes.
+- `omega/tests/mil_sink.rs:1` states the plain-function surface: `emit_lowered` refuses what MIL has no form for, against the shapes the caller inferred once, and `package_lowered` is `MilWriter`'s own bytes.
 - The census test (`omega/tests/mil_census.rs:1`) classifies every node of a lowered program exactly once and checks the scalar table against the compiler-verified probe fixture; it loads the real bge-small and mnist checkpoints through the shared path, so it goes through the guard.
 - The `coreml-lane` edge is library code, not a test binary: it is gated at `omega/src/lib.rs:66` by `coreml-lane` on macOS, defined at `omega/Cargo.toml:453`, and its entry point is `compile` (`omega/src/coreml/compile.rs:121`), which runs `xcrun coremlcompiler` (tool name at `omega/src/coreml/compile.rs:10`). Verifying a package against that compiler needs a caller that drives `compile` and compares `operator_counts` (`omega/src/coreml/compile.rs:199`) with the emitted operators; no such live test is in the tree today.
 

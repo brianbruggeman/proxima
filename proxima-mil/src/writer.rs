@@ -18,7 +18,7 @@ use core::marker::PhantomData;
 
 use proxima_numeric::DType;
 use proxima_primitives::pipe::Pipe;
-use proxima_tensor::{NodeId, Op, Shapes, TensorError};
+use proxima_tensor::{NodeId, Op, Shapes};
 
 use crate::census::NoMilForm;
 use crate::sized;
@@ -113,15 +113,17 @@ pub enum MilError {
     /// A program with no node to be its output.
     #[error("the program has no nodes")]
     EmptyProgram,
-    /// Shape inference refused the program.
-    #[error("shape inference failed: {0}")]
-    Shape(#[from] TensorError),
     /// A lowered program that declares no output.
     #[error("the program declares no output")]
     NoOutput,
     /// The declared output is not the last node, which is where the writer reads it.
     #[error("output node {node} is not the final node of the program")]
     OutputNotFinal { node: NodeId },
+    /// The caller's shapes cover fewer nodes than the program has.
+    #[error(
+        "the shapes cover {shapes} nodes but the program has {program}; infer the whole program"
+    )]
+    ShapesShort { program: usize, shapes: usize },
     /// A package file the compiler reads is empty.
     #[error("package file {path} is empty")]
     EmptyPackageFile { path: &'static str },

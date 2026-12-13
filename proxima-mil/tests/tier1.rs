@@ -13,7 +13,7 @@ use proxima_mil::MODULES;
 use proxima_mil::census::{Refusal, SCALAR_OPS, census, scalar_form};
 use proxima_mil::weights::BlobWriter;
 use proxima_mil::wire::{Encoder, WireError};
-use proxima_mil::writer::{Context, MilRequest, MilWriter, emit_node};
+use proxima_mil::writer::{Context, MilError, MilRequest, MilWriter, emit_node};
 use proxima_numeric::DType;
 use proxima_numeric::float_layout::NAMED_LAYOUTS;
 use proxima_tensor::{Extent, IndexMap, NodeId, Op, ScalarOp, Shapes, append, infer, projection};
@@ -239,7 +239,8 @@ fn tier1_a_bitwise_body_is_refused_by_name_over_every_integer_layout() {
     {
         let (program, node) = bitwise_program_over(DType::Layout(*layout));
 
-        let tally = census(&program, &[]).expect("the program infers");
+        let shapes = infer(&program, &[]).expect("the program infers");
+        let tally = census(&program, &shapes).expect("the shapes cover the program");
 
         assert_eq!(tally.refused.len(), 1, "{layout:?}");
         assert_eq!(tally.refused[0].node, node);
@@ -253,6 +254,24 @@ fn tier1_a_bitwise_body_is_refused_by_name_over_every_integer_layout() {
         checked += 1;
     }
     assert!(checked > 0, "no integer layout was checked: N={checked}");
+}
+
+#[test]
+fn tier1_a_shapes_table_shorter_than_the_program_is_refused_with_both_lengths() {
+    let (layout, _) = NAMED_LAYOUTS[0];
+    let (program, _) = bitwise_program_over(DType::Layout(layout));
+    let covered = program.len() - 1;
+    let short = infer(&program[..covered], &[]).expect("the prefix infers");
+
+    let outcome = census(&program, &short);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(MilError::ShapesShort { program: whole, shapes }) if whole == program.len() && shapes == covered
+        ),
+        "a short table must be refused naming both lengths: {outcome:?}"
+    );
 }
 
 #[test]

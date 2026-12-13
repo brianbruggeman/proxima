@@ -20,7 +20,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use proxima_onnx::lower::lower_graph_pinned;
 use proxima_onnx::pipe::parse_complete;
 use proxima_mil::census::{MilCensus, MilForm, Refusal, SCALAR_OPS, census, scalar_form};
-use proxima_tensor::{AxisTerm, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, affine, append, projection};
+use proxima_tensor::{AxisTerm, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, affine, append, infer, projection};
 use proxima_numeric::{DType};
 
 const BGE_MATMUL_NODES: usize = 96;
@@ -128,6 +128,10 @@ fn reduce_program(body: ScalarOp, init: ReduceInit, keep: Keep) -> Vec<Op> {
     program
 }
 
+fn censused(program: &[Op]) -> Result<MilCensus> {
+    Ok(census(program, &infer(program, &[])?)?)
+}
+
 fn counted(census: &MilCensus, operator: &str) -> usize {
     census.operators.get(operator).copied().unwrap_or(0)
 }
@@ -191,7 +195,7 @@ fn mil_census_negate_is_composed_from_mul_by_minus_one() -> Result<()> {
         },
     );
 
-    let result = census(&program, &[])?;
+    let result = censused(&program)?;
 
     ensure!(
         scalar_form(ScalarOp::Negate) == MilForm::Composition(&["mul"]),
@@ -232,7 +236,7 @@ fn mil_census_reduce_bodies_map_to_reduce_sum_prod_max_min() -> Result<()> {
     ];
 
     for (body, init, operator) in cases {
-        let result = census(&reduce_program(body, init, Keep::Reduce), &[])?;
+        let result = censused(&reduce_program(body, init, Keep::Reduce))?;
 
         ensure!(
             result.refused.is_empty(),
@@ -250,10 +254,7 @@ fn mil_census_reduce_bodies_map_to_reduce_sum_prod_max_min() -> Result<()> {
 
 #[test]
 fn mil_census_scan_add_maps_to_cumsum() -> Result<()> {
-    let result = census(
-        &reduce_program(ScalarOp::Add, ReduceInit::Zero, Keep::Scan),
-        &[],
-    )?;
+    let result = censused(&reduce_program(ScalarOp::Add, ReduceInit::Zero, Keep::Scan))?;
 
     ensure!(
         result.refused.is_empty(),
@@ -269,7 +270,7 @@ fn mil_census_scan_add_maps_to_cumsum() -> Result<()> {
 }
 
 fn refused_scan(body: ScalarOp, init: ReduceInit) -> Result<Refusal> {
-    let result = census(&reduce_program(body, init, Keep::Scan), &[])?;
+    let result = censused(&reduce_program(body, init, Keep::Scan))?;
     let refusal = result.refused.first().context("the scan was not refused")?;
     ensure!(
         refusal.node == NodeId(1),
@@ -342,7 +343,7 @@ fn mil_census_data_dependent_out_map_refused_naming_scatter() -> Result<()> {
         }),
     );
 
-    let result = census(&program, &[])?;
+    let result = censused(&program)?;
 
     let refusal = result
         .refused
@@ -382,7 +383,7 @@ fn mil_census_computed_pattern_operand_maps_to_gather() -> Result<()> {
         },
     );
 
-    let result = census(&program, &[])?;
+    let result = censused(&program)?;
 
     ensure!(
         result.refused.is_empty(),
@@ -429,7 +430,7 @@ fn mil_census_contraction_classifies_two_operand_multiply_add_reduce_as_matmul()
         }),
     );
 
-    let result = census(&program, &[])?;
+    let result = censused(&program)?;
 
     ensure!(
         result.refused.is_empty(),
@@ -446,7 +447,7 @@ fn mil_census_contraction_classifies_two_operand_multiply_add_reduce_as_matmul()
         "the reduce was also counted as reduce_sum"
     );
 
-    let squares = census(&sum_of_squares_program(), &[])?;
+    let squares = censused(&sum_of_squares_program())?;
     ensure!(
         counted(&squares, "matmul") == 0,
         "a sum of squares was counted as matmul"
@@ -461,7 +462,7 @@ fn mil_census_contraction_classifies_two_operand_multiply_add_reduce_as_matmul()
 
 #[test]
 fn mil_census_empty_program_is_nodes_0_mapped_0_refused_0() -> Result<()> {
-    let result = census(&[], &[])?;
+    let result = censused(&[])?;
 
     ensure!(
         result.to_string() == "mil_census nodes=0 mapped=0 refused=0",
@@ -483,7 +484,7 @@ fn mil_census_bge_small_pinned_batch1_seq16_refused_0() -> Result<()> {
     let pins = BTreeMap::from([("batch_size", 1), ("sequence_length", 16)]);
     let program = lower_pinned(&bge::read_model()?, &pins)?;
 
-    let result = census(&program, &[])?;
+    let result = censused(&program)?;
 
     println!("{result} matmul={}", counted(&result, "matmul"));
     ensure!(
@@ -511,7 +512,7 @@ fn mil_census_mnist_mapped_plus_refused_equals_nodes() -> Result<()> {
     let bytes = fs::read(&model).with_context(|| format!("read {model:?} (set {MNIST_MODEL_ENV})"))?;
     let program = lower_pinned(&bytes, &BTreeMap::new())?;
 
-    let result = census(&program, &[])?;
+    let result = censused(&program)?;
 
     println!("{result}");
     result

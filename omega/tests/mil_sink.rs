@@ -20,7 +20,8 @@ use proxima_numeric::DType;
 use proxima_onnx::lower::lower_graph;
 use proxima_onnx::pipe::parse_complete;
 use proxima_tensor::{
-    Extent, IndexMap, Keep, Lowered, NodeId, Op, Reduce, ReduceInit, ScalarOp, infer, projection,
+    Extent, IndexMap, Keep, Lowered, NodeId, Op, Reduce, ReduceInit, ScalarOp, Shapes, infer,
+    projection,
 };
 
 fn lowered_mlp() -> Lowered {
@@ -88,6 +89,10 @@ fn error_of<T>(result: Result<T, MilError>) -> MilError {
     result.err().expect("the writer must refuse this program")
 }
 
+fn shapes_of(lowered: &Lowered) -> Shapes {
+    infer(&lowered.program, &[]).expect("the program has shapes")
+}
+
 #[test]
 fn mil_lowered_package_equals_the_bytes_of_calling_the_writer_directly() {
     let lowered = lowered_mlp();
@@ -104,7 +109,7 @@ fn mil_lowered_package_equals_the_bytes_of_calling_the_writer_directly() {
         .write(&request)
         .expect("the writer emits the mlp");
 
-    let shapes = emit_lowered(&lowered).expect("the mlp emits");
+    emit_lowered(&lowered, &shapes).expect("the mlp emits");
     let through_functions =
         package_lowered(&lowered, &shapes, &weights).expect("the mlp packages");
 
@@ -115,7 +120,7 @@ fn mil_lowered_package_equals_the_bytes_of_calling_the_writer_directly() {
 fn mil_lowered_emit_without_a_declared_output_is_no_output() {
     let lowered = program_of(vec![input(Extent::Static(2))], Vec::new());
 
-    let error = error_of(emit_lowered(&lowered));
+    let error = error_of(emit_lowered(&lowered, &shapes_of(&lowered)));
 
     assert_eq!(error, MilError::NoOutput);
 }
@@ -128,7 +133,7 @@ fn mil_lowered_emit_names_an_output_that_is_not_the_final_node() {
     ];
     let lowered = program_of(program, vec![("y".to_owned(), NodeId(0))]);
 
-    let error = error_of(emit_lowered(&lowered));
+    let error = error_of(emit_lowered(&lowered, &shapes_of(&lowered)));
 
     assert_eq!(error, MilError::OutputNotFinal { node: NodeId(0) });
 }
@@ -141,7 +146,7 @@ fn mil_lowered_emit_refuses_a_scan_body_mil_has_no_operator_for() {
     ];
     let lowered = program_of(program, vec![("y".to_owned(), NodeId(1))]);
 
-    let error = error_of(emit_lowered(&lowered));
+    let error = error_of(emit_lowered(&lowered, &shapes_of(&lowered)));
 
     let MilError::NoMilForm { offenders } = error else {
         panic!("expected a typed refusal, got {error:?}");
@@ -156,25 +161,14 @@ fn mil_lowered_emit_refuses_a_scan_body_mil_has_no_operator_for() {
 }
 
 #[test]
-fn mil_lowered_emit_reports_a_program_whose_shapes_cannot_resolve() {
-    let lowered = program_of(
-        vec![input(Extent::Symbolic(0))],
-        vec![("y".to_owned(), NodeId(0))],
-    );
-
-    let error = error_of(emit_lowered(&lowered));
-
-    assert!(matches!(error, MilError::Shape(_)), "{error:?}");
-}
-
-#[test]
 fn mil_lowered_package_reports_a_form_the_writer_does_not_emit() {
     let program = vec![
         input(Extent::Static(2)),
         scan(ScalarOp::Add, ReduceInit::Zero),
     ];
     let lowered = program_of(program, vec![("y".to_owned(), NodeId(1))]);
-    let shapes = emit_lowered(&lowered).expect("the census maps a cumulative sum");
+    let shapes = shapes_of(&lowered);
+    emit_lowered(&lowered, &shapes).expect("the census maps a cumulative sum");
 
     let error = error_of(package_lowered(&lowered, &shapes, &[]));
 
@@ -193,7 +187,8 @@ fn mil_lowered_package_reports_a_form_the_writer_does_not_emit() {
 #[test]
 fn mil_lowered_verify_accepts_a_written_package_and_names_an_empty_file() {
     let lowered = lowered_mlp();
-    let shapes = emit_lowered(&lowered).expect("the mlp emits");
+    let shapes = shapes_of(&lowered);
+    emit_lowered(&lowered, &shapes).expect("the mlp emits");
     let encoded = little_endian(&lowered);
     let weights = views(&lowered, &encoded);
     let package = package_lowered(&lowered, &shapes, &weights).expect("the mlp packages");

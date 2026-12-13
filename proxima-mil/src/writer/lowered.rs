@@ -3,28 +3,30 @@
 //! The caller supplies the weight views: a lowered program carries decoded
 //! values, not the format they came from.
 //!
-//! They compose [`crate::census::census_shaped`] and
-//! [`MilWriter`](super::MilWriter) over a [`Lowered`], so a caller holding a
+//! They compose [`crate::census::census`] and
+//! [`MilWriter`](super::MilWriter) over a [`Lowered`] and the [`Shapes`] its
+//! caller inferred once (`proxima_tensor::infer`), so a caller holding a
 //! lowered ONNX program needs no wrapper around the writer. Call the three
 //! stages by hand to act between them, or [`write_lowered`] for the whole run.
 
 use proxima_tensor::{Lowered, Shapes};
 
 use super::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
-use crate::census::census_shaped;
+use crate::census::census;
 
-/// Refuses a program the census has no MIL form for and resolves its shapes.
+/// Refuses a program the census has no MIL form for, against the `shapes` the
+/// caller inferred.
 ///
 /// # Errors
 /// [`MilError::NoOutput`] or [`MilError::OutputNotFinal`] when the declared
-/// output is missing or not the last node, [`MilError::Shape`] when shape
-/// inference fails, [`MilError::NoMilForm`] when the census refuses a node.
-pub fn emit_lowered(lowered: &Lowered) -> Result<Shapes, MilError> {
+/// output is missing or not the last node, [`MilError::ShapesShort`] when the
+/// shapes cover fewer nodes than the program, [`MilError::NoMilForm`] when the
+/// census refuses a node.
+pub fn emit_lowered(lowered: &Lowered, shapes: &Shapes) -> Result<(), MilError> {
     output_name(lowered)?;
-    let (tally, shapes) = census_shaped(&lowered.program, &[])?;
-    let offenders = tally.refused;
+    let offenders = census(&lowered.program, shapes)?.refused;
     match offenders.is_empty() {
-        true => Ok(shapes),
+        true => Ok(()),
         false => Err(MilError::NoMilForm { offenders }),
     }
 }
@@ -65,10 +67,11 @@ pub fn verify_package(package: &MilPackage) -> Result<(), MilError> {
 /// The first [`MilError`] any of the three stages raises.
 pub fn write_lowered(
     lowered: &Lowered,
+    shapes: &Shapes,
     weights: &[WeightView<'_>],
 ) -> Result<MilPackage, MilError> {
-    let shapes = emit_lowered(lowered)?;
-    let package = package_lowered(lowered, &shapes, weights)?;
+    emit_lowered(lowered, shapes)?;
+    let package = package_lowered(lowered, shapes, weights)?;
     verify_package(&package)?;
     Ok(package)
 }
@@ -93,7 +96,7 @@ mod tests {
     };
     use proxima_onnx::pipe::parse_complete;
     use proxima_onnx::write_model_proto;
-    use proxima_tensor::{Keep, NodeId, Op, ReduceInit, ScalarOp};
+    use proxima_tensor::{Keep, NodeId, Op, ReduceInit, ScalarOp, infer};
 
     use super::*;
     use crate::census::Refusal;
@@ -173,11 +176,15 @@ mod tests {
         result.err().expect("the program must be refused")
     }
 
+    fn shapes_of(lowered: &Lowered) -> Shapes {
+        infer(&lowered.program, &[]).expect("the program infers")
+    }
+
     #[test]
     fn write_lowered_writes_every_package_file_of_an_onnx_mlp_non_empty() {
         let lowered = lowered_mlp();
 
-        let package = write_lowered(&lowered, &[]).expect("the mlp writes");
+        let package = write_lowered(&lowered, &shapes_of(&lowered), &[]).expect("the mlp writes");
 
         assert!(
             package.files().iter().all(|(_, bytes)| !bytes.is_empty()),
@@ -190,27 +197,33 @@ mod tests {
     fn staged_functions_produce_the_bytes_write_lowered_does() {
         let lowered = lowered_mlp();
 
-        let shapes = emit_lowered(&lowered).expect("the mlp emits");
+        let shapes = shapes_of(&lowered);
+        emit_lowered(&lowered, &shapes).expect("the mlp emits");
         let staged = package_lowered(&lowered, &shapes, &[]).expect("the mlp packages");
 
-        assert_eq!(Ok(staged), write_lowered(&lowered, &[]));
+        assert_eq!(Ok(staged), write_lowered(&lowered, &shapes, &[]));
     }
 
     #[test]
     fn emit_lowered_without_a_declared_output_is_no_output() {
         let mut lowered = lowered_mlp();
         lowered.graph_outputs.clear();
+        let shapes = shapes_of(&lowered);
 
-        assert_eq!(error_of(emit_lowered(&lowered)), MilError::NoOutput);
+        assert_eq!(
+            error_of(emit_lowered(&lowered, &shapes)),
+            MilError::NoOutput
+        );
     }
 
     #[test]
     fn emit_lowered_names_an_output_that_is_not_the_final_node() {
         let mut lowered = lowered_mlp();
         lowered.graph_outputs = vec![("y".into(), NodeId(0))];
+        let shapes = shapes_of(&lowered);
 
         assert_eq!(
-            error_of(emit_lowered(&lowered)),
+            error_of(emit_lowered(&lowered, &shapes)),
             MilError::OutputNotFinal { node: NodeId(0) }
         );
     }
@@ -230,7 +243,9 @@ mod tests {
         reduce.init = ReduceInit::NegativeInfinity;
         reduce.keep = Keep::Scan;
 
-        let MilError::NoMilForm { offenders } = error_of(emit_lowered(&lowered)) else {
+        let shapes = shapes_of(&lowered);
+
+        let MilError::NoMilForm { offenders } = error_of(emit_lowered(&lowered, &shapes)) else {
             panic!("expected a typed refusal");
         };
 
@@ -244,7 +259,8 @@ mod tests {
 
     #[test]
     fn verify_package_names_the_empty_file() {
-        let package = write_lowered(&lowered_mlp(), &[]).expect("the mlp writes");
+        let lowered = lowered_mlp();
+        let package = write_lowered(&lowered, &shapes_of(&lowered), &[]).expect("the mlp writes");
         let emptied = MilPackage {
             weights: Vec::new(),
             ..package.clone()
