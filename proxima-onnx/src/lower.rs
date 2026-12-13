@@ -11037,7 +11037,7 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "SVMRegressor",
+            op_type: "InventedOpAlpha",
             name: "deform",
             ..NodeProto::default()
         };
@@ -11052,7 +11052,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("SVMRegressor has no lowering");
+        let error = lower_graph(&graph).expect_err("InventedOpAlpha has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"

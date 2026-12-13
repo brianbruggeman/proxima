@@ -90,10 +90,11 @@ mod tests {
     use crate::pipe::parse_complete;
 
     const LOWER_RS_SOURCE: &str = include_str!("lower.rs");
-    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] = [("Multinomial", 3), ("SVMRegressor", 3)];
+    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] =
+        [("InventedOpAlpha", 3), ("InventedOpBeta", 3)];
     const EXPECTED_UNLOWERABLE_RENDER: &str = "census nodes=7 distinct=3 unlowerable=2\n\
-         unlowerable op=Multinomial nodes=3\n\
-         unlowerable op=SVMRegressor nodes=3\n";
+         unlowerable op=InventedOpAlpha nodes=3\n\
+         unlowerable op=InventedOpBeta nodes=3\n";
 
     fn node(op_type: &'static str, name: &'static str) -> NodeProto<'static> {
         NodeProto {
@@ -144,8 +145,8 @@ mod tests {
     fn repeated_unlowerable_nodes() -> Vec<NodeProto<'static>> {
         let mut nodes: Vec<NodeProto<'static>> = Vec::new();
         for _ in 0..3 {
-            nodes.push(node("SVMRegressor", "deformable"));
-            nodes.push(node("Multinomial", "detector"));
+            nodes.push(node("InventedOpBeta", "deformable"));
+            nodes.push(node("InventedOpAlpha", "detector"));
         }
         nodes.push(node("Add", "residual"));
         nodes
@@ -190,15 +191,15 @@ mod tests {
     #[test]
     fn onnx_census_unlowerable_agrees_with_lower_graph() {
         let graph = graph_of(vec![
-            node("SVMRegressor", "deformable"),
-            node("SVMRegressor", "second"),
+            node("InventedOpAlpha", "deformable"),
+            node("InventedOpAlpha", "second"),
         ]);
 
         let counted = census(&graph);
         let lowered = lower_graph(&graph);
 
         let Err(LowerError::UnsupportedOp { op_type, .. }) = lowered else {
-            panic!("lower_graph must reject an SVMRegressor graph with UnsupportedOp");
+            panic!("lower_graph must reject an InventedOpAlpha graph with UnsupportedOp");
         };
         let census_names: Vec<&str> = counted.unlowerable.iter().map(|(name, _)| *name).collect();
         assert_eq!(census_names, vec![op_type.as_str()]);

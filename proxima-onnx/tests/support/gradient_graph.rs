@@ -105,17 +105,17 @@ pub fn total<'a>(input: &'a str, output: &'a str) -> NodeProto<'a> {
 }
 
 pub struct Request<'a> {
-    pub xs: &'a [&'a str],
-    pub zs: &'a [&'a str],
+    pub wanted_names: &'a [&'a str],
+    pub extra_input_names: &'a [&'a str],
     pub target: &'a str,
     pub inputs: &'a [&'a str],
     pub outputs: &'a [&'a str],
 }
 
 pub fn gradient<'a>(request: &Request<'a>) -> NodeProto<'a> {
-    let mut attribute = vec![names_attribute("xs", request.xs)];
-    if !request.zs.is_empty() {
-        attribute.push(names_attribute("zs", request.zs));
+    let mut attribute = vec![names_attribute("xs", request.wanted_names)];
+    if !request.extra_input_names.is_empty() {
+        attribute.push(names_attribute("zs", request.extra_input_names));
     }
     attribute.push(AttributeProto {
         name: "y",
@@ -134,15 +134,15 @@ pub fn gradient<'a>(request: &Request<'a>) -> NodeProto<'a> {
 }
 
 pub fn plain_request<'a>(
-    xs: &'a [&'a str],
+    wanted_names: &'a [&'a str],
     target: &'a str,
     outputs: &'a [&'a str],
 ) -> Request<'a> {
     Request {
-        xs,
-        zs: &[],
+        wanted_names,
+        extra_input_names: &[],
         target,
-        inputs: xs,
+        inputs: wanted_names,
         outputs,
     }
 }
@@ -182,15 +182,19 @@ pub fn run(
         .zip(&values)
         .map(|(each, data)| (each.name, data.as_slice()))
         .collect();
-    let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
-    let evaluated = evaluate_named(&lowered.program, &[], &named, &ids)
+    let output_nodes: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, node)| *node)
+        .collect();
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &output_nodes)
         .expect("the lowered program evaluates on the cpu backend");
     Ok(lowered
         .graph_outputs
         .iter()
         .zip(&lowered.graph_output_shapes)
-        .map(|((_, id), (_, shape))| {
-            let data = evaluated.get(*id).expect("the output is present").0;
+        .map(|((_, node), (_, shape))| {
+            let data = evaluated.get(*node).expect("the output is present").0;
             (
                 data.iter().map(|word| word.to_bits()).collect(),
                 shape.clone(),

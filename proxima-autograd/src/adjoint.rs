@@ -377,8 +377,8 @@ fn differentiate_core(
     let gradients = program[..=loss_index]
         .iter()
         .enumerate()
-        .filter(|(index, op)| {
-            matches!(op, Op::Input { .. })
+        .filter(|(index, operation)| {
+            matches!(operation, Op::Input { .. })
                 || wanted.is_some_and(|set| set.contains(&NodeId(*index as u32)))
         })
         .filter_map(|(index, _)| grad_of[index].map(|gradient| (NodeId(index as u32), gradient)))

@@ -199,8 +199,8 @@ fn gradient_of_a_matmul_chain_matches_the_hand_derivative() {
 #[test]
 fn gradient_with_zs_outputs_one_gradient_per_xs_name() {
     let request = Request {
-        xs: &["A", "B"],
-        zs: &["C"],
+        wanted_names: &["A", "B"],
+        extra_input_names: &["C"],
         target: "y",
         inputs: &["A", "B", "C"],
         outputs: &["dy_dA", "dy_dB"],
@@ -251,8 +251,8 @@ fn gradient_of_an_unreached_x_is_zeros_shaped_like_x() {
 #[test]
 fn gradient_with_an_intermediate_x_is_taken_at_the_node_input_values() {
     let request = Request {
-        xs: &["H", "Z"],
-        zs: &[],
+        wanted_names: &["H", "Z"],
+        extra_input_names: &[],
         target: "Y",
         inputs: &["H_1", "Z_1"],
         outputs: &["dY_dH", "dY_dZ"],

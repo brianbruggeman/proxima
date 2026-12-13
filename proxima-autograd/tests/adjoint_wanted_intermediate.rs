@@ -33,8 +33,12 @@ struct Graph {
 }
 
 impl Graph {
-    fn new(format: NumericFormat) -> Self {
-        let dtype = format.to_dtype().expect("the element format is a scalar");
+    fn host() -> Self {
+        // the host element is the format evaluate_named feeds, found by predicate so a table reorder cannot move it
+        let dtype = NumericFormat::every()
+            .find(|format| format.is_host_element())
+            .and_then(|format| format.to_dtype())
+            .expect("the host element format is a scalar");
         Self {
             program: Vec::new(),
             dtype,
@@ -42,27 +46,27 @@ impl Graph {
     }
 
     fn input(&mut self, name: &str) -> NodeId {
-        let op = Op::Input {
+        let input = Op::Input {
             dtype: self.dtype,
             shape: vec![Extent::Static(2)],
             name: Some(name.into()),
         };
-        op::append(&mut self.program, op)
+        op::append(&mut self.program, input)
     }
 
     fn multiply(&mut self, left: NodeId, right: NodeId) -> NodeId {
         let identity = IndexMap::Affine(map::projection(1, &[0]));
-        let op = Op::Elementwise {
+        let product = Op::Elementwise {
             dtype: self.dtype,
             body: ScalarOp::Multiply,
             operands: vec![(left, identity.clone()), (right, identity)],
             name: None,
         };
-        op::append(&mut self.program, op)
+        op::append(&mut self.program, product)
     }
 
     fn sum(&mut self, operand: NodeId) -> NodeId {
-        let op = Op::Reduce(Reduce {
+        let total = Op::Reduce(Reduce {
             dtype: self.dtype,
             body: ScalarOp::Add,
             init: ReduceInit::Zero,
@@ -72,7 +76,7 @@ impl Graph {
             keep: Keep::Reduce,
             name: None,
         });
-        op::append(&mut self.program, op)
+        op::append(&mut self.program, total)
     }
 }
 
@@ -83,15 +87,8 @@ struct Chain {
     loss: NodeId,
 }
 
-fn table_row(position: usize) -> NumericFormat {
-    NumericFormat::every()
-        .nth(position)
-        .expect("the format table has this row")
-}
-
 fn chain() -> Chain {
-    // the first row past the wire-tagged table is the untagged element row
-    let mut graph = Graph::new(table_row(NumericFormat::ALL.len()));
+    let mut graph = Graph::host();
     let input = graph.input("x");
     let weight = graph.input("w");
     let scale = graph.input("c");
@@ -188,7 +185,7 @@ fn unwanted_intermediate_and_plain_differentiate_keep_returning_none() {
 
 #[test]
 fn wanted_node_the_loss_does_not_reach_returns_none() {
-    let mut graph = Graph::new(table_row(NumericFormat::ALL.len()));
+    let mut graph = Graph::host();
     let input = graph.input("x");
     let weight = graph.input("w");
     let unreached = graph.multiply(weight, weight);
