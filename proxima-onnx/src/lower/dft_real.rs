@@ -16,7 +16,7 @@ use super::dft_pass::{Complex, Operand, Stage, pattern, plain_axis};
 use super::dft_plan;
 use super::dft_radb;
 use super::dft_radf;
-use super::dft_twiddle::root;
+use super::dft_twiddle::root_codes;
 use super::extra::reject;
 use super::{
     LowerError, Value, as_index, bind_folded_leaf, concat_pair, gather_along, plain_value,
@@ -237,7 +237,7 @@ impl<'frame, 'stage, 'node> Lanes<'frame, 'stage, 'node> {
         let mut roots = Vec::new();
         for _ in 0..blocks {
             for pair in 1..=self.shape.pairs() {
-                roots.push(root(self.stage.node, leg * blocks * pair, length)?);
+                roots.push(root_codes(self.stage, leg * blocks * pair, length)?);
             }
         }
         let count = [roots.len() as u64];
@@ -246,8 +246,8 @@ impl<'frame, 'stage, 'node> Lanes<'frame, 'stage, 'node> {
             format!("{}/Wr{leg}", self.tag),
             format!("{}/Wi{leg}", self.tag),
         );
-        let real = self.stage.bind_words(&real_name, &count, real_words)?;
-        let imag = self.stage.bind_words(&imag_name, &count, imag_words)?;
+        let real = self.stage.bind_codes(&real_name, &count, &real_words)?;
+        let imag = self.stage.bind_codes(&imag_name, &count, &imag_words)?;
         let axes = alloc::vec![plain_axis(self.stage.pre.len())];
         let read = |node| (node, pattern(self.stage.rank(), axes.clone()));
         Ok((read(real), read(imag)))
@@ -385,5 +385,5 @@ pub(super) fn real_signal(stage: &mut Stage<'_, '_>, input: &Value) -> Result<Va
         current = lanes.finish()?;
         blocks *= radix;
     }
-    Ok(stage.scale(current))
+    stage.scale(current)
 }

@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 use super::LowerError;
 use super::dft_pass::{Complex, Operand, Pass, Stage};
 use super::dft_radix::{pair_add, pair_sub};
-use super::dft_twiddle::root;
+use super::dft_twiddle::root_codes;
+use proxima_numeric::wide::neg;
 
 /// `wal[index]`: the direction-signed table root of one index, and its negated imaginary part.
 struct Weight {
@@ -27,12 +28,13 @@ fn weights(
     let length: usize = stage.factors.iter().product();
     let mut table = Vec::new();
     for index in 1..radix {
-        let (cosine, sine) = root(stage.node, index * blocks * ido, length)?;
-        let directed = stage.directed(sine);
+        let (cosine, sine) = root_codes(stage, index * blocks * ido, length)?;
+        let directed = stage.directed_code(sine);
+        let minus_directed = neg(&stage.layout, directed);
         table.push(Weight {
-            cosine: stage.scalar(cosine),
-            sine: stage.scalar(directed),
-            minus_sine: stage.scalar(-directed),
+            cosine: stage.scalar_code(cosine)?,
+            sine: stage.scalar_code(directed)?,
+            minus_sine: stage.scalar_code(minus_directed)?,
         });
     }
     Ok(table)

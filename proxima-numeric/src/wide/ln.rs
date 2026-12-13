@@ -10,8 +10,8 @@ use super::pack::{
 use crate::float_layout::FloatLayout;
 use crate::narrow_fields::quiet_bit;
 
-const FRACTION_BITS: u32 = 104;
-const ONE: u128 = 1u128 << FRACTION_BITS;
+pub(super) const FRACTION_BITS: u32 = 104;
+pub(super) const ONE: u128 = 1u128 << FRACTION_BITS;
 const TRIM_BITS: i64 = 120;
 
 fn mul_full(left: u128, right: u128) -> (u128, u128) {
@@ -33,7 +33,7 @@ fn shift_down(high: u128, low: u128, shift: u32) -> u128 {
     }
 }
 
-fn mul_fixed(left: u128, right: u128) -> u128 {
+pub(super) fn mul_fixed(left: u128, right: u128) -> u128 {
     let (high, low) = mul_full(left, right);
     shift_down(high, low, FRACTION_BITS)
 }

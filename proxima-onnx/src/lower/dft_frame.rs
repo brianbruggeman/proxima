@@ -71,19 +71,23 @@ pub(super) fn lower_planned(
     let input = materialize_view(program, node, found)?;
     let dtype = dtype_or_error(program, input.node, node)?;
     let length = spec.length as usize;
+    let (codec, [layout, host]) = table_codec(node, dtype)?;
     let mut stage = Stage {
         program,
         fold,
         node,
-        codec: table_codec(node, dtype)?,
+        codec,
+        layout,
+        host,
         dtype,
         forward: !spec.inverse,
         scope: spec.output.to_string(),
         pre: spec.shape[..spec.axis].to_vec(),
         post: spec.shape[spec.axis + 1..spec.shape.len() - 1].to_vec(),
         factors: dft_plan::factorize(length),
-        fct: spec.inverse.then(|| 1.0 / length as ConstantLiteral),
+        fct: None,
     };
+    stage.fct = spec.inverse.then(|| stage.ratio_code(1, length as u128));
     let output = planned(&mut stage, &input, (spec, route))?;
     bind_output(values, node, 0, output.node, output.shape);
     Ok(())

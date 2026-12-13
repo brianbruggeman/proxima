@@ -95,7 +95,7 @@ fn radf2(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
 
 fn radf3(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
     let ido = lanes.shape.ido;
-    let (taur, taui) = root(lanes.stage.node, 1, 3)?;
+    let (taur, taui) = root(lanes.stage, 1, 3)?;
     let (taur, taui) = (lanes.stage.scalar(taur), lanes.stage.scalar(taui));
     let (zero, one, two) = (lanes.head(0), lanes.head(1), lanes.head(2));
     let cr2 = lanes.stage.add(&one, &two);
@@ -166,7 +166,7 @@ fn radf4(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
 /// The `ido` even block of `radf4`: `ti1 = -hsqt2*(c1 + c3)`, `tr1 = hsqt2*(c1 - c3)`.
 fn radf4_tail(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
     let ido = lanes.shape.ido;
-    let (hsqt2, _) = root(lanes.stage.node, 1, 8)?;
+    let (hsqt2, _) = root(lanes.stage, 1, 8)?;
     let (plus, minus) = (lanes.stage.scalar(hsqt2), lanes.stage.scalar(-hsqt2));
     let tails = [lanes.tail(0), lanes.tail(1), lanes.tail(2), lanes.tail(3)];
     let sum = lanes.stage.add(&tails[1], &tails[3]);
@@ -231,8 +231,8 @@ pub(super) struct Weights {
 }
 
 pub(super) fn weights(stage: &mut Stage<'_, '_>) -> Result<Weights, LowerError> {
-    let (tr11, ti11) = root(stage.node, 1, 5)?;
-    let (tr12, ti12) = root(stage.node, 2, 5)?;
+    let (tr11, ti11) = root(stage, 1, 5)?;
+    let (tr12, ti12) = root(stage, 2, 5)?;
     Ok(Weights {
         tr11: stage.scalar(tr11),
         ti11: stage.scalar(ti11),

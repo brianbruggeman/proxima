@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::LowerError;
 use super::dft_pass::{Complex, Operand, Pass, Stage};
 use super::dft_radix::{pair_add, pair_sub};
-use super::dft_twiddle::root;
+use super::dft_twiddle::root_codes;
 
 const RADIX: usize = 8;
 
@@ -48,8 +48,8 @@ fn in_place(stage: &mut Stage<'_, '_>, first: &Complex, second: &Complex) -> (Co
 }
 
 pub(super) fn pass8(stage: &mut Stage<'_, '_>, pass: &Pass) -> Result<Vec<Complex>, LowerError> {
-    let (half, _) = root(stage.node, 1, RADIX)?;
-    let root_half = stage.scalar(half);
+    let (half, _) = root_codes(stage, 1, RADIX)?;
+    let root_half = stage.scalar_code(half)?;
     let taps: Vec<Complex> = (0..RADIX).map(|leg| stage.read(pass, leg)).collect();
     let (odd_one, odd_five) = (
         pair_add(stage, &taps[1], &taps[5]),

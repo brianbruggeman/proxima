@@ -20,7 +20,7 @@ pub(super) fn table(lanes: &mut Lanes<'_, '_, '_>) -> Result<Vec<Complex>, Lower
     let mut entries = Vec::new();
     for index in 0..radix {
         let folded = index.min(radix - index);
-        let (cosine, sine) = root(lanes.stage.node, folded * (length / radix), length)?;
+        let (cosine, sine) = root(lanes.stage, folded * (length / radix), length)?;
         let signed = if index > radix - index { -sine } else { sine };
         entries.push((lanes.stage.scalar(cosine), lanes.stage.scalar(signed)));
     }

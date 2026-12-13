@@ -12,6 +12,7 @@
 mod ln;
 mod pack;
 mod sum;
+mod trig;
 
 use core::cmp::Ordering;
 
@@ -25,6 +26,7 @@ use pack::{
 pub use ln::ln;
 pub use pack::wide_supported;
 pub use sum::add;
+pub use trig::eighth_turn_cos_sin;
 
 const TRIM_BITS: i64 = 120;
 const QUOTIENT_GUARD_BITS: i64 = 4;

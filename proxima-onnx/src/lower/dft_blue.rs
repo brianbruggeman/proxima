@@ -26,7 +26,7 @@ fn chirp_roots(stage: &Stage<'_, '_>, length: usize) -> Result<Vec<Pair>, LowerE
         if coeff >= 2 * length {
             coeff -= 2 * length;
         }
-        roots.push(root(stage.node, coeff, 2 * length)?);
+        roots.push(root(stage, coeff, 2 * length)?);
     }
     Ok(roots)
 }
@@ -171,5 +171,5 @@ pub(super) fn bluestein(
     let cropped = stage.crop(&restored, axis, length as u64);
     let weighted = stage.pointwise(&cropped, &chirp, direction)?;
     stage.fct = fct;
-    Ok(stage.scale(weighted))
+    stage.scale(weighted)
 }

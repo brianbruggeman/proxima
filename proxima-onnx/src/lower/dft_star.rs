@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use super::LowerError;
 use super::dft_pass::{Complex, Operand, Pass, Stage};
 use super::dft_radix::{pair_add, pair_sub};
-use super::dft_twiddle::root;
+use super::dft_twiddle::root_codes;
 use super::extra::reject;
 
 /// `tw1r..twHr` and the direction-signed `tw1i..twHi` for `H = radix / 2` as scalar operands.
@@ -19,9 +19,9 @@ fn constants(
 ) -> Result<Vec<(Operand, Operand)>, LowerError> {
     let mut found = Vec::new();
     for index in 1..=radix / 2 {
-        let (cosine, sine) = root(stage.node, index, radix)?;
-        let directed = stage.directed(sine);
-        found.push((stage.scalar(cosine), stage.scalar(directed)));
+        let (cosine, sine) = root_codes(stage, index, radix)?;
+        let directed = stage.directed_code(sine);
+        found.push((stage.scalar_code(cosine)?, stage.scalar_code(directed)?));
     }
     Ok(found)
 }

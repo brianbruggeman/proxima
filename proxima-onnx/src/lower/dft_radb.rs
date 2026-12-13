@@ -74,7 +74,7 @@ fn radb2(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
 
 fn radb3(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
     let ido = lanes.shape.ido;
-    let (taur, taui) = root(lanes.stage.node, 1, 3)?;
+    let (taur, taui) = root(lanes.stage, 1, 3)?;
     let (zero, side, tail) = (lanes.head(0), lanes.head(2), lanes.tail(1));
     let stage = &mut *lanes.stage;
     let (taur, double_taui) = (stage.scalar(taur), stage.scalar(taui + taui));
@@ -142,7 +142,7 @@ fn radb4(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
 /// The `ido` even block of `radb4`, `sqrt2 = 2 * hsqt2`.
 fn radb4_tail(lanes: &mut Lanes<'_, '_, '_>) -> Result<(), LowerError> {
     let ido = lanes.shape.ido;
-    let (hsqt2, _) = root(lanes.stage.node, 1, 8)?;
+    let (hsqt2, _) = root(lanes.stage, 1, 8)?;
     let sqrt2 = hsqt2 + hsqt2;
     let (plus, minus) = (lanes.stage.scalar(sqrt2), lanes.stage.scalar(-sqrt2));
     let (head_one, head_three) = (lanes.head(1), lanes.head(3));

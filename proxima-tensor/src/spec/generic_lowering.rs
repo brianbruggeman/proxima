@@ -18,12 +18,13 @@ use alloc::vec::Vec;
 use crate::error::TensorError;
 use crate::map::{self, AxisIndex, AxisTerm, IndexPattern};
 use crate::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
+use proxima_numeric::float_layout::FloatLayout;
+use proxima_numeric::wide::{eighth_turn_cos_sin, neg};
 use proxima_numeric::{DType, FormatCodec, NumericFormat, PackedRows};
 
 use super::attention_forward::append_masked_softmax_mix;
 use super::{
-    elementwise_like, input_leaf, produced_dtype_or_binary32, reduce_like,
-    scalar_constant_like,
+    elementwise_like, input_leaf, produced_dtype_or_binary32, reduce_like, scalar_constant_like,
 };
 
 fn row_mean(program: &mut Vec<Op>, x: NodeId, inv_width: NodeId) -> Result<NodeId, TensorError> {
@@ -203,12 +204,7 @@ pub fn project_rows(
 ///
 /// [`TensorError`] when a node is not part of `program`.
 pub fn gelu_tanh(program: &mut Vec<Op>, x: NodeId, full: &str) -> Result<NodeId, TensorError> {
-    let squared = elementwise_like(
-        program,
-        x,
-        ScalarOp::Multiply,
-        &[(x, full), (x, full)],
-    )?;
+    let squared = elementwise_like(program, x, ScalarOp::Multiply, &[(x, full), (x, full)])?;
     let cubic = elementwise_like(
         program,
         x,
@@ -404,7 +400,15 @@ pub fn gather_axis(
         axes,
     };
     let index_map = map::projection(rank, &[gathered_dim]);
-    super::gather_computed(program, source, indices, index_map, base, gathered_dim, dtype)
+    super::gather_computed(
+        program,
+        source,
+        indices,
+        index_map,
+        base,
+        gathered_dim,
+        dtype,
+    )
 }
 
 /// [`gather_axis`] on a node's leading axis, keeping `trailing_rank` further
@@ -922,19 +926,13 @@ pub fn non_causal_attention_halves(
         program,
         q_even,
         ScalarOp::Multiply,
-        &[
-            (q_even, "sup->sugp"),
-            (single_group, "g->sugp"),
-        ],
+        &[(q_even, "sup->sugp"), (single_group, "g->sugp")],
     )?;
     let odd_grouped = elementwise_like(
         program,
         q_odd,
         ScalarOp::Multiply,
-        &[
-            (q_odd, "sup->sugp"),
-            (single_group, "g->sugp"),
-        ],
+        &[(q_odd, "sup->sugp"), (single_group, "g->sugp")],
     )?;
     let even_product = elementwise_like(
         program,
@@ -1045,6 +1043,22 @@ fn encode_table(values: &[f32], dtype: DType) -> Result<Vec<u8>, TensorError> {
     let codec = FormatCodec::for_format(&format).ok_or(unsupported.clone())?;
     let mut bytes = alloc::vec![0u8; codec.packed_len(values.len()).ok_or(unsupported)?];
     codec.encode(values, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn encode_wide_table(
+    codes: &[u64],
+    layout: &FloatLayout,
+    dtype: DType,
+) -> Result<Vec<u8>, TensorError> {
+    let unsupported = TensorError::NotLowerable {
+        node: NodeId(0),
+        reason: "stft table dtype has no wide codec",
+    };
+    let format = dtype.format().ok_or(unsupported.clone())?;
+    let codec = FormatCodec::for_format(&format).ok_or(unsupported.clone())?;
+    let mut bytes = alloc::vec![0u8; codec.packed_len(codes.len()).ok_or(unsupported)?];
+    codec.encode_wide(codes, layout, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -1250,22 +1264,22 @@ impl StftLogMelConfig {
 /// `(cos, sin)` of `2*pi*numerator/denominator`, folded into the first octant by pocketfft's
 /// `sincos_2pibyn` integer reduction (pocketfft_hdronly.h:306-338), so quarter turns are exact
 /// and the sign and the cos/sin swap are decided by integers. One double `cos` and `sin` of the
-/// reduced angle (`pi/4` is `atan(1)`), rounded once to the word `encode_table` takes. The
-/// header's `v1*v2` two-table product is not ported: it differs from this word only within a few
-/// double ulps of a rounding midpoint. `None` when `denominator` is zero or a reduced angle
-/// exceeds `u32`.
+/// reduced angle come from `proxima_numeric::wide::eighth_turn_cos_sin`, each rounded once into
+/// `layout` and returned as codes of that layout, so a table in a bound dtype never passes through
+/// a narrower value. The header's `v1*v2` two-table product is not ported: it differs from this
+/// word only within a few ulps of a rounding midpoint. `None` when `denominator` is zero or a
+/// reduced angle exceeds `u32`.
 ///
-/// Compose it with `encode_table` for a table in a bound dtype; [`stft_tables`] does.
+/// Compose it with `encode_wide_table` for a table in a bound dtype; [`stft_tables`] does.
 #[must_use]
-pub fn unit_root(numerator: u64, denominator: u32) -> Option<(f32, f32)> {
+pub fn unit_root(layout: &FloatLayout, numerator: u64, denominator: u32) -> Option<(u64, u64)> {
     let span = u64::from(denominator);
     let index = numerator.checked_rem(span)?;
     let mirrored = 2 * index > span;
     let (quadrant, low, reach) = fold_octant(if mirrored { span - index } else { index }, span);
-    let unit = libm::atan(1.0) / f64::from(denominator);
-    let angle = f64::from(u32::try_from(reach).ok()?) * unit;
-    let (cosine, sine) = rotate(quadrant, low, libm::cos(angle), libm::sin(angle));
-    Some((cosine as f32, if mirrored { -sine } else { sine } as f32))
+    let (cosine, sine) = eighth_turn_cos_sin(layout, u32::try_from(reach).ok()?, denominator)?;
+    let (cosine, sine) = rotate(layout, quadrant, low, (cosine, sine));
+    Some((cosine, if mirrored { neg(layout, sine) } else { sine }))
 }
 
 fn fold_octant(index: u64, span: u64) -> (u8, bool, u64) {
@@ -1288,21 +1302,17 @@ fn fold_octant(index: u64, span: u64) -> (u8, bool, u64) {
     }
 }
 
-fn rotate<Number: core::ops::Neg<Output = Number>>(
-    quadrant: u8,
-    low: bool,
-    cosine: Number,
-    sine: Number,
-) -> (Number, Number) {
+fn rotate(layout: &FloatLayout, quadrant: u8, low: bool, (cosine, sine): (u64, u64)) -> (u64, u64) {
+    let (minus_cosine, minus_sine) = (neg(layout, cosine), neg(layout, sine));
     match (quadrant, low) {
         (0, true) => (cosine, sine),
         (0, false) => (sine, cosine),
-        (1, true) => (-sine, cosine),
-        (1, false) => (-cosine, sine),
-        (2, true) => (cosine, -sine),
-        (2, false) => (sine, -cosine),
-        (_, true) => (-sine, -cosine),
-        (_, false) => (-cosine, -sine),
+        (1, true) => (minus_sine, cosine),
+        (1, false) => (minus_cosine, sine),
+        (2, true) => (cosine, minus_sine),
+        (2, false) => (sine, minus_cosine),
+        (_, true) => (minus_sine, minus_cosine),
+        (_, false) => (minus_cosine, minus_sine),
     }
 }
 
@@ -1321,23 +1331,29 @@ pub fn stft_tables(config: &StftLogMelConfig, dtype: DType) -> Result<StftTables
             reason: "stft needs n_fft >= 2",
         });
     }
+    let layout = dtype
+        .format()
+        .and_then(|format| format.element_layout())
+        .ok_or(TensorError::NotLowerable {
+            node: NodeId(0),
+            reason: "stft table dtype is not a scalar layout",
+        })?;
     let (mut cos, mut sin) = (Vec::new(), Vec::new());
     for tap in 0..config.n_fft {
         for bin in 0..config.bins() {
-            let (cosine, sine) = unit_root(u64::from(tap) * u64::from(bin), config.n_fft).ok_or(
-                TensorError::NotLowerable {
+            let (cosine, sine) = unit_root(&layout, u64::from(tap) * u64::from(bin), config.n_fft)
+                .ok_or(TensorError::NotLowerable {
                     node: NodeId(0),
                     reason: "stft table angle is outside the unit-root range",
-                },
-            )?;
+                })?;
             cos.push(cosine);
             sin.push(sine);
         }
     }
     Ok(StftTables {
         window: encode_table(&config.window_values(), dtype)?,
-        cos: encode_table(&cos, dtype)?,
-        sin: encode_table(&sin, dtype)?,
+        cos: encode_wide_table(&cos, &layout, dtype)?,
+        sin: encode_wide_table(&sin, &layout, dtype)?,
     })
 }
 
@@ -1824,7 +1840,10 @@ pub fn non_causal_attention_heads(
     let same = alloc::format!("{score_axes}->{score_axes}");
     let row = alloc::format!("{kept}s->{score_axes}");
     let broadcast = alloc::format!("{score_axes}->{score_axes}{value}");
-    let value_map = alloc::format!("t{}->{score_axes}{value}", comma(&alloc::format!("{kept}{value}")));
+    let value_map = alloc::format!(
+        "t{}->{score_axes}{value}",
+        comma(&alloc::format!("{kept}{value}"))
+    );
     let attended_in = alloc::format!("{score_axes}{value}->{score_axes}{value}");
     let attended_out = alloc::format!("{kept}s{value}->{score_axes}{value}");
     // `[{kept}, s, value]` is the order this reduce produces; the caller reads
@@ -1841,7 +1860,10 @@ pub fn non_causal_attention_heads(
             program,
             query_node,
             ScalarOp::Multiply,
-            &[(query_node, query_shape.as_str()), (inv_sqrt_head_dim, query_scalar.as_str())],
+            &[
+                (query_node, query_shape.as_str()),
+                (inv_sqrt_head_dim, query_scalar.as_str()),
+            ],
         )?;
         scaled.push((scaled_query, key_node));
     }
@@ -1865,7 +1887,9 @@ pub fn non_causal_attention_heads(
             scores_out.as_str(),
         )?);
     }
-    let q_even = scaled.first().map_or(first_query, |&(scaled_query, _)| scaled_query);
+    let q_even = scaled
+        .first()
+        .map_or(first_query, |&(scaled_query, _)| scaled_query);
     let Some((&head, rest)) = term_scores.split_first() else {
         return Err(TensorError::NotLowerable {
             node: v,
@@ -1925,10 +1949,7 @@ pub fn non_causal_attention_heads(
         program,
         q_even,
         ScalarOp::Multiply,
-        &[
-            (probabilities, broadcast.as_str()),
-            (v, value_map.as_str()),
-        ],
+        &[(probabilities, broadcast.as_str()), (v, value_map.as_str())],
     )?;
     let attended = reduce_like(
         program,
@@ -1961,8 +1982,14 @@ mod unit_root_tests {
     const SIGN_BIT: u32 = 0x8000_0000;
 
     fn words(numerator: u64, denominator: u32) -> (u32, u32) {
-        let (cosine, sine) = unit_root(numerator, denominator).expect("denominator is nonzero");
-        (cosine.to_bits(), sine.to_bits())
+        let layout = NumericFormat::host_element().element_layout();
+        let found = unit_root(
+            &layout.expect("the host element is scalar"),
+            numerator,
+            denominator,
+        );
+        let (cosine, sine) = found.expect("denominator is nonzero");
+        (cosine as u32, sine as u32)
     }
 
     #[test]
@@ -2008,7 +2035,11 @@ mod unit_root_tests {
 
     #[test]
     fn a_zero_denominator_has_no_root() {
-        assert_eq!(unit_root(3, 0), None);
+        let layout = NumericFormat::host_element().element_layout();
+        assert_eq!(
+            unit_root(&layout.expect("the host element is scalar"), 3, 0),
+            None
+        );
     }
 }
 
@@ -2067,9 +2098,11 @@ mod window_and_group_norm_tests {
             })
             .collect();
         assert_eq!(constants, [expected]);
-        assert!(program[before..].iter().all(
-            |op| !matches!(op, Op::Constant { dtype, .. } if *dtype != host_dtype())
-        ));
+        assert!(
+            program[before..]
+                .iter()
+                .all(|op| !matches!(op, Op::Constant { dtype, .. } if *dtype != host_dtype()))
+        );
     }
 }
 

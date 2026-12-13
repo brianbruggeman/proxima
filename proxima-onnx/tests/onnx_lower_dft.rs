@@ -254,21 +254,6 @@ fn two_point_graph<'a>(signal: TensorProto<'a>) -> GraphProto<'a> {
 }
 
 #[test]
-fn a_double_precision_dft_is_refused_with_its_dtype() {
-    let signal = TensorProto {
-        dims: vec![1, 2, 2],
-        data_type: 11,
-        double_data: vec![1.0, 0.5, -2.0, 0.25],
-        name: "x",
-        ..TensorProto::default()
-    };
-    let error = evaluate(&two_point_graph(signal)).expect_err("the codec cannot carry the tables");
-    let message = format!("{error}");
-    assert!(message.contains("PROXIMAONNX-195"), "{message}");
-    assert!(message.contains("DFT of"), "{message}");
-}
-
-#[test]
 fn altered_control_the_same_signal_in_single_precision_lowers() {
     let signal = TensorProto {
         dims: vec![1, 2, 2],

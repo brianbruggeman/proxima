@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::iter::{once, repeat_n};
 
+use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{DType, FormatCodec};
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, NodeId, Op, ScalarOp};
@@ -34,6 +35,8 @@ pub(super) struct Stage<'frame, 'node> {
     pub(super) fold: &'frame mut FoldState,
     pub(super) node: &'frame NodeProto<'node>,
     pub(super) codec: FormatCodec,
+    pub(super) layout: FloatLayout,
+    pub(super) host: FloatLayout,
     pub(super) dtype: DType,
     pub(super) forward: bool,
     pub(super) scope: String,
@@ -41,7 +44,7 @@ pub(super) struct Stage<'frame, 'node> {
     pub(super) post: Vec<u64>,
     pub(super) factors: Vec<usize>,
     /// The `fct` argument of pocketfft's `exec`: `1/n` for an inverse, none for a plain pass run.
-    pub(super) fct: Option<ConstantLiteral>,
+    pub(super) fct: Option<u64>,
 }
 
 /// One pass: the index `step` of its radix factor, where that digit sits in `phys` (the factor
@@ -141,11 +144,6 @@ impl Stage<'_, '_> {
             true => (imag.clone(), self.negate(real)),
             false => (self.negate(imag), real.clone()),
         }
-    }
-
-    /// `(fwd ? -1 : 1) * word`: the header's direction sign on an imaginary constant.
-    pub(super) fn directed(&self, word: ConstantLiteral) -> ConstantLiteral {
-        if self.forward { -word } else { word }
     }
 
     /// The digit axis of the physical digit at `index` among a leg's iteration axes, which are
@@ -310,18 +308,18 @@ impl Stage<'_, '_> {
     }
 
     /// `c[i] * fct` after the passes: `Some` only for the transform's own normalization.
-    pub(super) fn scale(&mut self, value: Value) -> Value {
+    pub(super) fn scale(&mut self, value: Value) -> Result<Value, LowerError> {
         let Some(fct) = self.fct else {
-            return value;
+            return Ok(value);
         };
-        let factor = self.scalar(fct);
+        let factor = self.scalar_code(fct)?;
         let source = self.ident(value.node);
         let node = build_elementwise(
             self.program,
             ScalarOp::Multiply,
             alloc::vec![source, factor],
         );
-        plain_value(node, value.shape)
+        Ok(plain_value(node, value.shape))
     }
 
     fn merge_digits(&mut self, value: Value, logical: Vec<u64>) -> Result<Value, LowerError> {
@@ -352,7 +350,7 @@ impl Stage<'_, '_> {
         for step in 0..self.factors.len() {
             (current, phys) = self.run_pass(&current, &phys, step)?;
         }
-        let scaled = self.scale(current);
+        let scaled = self.scale(current)?;
         self.merge_digits(scaled, input.shape.clone())
     }
 }

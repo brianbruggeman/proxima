@@ -10,7 +10,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_numeric::wide::{add, cmp, div, from_ratio, ln, mul, neg, sqrt, sub, wide_supported};
+use proxima_numeric::wide::{
+    add, cmp, div, eighth_turn_cos_sin, from_ratio, ln, mul, neg, sqrt, sub, wide_supported,
+};
 
 fn layout(name: &str) -> FloatLayout {
     let table: BTreeMap<String, FloatLayout> =
@@ -301,4 +303,32 @@ fn the_log_of_the_specials_follows_ieee() {
     assert!(cmp(&wide, ln(&wide, neg(&wide, wide_ratio(1, 1))), 0).is_none());
     assert!(cmp(&wide, ln(&wide, neg(&wide, infinity)), 0).is_none());
     assert!(cmp(&wide, ln(&wide, wide_ratio(0, 0)), 0).is_none());
+}
+
+#[test]
+fn an_eighth_of_a_turn_has_the_correctly_rounded_root_half_for_both_cosine_and_sine() {
+    let found = eighth_turn_cos_sin(&layout("wide"), 1, 1).expect("the span is nonzero");
+
+    expect_word(found.0, 0x3FE6_A09E_667F_3BCD);
+    expect_word(found.1, 0x3FE6_A09E_667F_3BCD);
+}
+
+#[test]
+fn half_an_eighth_of_a_turn_is_pi_over_eight_in_both_layouts() {
+    let wide = eighth_turn_cos_sin(&layout("wide"), 1, 2).expect("the span is nonzero");
+    let narrow = eighth_turn_cos_sin(&layout("narrow"), 1, 2).expect("the span is nonzero");
+
+    expect_word(wide.0, 0x3FED_906B_CF32_8D46);
+    expect_word(wide.1, 0x3FD8_7DE2_A6AE_A963);
+    expect_word(narrow.0, 0x3F6C_835E);
+    expect_word(narrow.1, 0x3EC3_EF15);
+}
+
+#[test]
+fn a_zero_reach_is_exactly_one_and_zero_and_a_zero_span_has_no_angle() {
+    let found = eighth_turn_cos_sin(&layout("wide"), 0, 5).expect("the span is nonzero");
+
+    expect_word(found.0, 0x3FF0_0000_0000_0000);
+    expect_word(found.1, 0);
+    assert_eq!(eighth_turn_cos_sin(&layout("wide"), 1, 0), None);
 }

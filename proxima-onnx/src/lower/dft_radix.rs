@@ -10,7 +10,7 @@ use super::dft_generic::generic;
 use super::dft_octal::pass8;
 use super::dft_pass::{Complex, Pass, Stage};
 use super::dft_star::star;
-use super::dft_twiddle::root;
+use super::dft_twiddle::root_codes;
 
 const RADIX_TWO: usize = 2;
 const RADIX_THREE: usize = 3;
@@ -47,9 +47,9 @@ fn pass2(stage: &mut Stage<'_, '_>, pass: &Pass) -> Vec<Complex> {
 
 /// `POCKETFFT_PREP3` and `PARTSTEP3`: `ca = t0 + t1*tw1r`, `cb = {-t2.i*tw1i, t2.r*tw1i}`.
 fn pass3(stage: &mut Stage<'_, '_>, pass: &Pass) -> Result<Vec<Complex>, LowerError> {
-    let (cosine, sine) = root(stage.node, 1, RADIX_THREE)?;
-    let directed = stage.directed(sine);
-    let (twr, twi) = (stage.scalar(cosine), stage.scalar(directed));
+    let (cosine, sine) = root_codes(stage, 1, RADIX_THREE)?;
+    let directed = stage.directed_code(sine);
+    let (twr, twi) = (stage.scalar_code(cosine)?, stage.scalar_code(directed)?);
     let base = stage.read(pass, 0);
     let (first, second) = (stage.read(pass, 1), stage.read(pass, 2));
     let (sum, difference) = (
