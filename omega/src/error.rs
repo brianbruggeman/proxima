@@ -93,6 +93,14 @@ pub enum EmitError {
     )]
     ScatterNotSupported { node: NodeId },
 
+    /// A reduce reached an emitter with no [`proxima_tensor::BoundOp::cooperative_dispatch`]:
+    /// `lower` never ran on it, or ran before its extents were final. Refused rather than read as
+    /// serial, because the serial body into a cooperative launch leaves outputs unwritten.
+    #[error(
+        "node {node} is a reduce `lower` never scheduled, so its cooperative dispatch is unknown"
+    )]
+    ReduceScheduleNotLowered { node: NodeId },
+
     /// `wgsl`/`cuda` still reject every [`proxima_tensor::BoundOpKind::GatedDeltaNet`]
     /// bind with this error -- `crate::msl::render_gated_delta_net` is the
     /// only renderer that emits a kernel for it so far, the same

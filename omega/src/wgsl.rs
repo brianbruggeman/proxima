@@ -318,7 +318,7 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
 
 /// Whether `resolved` takes the SIMD-group-cooperative reduce path instead
 /// of the one-thread-per-output serial fold — the WGSL counterpart of
-/// `crate::msl::reduce_is_cooperative_dispatch`: a `Keep::Reduce` fold, associative
+/// `BoundOp::cooperative_dispatch`: a `Keep::Reduce` fold, associative
 /// reduce op, policy and device width all decided by `lower`
 /// ([`BoundOp::reduce_folds_as_tree`]); the two gates left here are limits of
 /// what this renderer can spell: no broadcast epilogue, and no gathered operand (a

@@ -7046,7 +7046,12 @@ pub(super) mod hazard_tracker_tests {
     /// barrier again.
     #[test]
     fn hazard_walk_over_bindings_matches_the_decode_shaped_fixtures_expected_trace() {
-        let (resolved, y_node, fused_node) = epilogue_reads_sibling_output_fixture();
+        let (mut resolved, y_node, fused_node) = epilogue_reads_sibling_output_fixture();
+        crate::lowering::lower(
+            &mut resolved,
+            NumericPolicy::default(),
+            &crate::msl::executes(),
+        );
         let mut hazards: HazardTracker<NodeId> = HazardTracker::new();
 
         let mut barrier_by_node = std::collections::BTreeMap::new();

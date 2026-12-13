@@ -214,7 +214,7 @@ pub struct Kernel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridSpec {
     pub threads: u64,
-    /// `Some(SIMD_WIDTH)` for a cooperative reduce (see `reduce_is_cooperative_dispatch`):
+    /// `Some(SIMD_WIDTH)` for a cooperative reduce (see `lowered_cooperative_dispatch`):
     /// the driver must dispatch threadgroups exactly this wide so every
     /// SIMD-group boundary lands on an output-element boundary (`gid / SIMD_WIDTH`
     /// is only a valid output index under that alignment — see

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const BACKEND_DECISIONS: usize = 4;
+const BACKEND_DECISIONS: usize = 3;
 const KERNEL_BODY_FILES: usize = 18;
 const INFER_SITES: usize = 18;
 const BIND_SITES: usize = 5;
@@ -31,7 +31,7 @@ const fn site(
     }
 }
 
-const DECISION_SITES: [DecisionSite; 4] = [
+const DECISION_SITES: [DecisionSite; 3] = [
     site("2.5", &[MSL_EMIT], "fn grid_spec_with_tile_height("),
     site("2.5", &[MSL_EMIT], "fn metal_specialization("),
     site(
@@ -39,7 +39,6 @@ const DECISION_SITES: [DecisionSite; 4] = [
         &["omega/src/msl/index_narrowing.rs"],
         "fn index_family(",
     ),
-    site("2.1", &[MSL_EMIT], "fn reduce_is_cooperative_dispatch("),
 ];
 
 const KERNEL_TOKENS: [&str; 19] = [

@@ -127,7 +127,7 @@ fn tiled_gemm_reach_fits(
         .extents
         .iter()
         .all(|extent| (1..=INDEX32_REACH_LIMIT).contains(extent));
-    let launch_fits = grid_threads(resolved, quantized, numeric_policy, false, knobs)
+    let launch_fits = grid_threads(resolved, quantized, numeric_policy, knobs)
         .is_ok_and(index32_reach_fits)
         && index32_reach_fits(grid_depth_for(resolved, quantized, knobs));
     element_reach_fits

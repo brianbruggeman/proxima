@@ -26,6 +26,23 @@ The backend is picked at `omega/src/backend.rs:1376` (`match engine`) and `:1391
 | render::<Dialect> | spelling only | `render/` spells per-format decode, encode and dot only (3 dialects: `msl/dialect.rs:19`, `backend/cuda/dialect.rs:61`, `backend/wgpu/dialect.rs:30`). About 32 backend files still write kernel bodies: 19 in `msl/`, 12 in CUDA plus `cuda_cached_attention_tiled_paired_128.cu`, and `wgsl.rs` (a `push_str` census, not a per-file read) |
 | driver.run | buffers and launch | drivers also emit: CUDA `emit_and_pack` (`cuda_driver.rs:2456`, emits at `:2469`), Metal on pipeline miss (`metal/pipeline_buffers_upload.rs:330,471`) and at plan (`device_buffers_arena_plan.rs:1331`), WGSL at plan validation, `kernel_identities` and execute (`wgpu_driver.rs:484,697,1370`); Metal-only post-plan mutators (`backend.rs:2367-2440`); `fill_candidate_identity` (`backend.rs:1394`) no longer re-infers or re-binds (4.3) |
 
+## Status after metal reads the lowered reduce dispatch (range dbfcfe1d5..this commit, 2026-12-13)
+
+Counts from `omega/tests/backend_last_counts.rs:4-7` at HEAD (baseline -> now -> target): backend decisions 31 -> 3 -> 0, kernel-body files 39 -> 18 -> 0, infer sites 33 -> 18 -> 1, bind sites 12 -> 5 -> 1. Against the dbfcfe1d5 section below: decisions 14 -> 3, the other three unchanged. The backend-last counts sum on origin main 45 -> 44 once this commit lands. This section records state; it changes no code.
+
+| stage | state |
+|---|---|
+| order (backend last) | done at the entry: 1.6/L6 `78e8e08e463`; unchanged in this range |
+| infer once | open: 18 sites; unchanged in this range |
+| bind once | open: 5 sites; unchanged in this range |
+| facts | partial: `device_facts` (L1); Metal states its tiled gemm facts (`2a134315f`); 1.1 open |
+| lower | partial: `lower` writes the Metal contraction tile (`979f95b10`, Metal `94e373bd1`), the attention row schedule (`dab22fb6c`, Metal `d1a6b0c81`), the dense batched contraction tile (`890ce53dc`, Metal `b052e6d52`), the CUDA launch fields (`79e774ac8`, CUDA `34e2b40b6`), the cpu packed dot schedule, fused decode and activation dot (`34490e308`, `78e71984a`, `45e459688`, `24e4dbf2f`, `4800d86e3`, `0a86621fc`), the position fold (`d5cfc279f`) and the cooperative reduce dispatch (`a29f80830`, Metal reads it in this commit, refusing a reduce `lower` never scheduled); 3 counted backend functions still exist |
+| cache | done (L5); 5.2 unticked; unchanged in this range |
+| render | open: kernel-body files 18; unchanged in this range |
+| driver.run | open: 4.1, 4.2; the planner and driver take their settings at creation (`d70f179f5`, `b2a618dfe`, `49940214e`) |
+
+Remaining 3 decision rows by TASKS id: 2.5 has 2 (grid spec tile height, `metal_specialization`), 2.7 has 1 (`index_family`).
+
 ## Status at dbfcfe1d5 (origin main, 2026-12-12)
 
 Counts from `omega/tests/backend_last_counts.rs:4-12` at HEAD (baseline -> now -> target): backend decisions 31 -> 14 -> 0, kernel-body files 39 -> 18 -> 0, infer sites 33 -> 18 -> 1, bind sites 12 -> 5 -> 1. Against the 436dc6ae2 section below: decisions 22 -> 14, the other three unchanged. The backend-last counts sum on origin main 68 -> 55. This section records state; it changes no code.

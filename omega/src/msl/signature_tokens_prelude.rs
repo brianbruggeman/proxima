@@ -28,14 +28,12 @@ pub(super) fn grid_threads(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
-    expert_source_mode: bool,
     knobs: &EmitKnobs,
 ) -> Result<u64, EmitError> {
     grid_threads_with_schedule(
         resolved,
         quantized,
         numeric_policy,
-        expert_source_mode,
         AttentionRowSchedule::legacy(),
         knobs,
     )
@@ -45,7 +43,6 @@ pub(super) fn grid_threads_with_schedule(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
-    expert_source_mode: bool,
     schedule: AttentionRowSchedule,
     knobs: &EmitKnobs,
 ) -> Result<u64, EmitError> {
@@ -224,8 +221,7 @@ pub(super) fn grid_threads_with_schedule(
                 // factor to `1`, the byte-identical single-row shape.
                 let (base, split) = packed_row_dispatch(resolved, block)?;
                 checked_product(resolved.node, [base, SIMD_WIDTH, split])?
-            } else if reduce_is_cooperative_dispatch(resolved, quantized, expert_source_mode, knobs)
-            {
+            } else if lowered_cooperative_dispatch(resolved)? {
                 // one cooperative-reduce threadgroup per output element,
                 // `cooperative_reduce_width` lanes wide (SIMD_WIDTH when the
                 // facts grant no widening) — see that function's own doc
@@ -248,13 +244,7 @@ pub(super) fn grid_threads_with_schedule(
         #[cfg(feature = "metal-moe-mul-mat-id")]
         BoundOpKind::RoundBatchedReduce { .. } => {
             let round_zero = round_zero_reduce_bound(resolved);
-            return grid_threads(
-                &round_zero,
-                quantized,
-                numeric_policy,
-                expert_source_mode,
-                knobs,
-            );
+            return grid_threads(&round_zero, quantized, numeric_policy, knobs);
         }
         #[cfg(not(feature = "metal-moe-mul-mat-id"))]
         BoundOpKind::RoundBatchedReduce { .. } => {

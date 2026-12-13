@@ -1586,7 +1586,6 @@ pub(super) fn coord_index32_active(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     row_schedule: AttentionRowSchedule,
-    expert_source_mode: bool,
 ) -> Result<bool, EmitError> {
     if !knobs.coord_index32 {
         return Ok(false);
@@ -1638,8 +1637,7 @@ pub(super) fn coord_index32_active(
         return Ok(expert_divide_is_rendered(resolved, output_axes, block)?
             && output_total_fits_u32(resolved));
     }
-    let cooperative =
-        reduce_is_cooperative_dispatch(resolved, quantized, expert_source_mode, knobs);
+    let cooperative = lowered_cooperative_dispatch(resolved)?;
     let coordinates_fit = if cooperative {
         coord_index32_extents_fit(resolved, output_axes)
     } else {
@@ -1924,16 +1922,15 @@ pub(super) fn metal_specialization(
         // no real `expert_source_mode` at cache-key time -- see
         // `coord_index32_active`'s own doc; the same `!weight_gathered`-style
         // reasoning does not apply here (this seam never gathers), but this
-        // function's own `reduce_is_cooperative_dispatch` call folds
-        // `expert_source_mode` into ITS OWN admission already, matching
-        // every other multi-row/coord experiment's posture at this call site.
+        // function's own `lowered_cooperative_dispatch` read carries
+        // `expert_source_mode` already (the `mixed_expert_source` marker `lower` read),
+        // matching every other multi-row/coord experiment's posture at this call site.
         coord_index32: coord_index32_active(
             resolved,
             &quantized,
             numeric_policy,
             knobs,
             row_schedule,
-            false,
         )?,
         softmax_runtime_rows: knobs.softmax_runtime_rows,
         tiled_gemm_q4_0: match &resolved.kind {
@@ -1945,9 +1942,13 @@ pub(super) fn metal_specialization(
         reduction_literal,
         // `lower` writes the extents for every serial-folding op; a cooperative dispatch (read at
         // key time with `expert_source_mode = false`, like `coord_index32_active`) never renders them
-        serial_fold_extents: resolved.reduce_static_extents.clone().filter(|_| {
-            !reduce_is_cooperative_dispatch(resolved, &quantized, false, knobs)
-        }),
+        serial_fold_extents: if matches!(resolved.kind, BoundOpKind::Reduce { .. })
+            && lowered_cooperative_dispatch(resolved)?
+        {
+            None
+        } else {
+            resolved.reduce_static_extents.clone()
+        },
         dense_batched_gemm_axes: match &resolved.kind {
             BoundOpKind::Reduce { output_axes, .. } => lowered_dense_batched_block(
                 resolved,
@@ -2239,22 +2240,9 @@ pub(crate) fn grid_spec_with_tile_height(
     knobs: &EmitKnobs,
 ) -> Result<GridSpec, EmitError> {
     let threads = if schedule == AttentionRowSchedule::legacy() {
-        grid_threads(
-            resolved,
-            quantized,
-            numeric_policy,
-            expert_source_mode,
-            knobs,
-        )?
+        grid_threads(resolved, quantized, numeric_policy, knobs)?
     } else {
-        grid_threads_with_schedule(
-            resolved,
-            quantized,
-            numeric_policy,
-            expert_source_mode,
-            schedule,
-            knobs,
-        )?
+        grid_threads_with_schedule(resolved, quantized, numeric_policy, schedule, knobs)?
     };
     let threadgroup_width = if schedule == AttentionRowSchedule::legacy() {
         tiled_gemm_threadgroup_width(resolved, quantized, numeric_policy, knobs)
@@ -2289,6 +2277,7 @@ pub(crate) fn grid_spec_with_tile_height(
 /// Whether `resolved` carries a broadcast-reduce epilogue (RMSNorm-shaped
 /// `x * inv_rms`) -- the one write tail only [`push_cooperative_reduce_tail`]
 /// renders (`render_reduce`'s own doc on `is_broadcast_epilogue`).
+#[cfg(all(test, feature = "metal"))]
 pub(super) fn reduce_has_broadcast_epilogue(resolved: &BoundOp) -> bool {
     matches!(
         &resolved.kind,
@@ -2296,67 +2285,16 @@ pub(super) fn reduce_has_broadcast_epilogue(resolved: &BoundOp) -> bool {
     )
 }
 
-/// Whether this reduce takes the cooperative kernel STRUCTURE -- distinct
-/// from whether its plain combine may reassociate. [`push_cooperative_reduce_body`]
-/// hosts every packed-row/tiled-GEMM/gather/expert-source specialization
-/// ([`lowered_tiled_block`], `packed_row_block`) as sub-branches that read
-/// their operand once per lane and never fold across lanes in a
-/// numerically-visible order -- [`NumericRewrite::TreeReduce`] permission is
-/// only needed by the one sub-branch that DOES (the generic per-lane
-/// `simd_sum` walk `push_cooperative_reduce_body` falls back to). Gating
-/// entry to the whole function on that permission -- what a bare
-/// [`BoundOp::reduce_folds_as_tree`] read here would do -- strands every
-/// specialized decoder behind a policy check they never needed, sending a
-/// bit-exact default policy (every fixture and the default runtime) to
-/// [`push_serial_reduce_body`], which renders none of them: this is the
-/// packed-row-blocked/tiled-GEMM/expert-source regression, not the
-/// broadcast-epilogue one alone. A broadcast epilogue is folded in here for
-/// the same reason -- see [`reduce_has_broadcast_epilogue`]'s own doc.
-pub(super) fn reduce_is_cooperative_dispatch(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    expert_source_mode: bool,
-    knobs: &EmitKnobs,
-) -> bool {
-    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
-        return false;
-    };
-    // the dense tile launch (`tiled_gemm_grid2d_spec`, `grid_threads`,
-    // `tiled_gemm_threadgroup_width`) is chosen by `lowered_dense_batched_block`
-    // alone, which never reads the generic fold's length rules; asking
-    // `reduce_admits_tree` here would render the serial body into a tile
-    // launch and leave every output past the first `gid` row unwritten
-    if lowered_dense_batched_block(resolved, quantized, output_axes)
-        .ok()
-        .is_some()
-    {
-        return true;
-    }
-    // `emit_with_expert_sources_mode`'s string substitution hunts for the
-    // cooperative walk's own `walk{index}`/`off{index}`/`fetched{index}`
-    // spellings (`render_reduce`'s doc on this parameter) -- the serial
-    // renderer has none of those names, so expert-source hoisting needs the
-    // cooperative structure exactly as unconditionally as a packed/tiled
-    // match does, regardless of `quantized[weight]` (deliberately stripped
-    // to `None` for the substituted operand, so neither block classifier
-    // below ever fires for it).
-    if expert_source_mode
-        || reduce_has_broadcast_epilogue(resolved)
-        || lowered_tiled_block(resolved, quantized, output_axes, knobs)
-            .ok()
-            .is_some()
-        || packed_row_block_admitted(resolved)
-    {
-        resolved.reduce_admits_tree
-    } else {
-        resolved.reduce_folds_as_tree
-    }
-}
-
-/// Whether `lower` admitted `resolved` to the packed-row-blocked kernel; the decline reason is
-/// logged once per op where `lower` decides (`packed_row_admission`), not at this call site.
-pub(super) fn packed_row_block_admitted(resolved: &BoundOp) -> bool {
-    resolved.packed_row_block.is_some()
+/// Whether this reduce takes the cooperative kernel structure, as `lower` decided it
+/// ([`BoundOp::cooperative_dispatch`], written by `lowering::cooperative_dispatch`): the
+/// decision is distinct from whether the plain combine may reassociate, and Metal carries
+/// none of it. A reduce `lower` never scheduled is refused, not read as serial.
+pub(super) fn lowered_cooperative_dispatch(resolved: &BoundOp) -> Result<bool, EmitError> {
+    resolved
+        .cooperative_dispatch
+        .ok_or(EmitError::ReduceScheduleNotLowered {
+            node: resolved.node,
+        })
 }
 
 /// One row per matmul-shaped `Reduce` op (`reduce_op` `Add` from `init`
@@ -3562,7 +3500,7 @@ pub(super) fn grid2d_for(
         )
     }?;
     let width_is_neutral =
-        pinned_width_is_shape_neutral(resolved, quantized, expert_source_mode, knobs);
+        pinned_width_is_shape_neutral(resolved, quantized, knobs)?;
     flat_grid2d(resolved.node, threads, threadgroup_width, width_is_neutral).map(Some)
 }
 
@@ -3577,16 +3515,15 @@ pub(super) fn grid2d_for(
 fn pinned_width_is_shape_neutral(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    expert_source_mode: bool,
     knobs: &EmitKnobs,
-) -> bool {
+) -> Result<bool, EmitError> {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
         ..
     } = &resolved.kind
     else {
-        return false;
+        return Ok(false);
     };
     if lowered_tiled_block(resolved, quantized, output_axes, knobs)
         .ok()
@@ -3595,10 +3532,9 @@ fn pinned_width_is_shape_neutral(
             .ok()
             .is_some()
     {
-        return false;
+        return Ok(false);
     }
-    resolved.packed_row_block.is_some()
-        || !reduce_is_cooperative_dispatch(resolved, quantized, expert_source_mode, knobs)
+    Ok(resolved.packed_row_block.is_some() || !lowered_cooperative_dispatch(resolved)?)
 }
 
 /// The codec whose [`tiled_decode`] description `resolved`'s kernel stages, when

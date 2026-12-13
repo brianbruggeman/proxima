@@ -3034,7 +3034,7 @@ fn dense_batched_gemm_admission_is_switch_gated() {
 /// that added it and the commit that landed the feature on main -- it
 /// stayed in `tiled_gemm_threadgroup_width` (that function's own
 /// `lowered_dense_batched_block` arm, just above), so a dense-admitted op fell
-/// through to the `reduce_is_cooperative_dispatch` branch below and
+/// through to the `lowered_cooperative_dispatch` branch below and
 /// dispatched `output_total * cooperative_reduce_width` threads (`feature *
 /// token * batch * SIMD_WIDTH`) while the body still rendered
 /// [`push_dense_batched_gemm_body`]'s tiled shape (`tile_index = gid /
@@ -3085,7 +3085,6 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
                 &bound,
                 &codecs,
                 NumericPolicy::llama_relaxed(),
-                false,
                 &knobs,
             )
             .unwrap_or_else(|err| panic!("{name}: grid_threads must not error: {err:?}"));
@@ -7565,7 +7564,6 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
         &narrow,
         &quantized,
         NumericPolicy::bit_exact(),
-        false,
         &EmitKnobs::default(),
     )
     .expect("a CachedAttention op always has a thread count");
@@ -7573,7 +7571,6 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
         &wide,
         &quantized,
         NumericPolicy::bit_exact(),
-        false,
         &EmitKnobs::default(),
     )
     .expect("a CachedAttention op always has a thread count");
@@ -8979,22 +8976,30 @@ mod flat_grid_form {
     #[cfg(feature = "metal")]
     #[test]
     fn expert_source_substitution_refuses_the_flat_form() {
-        let bound = per_layer_projection_op(1873, 1536, 8960);
+        let projection = per_layer_projection_op(1873, 1536, 8960);
+        let weight_node = projection.operands()[0].0;
+        let policy = NumericPolicy::bit_exact().with_reassociation(true);
+        let bound = expert_source_described(
+            &projection,
+            weight_node,
+            None,
+            policy,
+            &EmitKnobs::default(),
+        );
+        assert_eq!(
+            bound.cooperative_dispatch,
+            Some(true),
+            "a mixed expert source lowers the cooperative reduce marker, the pairing production makes with expert_source_mode"
+        );
 
         let codecs = bound.operand_formats().collect::<Vec<_>>();
-        let threads = grid_threads(
-            &bound,
-            &codecs,
-            NumericPolicy::bit_exact().with_reassociation(true),
-            true,
-            &EmitKnobs::default(),
-        )
-        .expect("threads");
+        let threads = grid_threads(&bound, &codecs, policy, &EmitKnobs::default())
+            .expect("threads");
 
         let refused = grid2d_for(
             &bound,
             &codecs,
-            NumericPolicy::bit_exact().with_reassociation(true),
+            policy,
             true,
             threads,
             AttentionRowSchedule::legacy(),
@@ -9676,7 +9681,7 @@ fn rank_select_entry_and_grid_follow_rows_and_keep_flag() {
         "omega_top_fraction_select_r12_k1"
     );
     assert_eq!(
-        grid_threads(&plain, &[], policy, false, &EmitKnobs::default()).expect("grid resolves"),
+        grid_threads(&plain, &[], policy, &EmitKnobs::default()).expect("grid resolves"),
         1024
     );
 }

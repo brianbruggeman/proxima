@@ -1,8 +1,9 @@
-//! The cooperative reduce dispatch `lower` writes against Metal's own decision: over the dense,
-//! packed, tiled, gathered, broadcast, plain, scan, reach, round and mixed-expert ops, under both
-//! numeric policies and the knob cells that move a tile, `BoundOp::cooperative_dispatch` equals
-//! `reduce_is_cooperative_dispatch` on the same lowered op. The module compiles with and without
-//! `metal-tiled-gemm`: without it neither tile exists and the two agree on the remaining cells.
+//! The cooperative reduce dispatch `lower` writes, pinned per build: over the dense, packed, tiled,
+//! gathered, broadcast, plain, scan, reach, round and mixed-expert ops, under both numeric
+//! policies and the knob cells that move a tile, the counts of cooperative, serial and absent
+//! `BoundOp::cooperative_dispatch` cells are recorded. They were equal cell by cell to the
+//! predicate Metal used to decide with before it read the field. The module compiles with and
+//! without `metal-tiled-gemm`: without it neither tile exists.
 
 use alloc::format;
 use alloc::string::String;
@@ -10,7 +11,7 @@ use alloc::vec::Vec;
 
 use super::cooperative_fold_tests::sum_of_squares_op;
 use super::emit_and_classify::{
-    expert_source_described, lowered, lowered_tiled_block, reduce_is_cooperative_dispatch,
+    emit_inner_with_mma_selection, expert_source_described, lowered, lowered_tiled_block,
 };
 use super::reduce_golden_tests::OVER_REACH_VOCAB;
 use super::serial_fold_index32_tests::{PREFILL_COMBINE_EXTENTS, product_fold_op};
@@ -61,13 +62,8 @@ struct Tally {
 }
 
 impl Tally {
-    fn record(&mut self, context: &str, low: &BoundOp, oracle: bool) {
+    fn record(&mut self, low: &BoundOp) {
         let field = low.cooperative_dispatch;
-        let expected = matches!(low.kind, BoundOpKind::Reduce { .. }).then_some(oracle);
-        assert_eq!(
-            field, expected,
-            "{context}: lowered field against reduce_is_cooperative_dispatch"
-        );
         self.compared += 1;
         match field {
             Some(true) => self.cooperative += 1,
@@ -145,18 +141,21 @@ fn knob_grid() -> Vec<(String, EmitKnobs)> {
     cells
 }
 
-fn compare(tally: &mut Tally, cell: &str, bound: &BoundOp, mode: bool) {
+fn compare(tally: &mut Tally, cell: &str, bound: &BoundOp) {
     for (policy_label, policy) in policies() {
         for (knob_label, knobs) in knob_grid() {
             let low = lowered(bound, policy, &knobs);
             let codecs: Vec<Option<Codec>> = low.operand_formats().collect();
-            let oracle = reduce_is_cooperative_dispatch(&low, &codecs, mode, &knobs);
-            let context = format!("{cell} {policy_label} {knob_label}");
+            assert_eq!(
+                low.cooperative_dispatch.is_some(),
+                matches!(low.kind, BoundOpKind::Reduce { .. }),
+                "{cell} {policy_label} {knob_label}: only a reduce carries the bit"
+            );
             let tiled = low.contraction_tile.is_some_and(|tile| !tile.plain_weight);
             if tiled && lowered_tiled_block(&low, &codecs, &output_axes(&low), &knobs).is_err() {
                 tally.tiled_late_failures += 1;
             }
-            tally.record(&context, &low, oracle);
+            tally.record(&low);
         }
     }
 }
@@ -186,6 +185,28 @@ fn dense_cells() -> Vec<(String, BoundOp)> {
 }
 
 #[test]
+fn a_reduce_lower_never_scheduled_is_refused_with_its_node() {
+    let mut unscheduled = matmul_op_with_reduce(8, REDUCTION, 8, ScalarOp::Add);
+    unscheduled.cooperative_dispatch = None;
+
+    let refused = emit_inner_with_mma_selection(
+        &unscheduled,
+        NumericPolicy::bit_exact(),
+        &EmitKnobs::default(),
+        false,
+        AttentionKernelChoice::legacy(),
+    )
+    .expect_err("an unscheduled reduce is not emitted as serial");
+
+    assert_eq!(
+        refused,
+        EmitError::ReduceScheduleNotLowered {
+            node: unscheduled.node
+        }
+    );
+}
+
+#[test]
 fn lower_writes_the_dispatch_metal_decides_for_dense_and_tiled_cells_per_format() {
     let mut tally = Tally::default();
     let gathered =
@@ -195,27 +216,17 @@ fn lower_writes_the_dispatch_metal_decides_for_dense_and_tiled_cells_per_format(
     for format in weights {
         for (cell, base) in dense_cells() {
             let bound = format.map_or(base.clone(), |codec| with_weight(base, codec));
-            compare(&mut tally, &format!("{cell} {format:?}"), &bound, false);
+            compare(&mut tally, &format!("{cell} {format:?}"), &bound);
         }
     }
     for codec in Codec::every().filter(|codec| codec.packed_len(REDUCTION as usize).is_some()) {
         for tokens in [8, 64] {
             let bound = with_weight(gathered(tokens), codec);
-            compare(
-                &mut tally,
-                &format!("gathered_{tokens} {codec:?}"),
-                &bound,
-                false,
-            );
+            compare(&mut tally, &format!("gathered_{tokens} {codec:?}"), &bound);
         }
         for tokens in [token_minimum() - 1, token_minimum()] {
             let bound = with_weight(tiled_gemm_op(tokens, REDUCTION, FEATURES), codec);
-            compare(
-                &mut tally,
-                &format!("tiled_{tokens} {codec:?}"),
-                &bound,
-                false,
-            );
+            compare(&mut tally, &format!("tiled_{tokens} {codec:?}"), &bound);
         }
     }
     report(
@@ -243,17 +254,12 @@ fn lower_writes_the_dispatch_metal_decides_for_packed_broadcast_and_plain_cells(
             ),
         ] {
             let bound = with_weight(op, codec);
-            compare(&mut tally, &format!("{label} {codec:?}"), &bound, false);
+            compare(&mut tally, &format!("{label} {codec:?}"), &bound);
         }
         if let Some(activation) = activation {
             let pair = packed_row_multi_token_op(8, 2048, 64);
             let bound = with_activation_pair(pair, codec, activation);
-            compare(
-                &mut tally,
-                &format!("activation_pair {codec:?}"),
-                &bound,
-                false,
-            );
+            compare(&mut tally, &format!("activation_pair {codec:?}"), &bound);
         }
         let packed = with_weight(packed_row_multi_token_op(1, 2048, 64), codec);
         let tiled = with_weight(tiled_gemm_op(token_minimum(), REDUCTION, FEATURES), codec);
@@ -261,7 +267,7 @@ fn lower_writes_the_dispatch_metal_decides_for_packed_broadcast_and_plain_cells(
             ("broadcast_packed", with_broadcast_epilogue(packed)),
             ("broadcast_tiled", with_broadcast_epilogue(tiled)),
         ] {
-            compare(&mut tally, &format!("{label} {codec:?}"), &op, false);
+            compare(&mut tally, &format!("{label} {codec:?}"), &op);
         }
     }
     let dense = tiled_gemm_op(token_minimum(), REDUCTION, FEATURES);
@@ -306,7 +312,7 @@ fn lower_writes_the_dispatch_metal_decides_for_packed_broadcast_and_plain_cells(
             product_fold_op(&[70_000, 8, 70_000], &[1]),
         ),
     ] {
-        compare(&mut tally, label, &op, false);
+        compare(&mut tally, label, &op);
     }
     report(
         &tally,
@@ -322,13 +328,13 @@ fn lower_writes_the_dispatch_metal_decides_for_permuted_and_normalization_cells(
     let mut tally = Tally::default();
     for codec in Codec::every() {
         let bound = with_weight(two_reduce_dim_permuted_weight_op(8, 16, 16), codec);
-        compare(&mut tally, &format!("permuted {codec:?}"), &bound, false);
+        compare(&mut tally, &format!("permuted {codec:?}"), &bound);
     }
     for (label, op) in [
         ("rmsnorm_256", rmsnorm_over_row(256)),
         ("rmsnorm_4096", rmsnorm_over_row(4096)),
     ] {
-        compare(&mut tally, label, &op, false);
+        compare(&mut tally, label, &op);
     }
     let pinned = (720, 378, 342, 0, 18, 0);
     report(&tally, "permuted_and_normalization", pinned, pinned);
@@ -346,12 +352,11 @@ fn lower_writes_the_mixed_expert_marker_so_metal_needs_no_expert_source_mode() {
                 for (uniform, mode) in [(Some(codec), false), (None, true)] {
                     let described =
                         expert_source_described(&bound, weight, uniform, policy, &knobs);
-                    let codecs: Vec<Option<Codec>> = described.operand_formats().collect();
-                    let oracle = reduce_is_cooperative_dispatch(&described, &codecs, mode, &knobs);
-                    assert_eq!(described.mixed_expert_source, mode, "{codec:?} marker");
-                    let context =
-                        format!("expert {codec:?} {policy_label} {knob_label} uniform={uniform:?}");
-                    tally.record(&context, &described, oracle);
+                    assert_eq!(
+                        described.mixed_expert_source, mode,
+                        "{codec:?} {policy_label} {knob_label} uniform={uniform:?}: marker"
+                    );
+                    tally.record(&described);
                 }
             }
         }
@@ -376,10 +381,11 @@ fn the_round_zero_rebuild_carries_the_dispatch_metal_decides() {
             for (knob_label, knobs) in knob_grid() {
                 let low = lowered(&round_batched_matmul_op(rounds), policy, &knobs);
                 let round = round_zero_reduce_bound(&low);
-                let codecs: Vec<Option<Codec>> = round.operand_formats().collect();
-                let oracle = reduce_is_cooperative_dispatch(&round, &codecs, false, &knobs);
-                let context = format!("round {rounds} {policy_label} {knob_label}");
-                tally.record(&context, &round, oracle);
+                assert!(
+                    round.cooperative_dispatch.is_some(),
+                    "round {rounds} {policy_label} {knob_label}: the rebuild carries the bit"
+                );
+                tally.record(&round);
             }
         }
     }
