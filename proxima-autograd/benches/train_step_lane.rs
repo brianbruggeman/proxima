@@ -56,7 +56,7 @@ use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_inpu
 use proxima_autograd::train::{State, train_step};
 #[cfg(not(feature = "train-step-profile"))]
 use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized_named_with_scratch};
-use proxima_tensor::cpu::{StaticArena, build_static_arena, evaluate_named_with_arena};
+use proxima_tensor::cpu::{StaticArena, bind_step_ops, build_static_arena, evaluate_named_with_arena};
 use proxima_numeric::DType;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
@@ -607,8 +607,9 @@ fn sweep_baseline(lane: &TrainingLane) -> SweepResult {
     let mut state = lane.initial_state.clone();
     for batch in &lane.batches[..WARMUP_STEPS] {
         let named = named_for_step(batch, &state);
-        let (_loss, next_state) = train_step(&lane.program, lane.loss, &lane.rebind, &named)
-            .expect("warm-up train_step evaluates");
+        let (_loss, next_state) =
+            train_step(&lane.program, lane.loss, &lane.rebind, &named, bind_step_ops)
+                .expect("warm-up train_step evaluates");
         state = next_state;
     }
 
@@ -617,8 +618,9 @@ fn sweep_baseline(lane: &TrainingLane) -> SweepResult {
     for batch in &lane.batches[WARMUP_STEPS..WARMUP_STEPS + MEASURED_STEPS] {
         let named = named_for_step(batch, &state);
         let start = Instant::now();
-        let (loss_value, next_state) = train_step(&lane.program, lane.loss, &lane.rebind, &named)
-            .expect("measured train_step evaluates");
+        let (loss_value, next_state) =
+            train_step(&lane.program, lane.loss, &lane.rebind, &named, bind_step_ops)
+                .expect("measured train_step evaluates");
         per_step_ns.push(start.elapsed().as_nanos() as u64);
         loss_curve.push(loss_value);
         state = next_state;
@@ -733,8 +735,14 @@ fn assert_arena_bit_identical_to_baseline(lane: &TrainingLane) {
     for (step_index, batch) in lane.batches[..3].iter().enumerate() {
         let baseline_named = named_for_step(batch, &baseline_state);
         let (baseline_loss, next_baseline_state) =
-            train_step(&lane.program, lane.loss, &lane.rebind, &baseline_named)
-                .expect("baseline train_step evaluates");
+            train_step(
+                &lane.program,
+                lane.loss,
+                &lane.rebind,
+                &baseline_named,
+                bind_step_ops,
+            )
+            .expect("baseline train_step evaluates");
 
         let arena_named = named_for_step(batch, &arena_state);
         let (arena_loss, next_arena_state) =
@@ -951,8 +959,9 @@ fn write_parity_vectors(lane: &TrainingLane, directory: &Path) {
     let mut losses = Vec::with_capacity(WARMUP_STEPS + MEASURED_STEPS);
     for batch in &lane.batches[..WARMUP_STEPS + MEASURED_STEPS] {
         let named = named_for_step(batch, &state);
-        let (loss_value, next_state) = train_step(&lane.program, lane.loss, &lane.rebind, &named)
-            .expect("parity train_step evaluates");
+        let (loss_value, next_state) =
+            train_step(&lane.program, lane.loss, &lane.rebind, &named, bind_step_ops)
+                .expect("parity train_step evaluates");
         state = next_state;
         losses.push(loss_value);
     }
@@ -1024,7 +1033,7 @@ fn run_sealed_sweeps(lane: &TrainingLane) {
         |bencher| {
             bencher.iter(|| {
                 let named = named_for_step(&fixed_named_batch, &baseline_state);
-                train_step(&lane.program, lane.loss, &lane.rebind, &named)
+                train_step(&lane.program, lane.loss, &lane.rebind, &named, bind_step_ops)
                     .expect("train_step evaluates")
             });
         },

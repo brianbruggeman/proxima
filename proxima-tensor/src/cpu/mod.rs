@@ -46,7 +46,7 @@
 //! the buffer table itself already folds per-node writes; a zero-element
 //! batch is a no-op call, not a special case.
 //! `run_node_into` is the primitive `Interpreter::call` (and
-//! [`evaluate`]/[`evaluate_parallel`]'s own loops) all drive — it writes
+//! [`evaluate_with_binder`]/[`evaluate_parallel_with_binder`]'s own loops) all drive — it writes
 //! into a caller-provided slice instead of allocating one, which is what
 //! lets `Interpreter` reach into a no-alloc-at-the-write-site tier.
 
@@ -251,6 +251,8 @@ mod gemm_q8k;
 mod width_kernels;
 #[macro_use]
 mod typed_eval;
+#[cfg(any(test, feature = "test-support"))]
+mod test_oracle;
 mod bitcast_row;
 mod compute_element;
 mod exact_store;
@@ -284,8 +286,10 @@ pub use gemm_tile::*;
 pub use quantized_eval::*;
 pub use run_node::*;
 pub use run_reduce_scan::*;
-pub use step_plan::{CpuStepPlan, probe_kv_padding, probe_kv_padding_for};
+pub use step_plan::{CpuStepPlan, StageBinder, probe_kv_padding, probe_kv_padding_for};
 pub use step_typed::{NamedBlocks, TypedFeeds};
+#[cfg(any(test, feature = "test-support"))]
+pub use test_oracle::*;
 pub use typed_eval::*;
 use width_kernels::*;
 

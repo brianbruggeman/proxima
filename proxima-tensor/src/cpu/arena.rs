@@ -12,8 +12,8 @@ pub(super) type MatmulSession<'a> = CohortSession<'a, TensorError>;
 /// One type shared by every backend this crate and `omega` ship — a CPU run
 /// and a Metal run report the identical shape, so a parity test compares
 /// them directly with no adapter on either side. `peak_live_buffers` is
-/// `Some` only where a backend actually counts it: [`evaluate`] and
-/// [`evaluate_parallel`] track it against their own `Vec<Option<Vec<f32>>>`
+/// `Some` only where a backend actually counts it: [`evaluate_with_binder`] and
+/// [`evaluate_parallel_with_binder`] track it against their own `Vec<Option<Vec<f32>>>`
 /// buffer table (see [`Evaluated::peak_live_buffers`]'s own doc); a device
 /// backend whose buffer lifetime is managed by its own allocator (Metal's
 /// retain/release) reports `None` rather than a number that would not mean
@@ -109,7 +109,7 @@ impl Evaluated {
     }
 
     /// The data and shape of a specific requested output, or `None` if
-    /// `node` was not in the `outputs` passed to [`evaluate`] — or, on a
+    /// `node` was not in the `outputs` passed to [`evaluate_with_binder`] — or, on a
     /// backend that reports placements (see [`Evaluated::is_placed`]), if
     /// `node`'s bytes were placed straight into a caller-owned buffer
     /// instead of being copied here. Call [`Evaluated::is_placed`] first to
@@ -146,7 +146,7 @@ impl Evaluated {
 
     /// Surrenders every result's storage into `scratch` instead of letting
     /// it drop, so a caller done reading this result can hand the same
-    /// memory to [`evaluate_with_scratch`]'s next call — the counterpart to
+    /// memory to [`evaluate_with_scratch_with_binder`]'s next call — the counterpart to
     /// that function's pool, letting a caller that already called it once
     /// avoid that function's per-call output allocation on every call after
     /// the first. A caller that never calls this just lets `Evaluated` drop
@@ -160,7 +160,7 @@ impl Evaluated {
     }
 }
 
-/// Everything [`evaluate`] and [`evaluate_parallel`] must agree on before
+/// Everything [`evaluate_with_binder`] and [`evaluate_parallel_with_binder`] must agree on before
 /// either one is free to choose how a single nest actually runs.
 ///
 /// Each buffer-table slot is a [`Cow`]: `Borrowed` for an [`Op::Input`]
@@ -179,7 +179,7 @@ pub(super) struct Prepared<'block> {
     pub(super) retires: Vec<Vec<NodeId>>,
 }
 
-/// The preamble [`evaluate`] and [`evaluate_parallel`] share: shape
+/// The preamble [`evaluate_with_binder`] and [`evaluate_parallel_with_binder`] share: shape
 /// inference, output resolution, block binding, stride resolution, and
 /// per-node buffer retirement. Neither evaluator's own body decides any of
 /// this — the two diverge only in how one already-resolved [`BoundOp`]
@@ -197,6 +197,7 @@ pub(super) fn prepare<'block>(
     symbols: &[u64],
     blocks: &[&'block [f32]],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Prepared<'block>, TensorError> {
     let shapes = shape::infer(program, symbols)?;
     // `evaluate`/`evaluate_parallel`'s own `blocks: &[&[f32]]` is f32-only,
@@ -253,6 +254,7 @@ pub(super) fn prepare<'block>(
         &shapes,
         &effective_outputs,
         &bind::LeafFormats::none(),
+        binder,
     )?;
     let retires = node_retirement(&resolved, &effective_outputs);
     Ok(Prepared {
@@ -322,20 +324,21 @@ pub use crate::gdn::{GdnPrefillScan, GdnPrefillShape, run_gdn_prefill_scan};
 /// an empty slice means the root (the program's last expression) only.
 ///
 /// Every call starts and ends with an empty reuse pool — see
-/// [`evaluate_with_scratch`] for the same contract with a caller-carried
+/// [`evaluate_with_scratch_with_binder`] for the same contract with a caller-carried
 /// pool that survives across calls.
-pub fn evaluate(
+pub fn evaluate_with_binder(
     program: &[Op],
     symbols: &[u64],
     blocks: &[&[f32]],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     let mut pools = BufferPools::default();
-    evaluate_pooled(program, symbols, blocks, outputs, &mut pools)
+    evaluate_pooled(program, symbols, blocks, outputs, &mut pools, binder)
 }
 
-/// Same contract as [`evaluate`], but binds [`Op::Input`] inputs by
-/// [`Op::name`] instead of position — the counterpart [`evaluate`]'s own doc
+/// Same contract as [`evaluate_with_binder`], but binds [`Op::Input`] inputs by
+/// [`Op::name`] instead of position — the counterpart [`evaluate_with_binder`]'s own doc
 /// promises for the distributed case: a partition crossing a wire
 /// (`partition::partition_at`) renumbers a program, so positional order is
 /// gone by the time a consumer half receives its inputs, and only `name`
@@ -355,16 +358,20 @@ pub fn evaluate(
 /// `peak_live_buffers()` on the result is the plan's retirement-schedule
 /// high-water mark, counted the way [`evaluate_quantized_named`] counts it,
 /// so the f32 and packed loops report the same number for one program.
-pub fn evaluate_named(
+///
+/// `binder` is the [`StageBinder`] every evaluator entry takes as its trailing parameter, so one
+/// stage means one bind with one fusion policy.
+pub fn evaluate_named_with_binder(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, &[f32])],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
-    evaluate_named_via_arena(program, symbols, named, (&[], outputs))
+    evaluate_named_via_arena(program, symbols, named, (&[], outputs), binder)
 }
 
-/// [`evaluate_named`] with some inputs fed as exact [`TypedBuffer`]s: an input named in `exact`
+/// [`evaluate_named_with_binder`] with some inputs fed as exact [`TypedBuffer`]s: an input named in `exact`
 /// is held in its own element row of the exact table, never narrowed to a word, so an integer
 /// past the word's significand width reaches an integer row as it is. A word reader of such an
 /// input is refused by [`TensorError::FormatMismatch`] naming the input node; a value the word
@@ -374,12 +381,13 @@ pub fn evaluate_named(
 /// # Errors
 /// [`TensorError::UnboundInputName`] for a name no input leaf carries,
 /// [`TensorError::FormatMismatch`] for a dtype that is not the leaf's, and every error
-/// [`evaluate_named`] raises.
-pub fn evaluate_named_exact(
+/// [`evaluate_named_with_binder`] raises.
+pub fn evaluate_named_exact_with_binder(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, &[ConstantLiteral])],
     (exact, outputs): (&[(&str, &TypedBuffer)], &[NodeId]),
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     let mut narrowed = Vec::with_capacity(exact.len());
     for (name, buffer) in exact {
@@ -393,7 +401,7 @@ pub fn evaluate_named_exact(
             .iter()
             .map(|(name, words)| (*name, words.as_slice())),
     );
-    evaluate_named_via_arena(program, symbols, &all, (exact, outputs))
+    evaluate_named_via_arena(program, symbols, &all, (exact, outputs), binder)
 }
 
 pub(super) fn exact_input_node(
@@ -414,10 +422,10 @@ pub(super) fn exact_input_node(
     }
 }
 
-/// [`evaluate_named`] with every input carried as a [`QuantizedBlock`]: an
+/// [`evaluate_named_with_binder`] with every input carried as a [`QuantizedBlock`]: an
 /// `f32` slice borrowed from the caller, an `i32` index tensor, or a packed
 /// operand with its [`Codec`] layout. The plan, the plan cache and the loop
-/// are [`evaluate_named`]'s own -- a packed program is keyed into the same
+/// are [`evaluate_named_with_binder`]'s own -- a packed program is keyed into the same
 /// `ARENA_CACHE` beside its packed node set, so its second call hits exactly
 /// as an `f32` program's does. Exists because `evaluate_named`'s
 /// `&[(&str, &[f32])]` parameter is what lets a call site pass arrays of
@@ -425,15 +433,16 @@ pub(super) fn exact_input_node(
 /// 80 such sites in this crate's own tests.
 ///
 /// # Errors
-/// The errors [`evaluate_named`] raises, plus [`TensorError::NotLowerable`]
+/// The errors [`evaluate_named_with_binder`] raises, plus [`TensorError::NotLowerable`]
 /// for a packed operand that no matmul or gather in `program` reads.
-pub fn evaluate_named_operands(
+pub fn evaluate_named_operands_with_binder(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
-    evaluate_named_via_arena(program, symbols, named, (&[], outputs))
+    evaluate_named_via_arena(program, symbols, named, (&[], outputs), binder)
 }
 
 /// One output-set-dependent decision the planner made while building
@@ -453,11 +462,11 @@ pub struct PlanDecision {
     pub consumers: u32,
 }
 
-/// Same admission pipeline [`evaluate_named`] runs -- [`shape::infer`],
+/// Same admission pipeline [`evaluate_named_with_binder`] runs -- [`shape::infer`],
 /// [`bind::bind`], [`dead_resolved_nodes`], [`node_retirement`], and the
 /// epilogue/layer-norm rewrite worklist -- but returns every decision those
 /// passes made instead of allocating buffers and interpreting `resolved`.
-/// `named` is accepted only for signature parity with [`evaluate_named`]:
+/// `named` is accepted only for signature parity with [`evaluate_named_with_binder`]:
 /// every decision here depends on `program`/`symbols`/`outputs` alone, never
 /// on tensor bytes, so a caller comparing two output sets on the identical
 /// program can call this twice and diff the two `Vec<PlanDecision>` directly
@@ -468,13 +477,14 @@ pub struct PlanDecision {
 /// decision points.
 ///
 /// # Errors
-/// The same errors [`evaluate_named`] raises during planning: shape
+/// The same errors [`evaluate_named_with_binder`] raises during planning: shape
 /// inference failure, a non-`Float32` node, or an out-of-range output.
-pub fn plan_trace_named(
+pub fn plan_trace_named_with_binder(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, &[f32])],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<PlanDecision>, TensorError> {
     let _ = named;
     let shapes = shape::infer(program, symbols)?;
@@ -501,6 +511,7 @@ pub fn plan_trace_named(
         &shapes,
         &effective_outputs,
         &bind::LeafFormats::none(),
+        binder,
     )?;
     let mut decisions = Vec::new();
 
@@ -583,7 +594,7 @@ pub fn plan_trace_named(
     Ok(decisions)
 }
 
-/// Same contract as [`evaluate`], plus one capability a caller cannot get
+/// Same contract as [`evaluate_with_binder`], plus one capability a caller cannot get
 /// from that function: `scratch` seeds this run's buffer-reuse pool instead
 /// of starting it empty, and receives back whatever the pool held once the
 /// run finished — most usefully, whatever a prior call's
@@ -595,20 +606,21 @@ pub fn plan_trace_named(
 /// `scratch`'s lifetime, this function only ever borrows it. `evaluate`
 /// itself is exactly this function with `scratch` starting, and ending,
 /// empty.
-pub fn evaluate_with_scratch(
+pub fn evaluate_with_scratch_with_binder(
     program: &[Op],
     symbols: &[u64],
     blocks: &[&[f32]],
     outputs: &[NodeId],
     pools: &mut BufferPools,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
-    evaluate_pooled(program, symbols, blocks, outputs, pools)
+    evaluate_pooled(program, symbols, blocks, outputs, pools, binder)
 }
 
 /// A [`bind::bind`]-shaped execution plan whose per-node output storage is
 /// allocated exactly once and reused, unchanged in size, across every call
 /// to [`evaluate_named_with_arena`] against the SAME `program` — the
-/// static-arena counterpart to [`evaluate_named`]. [`evaluate_named`] itself
+/// static-arena counterpart to [`evaluate_named_with_binder`]. [`evaluate_named_with_binder`] itself
 /// now reaches this SAME machinery by default, through a bounded process
 /// cache (`ARENA_CACHE`) rather than a caller-held handle — see that
 /// function's own doc. What a caller still gets ONLY by holding a
@@ -820,18 +832,19 @@ pub(super) fn static_resolved_nodes(
 /// holds the schedule's peak instead of one buffer per node.
 ///
 /// # Errors
-/// The same shape/dtype/output errors [`evaluate_named`] itself raises,
+/// The same shape/dtype/output errors [`evaluate_named_with_binder`] itself raises,
 /// since this runs the identical `prepare`-shaped validation once up front
 /// instead of on every call.
-pub fn build_static_arena(
+pub fn build_static_arena_with_binder(
     program: &[Op],
     symbols: &[u64],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<StaticArena, TensorError> {
-    build_static_arena_with_constants(program, symbols, outputs, &[])
+    build_static_arena_with_constants_and_binder(program, symbols, outputs, &[], binder)
 }
 
-/// [`build_static_arena`], plus one capability it does not have: `constant_inputs`
+/// [`build_static_arena_with_binder`], plus one capability it does not have: `constant_inputs`
 /// binds a set of [`Op::Input`] names with their real, call-invariant data
 /// (a weight tensor loaded once from a checkpoint, never re-derived per
 /// step) BEFORE the static pass runs, and every width-tile [`Keep::Reduce`]
@@ -849,21 +862,29 @@ pub fn build_static_arena(
 /// Default-on since `docs/discipline.md` ROW 207's promotion, `aarch64`
 /// only — off aarch64, or with the bench/test escape valve
 /// `set_pack_at_plan_time_enabled` (aarch64-only) flipped off, this is
-/// byte-for-byte [`build_static_arena`] plus binding `constant_inputs` into
+/// byte-for-byte [`build_static_arena_with_binder`] plus binding `constant_inputs` into
 /// the arena's input buffers, no packing performed.
 ///
 /// # Errors
-/// The same errors [`build_static_arena`] raises, plus
+/// The same errors [`build_static_arena_with_binder`] raises, plus
 /// [`TensorError::UnboundInputName`] if a `constant_inputs` name is not one
 /// of `program`'s [`Op::Input`] names, and [`TensorError::InputSizeMismatch`]
 /// if its data does not match that input's inferred shape.
-pub fn build_static_arena_with_constants(
+pub fn build_static_arena_with_constants_and_binder(
     program: &[Op],
     symbols: &[u64],
     outputs: &[NodeId],
     constant_inputs: &[(&str, &[f32])],
+    binder: StageBinder,
 ) -> Result<StaticArena, TensorError> {
-    build_static_arena_with_packed(program, symbols, outputs, constant_inputs, &BTreeMap::new())
+    build_static_arena_with_packed(
+        program,
+        symbols,
+        outputs,
+        constant_inputs,
+        &BTreeMap::new(),
+        binder,
+    )
 }
 
 pub(super) fn build_static_arena_with_packed(
@@ -872,6 +893,7 @@ pub(super) fn build_static_arena_with_packed(
     outputs: &[NodeId],
     constant_inputs: &[(&str, &[f32])],
     packed: &BTreeMap<NodeId, QuantizedBlock<'_>>,
+    binder: StageBinder,
 ) -> Result<StaticArena, TensorError> {
     let packed_nodes: BTreeSet<NodeId> = packed.keys().copied().collect();
     let shapes = shape::infer(program, symbols)?;
@@ -911,6 +933,7 @@ pub(super) fn build_static_arena_with_packed(
         &shapes,
         &planning_outputs,
         &bind::LeafFormats::from_block_map(packed),
+        binder,
     )?;
     let dead = dead_resolved_nodes(&resolved, &effective_outputs);
     super::run_int8_activation_dot::refuse_live_quantized_activation_readers(&resolved, &dead)?;
@@ -1238,7 +1261,7 @@ pub(super) fn packed_nodes_to_materialize(
 
 /// Runs `arena`'s already-[`bind::bind`]-resolved program once against this
 /// step's `named` host buffers, writing every input and every computed
-/// node's output into the SAME per-node storage [`build_static_arena`]
+/// node's output into the SAME per-node storage [`build_static_arena_with_binder`]
 /// sized once. The only allocation on this call's own path is the small,
 /// output-count-sized clone [`Evaluated`] needs to hand results back to a
 /// caller that runs another step against the same arena immediately after
@@ -1248,7 +1271,7 @@ pub(super) fn packed_nodes_to_materialize(
 /// # Errors
 /// [`TensorError::UnboundInputName`] if `named` has no entry for one of
 /// the program's [`Op::Input`] names; [`TensorError::InputSizeMismatch`] if
-/// a bound buffer's length no longer matches the size [`build_static_arena`]
+/// a bound buffer's length no longer matches the size [`build_static_arena_with_binder`]
 /// fixed for it (a genuinely different-shaped call, not a training step).
 pub fn evaluate_named_with_arena(
     arena: &mut StaticArena,
@@ -1745,8 +1768,8 @@ fn retire_arena_buffers(arena: &mut StaticArena, position: usize) {
     }
 }
 
-/// One [`evaluate_named`] call's worth of graph identity: the SAME
-/// `(program, symbols, outputs)` triple [`build_static_arena`] itself
+/// One [`evaluate_named_with_binder`] call's worth of graph identity: the SAME
+/// `(program, symbols, outputs)` triple [`build_static_arena_with_binder`] itself
 /// binds. `program`/`symbols`/`outputs` are cloned once, at
 /// [`checkin_arena`] time, so a later [`checkout_arena`] call can prove a
 /// hit by FULL VALUE equality (`Op` and `NodeId` both derive `PartialEq`)
@@ -1757,6 +1780,8 @@ pub(super) struct CachedArena {
     pub(super) program: Vec<Op>,
     pub(super) symbols: Vec<u64>,
     pub(super) outputs: Vec<NodeId>,
+    /// the binder that built `arena`; a hit needs the same one or the cached ops would be another stage's
+    pub(super) binder: StageBinder,
     pub(super) arena: StaticArena,
 }
 
@@ -1768,7 +1793,7 @@ pub(super) struct CachedArena {
 pub(super) const ARENA_CACHE_CAPACITY: usize = 8;
 
 /// Bounded, process-wide memoization of a [`StaticArena`] by graph
-/// identity, so [`evaluate_named`]'s own default path reaches
+/// identity, so [`evaluate_named_with_binder`]'s own default path reaches
 /// [`run_resolved_nodes_in_arena`] — this module's ONE loop over a resolved
 /// graph — without a caller ever building or owning an arena itself. Owned
 /// by this ONE static, bounded by [`ARENA_CACHE_CAPACITY`] entries (never
@@ -1874,7 +1899,7 @@ pub fn arena_cache_reset() {
 
 /// [`arena_packed_node_count`], summed over every [`StaticArena`] currently
 /// checked into [`ARENA_CACHE`] — the engagement number law 6∘5 packing
-/// promises on [`evaluate_named`]'s own default path, readable without a
+/// promises on [`evaluate_named_with_binder`]'s own default path, readable without a
 /// caller holding any arena itself.
 #[doc(hidden)]
 #[must_use]
@@ -1893,14 +1918,14 @@ pub fn arena_cache_packed_node_count() -> usize {
 /// a miss. See [`ARENA_CACHE`]'s own doc for the lock discipline and the
 /// concurrent-miss case.
 ///
-/// `named` is [`evaluate_named`]'s own binding data, threaded in here so a
+/// `named` is [`evaluate_named_with_binder`]'s own binding data, threaded in here so a
 /// miss can derive `constant_inputs` from it directly -- `program` alone
 /// never carries which of its [`Op::Input`] leaves are call-invariant
 /// weights (an ONNX initializer and a graph runtime input both lower to the
 /// same `Op::Input` shape, `proxima-onnx/src/lower.rs`'s own module doc:
 /// "Initializers become named `Op::Input` leaves"), so `named` -- the one
 /// place actual data is present -- is the only thing this function CAN
-/// derive from without widening [`evaluate_named`]'s own public signature or
+/// derive from without widening [`evaluate_named_with_binder`]'s own public signature or
 /// asking a caller to say which name is which.
 ///
 /// Every genuine `Op::Input` name in `named` (never a stray extra --
@@ -1915,7 +1940,7 @@ pub fn arena_cache_packed_node_count() -> usize {
 /// call-to-call never serves stale data, it just stops being packed.
 ///
 /// `proxima_autograd::train::fit` never reaches this function at all: it
-/// holds its own arena via a direct [`build_static_arena`] call (empty
+/// holds its own arena via a direct [`build_static_arena_with_binder`] call (empty
 /// `constant_inputs`, `docs/discipline.md` ROW 207's own training-safety
 /// invariant), so a trainable parameter is never even offered as a
 /// candidate here, structurally, regardless of anything below.
@@ -1925,6 +1950,7 @@ pub(super) fn checkout_arena<'operand, Operand>(
     outputs: &[NodeId],
     named: &[(&str, Operand)],
     packed: &BTreeMap<NodeId, QuantizedBlock<'operand>>,
+    binder: StageBinder,
 ) -> Result<CachedArena, TensorError>
 where
     Operand: Into<QuantizedBlock<'operand>> + Copy,
@@ -1937,6 +1963,7 @@ where
             entry.program == program
                 && entry.symbols == symbols
                 && entry.outputs == outputs
+                && core::ptr::fn_addr_eq(entry.binder, binder)
                 && entry.arena.packed_nodes.iter().eq(packed.keys())
         });
         #[cfg(feature = "instrument")]
@@ -1970,12 +1997,19 @@ where
             | QuantizedBlock::PackedStrided { .. } => None,
         })
         .collect();
-    let arena =
-        build_static_arena_with_packed(program, symbols, outputs, &constant_inputs, packed)?;
+    let arena = build_static_arena_with_packed(
+        program,
+        symbols,
+        outputs,
+        &constant_inputs,
+        packed,
+        binder,
+    )?;
     Ok(CachedArena {
         program: program.to_vec(),
         symbols: symbols.to_vec(),
         outputs: outputs.to_vec(),
+        binder,
         arena,
     })
 }
@@ -2000,19 +2034,20 @@ pub(super) fn checkin_arena(entry: CachedArena) {
     });
 }
 
-/// [`evaluate_named`]'s own body: binds `named` into a cached
+/// [`evaluate_named_with_binder`]'s own body: binds `named` into a cached
 /// [`StaticArena`] (see [`checkout_arena`]/[`checkin_arena`]) and runs it
 /// through [`run_resolved_nodes_in_arena`] — this module's one loop over a
 /// resolved graph. A caller gets arena buffer reuse, law 6∘5 weight packing
 /// ([`StaticArena::packed_width_panels`]), and the dead/static-node skip
 /// that loop already carries, without ever building or owning an arena
-/// itself, and without [`evaluate_named`]'s own signature changing to carry
+/// itself, and without [`evaluate_named_with_binder`]'s own signature changing to carry
 /// one.
 pub(super) fn evaluate_named_via_arena<'operand, Operand>(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, Operand)],
     (exact, outputs): (&[(&str, &TypedBuffer)], &[NodeId]),
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError>
 where
     Operand: Into<QuantizedBlock<'operand>> + Copy,
@@ -2034,7 +2069,7 @@ where
     };
 
     let packed = packed_blocks_of(program, named);
-    let mut entry = checkout_arena(program, symbols, &effective_outputs, named, &packed)?;
+    let mut entry = checkout_arena(program, symbols, &effective_outputs, named, &packed, binder)?;
     let arena = &mut entry.arena;
     let mut fed = Vec::new();
     let run = require_every_input_named(arena, named)

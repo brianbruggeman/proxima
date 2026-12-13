@@ -58,6 +58,7 @@ use proxima_autograd::adjoint::differentiate_wanted;
 use proxima_autograd::loss::softmax_cross_entropy;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::train::fit;
+use proxima_tensor::cpu::bind_step_ops;
 use proxima_numeric::DType;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
@@ -529,6 +530,7 @@ fn real_mnist_mlp_trains_and_classifies_at_reference_accuracy() {
         initial_state,
         EPOCHS,
         &batches,
+        bind_step_ops,
     )
     .expect("fit runs to completion on real mnist data");
     let elapsed = start.elapsed();

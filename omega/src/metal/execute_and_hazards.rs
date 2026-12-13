@@ -218,7 +218,7 @@ pub(super) fn plan_from_prepared(
     }
 }
 
-/// Same contract as [`proxima_tensor::cpu::evaluate`], and returns the same
+/// Same contract as [`proxima_tensor::cpu::evaluate_with_binder`], and returns the same
 /// [`Evaluated`] type — a CPU run and a Metal run report the identical
 /// shape, so a parity test compares them directly with no adapter on either
 /// side (see `Evaluated`'s own doc). `blocks` binds [`Op::Input`] inputs

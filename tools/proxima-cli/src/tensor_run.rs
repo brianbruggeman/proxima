@@ -7,6 +7,7 @@ use proxima::{
 use proxima_cli::tensor_wire::{TensorRecord, decode_request, encode_response};
 use omega::backend::{Engine, execute_plan_named, plan_named_with_config};
 use omega::config::RuntimeConfig;
+use omega::cpu_step::cpu_step_binder;
 use proxima_telemetry::info;
 use proxima_tensor::QuantizedBlock;
 use proxima_tensor::spec::ProgramSpec;
@@ -68,7 +69,7 @@ fn evaluate(spec: &ProgramSpec, inputs: &[(&str, &[f32])], config: &RuntimeConfi
     if matches!(config.engine.parse::<Engine>(), Ok(Engine::Gpu)) {
         return evaluate_through_omega(spec, inputs, config);
     }
-    spec.evaluate_cpu(inputs)
+    spec.evaluate_cpu_with_binder(inputs, cpu_step_binder)
         .map_err(|error| format!("plan did not evaluate: {error}"))
 }
 

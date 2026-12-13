@@ -200,11 +200,12 @@ impl SendPipe for Classify {
                 .collect();
             named.push((self.model.graph_input_name.as_str(), pixels.as_slice()));
 
-            let evaluated = proxima_tensor::cpu::evaluate_named(
+            let evaluated = proxima_tensor::cpu::evaluate_named_with_binder(
                 &self.model.program,
                 &[],
                 &named,
                 &[self.model.output_node],
+                omega::cpu_step::cpu_step_binder,
             )
             .map_err(|error| ProximaError::Config(format!("mnist forward failed: {error}")))?;
             let (logits, shape) = evaluated

@@ -10,7 +10,7 @@ use proxima_numeric::{NumericError, NumericPolicy, NumericRewrite};
 /// infers has in-range backwards references, consistent arity, an
 /// accumulator wide enough for its reduce, and resolvable shapes — which is
 /// what lets [`bind::bind`](crate::bind::bind) and
-/// [`cpu::evaluate`](crate::cpu::evaluate) walk it without re-checking.
+/// [`cpu::evaluate_with_binder`](crate::cpu::evaluate_with_binder) walk it without re-checking.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TensorError {
     #[error("host tensor reservation {requested} bytes exceeds limit {limit} bytes")]
@@ -140,13 +140,13 @@ pub enum TensorError {
     #[error("expected {expected} input operands but got {found}")]
     InputCountMismatch { expected: usize, found: usize },
 
-    /// [`cpu::evaluate_named`](crate::cpu::evaluate_named) binds `Op::Input`
+    /// [`cpu::evaluate_named_with_binder`](crate::cpu::evaluate_named_with_binder) binds `Op::Input`
     /// by name, so an input with no name (`Op::Input::name` is `None`) has
     /// nothing to bind by.
     #[error("node {0} is an input with no name; evaluate_named binds by name")]
     UnnamedInput(NodeId),
 
-    /// A name [`cpu::evaluate_named`](crate::cpu::evaluate_named)'s program
+    /// A name [`cpu::evaluate_named_with_binder`](crate::cpu::evaluate_named_with_binder)'s program
     /// requires was not present in the caller-supplied `named` bindings.
     #[error("no binding supplied for input `{0}`")]
     UnboundInputName(alloc::string::String),
@@ -301,7 +301,7 @@ pub enum TensorError {
     #[error("nest thread pool unavailable: {0}")]
     ThreadedPoolUnavailable(alloc::string::String),
 
-    /// The typed elementwise interpreter ([`crate::cpu::evaluate_typed`])
+    /// The typed elementwise interpreter ([`crate::cpu::evaluate_typed_with_binder`])
     /// rejects a body/dtype combination it cannot execute correctly: a
     /// transcendental (`exp`/`ln`/`sqrt`/`tanh`/`reciprocal`) on an integer
     /// dtype, or [`ScalarOp::Negate`] on an unsigned dtype (no representable

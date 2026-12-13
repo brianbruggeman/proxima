@@ -12,16 +12,16 @@ use smallvec::SmallVec;
 /// steps allocates neither after the first.
 pub type BufferPools = (Vec<Vec<f32>>, Vec<TypedBuffer>);
 
-/// [`evaluate`]'s counterpart for a program with one `Q4_K`-quantized weight
+/// [`evaluate_with_binder`]'s counterpart for a program with one `Q4_K`-quantized weight
 /// operand — the entry point that actually reaches the fused decode path, which
-/// [`evaluate`]/[`evaluate_parallel`] cannot: their `blocks: &[&[f32]]`
+/// [`evaluate_with_binder`]/[`evaluate_parallel_with_binder`] cannot: their `blocks: &[&[f32]]`
 /// parameter is f32-only by construction, so neither has anywhere to put a
 /// packed byte buffer. This function is that seam: [`Codec::Q4K`]
 /// entries are held back from the f32 buffer table and instead collected
 /// into a `NodeId -> &[u8]` side table that `run_reduce` consults (via
 /// `quantized_operand`) for the one `Reduce` node `is_quantized_matmul_operand`
 /// already proves is shaped for it — every other node in `program` still
-/// runs the exact same f32 path [`evaluate`] does, unchanged.
+/// runs the exact same f32 path [`evaluate_with_binder`] does, unchanged.
 ///
 /// `evaluate_typed`'s `TypedBuffer` seam was considered and rejected for
 /// this: even `typed_program_plan`'s `Widened` shape only crosses dtypes
@@ -87,9 +87,9 @@ pub fn evaluate_quantized_exact(
 /// token, where only `symbols` (`cached_len` growing by one) actually
 /// changes between calls and every weight stays put.
 ///
-/// `free_buffers` is [`evaluate_with_scratch`]'s own reuse pool, applied to
+/// `free_buffers` is [`evaluate_with_scratch_with_binder`]'s own reuse pool, applied to
 /// this evaluator's loop the same way this crate's internal `evaluate_pooled`
-/// already applies it to [`evaluate`]/[`evaluate_parallel`] — a private
+/// already applies it to [`evaluate_with_binder`]/[`evaluate_parallel_with_binder`] — a private
 /// `take_or_allocate` helper hands a node its output storage from the pool
 /// instead of a fresh `vec![0.0; n]`, and a private `retire_into` helper
 /// returns a retired node's owned storage to the pool instead of dropping
@@ -116,7 +116,7 @@ pub fn evaluate_quantized_exact(
 ///
 /// `evaluate_quantized` is exactly this function with `free_buffers` and
 /// `validated_weight_nodes` starting, and ending, empty — the same
-/// relationship [`evaluate`] has to [`evaluate_with_scratch`].
+/// relationship [`evaluate_with_binder`] has to [`evaluate_with_scratch_with_binder`].
 pub fn evaluate_quantized_with_scratch(
     program: &[Op],
     symbols: &[u64],
@@ -735,21 +735,22 @@ pub fn step_bind_request(
     Ok((shapes.clone(), planning_outputs, formats))
 }
 
-/// [`bind_step_ops`] at the options every evaluator without a plan binds under: cached-attention and
-/// graph fusion on, bit-exact numerics. A caller with packed leaves passes their formats; one without passes
+/// The injected stage binder at the options every evaluator without a plan binds under: cached-attention and
+/// graph fusion on, bit-exact numerics, carried as data. A caller with packed leaves passes their formats; one without passes
 /// [`bind::LeafFormats::none`].
 pub(super) fn bind_step(
     program: &[Op],
     shapes: &shape::Shapes,
     outputs: &[NodeId],
     leaf_formats: &bind::LeafFormats,
+    binder: StageBinder,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let options = StepOptions {
         fuse_cached_attention: true,
         allow_fusion: true,
         numeric_policy: NumericPolicy::bit_exact(),
     };
-    bind_step_ops(program, shapes, outputs, options, leaf_formats)
+    binder(program, shapes, outputs, options, leaf_formats)
 }
 
 pub(super) fn bind_step_blocks<'call>(
@@ -1883,7 +1884,7 @@ fn cpu_tensor_envelope(
 /// position — the same resolution loop: walk `program`'s [`Op::Input`]
 /// nodes in order, look each one's name up in `named`, and hand the
 /// resolved positional `blocks: &[QuantizedBlock]` straight to
-/// [`evaluate_quantized`]. [`evaluate_named`] no longer routes through
+/// [`evaluate_quantized`]. [`evaluate_named_with_binder`] no longer routes through
 /// here (see that function's own doc: it reaches `evaluate_named_via_arena`
 /// (private) directly, since it only ever has
 /// `Float32` blocks to hand this loop) — this function remains the entry
@@ -2113,7 +2114,7 @@ pub fn evaluate_quantized_named_exact_with_scratch_and_experts<'block>(
     )
 }
 
-/// Shared body for [`evaluate`] and [`evaluate_with_scratch`] — the only
+/// Shared body for [`evaluate_with_binder`] and [`evaluate_with_scratch_with_binder`] — the only
 /// difference between the two public entry points is whether `free_buffers`
 /// arrives pre-seeded and is read back by the caller afterward, so that
 /// decision is made once, here, by each caller passing its own `Vec` (fresh
@@ -2136,6 +2137,7 @@ pub(super) fn evaluate_pooled(
     blocks: &[&[f32]],
     outputs: &[NodeId],
     pools: &mut BufferPools,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     let (free_buffers, typed_pool) = pools;
     #[cfg(feature = "instrument")]
@@ -2147,7 +2149,7 @@ pub(super) fn evaluate_pooled(
         mut buffers,
         resolved,
         retires,
-    } = prepare(program, symbols, blocks, outputs)?;
+    } = prepare(program, symbols, blocks, outputs, binder)?;
     #[cfg(feature = "instrument")]
     drop(alloc_site_guard);
 
@@ -2423,19 +2425,20 @@ pub(super) use crate::sized::OVERSUBSCRIBE;
 /// grid it ran alongside.
 pub(super) use crate::sized::SPLIT_ALIGNMENT;
 
-/// Same contract as [`evaluate`], including the exact same [`Evaluated`]
+/// Same contract as [`evaluate_with_binder`], including the exact same [`Evaluated`]
 /// and error variants — the only difference is that each large-enough nest
 /// runs its chunks across `workers` pool tasks via `run_chunks_threaded`
 /// (the shared `nest_pool`), each writing a disjoint sub-slice of that
 /// nest's own output buffer (see [`BoundOp::split`]). The preamble is
-/// `prepare`, the same one [`evaluate`] runs — the two functions diverge
+/// `prepare`, the same one [`evaluate_with_binder`] runs — the two functions diverge
 /// only in the loop below.
-pub fn evaluate_parallel(
+pub fn evaluate_parallel_with_binder(
     program: &[Op],
     symbols: &[u64],
     blocks: &[&[f32]],
     outputs: &[NodeId],
     workers: NonZeroUsize,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     #[cfg(feature = "instrument")]
     let evaluate_parallel_start = instrument::read_ticks();
@@ -2451,7 +2454,7 @@ pub fn evaluate_parallel(
         mut buffers,
         resolved,
         retires,
-    } = prepare(program, symbols, blocks, outputs)?;
+    } = prepare(program, symbols, blocks, outputs, binder)?;
     #[cfg(feature = "instrument")]
     drop(alloc_site_guard);
     #[cfg(feature = "instrument")]
@@ -3063,7 +3066,7 @@ pub(super) fn live_count<B>(buffers: &[Option<B>]) -> usize {
 // throughout `cpu.rs` — regeneralizing *that* pipeline to every width is a
 // materially bigger change than fits alongside adding one. A non-float32,
 // non-gather-index, reduce/scan/gather-free program is not unsupported by
-// this crate any more; it runs through [`evaluate_typed`] instead, which
+// this crate any more; it runs through [`evaluate_typed_with_binder`] instead, which
 // this function does not gate.
 //
 // `quantized_weights` is the second, narrower exception this now tolerates:

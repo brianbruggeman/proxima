@@ -659,6 +659,9 @@ fn the_shared_config_defaults_cached_attention_fusion_to_reassociation_unlike_th
 mod step_plan {
     use std::collections::BTreeSet;
 
+    use proxima_autograd::adjoint::differentiate;
+    use proxima_autograd::optimizer::{SgdConfig, sgd_step};
+    use proxima_autograd::train::fit;
     use proxima_numeric::DType;
     use proxima_numeric::NumericPolicy;
     use proxima_tensor::bind::{
@@ -668,7 +671,8 @@ mod step_plan {
     use proxima_tensor::config::TensorExecutionConfig;
     use proxima_tensor::cpu::{
         BufferPools, CpuStepPlan, StepOptions, bind_step_ops, cpu_tensor_reserved_bytes,
-        evaluate_quantized_named_with_config,
+        evaluate_named_with_binder, evaluate_quantized_named_with_config,
+        plan_trace_named_with_binder,
     };
     use proxima_tensor::spec::{elementwise, reduce_like};
     use proxima_tensor::{
@@ -896,6 +900,131 @@ mod step_plan {
             checked += 1;
         }
         assert_eq!(checked, 2);
+    }
+
+    fn with_dead_op(dtype: DType) -> (Vec<Op>, NodeId) {
+        let (mut program, sum) = matmul(dtype);
+        elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Multiply,
+            &[(NodeId(0), "tk->tk"), (NodeId(0), "tk->tk")],
+        )
+        .expect("dead op appends");
+        (program, sum)
+    }
+
+    #[test]
+    fn the_cpu_evaluator_family_through_the_omega_binder_matches_the_default_binder_in_bits_and_peak_buffers()
+     {
+        let dtype = model_dtype(&model_fixtures());
+        let lhs: Vec<_> = (0..3 * INNER as usize)
+            .map(|index| (index * 5 % 11) as _)
+            .collect();
+        let rhs: Vec<_> = (0..(INNER * COLUMNS) as usize)
+            .map(|index| (index * 3 % 7) as _)
+            .collect();
+        let mut checked = 0;
+        for (name, (program, sum)) in [
+            ("live program", matmul(dtype)),
+            ("program with a dead node", with_dead_op(dtype)),
+        ] {
+            let named = [("lhs", lhs.as_slice()), ("rhs", rhs.as_slice())];
+            let [expected, actual] = [bind_step_ops, cpu_step_binder].map(|binder| {
+                evaluate_named_with_binder(&program, &[3], &named, &[sum], binder)
+                    .expect("the evaluator runs")
+            });
+            assert_eq!(bits(&actual, sum), bits(&expected, sum), "output bits, {name}");
+            assert_eq!(
+                actual.peak_live_buffers(),
+                expected.peak_live_buffers(),
+                "peak live buffers, {name}"
+            );
+            let [expected_trace, actual_trace] = [bind_step_ops, cpu_step_binder].map(|binder| {
+                plan_trace_named_with_binder(&program, &[3], &[], &[sum], binder)
+                    .expect("the plan traces")
+            });
+            assert_eq!(
+                actual_trace, expected_trace,
+                "plan decisions, {name}: the shared bind prunes dead ops where the default keeps them for the arena's own dead pass"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn fit_through_the_omega_binder_leaves_the_default_binders_loss_bits() {
+        let dtype = model_dtype(&model_fixtures());
+        let mut program = Vec::new();
+        let [weight, target] = ["weight", "target"].map(|name| {
+            append(
+                &mut program,
+                Op::Input {
+                    dtype,
+                    shape: vec![Extent::Static(1), Extent::Static(INNER)],
+                    name: Some(name.into()),
+                },
+            )
+        });
+        let diff = elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Subtract,
+            &[(weight, "tk->tk"), (target, "tk->tk")],
+        )
+        .expect("difference appends");
+        let squared = elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Multiply,
+            &[(diff, "tk->tk"), (diff, "tk->tk")],
+        )
+        .expect("square appends");
+        let loss = reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            squared,
+            "tk->tk",
+            "->tk",
+        )
+        .expect("loss appends");
+        let differentiated = differentiate(&program, loss).expect("the loss differentiates");
+        let grad = differentiated
+            .gradient_of_named("weight")
+            .expect("the weight feeds the loss");
+        let mut trained = differentiated.program;
+        let updated = sgd_step(
+            &mut trained,
+            &SgdConfig {
+                learning_rate: 0.1,
+                ..SgdConfig::default()
+            },
+            2,
+            weight,
+            grad,
+        )
+        .expect("the step appends");
+        let goal = [0.5; INNER as usize];
+        let batches = vec![vec![("target", goal.as_slice())]];
+        let [expected, actual] = [bind_step_ops, cpu_step_binder].map(|binder| {
+            fit(
+                &trained,
+                loss,
+                &[(updated, "weight")],
+                vec![(String::from("weight"), vec![2.0; INNER as usize])],
+                12,
+                &batches,
+                binder,
+            )
+            .expect("fit runs")
+        });
+        let expected_bits: Vec<_> = expected.1.iter().map(|value| value.to_bits()).collect();
+        let actual_bits: Vec<_> = actual.1.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(expected_bits.len(), 12);
+        assert_eq!(actual_bits, expected_bits, "loss bits per step");
+        assert_eq!(actual.0, expected.0, "final state");
     }
 
     #[test]

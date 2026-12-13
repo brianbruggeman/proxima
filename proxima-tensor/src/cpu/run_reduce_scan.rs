@@ -1278,7 +1278,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
 /// [`quantized_operand`] and routes to [`run_reduce_quantized`] or falls
 /// through to the plain [`run_reduce`] unchanged. Kept as its own function,
 /// not folded into `run_reduce` itself, so `run_reduce`'s own compiled body
-/// — what every other caller ([`evaluate`], [`evaluate_parallel`],
+/// — what every other caller ([`evaluate_with_binder`], [`evaluate_parallel_with_binder`],
 /// [`run_reduce_typed`]'s `f32` specialization) reaches through
 /// `run_node_into`'s `quantized_weights: None` arm — carries none of this
 /// check's machine code: measured to hold `run_reduce`'s own instruction

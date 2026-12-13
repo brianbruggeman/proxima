@@ -12,7 +12,7 @@
 //! added here -- the 0/1 mask is a caller-supplied [`Op::Input`], generated
 //! host-side once per training step (`proxima_tensor::test_support::Lcg` in
 //! tests, the caller's own RNG in production) and bound by name through
-//! [`proxima_tensor::cpu::evaluate_named`], exactly the way
+//! [`proxima_tensor::cpu::evaluate_named_with_binder`], exactly the way
 //! [`crate::optimizer::adam_step`]'s `m`/`v` are ordinary re-bound
 //! `Op::Input` leaves (`optimizer.rs`'s own module doc). Eval mode inserts
 //! no dropout node at all -- "the graph IS the value"

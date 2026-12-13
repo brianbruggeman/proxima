@@ -198,7 +198,7 @@ fn main() -> Result<()> {
 }
 ```
 
-It builds the `Vec<Op>` by hand on purpose: the three nodes are the ones in section 1, so you can see both forms side by side. The lowering that turns a `ProgramSpec` into that vector is `plan_parts` (`proxima-tensor/src/spec/run.rs:34`), and [page 02](./02-programs-as-data.md) uses it so you never write the vector yourself.
+It builds the `Vec<Op>` by hand on purpose: the three nodes are the ones in section 1, so you can see both forms side by side. The lowering that turns a `ProgramSpec` into that vector is `plan_parts` (`proxima-tensor/src/spec/run.rs:41`), and [page 02](./02-programs-as-data.md) uses it so you never write the vector yourself.
 
 The four steps, in the order the code runs them:
 

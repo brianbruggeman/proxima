@@ -172,7 +172,7 @@ type SegmentCutsMapping = (Vec<Op>, Vec<(NodeId, String)>, BTreeMap<NodeId, Node
 /// element of the return is exactly the `(NodeId, name)` pairs needed to
 /// bind the two halves back together: evaluate the producer with these
 /// `NodeId`s as `outputs`, pair each result with its `name`, and feed that
-/// straight into [`cpu::evaluate_named`](crate::cpu::evaluate_named) for
+/// straight into [`cpu::evaluate_named_with_binder`](crate::cpu::evaluate_named_with_binder) for
 /// the consumer — see `cpu.rs`'s round-trip test.
 ///
 /// `boundary` must be a valid position in `program`; a `boundary` at the

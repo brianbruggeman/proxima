@@ -14,6 +14,7 @@ use proxima_autograd::adjoint::differentiate;
 use proxima_autograd::loss::softmax_cross_entropy;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::train::fit;
+use proxima_tensor::cpu::bind_step_ops;
 use proxima_numeric::DType;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
@@ -331,6 +332,7 @@ async fn fit_trains_the_same_mlp_training_loop_rs_trains_by_hand() {
         initial_state,
         EPOCHS,
         &batches,
+        bind_step_ops,
     )
     .expect("fit runs to completion");
 

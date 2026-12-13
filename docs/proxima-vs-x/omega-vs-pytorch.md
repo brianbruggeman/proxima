@@ -101,7 +101,7 @@ What proxima adds or lacks for this job:
 - Adds: Adam is nine elementwise nodes over `(param, grad, m, v)`, with no optimizer trait (`proxima-autograd/src/optimizer.rs:1-8`).
 - Lacks: an imperative `loss.backward(); opt.step()` pair on live values. You build the programs, then run them.
 
-Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/train_step` (`bench_train_step`, `torch_jobs.rs:646`). It times one training step (forward, backward, Adam update) through proxima's `train_step` (`torch_jobs.rs:720`) and through `tch`'s `step` (`torch_jobs.rs:737`), same 784-128-10 MLP, batch 32, f32, CPU, one thread, on real MNIST batches. The timed proxima call in the autograd lane's own bench is `train_step_lane.rs:620`. Parity runs first: 20 steps of loss on the same batches, compared at a relative tolerance of 1/1000 (`torch_jobs.rs:695-700`).
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/train_step` (`bench_train_step`, `torch_jobs.rs:646`). It times one training step (forward, backward, Adam update) through proxima's `train_step` (`torch_jobs.rs:727`) and through `tch`'s `step` (`torch_jobs.rs:750`), same 784-128-10 MLP, batch 32, f32, CPU, one thread, on real MNIST batches. The timed proxima call in the autograd lane's own bench is `train_step_lane.rs:620`. Parity runs first: 20 steps of loss on the same batches, compared at a relative tolerance of 1/1000 (`torch_jobs.rs:695-700`).
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
@@ -148,7 +148,7 @@ What proxima adds or lacks for this job:
 - Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:365`).
 - Lacks: any torch import. `proxima-mlir` promises one in its description strings but contains none (see the MLIR row above and `TODO.md:246`).
 
-Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/load_weights` (`bench_load_weights`, `torch_jobs.rs:813`). Disclosure: the example above loads a GGUF checkpoint through `load_with_serving`, and `tch` has no GGUF reader. So the bench times the weights-file step, not model binding: read the file, parse it, copy each tensor out, on one safetensors file written by `tch` (`write_weights`, `torch_jobs.rs:242`) and read by both arms. The proxima arm is `load_proxima` (`torch_jobs.rs:754`: `parse_complete` plus a copy of each payload), the torch arm is `Tensor::read_safetensors` (`torch_jobs.rs:808-810`), and a parity assert on every tensor runs first (`assert_load_parity`, `torch_jobs.rs:776`).
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/load_weights` (`bench_load_weights`, `torch_jobs.rs:826`). Disclosure: the example above loads a GGUF checkpoint through `load_with_serving`, and `tch` has no GGUF reader. So the bench times the weights-file step, not model binding: read the file, parse it, copy each tensor out, on one safetensors file written by `tch` (`write_weights`, `torch_jobs.rs:242`) and read by both arms. The proxima arm is `load_proxima` (`torch_jobs.rs:767`: `parse_complete` plus a copy of each payload), the torch arm is `Tensor::read_safetensors` (`torch_jobs.rs:821-823`), and a parity assert on every tensor runs first (`assert_load_parity`, `torch_jobs.rs:789`).
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|

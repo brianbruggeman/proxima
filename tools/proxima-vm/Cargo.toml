@@ -29,7 +29,7 @@ proxima-tensor = ["dep:proxima-tensor"]
 # graph, which a normal `cargo build`/`cargo test` on this VM-only crate
 # should never pay for, the same reasoning `wire-to-weights-demo`
 # (root `Cargo.toml`) already applies to the same two crates.
-restore-probe-demo = ["std", "proxima-onnx", "proxima-tensor"]
+restore-probe-demo = ["std", "proxima-onnx", "proxima-tensor", "dep:proxima-omega"]
 # Opt-in real-VM boot tests (kernel_boot, kernel_boot_userspace, edk2_boot):
 # with it on, an unset asset env var is a hard failure, never a silent pass.
 kernel-boot = ["std"]
@@ -51,6 +51,7 @@ proxima-core = { workspace = true, features = ["alloc"] }
 proxima-http = { workspace = true, features = ["http1-stream-client"], optional = true }
 proxima-listen = { workspace = true, optional = true }
 proxima-net = { version = "0.1.0", path = "../../proxima-net", default-features = false, features = ["alloc"] }
+proxima-omega = { version = "0.1.0", path = "../../omega", default-features = false, features = ["cpu", "std"], optional = true }
 proxima-onnx = { version = "0.1.0", path = "../../proxima-onnx", default-features = false, features = ["std"], optional = true }
 proxima-primitives = { workspace = true, features = ["alloc"], optional = true }
 proxima-process = { workspace = true, features = ["alloc"], optional = true }

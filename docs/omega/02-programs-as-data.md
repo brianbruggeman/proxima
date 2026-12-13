@@ -34,13 +34,13 @@ Supply `x` only and it names the next one:
 Error: no binding supplied for input `w`
 ```
 
-Both exit `1`. Those messages come from `TensorError::UnboundInputName` through `plan_parts` (`proxima-tensor/src/spec/run.rs:34`), which validates the plan before lowering anything (`run.rs:35-36`).
+Both exit `1`. Those messages come from `TensorError::UnboundInputName` through `plan_parts` (`proxima-tensor/src/spec/run.rs:41`), which validates the plan before lowering anything (`run.rs:35-36`).
 
-`plan_parts` is the one bridge from a spec to any backend, and it returns three things: the `Vec<Op>` the backends execute, the bound inputs paired with their internal names, and the output `NodeId`s in declaration order. `collect_outputs` (`run.rs:47`) reads each declared output back by name. When you only want the CPU answer, `evaluate_cpu` (`run.rs:22`) is both calls in one, and the CLI's CPU arm is that shortcut (`tools/proxima-cli/src/tensor_run.rs:67-70`) — which is why a plan and a `proximad` request produce the same numbers.
+`plan_parts` is the one bridge from a spec to any backend, and it returns three things: the `Vec<Op>` the backends execute, the bound inputs paired with their internal names, and the output `NodeId`s in declaration order. `collect_outputs` (`run.rs:54`) reads each declared output back by name. When you only want the CPU answer, `evaluate_cpu_with_binder` (`run.rs:25`) is both calls in one, and the CLI's CPU arm is that shortcut (`tools/proxima-cli/src/tensor_run.rs:67-70`) — which is why a plan and a `proximad` request produce the same numbers.
 
 ## 2. The node envelope
 
-Every node carries an `id` and a `dtype`, and a node may only reference ids defined above it (`program_spec.rs:26-33`). The `id` is a string you choose; the lowering assigns each node its position as its `NodeId` (`run.rs:95-100`), so `n0`, `n1`, `n2` in page 00's file were simply positions in the file.
+Every node carries an `id` and a `dtype`, and a node may only reference ids defined above it (`program_spec.rs:26-33`). The `id` is a string you choose; the lowering assigns each node its position as its `NodeId` (`run.rs:102-107`), so `n0`, `n1`, `n2` in page 00's file were simply positions in the file.
 
 Shapes are written one of two ways (`ExtentSpec`, `program_spec.rs:87`): a bare integer for a static extent, or a string beginning `?` for a symbolic one, where `?0` and `?1` are the zeroth and first symbolic extents (`:92-96`). `[2, 4]` is a static 2x4; `["?0", 4]` is `seq x 4`, and is how a serving plan expresses a sequence length it learns at bind time.
 
@@ -63,7 +63,7 @@ The table form is `Gather { gather, index_map, map, dim }` (`program_spec.rs:113
 
 ## 5. Bind name versus input name
 
-The two names are separate on purpose. `run.rs:64-77` finds the caller's tensor by `bind.name` and passes it to the backend under the input node's own `name`. An input node with no `name` cannot be bound at all: the lookup refuses it as `UnnamedInput` (`run.rs:91`). That split is what lets a serving caller use a short key like `x` while the graph keeps the name its weights were bound under.
+The two names are separate on purpose. `run.rs:64-77` finds the caller's tensor by `bind.name` and passes it to the backend under the input node's own `name`. An input node with no `name` cannot be bound at all: the lookup refuses it as `UnnamedInput` (`run.rs:98`). That split is what lets a serving caller use a short key like `x` while the graph keeps the name its weights were bound under.
 
 ## 6. The real specs are addressed by position
 

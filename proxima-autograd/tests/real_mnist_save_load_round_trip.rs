@@ -27,6 +27,7 @@ use proxima_autograd::loss::softmax_cross_entropy;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::persist::{load_state, save_state};
 use proxima_autograd::train::fit;
+use proxima_tensor::cpu::bind_step_ops;
 use proxima_numeric::DType;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
@@ -567,6 +568,7 @@ fn trained_mlp_survives_a_save_load_round_trip_at_identical_accuracy() {
         initial_state,
         EPOCHS,
         &batches,
+        bind_step_ops,
     )
     .expect("fit runs to completion on real mnist data");
     assert!(

@@ -1,5 +1,17 @@
 use super::*;
 
+/// The stage binder every cpu evaluator entry takes as its trailing parameter: shapes, planning
+/// outputs, step options and leaf formats in, bound ops out. The contract is that it returns
+/// final, layout-corrected ops, so no caller corrects them again; `cpu_step_binder` in `omega`
+/// meets it through `bind_and_lower` and `finish_bound`, and [`bind_step_ops`] meets it for tests.
+pub type StageBinder = fn(
+    &[Op],
+    &shape::Shapes,
+    &[NodeId],
+    StepOptions,
+    &bind::LeafFormats,
+) -> Result<Vec<BoundOp>, TensorError>;
+
 /// The identity of one weight block that shapes a prepared step: its node and the
 /// packed layout it carries. Float and integer inputs carry no layout decision.
 type WeightKind = (NodeId, Codec, usize, usize);
@@ -41,15 +53,7 @@ pub struct CpuStepPlan {
         bind::LeafFormats,
         Vec<BoundOp>,
     )>,
-    // a fn-pointer binder spells its whole signature; a type alias is barred here
-    #[allow(clippy::type_complexity)]
-    binder: fn(
-        &[Op],
-        &shape::Shapes,
-        &[NodeId],
-        StepOptions,
-        &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+    binder: StageBinder,
     finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 }
 
@@ -116,17 +120,9 @@ impl CpuStepPlan {
     /// [`bind_step_ops`]; `finish` then sees the bound ops of every full bind and of every
     /// refit patch, before the step is assembled. The defaults are [`bind_step_ops`] and the layout correction it ends with.
     #[must_use]
-    // the binder signature is spelled in full; a type alias is barred here
-    #[allow(clippy::type_complexity)]
     pub fn with_binder(
         mut self,
-        binder: fn(
-            &[Op],
-            &shape::Shapes,
-            &[NodeId],
-            StepOptions,
-            &bind::LeafFormats,
-        ) -> Result<Vec<BoundOp>, TensorError>,
+        binder: StageBinder,
         finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
     ) -> Self {
         self.binder = binder;

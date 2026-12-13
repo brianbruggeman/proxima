@@ -9,7 +9,7 @@
 //! This is computed where the whole program is in hand — the batch driver,
 //! locally, in this crate; a remote producer, before the wire, later, for a
 //! partitioned program. [`bind::BoundOpBuilder`](crate::bind::BoundOpBuilder) and
-//! [`cpu::evaluate`](crate::cpu::evaluate) are consumers of the result: they
+//! [`cpu::evaluate_with_binder`](crate::cpu::evaluate_with_binder) are consumers of the result: they
 //! obey the kill flag a retire set carries and never guess whether a value is
 //! still needed. A different retention policy is a different upstream
 //! annotator producing a different `Vec<Vec<NodeId>>` — this crate ships

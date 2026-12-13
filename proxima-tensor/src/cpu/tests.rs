@@ -4070,6 +4070,68 @@ fn evaluate_named_with_arena_matches_evaluate_named_over_two_calls() {
     );
 }
 
+static COUNTING_BINDER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn counting_binder(
+    program: &[Op],
+    shapes: &shape::Shapes,
+    outputs: &[NodeId],
+    options: StepOptions,
+    formats: &bind::LeafFormats,
+) -> Result<Vec<BoundOp>, TensorError> {
+    COUNTING_BINDER_CALLS.fetch_add(1, Ordering::Relaxed);
+    bind_step_ops(program, shapes, outputs, options, formats)
+}
+
+/// One program evaluated under two different binders builds two arenas: the cache key carries the
+/// binder, so a hit never serves ops another stage bound; repeating the second binder then hits.
+#[test]
+fn evaluate_named_keys_the_arena_cache_on_the_binder() {
+    let (program, sum) = named_add_program();
+    arena_cache_reset();
+    COUNTING_BINDER_CALLS.store(0, Ordering::Relaxed);
+
+    let default_run = evaluate_named_with_binder(
+        &program,
+        &[],
+        &[("a", &[1.0; 4]), ("b", &[10.0; 4])],
+        &[sum],
+        bind_step_ops,
+    )
+    .expect("the default binder builds an arena");
+    let counted_run = evaluate_named_with_binder(
+        &program,
+        &[],
+        &[("a", &[1.0; 4]), ("b", &[10.0; 4])],
+        &[sum],
+        counting_binder,
+    )
+    .expect("a second binder builds its own arena");
+    let counted_again = evaluate_named_with_binder(
+        &program,
+        &[],
+        &[("a", &[1.0; 4]), ("b", &[10.0; 4])],
+        &[sum],
+        counting_binder,
+    )
+    .expect("the second binder's repeat hits its arena");
+
+    assert_eq!(arena_cache_totals(), (2, 1), "(builds, hits) over two binders");
+    assert_eq!(
+        COUNTING_BINDER_CALLS.load(Ordering::Relaxed),
+        1,
+        "the injected binder bound once, on its own build"
+    );
+    assert_eq!(
+        default_run.get(sum).map(|(data, _)| data.to_vec()),
+        counted_run.get(sum).map(|(data, _)| data.to_vec())
+    );
+    assert_eq!(
+        counted_run.get(sum).map(|(data, _)| data.to_vec()),
+        counted_again.get(sum).map(|(data, _)| data.to_vec())
+    );
+}
+
 /// Three consecutive [`evaluate_named`] calls on one `(program, symbols,
 /// outputs)` key build the arena once and serve the other two from
 /// `ARENA_CACHE` -- `arena_cache_totals` is the engagement counter, and the
@@ -16524,6 +16586,7 @@ fn packed_arena_and_step_binds(
         &shapes,
         &planning,
         &bind::LeafFormats::from_block_map(&weights),
+        bind_step_ops,
     )
     .expect("the arena's packed bind accepts the fixture");
     let (step_shapes, planning, formats) = step_bind_request(program, &shapes, blocks, outputs)

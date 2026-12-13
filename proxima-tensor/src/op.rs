@@ -301,7 +301,7 @@ pub enum Op {
     /// distributed program delivers a tensor to an `Input` over a wire keyed
     /// by name, not by index. It is also how weights load by name. Local,
     /// single-partition evaluation still binds `blocks` positionally in
-    /// [`cpu::evaluate`](crate::cpu::evaluate) — the name is what survives a
+    /// [`cpu::evaluate_with_binder`](crate::cpu::evaluate_with_binder) — the name is what survives a
     /// partition that positional binding does not.
     Input {
         dtype: DType,

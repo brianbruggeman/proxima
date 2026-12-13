@@ -1171,7 +1171,7 @@ pub fn epilogue_profile_reset() {
 
 /// `docs/discipline.md` ROW 180's dynamic-elision probe: the SAME skip
 /// check `run_resolved_nodes_in_arena` already runs (`dead`/`static_nodes`,
-/// both fixed forever at [`build_static_arena`] time), unioned with a THIRD
+/// both fixed forever at [`build_static_arena_with_binder`] time), unioned with a THIRD
 /// set the caller derives fresh every call from a per-step mask -- a block
 /// live one step and skipped the next, which `dead`/`static_nodes` cannot
 /// express since both are computed once and never revisited. `named` is
@@ -1236,7 +1236,7 @@ pub fn evaluate_named_with_arena_masked(
 }
 
 /// Reads `node`'s current buffer straight out of `arena` -- a borrow, not a
-/// clone. Valid for any node [`build_static_arena`] pre-sized: an
+/// clone. Valid for any node [`build_static_arena_with_binder`] pre-sized: an
 /// [`Op::Input`] slot or a resolved node's output, in whichever state the
 /// arena is in right now (freshly computed, or holding a value
 /// [`evaluate_named_with_arena_in_place`]'s rebind aliasing swapped in).
@@ -1311,7 +1311,7 @@ pub fn arena_named_byte_split(arena: &StaticArena) -> (usize, usize) {
 ///
 /// What a caller can do with this that [`evaluate_named_with_arena`] alone
 /// cannot: run N steps of a `rebind`-shaped loop with the state-carrying
-/// buffers touched exactly zero times between [`build_static_arena`] and
+/// buffers touched exactly zero times between [`build_static_arena_with_binder`] and
 /// the caller's own final read-out, instead of a clone-out-then-copy-in
 /// pair on every single step.
 ///
@@ -1360,7 +1360,7 @@ pub fn evaluate_named_with_arena_in_place(
 }
 
 /// Reads `name`'s current resident buffer straight out of `arena` -- a
-/// borrow, not a clone. `name` is any [`Op::Input`] [`build_static_arena`]
+/// borrow, not a clone. `name` is any [`Op::Input`] [`build_static_arena_with_binder`]
 /// bound; the value returned reflects whatever the arena currently holds
 /// for it, whether bound by the last [`evaluate_named_with_arena`]/
 /// [`evaluate_named_with_arena_in_place`] call's own `named` or spliced in
@@ -1378,14 +1378,14 @@ pub fn arena_named_input<'arena>(arena: &'arena StaticArena, name: &str) -> Opti
 }
 
 /// One [`evaluate_quantized`]-bound block: either a plain `f32`/`i32`
-/// [`Op::Input`] buffer, exactly what [`evaluate`]'s own `blocks: &[&[f32]]`
+/// [`Op::Input`] buffer, exactly what [`evaluate_with_binder`]'s own `blocks: &[&[f32]]`
 /// carries, or the raw packed bytes of a quantized weight matrix tagged with
-/// the [`Codec`] that names its on-disk layout. [`evaluate`]'s `blocks`
+/// the [`Codec`] that names its on-disk layout. [`evaluate_with_binder`]'s `blocks`
 /// parameter has no way to carry the packed case — a quantized weight has no
 /// legitimate `&[f32]` view to hand through it without dequantizing first,
 /// which would defeat the entire point (the fused decode path folds each
 /// decoded step instead of materialising the whole weight). Every variant binds positionally, in the
-/// same [`Op::Input`] program order [`evaluate`]'s `blocks` already uses --
+/// same [`Op::Input`] program order [`evaluate_with_binder`]'s `blocks` already uses --
 /// one binding convention, not one per variant.
 ///
 /// `Packed`'s own `codec` is `proxima_numeric::codec::Codec`, the historical

@@ -1,13 +1,13 @@
 //! `train_step` and `fit`: the hand-written host-buffer bookkeeping
 //! `proxima-autograd/tests/training_loop.rs:335-382`'s
 //! `adam_training_decreases_the_loss_over_the_dataset` already writes by
-//! hand (build the `named` list for [`proxima_tensor::cpu::evaluate_named`]
+//! hand (build the `named` list for [`proxima_tensor::cpu::evaluate_named_with_binder`]
 //! every step, then pull every updated buffer back out one field at a
 //! time), generalized into two free functions instead of a `Trainer`
 //! struct.
 //!
 //! **No new type here on purpose.** [`train_step`] is one
-//! [`proxima_tensor::cpu::evaluate_named`] call (the sole existing
+//! [`proxima_tensor::cpu::evaluate_named_with_binder`] call (the sole existing
 //! primitive this whole module composes) plus the zip between `rebind`'s
 //! `NodeId`s and their bound-buffer names that the hand-written loop
 //! otherwise repeats once per parameter. Neither answer changed the shape
@@ -27,7 +27,7 @@
 //! that owns its own arena outside a [`fit`]-shaped loop.
 //!
 //! A "batch" is `Vec<(&str, &[f32])>` — named host buffers, exactly what
-//! [`proxima_tensor::cpu::evaluate_named`] already takes as its own `named`
+//! [`proxima_tensor::cpu::evaluate_named_with_binder`] already takes as its own `named`
 //! parameter. No `Dataset`/`DataLoader` type: a caller chunks its own
 //! arrays into that shape the same way `training_loop.rs`'s `Dataset`
 //! already does today, one `Vec` literal per epoch loop.
@@ -37,8 +37,8 @@ use alloc::vec::Vec;
 
 use proxima_tensor::TensorError;
 use proxima_tensor::cpu::{
-    StaticArena, arena_named_input, build_static_arena, evaluate_named,
-    evaluate_named_with_arena_in_place,
+    StageBinder, StaticArena, arena_named_input, build_static_arena_with_binder,
+    evaluate_named_with_arena_in_place, evaluate_named_with_binder,
 };
 use proxima_tensor::op::{NodeId, Op};
 
@@ -58,12 +58,12 @@ pub type State = Vec<(String, Vec<f32>)>;
 ///
 /// `rebind` pairs a node this step just computed (e.g. [`crate::optimizer::adam_step`]'s
 /// `new_param`) with the [`Op::Input`] name it rebinds for the next step
-/// (e.g. `"w1"`) -- the same name [`proxima_tensor::cpu::evaluate_named`]
+/// (e.g. `"w1"`) -- the same name [`proxima_tensor::cpu::evaluate_named_with_binder`]
 /// already binds by, not a second identifier scheme.
 ///
 /// # Errors
 ///
-/// Propagates [`TensorError`] from [`proxima_tensor::cpu::evaluate_named`]
+/// Propagates [`TensorError`] from [`proxima_tensor::cpu::evaluate_named_with_binder`]
 /// unchanged -- a malformed program or a missing binding is the caller's
 /// program to fix, not this function's to reinterpret.
 pub fn train_step(
@@ -71,12 +71,13 @@ pub fn train_step(
     loss: NodeId,
     rebind: &[(NodeId, &str)],
     named: &[(&str, &[f32])],
+    binder: StageBinder,
 ) -> Result<(f32, State), TensorError> {
     let mut outputs = Vec::with_capacity(rebind.len() + 1);
     outputs.push(loss);
     outputs.extend(rebind.iter().map(|(node, _)| *node));
 
-    let evaluated = evaluate_named(program, &[], named, &outputs)?;
+    let evaluated = evaluate_named_with_binder(program, &[], named, &outputs, binder)?;
     let loss_value = evaluated
         .get(loss)
         .and_then(|(data, _)| data.first().copied())
@@ -95,7 +96,7 @@ pub fn train_step(
 }
 
 /// [`train_step`]'s arena-taking twin (`docs/discipline.md` ROW 165): the
-/// same contract, evaluated against an ALREADY-[`build_static_arena`]-built
+/// same contract, evaluated against an ALREADY-[`build_static_arena_with_binder`]-built
 /// `arena` instead of paying `evaluate_named`'s own `shape::infer` +
 /// `bind::bind` + fresh per-node allocation on this call. A caller running
 /// one step at a time against a `StaticArena` it owns reaches this instead
@@ -131,7 +132,7 @@ pub fn train_step_with_arena(
     Ok((loss_value, next_state))
 }
 
-/// `rebind` plus `loss`, in the order [`build_static_arena`]'s own
+/// `rebind` plus `loss`, in the order [`build_static_arena_with_binder`]'s own
 /// `outputs` argument expects it -- shared by [`fit`] and any other
 /// caller building a [`StaticArena`] over a `rebind`-shaped training
 /// program, so the ordering lives in exactly one place.
@@ -165,7 +166,7 @@ fn arena_outputs(loss: NodeId, rebind: &[(NodeId, &str)]) -> Vec<NodeId> {
 ///
 /// # Errors
 ///
-/// Propagates the first [`TensorError`] [`build_static_arena`] or any step
+/// Propagates the first [`TensorError`] [`build_static_arena_with_binder`] or any step
 /// raises; stops immediately rather than continuing to train on a program
 /// that has already failed to evaluate once.
 pub fn fit<'a>(
@@ -175,9 +176,10 @@ pub fn fit<'a>(
     state: State,
     epochs: u32,
     batches: &[Vec<(&'a str, &'a [f32])>],
+    binder: StageBinder,
 ) -> Result<(State, Vec<f32>), TensorError> {
     let outputs = arena_outputs(loss, rebind);
-    let mut arena = build_static_arena(program, &[], &outputs)?;
+    let mut arena = build_static_arena_with_binder(program, &[], &outputs, binder)?;
 
     let mut loss_curve = Vec::with_capacity(epochs as usize * batches.len());
     let mut is_first_step = true;
@@ -222,6 +224,7 @@ mod tests {
     use alloc::vec;
 
     use proxima_numeric::DType;
+    use proxima_tensor::cpu::bind_step_ops;
     use proxima_tensor::op::Extent;
 
     use super::*;
@@ -302,6 +305,7 @@ mod tests {
             loss,
             &[(new_x, "x")],
             &[("x", &x_values), ("target", &target_values)],
+            bind_step_ops,
         )
         .expect("train_step evaluates");
 
@@ -383,6 +387,7 @@ mod tests {
             initial_state,
             20,
             &batches,
+            bind_step_ops,
         )
         .expect("fit runs to completion");
 

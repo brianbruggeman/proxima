@@ -52,6 +52,7 @@ use criterion::{BenchmarkGroup, BenchmarkId, Criterion, criterion_group, criteri
 use num_traits::{Float, NumCast, ToPrimitive};
 use omega::backend::{execute_plan_named, plan_named_with_config};
 use omega::config::RuntimeConfig;
+use omega::cpu_step::cpu_step_binder;
 use proxima_autograd::activation::relu;
 use proxima_autograd::adjoint::differentiate_wanted;
 use proxima_autograd::loss::softmax_cross_entropy;
@@ -674,8 +675,14 @@ fn bench_train_step(criterion: &mut Criterion) {
             &step,
             &state,
         );
-        let (loss, next) = train_step(&program.ops, program.loss, &program.rebind, &named)
-            .expect("proxima train_step evaluates");
+        let (loss, next) = train_step(
+            &program.ops,
+            program.loss,
+            &program.rebind,
+            &named,
+            cpu_step_binder,
+        )
+        .expect("proxima train_step evaluates");
         proxima_losses.push(loss);
         state = next;
         let loss = torch.step(&torch_images[index], &torch_labels[index]);
@@ -717,8 +724,14 @@ fn bench_train_step(criterion: &mut Criterion) {
                     &state,
                 );
                 let started = Instant::now();
-                let (loss, next) = train_step(&program.ops, program.loss, &program.rebind, &named)
-                    .expect("proxima train_step evaluates");
+                let (loss, next) = train_step(
+                    &program.ops,
+                    program.loss,
+                    &program.rebind,
+                    &named,
+                    cpu_step_binder,
+                )
+                .expect("proxima train_step evaluates");
                 total += started.elapsed();
                 black_box(loss);
                 state = next;

@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MathMode {
     /// IEEE-safe float math -- bit-parity with
-    /// [`proxima_tensor::cpu::evaluate`], at 179.2 GB/s on the ROW 296
+    /// [`proxima_tensor::cpu::evaluate_with_binder`], at 179.2 GB/s on the ROW 296
     /// packed-row Q4_K matvec kernel.
     Safe,
     /// Metal's relaxed-math kernels. ROW 296/297's measured default:

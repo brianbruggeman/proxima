@@ -23,7 +23,7 @@ use proxima_numeric::{NumericError, NumericFormat, Overflow, Rounding, narrow_to
 //
 // What follows instead is the other option: one runtime-dispatched
 // [`TypedBuffer`] enum, matched once at the entry point
-// ([`evaluate_typed`]) to pick a monomorphized [`Element`] instantiation —
+// ([`evaluate_typed_with_binder`]) to pick a monomorphized [`Element`] instantiation —
 // same shape `DType` itself already uses. Every match arm still hands the
 // kernel one contiguous `&[T]`/`Vec<T>`, never a per-element tag or a boxed
 // scalar, which is what lets a future NEON kernel specialize per width
@@ -34,7 +34,7 @@ use proxima_numeric::{NumericError, NumericFormat, Overflow, Rounding, narrow_to
 // leaves the representation ready for one.
 // ---------------------------------------------------------------------
 
-/// A CPU-native scalar [`evaluate_typed`] can execute: every operand and
+/// A CPU-native scalar [`evaluate_typed_with_binder`] can execute: every operand and
 /// every output is one contiguous `[Self]`, matching what [`TypedBuffer`]
 /// stores. `apply` is fallible, not merely a closed match: an integer dtype
 /// genuinely cannot execute a transcendental (`exp`/`ln`/`sqrt`/`tanh`/
@@ -714,7 +714,7 @@ impl_element_narrow_float!(bf16, DType::BFLOAT16, BFloat16);
 impl_element_narrow_float!(BFloat8, DType::BFLOAT8, BFloat8);
 
 /// One contiguous typed buffer, tagged by which native type backs it — the
-/// storage half of [`evaluate_typed`]'s runtime dispatch. Every variant is a
+/// storage half of [`evaluate_typed_with_binder`]'s runtime dispatch. Every variant is a
 /// plain `Vec<T>`: a whole buffer is tagged, never a scalar, which is what
 /// keeps every operand a contiguous, SIMD-ready slice once a kernel is
 /// written for it (see this module's typed-evaluator doc). `Bool` is one
@@ -941,7 +941,7 @@ pub(super) enum TypedPlan {
     Widened { operand: DType, accumulator: DType },
 }
 
-/// Validates a program is executable by [`evaluate_typed`] and returns its
+/// Validates a program is executable by [`evaluate_typed_with_binder`] and returns its
 /// [`TypedPlan`].
 ///
 /// A THIRD role sits alongside the operand/accumulator pair below: a
@@ -974,7 +974,7 @@ pub(super) enum TypedPlan {
 ///   points backwards (this crate's own SSA invariant — see [`Op::append`]'s
 ///   doc), so the dtype that changed at that node is provably the fold's
 ///   operand dtype widening into its accumulator, not an unrelated node
-///   happening to differ. [`evaluate_typed`] dispatches this shape to
+///   happening to differ. [`evaluate_typed_with_binder`] dispatches this shape to
 ///   [`run_widened_program`], scoped to the pairs it ships a [`Convert`]
 ///   [`Pipe`] for — see that function's own doc.
 ///
@@ -1048,13 +1048,13 @@ pub(super) fn typed_program_plan(program: &[Op]) -> Result<TypedPlan, TensorErro
     }
 }
 
-/// One requested output's node, shape, and data — [`evaluate_typed`]'s
+/// One requested output's node, shape, and data — [`evaluate_typed_with_binder`]'s
 /// per-dtype row, and [`run_typed_program`]'s own before it is wrapped into
 /// a [`TypedBuffer`].
 pub(super) type TypedRow<Data> = (NodeId, Vec<u64>, Data);
 
 /// Run an elementwise-or-reduce tensor program against a caller-chosen
-/// non-f32 (or f64) dtype — the full-width counterpart of [`evaluate`] for
+/// non-f32 (or f64) dtype — the full-width counterpart of [`evaluate_with_binder`] for
 /// the programs `reject_non_float32` used to reject outright. See
 /// `typed_program_plan` for exactly which programs qualify, and for the
 /// uniform case, `DType::FLOAT32` dispatches `run_typed_program` the same as
@@ -1063,25 +1063,39 @@ pub(super) type TypedRow<Data> = (NodeId, Vec<u64>, Data);
 /// for `T = f32` — see `run_reduce_typed`'s doc. A `TypedPlan::Widened`
 /// program dispatches to `run_widened_program` instead, over the
 /// `(operand, accumulator)` pairs that section ships a [`Convert`] for.
-pub fn evaluate_typed(
+pub fn evaluate_typed_with_binder(
     program: &[Op],
     symbols: &[u64],
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError> {
     match typed_program_plan(program)? {
         TypedPlan::Uniform(dtype) => {
-            evaluate_uniform_typed(dtype, program, symbols, blocks, outputs)
+            evaluate_uniform_typed(dtype, program, symbols, blocks, outputs, binder)
         }
         TypedPlan::Widened {
             operand,
             accumulator,
-        } => evaluate_widened_typed(operand, accumulator, program, symbols, blocks, outputs),
+        } => evaluate_widened_typed(
+            operand,
+            accumulator,
+            program,
+            symbols,
+            blocks,
+            outputs,
+            binder,
+        ),
     }
 }
 
-type ProgramRunner =
-    fn(&[Op], &[u64], &[TypedBuffer], &[NodeId]) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError>;
+type ProgramRunner = fn(
+    &[Op],
+    &[u64],
+    &[TypedBuffer],
+    &[NodeId],
+    StageBinder,
+) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError>;
 
 /// One typed element's entry in [`ELEMENT_ROWS`]: its `DType` read from
 /// [`Element::DTYPE`] and its whole-program runner.
@@ -1320,15 +1334,16 @@ fn run_wrapped_program<T: Element>(
     symbols: &[u64],
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError> {
-    let rows = run_typed_program::<T>(program, symbols, blocks, outputs)?;
+    let rows = run_typed_program::<T>(program, symbols, blocks, outputs, binder)?;
     Ok(rows
         .into_iter()
         .map(|(node, shape, data)| (node, shape, T::wrap(data)))
         .collect())
 }
 
-/// [`evaluate_typed`]'s [`TypedPlan::Uniform`] arm: the whole-program,
+/// [`evaluate_typed_with_binder`]'s [`TypedPlan::Uniform`] arm: the whole-program,
 /// single-dtype lookup through [`ELEMENT_ROWS`].
 pub(super) fn evaluate_uniform_typed(
     dtype: DType,
@@ -1336,6 +1351,7 @@ pub(super) fn evaluate_uniform_typed(
     symbols: &[u64],
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError> {
     let Some(element) = ELEMENT_ROWS.iter().find(|element| element.dtype == dtype) else {
         let position = program
@@ -1347,10 +1363,10 @@ pub(super) fn evaluate_uniform_typed(
             reason: "this dtype has no typed scalar element",
         });
     };
-    (element.program)(program, symbols, blocks, outputs)
+    (element.program)(program, symbols, blocks, outputs, binder)
 }
 
-/// [`evaluate_typed`]'s [`TypedPlan::Widened`] arm — the `(operand,
+/// [`evaluate_typed_with_binder`]'s [`TypedPlan::Widened`] arm — the `(operand,
 /// accumulator)` dispatch table. Scoped to the pairs actually shipped, not
 /// the full `DType x DType` cross product: `(Int8, Int32)` (the
 /// quantized-accumulate case `typed_program_plan`'s doc names), `(Int16,
@@ -1367,40 +1383,41 @@ pub(super) fn evaluate_widened_typed(
     symbols: &[u64],
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<TypedRow<TypedBuffer>>, TensorError> {
     match (operand, accumulator) {
         (DType::INT8, DType::INT32) => Ok(run_widened_program::<i8, i32>(
-            program, symbols, blocks, outputs,
+            program, symbols, blocks, outputs, binder,
         )?
         .into_iter()
         .map(|(node, shape, data)| (node, shape, TypedBuffer::Int32(data)))
         .collect()),
         (DType::INT16, DType::INT64) => Ok(run_widened_program::<i16, i64>(
-            program, symbols, blocks, outputs,
+            program, symbols, blocks, outputs, binder,
         )?
         .into_iter()
         .map(|(node, shape, data)| (node, shape, TypedBuffer::Int64(data)))
         .collect()),
         (DType::UINT8, DType::UINT32) => Ok(run_widened_program::<u8, u32>(
-            program, symbols, blocks, outputs,
+            program, symbols, blocks, outputs, binder,
         )?
         .into_iter()
         .map(|(node, shape, data)| (node, shape, TypedBuffer::UInt32(data)))
         .collect()),
         _ if operand == DType::FLOAT16 && accumulator == DType::FLOAT32 => Ok(
-            run_widened_program::<f16, f32>(program, symbols, blocks, outputs)?
+            run_widened_program::<f16, f32>(program, symbols, blocks, outputs, binder)?
                 .into_iter()
                 .map(|(node, shape, data)| (node, shape, TypedBuffer::Float32(data)))
                 .collect(),
         ),
         _ if operand == DType::BFLOAT16 && accumulator == DType::FLOAT32 => Ok(
-            run_widened_program::<bf16, f32>(program, symbols, blocks, outputs)?
+            run_widened_program::<bf16, f32>(program, symbols, blocks, outputs, binder)?
                 .into_iter()
                 .map(|(node, shape, data)| (node, shape, TypedBuffer::Float32(data)))
                 .collect(),
         ),
         _ if operand == DType::BFLOAT8 && accumulator == DType::FLOAT32 => Ok(
-            run_widened_program::<BFloat8, f32>(program, symbols, blocks, outputs)?
+            run_widened_program::<BFloat8, f32>(program, symbols, blocks, outputs, binder)?
                 .into_iter()
                 .map(|(node, shape, data)| (node, shape, TypedBuffer::Float32(data)))
                 .collect(),
@@ -1497,7 +1514,7 @@ pub(super) fn canonical_index_buffers(
     Ok(index_buffers)
 }
 
-/// The monomorphic body [`evaluate_typed`] dispatches into per dtype: shape
+/// The monomorphic body [`evaluate_typed_with_binder`] dispatches into per dtype: shape
 /// inference, block binding, and a scalar-or-`T=f32`-specialized walk of
 /// every resolved node — the same three stages [`prepare`]/[`evaluate_pooled`]
 /// run for f32, minus chunk splitting (this evaluator does not parallelize
@@ -1517,6 +1534,7 @@ pub(super) fn run_typed_program<T: Element>(
     symbols: &[u64],
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<TypedRow<Vec<T>>>, TensorError> {
     let shapes = shape::infer(program, symbols)?;
 
@@ -1572,6 +1590,7 @@ pub(super) fn run_typed_program<T: Element>(
         &shapes,
         &effective_outputs,
         &bind::LeafFormats::none(),
+        binder,
     )?;
 
     let retires = node_retirement(&resolved, &effective_outputs);
@@ -1687,6 +1706,7 @@ pub(super) fn run_widened_program<TIn, TAcc>(
     symbols: &[u64],
     blocks: &[TypedBuffer],
     outputs: &[NodeId],
+    binder: StageBinder,
 ) -> Result<Vec<TypedRow<Vec<TAcc>>>, TensorError>
 where
     TIn: Element,
@@ -1763,6 +1783,7 @@ where
         &shapes,
         &effective_outputs,
         &bind::LeafFormats::none(),
+        binder,
     )?;
 
     let retires = node_retirement(&resolved, &effective_outputs);
@@ -2121,7 +2142,7 @@ pub(super) unsafe fn reinterpret_slice_mut<T: 'static>(slice: &mut [T]) -> &mut 
 /// because [`Element`]'s `'static` bound lets [`TypeId`] prove `T` really is
 /// `f32` first) and calls that function directly, so the GEMM tiling,
 /// dot-fold, and width-fast paths all still fire exactly as they do for
-/// [`evaluate`]. A gathered operand skips this specialization even at `T =
+/// [`evaluate_with_binder`]. A gathered operand skips this specialization even at `T =
 /// f32`: [`run_reduce`]'s own [`fill_gather_cursors`] reads an index node's
 /// value out of the *same* `&[f32]` buffer table its operands live in, but
 /// the typed evaluator's index nodes live in the separate `index_buffers`

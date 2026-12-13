@@ -75,7 +75,7 @@ pub fn evaluate_bound_f32_into(
 
 /// Runs `resolved`, writing its output into a caller-provided slice instead
 /// of allocating one. This is the primitive [`run_node`] (sequential) and
-/// [`evaluate_parallel`] (one call per chunk, each writing a disjoint
+/// [`evaluate_parallel_with_binder`] (one call per chunk, each writing a disjoint
 /// sub-slice of the same parent buffer) both drive — the loop nests below
 /// are written once, here.
 pub(super) fn run_node_into<B: Deref<Target = [f32]> + Sync>(
@@ -1780,10 +1780,10 @@ pub struct Interpreter<'buffers, B: Deref<Target = [f32]> + Sync> {
 
 impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'buffers, B> {
     /// `buffers` is caller-owned scratch, one slot per program node — the
-    /// same shape `prepare` already builds locally for [`evaluate`].
+    /// same shape `prepare` already builds locally for [`evaluate_with_binder`].
     /// `Interpreter` never allocates it, resizes it, or takes ownership of
     /// it. Generic over `B` (matching `run_node_into`'s bound) so the same
-    /// interpreter drives both [`evaluate`]'s `Cow`-backed table (no
+    /// interpreter drives both [`evaluate_with_binder`]'s `Cow`-backed table (no
     /// redundant copy of an `Op::Input` block) and a plain `Vec<f32>` table.
     #[must_use]
     pub fn new(buffers: &'buffers mut [Option<B>]) -> Self {
@@ -1834,7 +1834,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
 
     /// The actual fold: written once, against a borrowed `&[BoundOp]` rather
     /// than an owned `Vec`, so a caller driving one node at a time (like
-    /// [`evaluate`]) can pass a one-element slice (`core::slice::from_ref`)
+    /// [`evaluate_with_binder`]) can pass a one-element slice (`core::slice::from_ref`)
     /// with no batch allocation at all — `Pipe::call` below is the only
     /// other caller, and it just hands this its owned `Vec` by reference
     /// (`&ready`), so the streaming chain's batch contract (`In =

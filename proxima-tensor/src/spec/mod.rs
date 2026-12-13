@@ -92,6 +92,8 @@ mod recurrent_readout;
 mod roundtrip;
 #[cfg(feature = "config")]
 mod run;
+#[cfg(feature = "config")]
+pub use run::NamedTensor;
 /// the attention sink's worked example, shared with `omega`'s Metal parity
 /// test so both backends pin one hand-derived literal. `std` on the feature
 /// path because the hand-worked literal uses `f32::exp`.

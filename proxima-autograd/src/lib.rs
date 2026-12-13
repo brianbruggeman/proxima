@@ -35,7 +35,7 @@
 //!   [`optimizer::rmsprop_step`] / [`optimizer::adamw_step`] — parameter
 //!   updates as elementwise expressions over `(param, grad, ...)`.
 //! - [`train::train_step`] / [`train::fit`] — the host-buffer bookkeeping a
-//!   training loop repeats every step ([`proxima_tensor::cpu::evaluate_named`]
+//!   training loop repeats every step ([`proxima_tensor::cpu::evaluate_named_with_binder`]
 //!   plus rebinding every updated buffer by name), as two free functions,
 //!   `std`-only (see this module's own `# Tiers` section).
 //! - `persist::save_state` / `persist::load_state` — [`train::State`]
@@ -55,7 +55,7 @@
 //! (dense) or `Differentiated::gathered_gradients_of_named` (a gathered
 //! operand, e.g. an embedding table), both lookups over
 //! [`proxima_tensor::op::Op::Input::name`] — the same name
-//! [`proxima_tensor::cpu::evaluate_named`] already binds by — not a second
+//! [`proxima_tensor::cpu::evaluate_named_with_binder`] already binds by — not a second
 //! tree structure next to the program.
 //!
 //! # Tiers
@@ -70,7 +70,7 @@
 //! [`optimizer::adam_step`]/[`optimizer::step_input`] are the same tier.
 //! `optimizer::AdamConfig`'s `bon`/`conflaguration`/`serde` derive stack is
 //! behind the `config` feature (std-gated, mirroring `proxima-tensor`'s own
-//! `config` feature); running any of it — [`proxima_tensor::cpu::evaluate_named`]
+//! `config` feature); running any of it — [`proxima_tensor::cpu::evaluate_named_with_binder`]
 //! — needs `std`.
 
 #![cfg_attr(not(feature = "std"), no_std)]

@@ -539,7 +539,7 @@ pub(super) fn chunk_audit_finish(step: u64) {
     });
 }
 
-/// `recycle` is the same pool [`proxima_tensor::cpu::evaluate_with_scratch`]
+/// `recycle` is the same pool [`proxima_tensor::cpu::evaluate_with_scratch_with_binder`]
 /// takes: a caller done reading a PREVIOUS call's `Evaluated` hands its
 /// storage back with [`Evaluated::into_scratch`], and this call pops one
 /// buffer from the pool (if any) to reuse for the root output's read-back

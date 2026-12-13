@@ -16,7 +16,7 @@
 //! This is plain data reduction over caller-owned buffers, not a graph
 //! transform, so it takes and returns `&[f32]`/`Vec<f32>` rather than
 //! [`proxima_tensor::op::NodeId`]s — the caller has already run
-//! [`proxima_tensor::cpu::evaluate_named`] on the `values`/`indices` nodes a
+//! [`proxima_tensor::cpu::evaluate_named_with_binder`] on the `values`/`indices` nodes a
 //! [`crate::adjoint::GatheredContribution`] names by the time this runs.
 
 use alloc::collections::BTreeMap;

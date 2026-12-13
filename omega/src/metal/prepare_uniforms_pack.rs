@@ -4,7 +4,7 @@ use crate::block_contract::validate_bind_inputs;
 use crate::sized::SIMD_WIDTH;
 
 /// Everything [`execute`] needs before touching a device — the same
-/// judgments [`proxima_tensor::cpu::evaluate`]'s own `prepare` makes, rebuilt
+/// judgments [`proxima_tensor::cpu::evaluate_with_binder`]'s own `prepare` makes, rebuilt
 /// here over the public API since that one is private to `cpu.rs`.
 pub(super) struct Prepared {
     pub(super) root: NodeId,

@@ -381,7 +381,7 @@ pub(super) fn epilogue_operand_is_loop_invariant(
 
 /// The reduction walked in index order by one thread: `accumulator` starts at
 /// the op's real `ReduceInit` and each element folds in after the previous
-/// one, the order [`proxima_tensor::cpu::evaluate`] folds in. A
+/// one, the order [`proxima_tensor::cpu::evaluate_with_binder`] folds in. A
 /// broadcast-epilogue cooperative kernel runs it on lane 0 when the numeric
 /// policy withholds
 /// [`NumericRewrite::TreeReduce`]. `full_coord` must already hold the output

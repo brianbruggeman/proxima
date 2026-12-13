@@ -2542,7 +2542,7 @@ mod tests {
     /// What follows is this row's acceptance criterion: a real fused-QKV
     /// checkpoint tensor, `[2048, 6144]`, read as three `[2048, 2048]`
     /// chunks at on-disk offsets 0, 2048, and 4096 -- values checked via
-    /// [`crate::cpu::evaluate`], not shape alone.
+    /// [`crate::cpu::evaluate_with_binder`], not shape alone.
     ///
     /// The three offsets are one iteration axis (`chunk`, extent 3) rather
     /// than three separately-offset ops, because that is the primitive this

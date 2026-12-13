@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use conflaguration::Validate;
 
 use super::program_spec::{NodeSpec, ProgramSpec};
-use crate::cpu;
+use crate::cpu::{self, StageBinder};
 use crate::error::TensorError;
 use crate::op::{NodeId, Op};
 
@@ -19,9 +19,16 @@ impl ProgramSpec {
     /// Evaluates the plan on the cpu. Each `[[bind]]` takes its tensor from
     /// `inputs` by the bind's `name`; each `[[output]]` returns
     /// `(name, shape, values)` in declaration order.
-    pub fn evaluate_cpu(&self, inputs: &[(&str, &[f32])]) -> Result<Vec<NamedTensor>, TensorError> {
+    ///
+    /// `binder` is the stage binder every cpu evaluator entry takes; the library passes
+    /// `omega::cpu_step::cpu_step_binder`.
+    pub fn evaluate_cpu_with_binder(
+        &self,
+        inputs: &[(&str, &[f32])],
+        binder: StageBinder,
+    ) -> Result<Vec<NamedTensor>, TensorError> {
         let (program, named, outputs) = self.plan_parts(inputs)?;
-        let evaluated = cpu::evaluate_named(&program, &[], &named, &outputs)?;
+        let evaluated = cpu::evaluate_named_with_binder(&program, &[], &named, &outputs, binder)?;
         self.collect_outputs(&evaluated)
     }
 

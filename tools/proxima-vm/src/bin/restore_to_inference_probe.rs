@@ -149,9 +149,14 @@ fn forward(
 ) -> Result<Vec<f32>, Box<dyn Error>> {
     let mut named: Vec<(&str, &[f32])> = initializers.to_vec();
     named.push((model.graph_input_name.as_str(), image.as_slice()));
-    let evaluated =
-        proxima_tensor::cpu::evaluate_named(&model.program, &[], &named, &[model.output_node])
-            .map_err(|error| format!("mnist forward failed: {error}"))?;
+    let evaluated = proxima_tensor::cpu::evaluate_named_with_binder(
+        &model.program,
+        &[],
+        &named,
+        &[model.output_node],
+        omega::cpu_step::cpu_step_binder,
+    )
+    .map_err(|error| format!("mnist forward failed: {error}"))?;
     let (logits, shape) = evaluated
         .get(model.output_node)
         .ok_or("mnist forward produced no output")?;

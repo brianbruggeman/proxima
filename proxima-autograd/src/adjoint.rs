@@ -173,7 +173,7 @@ impl Differentiated {
     /// gradient-to-parameter binding this crate's scope asks for.
     /// `Op::Input::name` is already how weights load
     /// (`proxima-tensor/src/op.rs:181`) and how
-    /// [`proxima_tensor::cpu::evaluate_named`] binds values back in; this
+    /// [`proxima_tensor::cpu::evaluate_named_with_binder`] binds values back in; this
     /// is a lookup over that same name, not a second tree structure.
     #[must_use]
     pub fn gradient_of_named(&self, name: &str) -> Option<NodeId> {

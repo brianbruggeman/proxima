@@ -1,11 +1,11 @@
 //! The Metal execution driver: runs an [`omega::emit`](crate::emit)-produced
 //! [`Kernel`] on a real GPU and proves it agrees with
-//! [`proxima_tensor::cpu::evaluate`] — the piece `msl.rs`'s own doc says is
+//! [`proxima_tensor::cpu::evaluate_with_binder`] — the piece `msl.rs`'s own doc says is
 //! "the device driver's job, composed on top."
 //!
 //! # Prepare pipeline
 //!
-//! [`execute`] mirrors [`proxima_tensor::cpu::evaluate`]'s semantics
+//! [`execute`] mirrors [`proxima_tensor::cpu::evaluate_with_binder`]'s semantics
 //! exactly, over the same public API that function itself is built from:
 //! [`proxima_tensor::infer`] resolves shapes and symbols, [`proxima_tensor::bind()`]
 //! produces the flat [`BoundOp`] sequence (with `Reduce(Elementwise)` fusion already

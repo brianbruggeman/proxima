@@ -62,7 +62,7 @@
 //! partitioning pass while an `Input`'s `name` is; and the wire payload of a
 //! cut edge is `dtype + shape + bytes` — exactly what
 //! [`cpu::Evaluated::get`] already hands back per requested output.
-//! [`cpu::evaluate_named`] is the consumer-side counterpart — it binds
+//! [`cpu::evaluate_named_with_binder`] is the consumer-side counterpart — it binds
 //! `Op::Input`s by name instead of position, which is what a renumbered
 //! consumer program needs.
 //!
@@ -310,10 +310,13 @@ pub use bind::{RepeatNodeRefusal, apply_repeat_nodes};
 pub use convert::{Convert, SimdConvert};
 #[cfg(feature = "std")]
 pub use cpu::{
-    Evaluated, Interpreter, QuantizedBlock, TypedBuffer, evaluate, evaluate_bound_f32_into,
-    evaluate_parallel, evaluate_typed, evaluate_with_scratch, resolve_named_blocks,
-    resolve_named_blocks_with_experts,
+    Evaluated, Interpreter, QuantizedBlock, TypedBuffer, evaluate_bound_f32_into,
+    evaluate_parallel_with_binder, evaluate_typed_with_binder, evaluate_with_scratch_with_binder,
+    resolve_named_blocks, resolve_named_blocks_with_experts,
 };
+#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "std")]
+pub use cpu::{evaluate, evaluate_parallel, evaluate_typed, evaluate_with_scratch};
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use error::TensorError;
 #[cfg(any(feature = "std", feature = "alloc"))]
