@@ -16,7 +16,7 @@ use std::process::ExitCode;
 #[path = "../tests/support/conformance.rs"]
 mod conformance;
 
-use conformance::{Outcome, run_suite};
+use conformance::{report, run_suite};
 
 fn main() -> ExitCode {
     let Some(root) = env::args_os().nth(1).map(PathBuf::from) else {
@@ -30,23 +30,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    for (name, outcome) in &results {
-        println!("{name} {outcome}");
-    }
-    let count = |wanted: fn(&Outcome) -> bool| {
-        results
-            .iter()
-            .filter(|(_, outcome)| wanted(outcome))
-            .count()
-    };
-    println!(
-        "total={} pass={} fail={} unsupported={} error={}",
-        results.len(),
-        count(|outcome| matches!(outcome, Outcome::Pass)),
-        count(|outcome| matches!(outcome, Outcome::Fail { .. } | Outcome::ShapeFail { .. })),
-        count(|outcome| matches!(outcome, Outcome::Unsupported { .. })),
-        count(|outcome| matches!(outcome, Outcome::Error { .. } | Outcome::Panic { .. })),
-    );
+    report(&results);
     if results.is_empty() {
         return ExitCode::FAILURE;
     }

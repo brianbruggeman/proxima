@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 use proxima_numeric::DType;
 use proxima_onnx::lower::{
     InputStructure, NamedStrings, NamedStructures, NamedTensors, StringTensor,
-    decode_element_payload, decode_initializers, decode_string_tensor, element_format,
-    lower_graph_with_strings, lower_time_inputs,
+    decode_element_payload, decode_initializers, decode_string_tensor, lower_graph_with_strings,
+    lower_time_inputs,
 };
 use proxima_onnx::messages::DimensionValue;
 use proxima_onnx::{
@@ -40,12 +40,16 @@ use proxima_onnx::{
     ValueInfoProto, decode_map, decode_numeric_tensor, decode_optional, decode_sequence,
     decode_tensor, parse_complete,
 };
-use proxima_tensor::Op;
-use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named_exact};
+use proxima_tensor::cpu::{Evaluated, TypedBuffer};
 use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::{NodeId, Op};
 
+#[path = "evaluator.rs"]
+pub mod evaluator;
 #[path = "map_feed.rs"]
 mod map_feed;
+
+use evaluator::{EvaluateFailure, Evaluator, cpu_reference};
 
 const FLOAT_DATA_TYPE: i32 = 1;
 const STRING_DATA_TYPE: i32 = 8;
@@ -58,6 +62,7 @@ pub enum Stage {
     Parse,
     Lower,
     Decode,
+    Plan,
     Evaluate,
     Compare,
 }
@@ -70,6 +75,7 @@ impl Stage {
             Self::Parse => "parse",
             Self::Lower => "lower",
             Self::Decode => "decode",
+            Self::Plan => "plan",
             Self::Evaluate => "evaluate",
             Self::Compare => "compare",
         }
@@ -149,6 +155,12 @@ fn error(stage: Stage, message: impl fmt::Display) -> Outcome {
 /// stopping at the first outcome that is not [`Outcome::Pass`].
 #[must_use]
 pub fn run_node_test(dir: &Path) -> Outcome {
+    run_node_test_with(dir, &cpu_reference)
+}
+
+/// [`run_node_test`] with the evaluator a parameter.
+#[must_use]
+pub fn run_node_test_with(dir: &Path, evaluator: Evaluator<'_>) -> Outcome {
     let model_bytes = match fs::read(dir.join("model.onnx")) {
         Ok(bytes) => bytes,
         Err(source) => return error(Stage::Read, source),
@@ -158,12 +170,12 @@ pub fn run_node_test(dir: &Path) -> Outcome {
         Err(source) => return error(Stage::Parse, source),
     };
     match model.graph.as_ref() {
-        Some(graph) => run_graph(graph, dir),
+        Some(graph) => run_graph(graph, dir, evaluator),
         None => error(Stage::Parse, "model has no graph"),
     }
 }
 
-fn run_graph(graph: &GraphProto<'_>, dir: &Path) -> Outcome {
+fn run_graph(graph: &GraphProto<'_>, dir: &Path, evaluator: Evaluator<'_>) -> Outcome {
     let fixed = match lower_fixed(graph) {
         Ok(fixed) => fixed,
         Err(outcome) => return outcome,
@@ -175,7 +187,7 @@ fn run_graph(graph: &GraphProto<'_>, dir: &Path) -> Outcome {
     };
     data_sets
         .iter()
-        .map(|data_set| run_data_set(graph, fixed.as_ref(), data_set))
+        .map(|data_set| run_data_set(graph, fixed.as_ref(), data_set, evaluator))
         .find(|outcome| *outcome != Outcome::Pass)
         .unwrap_or(Outcome::Pass)
 }
@@ -251,6 +263,40 @@ fn pin_symbolic_dims(
 ///
 /// The [`io::Error`] raised listing `root`.
 pub fn run_suite(root: &Path) -> io::Result<Vec<(String, Outcome)>> {
+    run_suite_with(root, &cpu_reference)
+}
+
+/// [`run_suite`] with the evaluator a parameter: any function with the
+/// signature of `evaluate_named_exact` whose error converts to an
+/// [`EvaluateFailure`] (a [`Display`](fmt::Display) type).
+///
+/// # Errors
+///
+/// The [`io::Error`] raised listing `root`.
+pub fn run_suite_with<Eval, Failure>(
+    root: &Path,
+    evaluator: &Eval,
+) -> io::Result<Vec<(String, Outcome)>>
+where
+    Eval: Fn(
+        &[Op],
+        &[u64],
+        &[(&str, &[ConstantLiteral])],
+        (&[(&str, &TypedBuffer)], &[NodeId]),
+    ) -> Result<Evaluated, Failure>,
+    Failure: Into<EvaluateFailure>,
+{
+    let erased = |program: &[Op],
+                  symbols: &[u64],
+                  named: &[(&str, &[ConstantLiteral])],
+                  fed: (&[(&str, &TypedBuffer)], &[NodeId])|
+     -> Result<Evaluated, EvaluateFailure> {
+        evaluator(program, symbols, named, fed).map_err(Into::into)
+    };
+    run_suite_erased(root, &erased)
+}
+
+fn run_suite_erased(root: &Path, evaluator: Evaluator<'_>) -> io::Result<Vec<(String, Outcome)>> {
     let mut dirs = fs::read_dir(root)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -263,9 +309,31 @@ pub fn run_suite(root: &Path) -> io::Result<Vec<(String, Outcome)>> {
             let name = path
                 .file_name()
                 .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-            (name, run_node_test(path))
+            (name, run_node_test_with(path, evaluator))
         })
         .collect())
+}
+
+/// Prints one `<test> <outcome>` line per result, then the
+/// `total= pass= fail= unsupported= error=` line.
+pub fn report(results: &[(String, Outcome)]) {
+    for (name, outcome) in results {
+        println!("{name} {outcome}");
+    }
+    let count = |wanted: fn(&Outcome) -> bool| {
+        results
+            .iter()
+            .filter(|(_, outcome)| wanted(outcome))
+            .count()
+    };
+    println!(
+        "total={} pass={} fail={} unsupported={} error={}",
+        results.len(),
+        count(|outcome| matches!(outcome, Outcome::Pass)),
+        count(|outcome| matches!(outcome, Outcome::Fail { .. } | Outcome::ShapeFail { .. })),
+        count(|outcome| matches!(outcome, Outcome::Unsupported { .. })),
+        count(|outcome| matches!(outcome, Outcome::Error { .. } | Outcome::Panic { .. })),
+    );
 }
 
 fn data_set_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -430,6 +498,7 @@ fn run_data_set(
     graph: &GraphProto<'_>,
     fixed: Option<&LoweredStrings>,
     data_set: &Path,
+    evaluator: Evaluator<'_>,
 ) -> Outcome {
     let (input_files, output_files) =
         match (pb_files(data_set, "input_"), pb_files(data_set, "output_")) {
@@ -442,7 +511,7 @@ fn run_data_set(
         Err(source) => return error(Stage::Decode, format!("output: {source}")),
     };
     match split_inputs(graph, &input_files) {
-        Ok(split) => run_lowered(graph, fixed, &split, &wants),
+        Ok(split) => run_lowered(graph, fixed, (&split, &wants), evaluator),
         Err(outcome) => outcome,
     }
 }
@@ -571,17 +640,17 @@ fn check_feed_count(graph_inputs: usize, files: usize) -> Result<(), Outcome> {
 fn run_lowered(
     graph: &GraphProto<'_>,
     fixed: Option<&LoweredStrings>,
-    split: &SplitInputs,
-    wants: &[TensorProto<'_>],
+    (split, wants): (&SplitInputs, &[TensorProto<'_>]),
+    evaluator: Evaluator<'_>,
 ) -> Outcome {
     let live = LiveFeeds {
         words: split.live.as_slice(),
         payloads: split.payloads.as_slice(),
     };
     match fixed {
-        Some(lowered) => compare_all(graph, lowered, live, wants),
+        Some(lowered) => compare_all(graph, lowered, (live, wants), evaluator),
         None => match lower_with(graph, (&split.pinned, &split.structures), &split.extents) {
-            Ok(lowered) => compare_all(graph, &lowered, live, wants),
+            Ok(lowered) => compare_all(graph, &lowered, (live, wants), evaluator),
             Err(outcome) => outcome,
         },
     }
@@ -595,8 +664,8 @@ fn is_string_want(want: &TensorProto<'_>) -> bool {
 fn compare_all(
     graph: &GraphProto<'_>,
     (lowered, strings): &LoweredStrings,
-    live: LiveFeeds<'_>,
-    wants: &[TensorProto<'_>],
+    (live, wants): (LiveFeeds<'_>, &[TensorProto<'_>]),
+    evaluator: Evaluator<'_>,
 ) -> Outcome {
     if wants.is_empty() {
         return error(Stage::Compare, "no output files to compare");
@@ -608,7 +677,7 @@ fn compare_all(
         .cloned()
         .collect::<Vec<_>>();
     match compare_strings(graph, strings, &string_wants.collect::<Vec<_>>()) {
-        Outcome::Pass => evaluate_and_compare(lowered, live, &numeric_wants),
+        Outcome::Pass => evaluate_and_compare(lowered, live, &numeric_wants, evaluator),
         failed => failed,
     }
 }
@@ -670,6 +739,7 @@ fn evaluate_and_compare(
     lowered: &Lowered,
     live: LiveFeeds<'_>,
     wants: &[TensorProto<'_>],
+    evaluator: Evaluator<'_>,
 ) -> Outcome {
     if wants.is_empty() && lowered.graph_outputs.is_empty() {
         return Outcome::Pass;
@@ -682,7 +752,7 @@ fn evaluate_and_compare(
             count_mismatch(lowered, live_count, wants.len()),
         );
     }
-    match evaluate_lowered(lowered, live) {
+    match evaluate_lowered(lowered, live, evaluator) {
         Ok(evaluated) => compare_outputs(lowered, &evaluated, wants),
         Err(outcome) => outcome,
     }
@@ -753,7 +823,11 @@ fn exact_feeds<'a>(
     Ok(exact)
 }
 
-fn evaluate_lowered(lowered: &Lowered, live: LiveFeeds<'_>) -> Result<Evaluated, Outcome> {
+fn evaluate_lowered(
+    lowered: &Lowered,
+    live: LiveFeeds<'_>,
+    evaluator: Evaluator<'_>,
+) -> Result<Evaluated, Outcome> {
     let exact = exact_feeds(lowered, live)?;
     let named = named_feeds(lowered, live, &exact);
     let exact_refs = exact
@@ -766,9 +840,12 @@ fn evaluate_lowered(lowered: &Lowered, live: LiveFeeds<'_>) -> Result<Evaluated,
         .map(|(_, node)| *node)
         .collect::<Vec<_>>();
     let fed = (exact_refs.as_slice(), nodes.as_slice());
-    match guarded(|| evaluate_named_exact(&lowered.program, &[], &named, fed)) {
+    match guarded(|| evaluator(&lowered.program, &[], &named, fed)) {
         Ok(Ok(evaluated)) => Ok(evaluated),
-        Ok(Err(source)) => Err(error(Stage::Evaluate, source)),
+        Ok(Err(EvaluateFailure::Refused(reason))) => {
+            Err(error(Stage::Plan, format!("refused: {reason}")))
+        }
+        Ok(Err(EvaluateFailure::Failed(reason))) => Err(error(Stage::Evaluate, reason)),
         Err(message) => Err(panicked(Stage::Evaluate, message)),
     }
 }
@@ -816,15 +893,10 @@ fn shape_matches(shape: &[u64], expected: &[i64]) -> bool {
 fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProto<'_>]) -> Outcome {
     for (output, ((name, node), want_tensor)) in lowered.graph_outputs.iter().zip(wants).enumerate()
     {
-        let dtype = match element_format(want_tensor.data_type).map(|format| format.to_dtype()) {
-            Ok(Some(dtype)) => dtype,
-            _ => {
-                return error(
-                    Stage::Compare,
-                    format!("data_type={} output {name}", want_tensor.data_type),
-                );
-            }
+        let Some(program_node) = lowered.program.get(node.0 as usize) else {
+            return error(Stage::Compare, format!("output {name} has no program node"));
         };
+        let dtype = program_node.dtype();
         let want = match decode_numeric_tensor(want_tensor) {
             Ok(want) => want,
             Err(source) => return error(Stage::Decode, format!("output: {source}")),
@@ -832,12 +904,6 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
         let Some((typed, got_shape)) = evaluated.get_typed(*node) else {
             return error(Stage::Evaluate, format!("output {name} was not returned"));
         };
-        if typed.dtype() != dtype {
-            return error(
-                Stage::Compare,
-                format!("output {name} is {:?}, expected {dtype:?}", typed.dtype()),
-            );
-        }
         let Some(got) = output_words(typed) else {
             return error(
                 Stage::Compare,
@@ -928,6 +994,10 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 #[cfg(test)]
+#[path = "seam_tests.rs"]
+mod seam_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use tempfile::TempDir;
@@ -944,21 +1014,21 @@ mod tests {
 
     const SHAPE: [i64; 2] = [2, 3];
     // element type is inferred from TensorProto::float_data, never spelled here
-    fn left() -> TensorProto<'static> {
+    pub(super) fn left() -> TensorProto<'static> {
         TensorProto {
             float_data: vec![0.5, -1.25, 2.0, 3.5, -0.75, 10.0],
             ..TensorProto::default()
         }
     }
 
-    fn right() -> TensorProto<'static> {
+    pub(super) fn right() -> TensorProto<'static> {
         TensorProto {
             float_data: vec![1.5, 0.25, -2.0, 0.5, 4.75, -6.0],
             ..TensorProto::default()
         }
     }
 
-    fn sum() -> TensorProto<'static> {
+    pub(super) fn sum() -> TensorProto<'static> {
         TensorProto {
             float_data: vec![2.0, -1.0, 0.0, 4.0, 4.0, 4.0],
             ..TensorProto::default()
@@ -1021,7 +1091,7 @@ mod tests {
         }));
     }
 
-    fn model_bytes(op_type: &'static str, inputs: &[&'static str]) -> Vec<u8> {
+    pub(super) fn model_bytes(op_type: &'static str, inputs: &[&'static str]) -> Vec<u8> {
         model_bytes_with(op_type, inputs, Vec::new())
     }
 
@@ -1077,7 +1147,7 @@ mod tests {
         bytes
     }
 
-    fn write_test_dir(
+    pub(super) fn write_test_dir(
         model: &[u8],
         inputs: &[TensorProto<'_>],
         outputs: &[TensorProto<'_>],
@@ -1267,7 +1337,7 @@ mod tests {
         }
     }
 
-    fn comparison_model_bytes(op_type: &'static str, output_elem_type: i32) -> Vec<u8> {
+    pub(super) fn comparison_model_bytes(op_type: &'static str, output_elem_type: i32) -> Vec<u8> {
         let node = NodeProto {
             input: vec!["x", "y"],
             output: vec!["mask"],
@@ -1305,7 +1375,7 @@ mod tests {
         bytes
     }
 
-    fn write_bool_test_dir(model: &[u8], expected: &[bool], data_type: u8) -> TempDir {
+    pub(super) fn write_bool_test_dir(model: &[u8], expected: &[bool], data_type: u8) -> TempDir {
         let root = tempfile::tempdir().expect("tempdir");
         fs::write(root.path().join("model.onnx"), model).expect("write model");
         let data_set = root.path().join("test_data_set_0");
@@ -1319,8 +1389,8 @@ mod tests {
         root
     }
 
-    const BOOL_ELEM_TYPE: i32 = 9;
-    const LESS_MASK: [bool; 6] = [true, true, false, false, true, false];
+    pub(super) const BOOL_ELEM_TYPE: i32 = 9;
+    pub(super) const LESS_MASK: [bool; 6] = [true, true, false, false, true, false];
 
     #[test]
     fn a_less_graph_with_a_bool_output_compares_exactly() {
