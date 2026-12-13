@@ -1248,7 +1248,7 @@ impl<'file> BoundWeights<'file> {
 }
 
 /// Retargets every `Op::Input` leaf this bind pass recoded to the bound
-/// `<leaf>@<codec>` entry [`recode_tensor`] produced. A plan resolves an
+/// `<leaf>@<codec>` entry `recode_tensor` produced. A plan resolves an
 /// operand by the exact name it was bound against, so without this step a
 /// rule would recode bytes into `packed_owned`/`owned` under a name no plan
 /// reads -- the recode would be invisible to the forward pass.
@@ -1429,7 +1429,7 @@ pub(crate) fn codec_to_ggml_type(codec: Codec) -> Result<GgmlType, InteropError>
     })
 }
 
-/// Whether [`recode_tensor`] can encode `format`: one zero block of
+/// Whether `recode_tensor` can encode `format`: one zero block of
 /// `elements_per_block()` through [`proxima_numeric::encode::encode_blocks`],
 /// so the format's own encoder answers and no list is kept. Only
 /// [`NumericError::UnsupportedEncode`] means "no encoder"; a format that

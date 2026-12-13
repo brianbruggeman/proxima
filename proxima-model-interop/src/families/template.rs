@@ -36,7 +36,7 @@ pub struct Probe {
     #[serde(default)]
     pub also: Vec<Pattern>,
     /// `true` asks "in any layer", so a hybrid stack whose layers differ is not
-    /// a [`InferError::MixedProbe`]; `false` demands every layer or none.
+    /// a [`super::InferError::MixedProbe`]; `false` demands every layer or none.
     #[serde(default)]
     pub any: bool,
 }

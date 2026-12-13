@@ -268,7 +268,7 @@ fn collect_program_views<'manifest, 'file>(
 ///
 /// `weight_precision` is the same ordered rule list the GGUF binder takes
 /// ([`BoundWeights::new`]): a matmul operand whose leaf name matches a rule
-/// is recoded to the rule's target through [`recode_decoded`], the one recode
+/// is recoded to the rule's target through `recode_decoded`, the one recode
 /// both containers share. Pass `&[]` for the stored dtypes unchanged.
 pub fn bind_safetensors_program_leaves<'file>(
     manifest: &Manifest,

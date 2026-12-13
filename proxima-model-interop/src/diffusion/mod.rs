@@ -40,7 +40,7 @@ pub struct WeightBinding {
     pub columns: Option<(u32, u32)>,
     pub tap: Option<(u32, u32)>,
     /// The whole window x window kernel as one `[out_g, out_c, window, window, in_g, in_c]` leaf
-    /// ([`Self::weight_taps`]) rather than one leaf per kernel position.
+    /// ([`Graph::weight_taps`]) rather than one leaf per kernel position.
     pub taps: bool,
 }
 
@@ -246,7 +246,7 @@ impl Graph {
 
     /// The whole window x window kernel as ONE
     /// `[out_g, out_c, window, window, in_g, in_c]` leaf, the weight
-    /// [`super::vae::conv`]'s three-block form contracts. The bytes are the
+    /// the VAE `conv`'s three-block form contracts. The bytes are the
     /// checkpoint's `[out, in, window, window]` reordered to
     /// `[out, window, window, in]` by the loader's own kernel permutation,
     /// which is that shape's element order exactly -- a reshape, not a repack.
