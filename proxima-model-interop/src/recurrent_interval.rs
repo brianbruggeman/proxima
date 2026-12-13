@@ -429,6 +429,7 @@ pub fn descriptor_from_architecture(
         prefill_width: None,
         selection_bound: None,
         fused_recurrent_projections: false,
+        hyper_connection: None,
         gated_attention: true,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

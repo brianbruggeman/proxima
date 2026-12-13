@@ -15,7 +15,7 @@ use crate::profiles::{BindingProfile, binding_profile, family_profile};
 use crate::test_support::{
     hyper_connection_gguf_path, parsed_gguf_header, parsed_header, parsed_header_with_extra_tensors,
 };
-use proxima_tensor::spec::FamilyProfile;
+use proxima_tensor::spec::{FamilyProfile, HyperConnection};
 
 // blk.40 left the trunk: its 30 tensors are claimed as draft-layer tensors now,
 // so they no longer count as unclaimed, and layer 40's leaves no longer exist.
@@ -216,7 +216,7 @@ fn routed_hparams(parsed: &ParsedGguf) -> super::RecurrentRoutedIntervalHparams 
 
 fn routed_hparams_err(parsed: &ParsedGguf) -> crate::error::InteropError {
     let profile = family_profile("qwen35moe").expect("the family row exists");
-    super::hparams_with_profile(parsed, profile).expect_err("the indexer keys are refused")
+    super::hparams_with_profile(parsed, profile).expect_err("the header is refused")
 }
 
 #[test]
@@ -307,6 +307,67 @@ fn a_fused_layer_beside_a_split_layer_is_refused() {
     assert!(message.contains("split"), "{message}");
 }
 
+/// The recurrence header plus whichever hyper-connection keys are given.
+fn routed_recurrent_header_with_hyper_connection(
+    count: Option<u32>,
+    rank: Option<u32>,
+) -> ParsedGguf {
+    let mut metadata = routed_recurrent_metadata();
+    if let Some(count) = count {
+        metadata.push(("qwen35moe.hyper_connection.count", Value::U32(count)));
+    }
+    if let Some(rank) = rank {
+        metadata.push(("qwen35moe.hyper_connection.low_rank", Value::U32(rank)));
+    }
+    parsed_routed_header(metadata, &projection_tensors(&[], &[0, 1, 2, 3]), &[])
+}
+
+#[test]
+fn hyper_connection_count_and_low_rank_read_as_streams_and_rank() {
+    let parsed = routed_recurrent_header_with_hyper_connection(Some(4), Some(8));
+
+    assert_eq!(
+        routed_hparams(&parsed).hyper_connection,
+        Some(HyperConnection {
+            streams: 4,
+            rank: 8
+        })
+    );
+    assert_eq!(
+        routed_descriptor(&parsed).hyper_connection,
+        Some(HyperConnection {
+            streams: 4,
+            rank: 8
+        })
+    );
+}
+
+#[test]
+fn a_hyper_connection_count_of_one_is_refused_naming_the_key() {
+    let parsed = routed_recurrent_header_with_hyper_connection(Some(1), Some(8));
+
+    let message = routed_hparams_err(&parsed).to_string();
+
+    assert!(message.contains("hyper_connection.count = 1"), "{message}");
+}
+
+#[test]
+fn a_hyper_connection_count_without_a_low_rank_is_refused() {
+    let parsed = routed_recurrent_header_with_hyper_connection(Some(4), None);
+
+    let message = routed_hparams_err(&parsed).to_string();
+
+    assert!(message.contains("hyper_connection.low_rank"), "{message}");
+}
+
+#[test]
+fn no_hyper_connection_keys_reads_none() {
+    let parsed = routed_recurrent_header_with_hyper_connection(None, None);
+
+    assert_eq!(routed_hparams(&parsed).hyper_connection, None);
+    assert_eq!(routed_descriptor(&parsed).hyper_connection, None);
+}
+
 /// both profile sources: the facts-inferred one when the tensor-less header
 /// matches a template, and always the per-family row.
 fn qwen35moe_profiles(
@@ -355,8 +416,11 @@ fn qwen35moe_header_with_v_head_reordered_true_makes_ssm_out_head_major() {
 fn routed_census(parsed: &ParsedGguf, binding: &BindingProfile) -> BindCensus {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(parsed, profile).expect("the routed header reads");
-    let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
-        .expect("the routed descriptor builds");
+    let mut descriptor =
+        crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+            .expect("the routed descriptor builds");
+    // the census measures leaf binding; the stream-mixing lowering is a later card
+    descriptor.hyper_connection = None;
     let forward =
         proxima_tensor::spec::build_forward(&descriptor).expect("the routed forward builds");
     bind_census(
@@ -435,6 +499,26 @@ fn a_hyper_connection_header_bind_census_is_measured() {
     let layers = hparams.layer_kinds;
     assert_eq!(layers.len(), 40);
     assert_eq!(layers[39], super::LayerKind::Attention);
+}
+
+/// The real header states 4 streams at rank 256, and its `blk.0.hc_attn_up`
+/// columns are `4 * embedding`, so the reader accepts it; `build_forward`
+/// then refuses the descriptor by name because no engine lowers streams yet.
+#[test]
+#[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
+fn a_hyper_connection_header_reads_streams_and_build_refuses_them() {
+    let parsed = parsed_gguf_header(&hyper_connection_gguf_path());
+
+    assert_eq!(
+        routed_hparams(&parsed).hyper_connection,
+        Some(HyperConnection {
+            streams: 4,
+            rank: 256
+        })
+    );
+    let error = proxima_tensor::spec::build_forward(&routed_descriptor(&parsed))
+        .expect_err("no engine lowers hyper-connection streams yet");
+    assert!(error.to_string().contains("hyper-connection"), "{error}");
 }
 
 /// Every block of the routed recurrence header reads as a GDN layer: it

@@ -17967,6 +17967,7 @@ mod gemma4_synthetic_parity {
         let descriptor = ModelDescriptor {
             selection_bound: None,
             fused_recurrent_projections: false,
+            hyper_connection: None,
             vocab: VOCAB as u32,
             embedding: EMBEDDING as u32,
             feed_forward: FEED_FORWARD as u32,
@@ -20688,6 +20689,7 @@ mod head_repeats {
         ModelDescriptor {
             selection_bound: None,
             fused_recurrent_projections: false,
+            hyper_connection: None,
             vocab: 16,
             embedding: 8,
             feed_forward: 16,
@@ -21642,6 +21644,7 @@ mod descriptor_config {
             .expert_shared_feed_forward(source.expert_shared_feed_forward)
             .maybe_prefill_width(source.prefill_width)
             .fused_recurrent_projections(source.fused_recurrent_projections)
+            .maybe_hyper_connection(source.hyper_connection)
             .gated_attention(source.gated_attention)
             .build()
     }
@@ -22448,6 +22451,7 @@ mod hybrid_dense_descriptor {
         ModelDescriptor {
             selection_bound: None,
             fused_recurrent_projections: false,
+            hyper_connection: None,
             vocab: VOCAB,
             embedding: EMBEDDING,
             feed_forward: 16,
@@ -22812,6 +22816,7 @@ mod hybrid_routed_descriptor {
         ModelDescriptor {
             selection_bound: None,
             fused_recurrent_projections: false,
+            hyper_connection: None,
             vocab: 16,
             embedding: 8,
             feed_forward: 0,
@@ -23210,6 +23215,50 @@ mod hybrid_routed_descriptor {
             ),
             "{outcome:?}"
         );
+    }
+}
+
+mod hyper_connection_descriptor {
+    use super::*;
+
+    /// The dense and the routed hybrid engine, the two the descriptor tests
+    /// already build.
+    fn engines() -> Vec<(&'static str, ModelDescriptor)> {
+        alloc::vec![
+            (
+                "dense",
+                hybrid_dense_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]),
+            ),
+            (
+                "routed",
+                hybrid_routed_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_engine_refuses_hyper_connection_streams_by_name() {
+        for (label, mut descriptor) in engines() {
+            assert!(
+                build_forward(&descriptor).is_ok(),
+                "{label}: the plain residual lowers"
+            );
+
+            descriptor.hyper_connection = Some(HyperConnection {
+                streams: 4,
+                rank: 256,
+            });
+            let outcome = build_forward(&descriptor);
+
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(TensorError::UnsupportedInBuilder { feature, .. })
+                        if feature.contains("hyper-connection")
+                ),
+                "{label}: {outcome:?}"
+            );
+        }
     }
 }
 

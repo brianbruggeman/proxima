@@ -96,6 +96,19 @@ impl Default for LoopCdConfig {
     }
 }
 
+/// The checkpoint's hyper-connection streams, as data on
+/// [`ModelDescriptor::hyper_connection`]: the residual is carried as `streams`
+/// parallel copies; each block reads a gated mean of them through a
+/// rank-`rank` bottleneck and writes back with a per-stream weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HyperConnection {
+    /// `<family>.hyper_connection.count`, the number of residual copies.
+    pub streams: usize,
+    /// `<family>.hyper_connection.low_rank`, the bottleneck width.
+    pub rank: usize,
+}
+
 /// Roots at completed recurrence boundaries, present on a recurrent program so
 /// a caller can read the states a contrast was taken between. Reading them back
 /// is the caller's choice; ordinary serving requests only the logits and cache
@@ -327,6 +340,13 @@ pub struct ModelDescriptor {
     /// columns.
     #[serde(default)]
     pub fused_recurrent_projections: bool,
+    /// The checkpoint's hyper-connection streams
+    /// (`<family>.hyper_connection.count` and `.low_rank`); `None` is the
+    /// plain residual every engine lowers today. A `Some` needs the stream
+    /// mixing a later card adds, so [`build_forward`] refuses it by name.
+    #[cfg_attr(feature = "config", setting(skip))]
+    #[serde(default)]
+    pub hyper_connection: Option<HyperConnection>,
     /// Lowers attention layers as the gated variant a recurrent-hybrid stack
     /// pairs with its recurrent layers: `attn_q` projects `[Q | gate]` per head,
     /// the gate multiplies the attention output through a sigmoid, per-head
@@ -822,6 +842,7 @@ pub fn gqa_descriptor_from_shape(
         prefill_width: None,
         selection_bound: None,
         fused_recurrent_projections: false,
+        hyper_connection: None,
         gated_attention: false,
         recurrence: None,
         loopcd: LoopCdConfig::default(),
@@ -875,6 +896,17 @@ pub(super) fn refuse_when(
         return Err(TensorError::UnsupportedInBuilder { builder, feature });
     }
     Ok(())
+}
+
+/// Refuses a [`ModelDescriptor::hyper_connection`]: no engine lowers the
+/// stream mixing yet, so a checkpoint that carries it must not build as a plain
+/// residual silently. One check before the engine dispatch, not one per arm.
+fn refuse_hyper_connection(descriptor: &ModelDescriptor) -> Result<(), TensorError> {
+    refuse_when(
+        descriptor.hyper_connection.is_some(),
+        "build_forward(hyper-connection)",
+        "hyper-connection streams",
+    )
 }
 
 /// Refuses a [`ModelDescriptor::recurrence`] or [`ModelDescriptor::loopcd`]
@@ -1034,6 +1066,7 @@ pub fn build_forward_with_row_cut_and_key_pad(
     key_pad_id: Option<u32>,
 ) -> Result<ForwardProgram, TensorError> {
     validate_recurrence(descriptor)?;
+    refuse_hyper_connection(descriptor)?;
     if descriptor.gated_attention
         || descriptor
             .layers

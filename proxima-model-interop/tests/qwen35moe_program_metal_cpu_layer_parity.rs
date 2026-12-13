@@ -79,6 +79,7 @@ fn real_dims_architecture(layer_count: u32) -> RecurrentRoutedIntervalHparams {
         layer_kinds,
         selection_bound: None,
         fused_recurrent_projections: false,
+        hyper_connection: None,
     }
 }
 
@@ -173,6 +174,7 @@ fn synthetic_architecture(layer_count: u32) -> RecurrentRoutedIntervalHparams {
         layer_kinds,
         selection_bound: None,
         fused_recurrent_projections: false,
+        hyper_connection: None,
     }
 }
 

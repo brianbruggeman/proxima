@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
-use proxima_tensor::spec::FamilyProfile;
+use proxima_tensor::spec::{FamilyProfile, HyperConnection};
 
 use crate::bind::{
     find_tensor, metadata_f32_optional, metadata_str, metadata_u32, metadata_u32_optional_or,
@@ -76,6 +76,10 @@ pub struct RecurrentRoutedIntervalHparams {
     /// `attn_qkv_gate` (q/k/v then gate) and one `ssm_beta_alpha` (beta then
     /// alpha) instead of four separate leaves.
     pub fused_recurrent_projections: bool,
+    /// `{family}.hyper_connection.count` and `.low_rank` as one value; `None`
+    /// when the header states neither. `Some` means the residual is carried as
+    /// parallel streams no engine lowers yet.
+    pub hyper_connection: Option<HyperConnection>,
 }
 
 fn per_layer_kv(
@@ -259,6 +263,104 @@ fn fused_recurrent_projections(
     Ok(declared.is_some_and(|(fused, _)| fused))
 }
 
+/// One hyper-connection key: absent is `None`, and a present value that is not
+/// an unsigned integer is refused instead of read as one.
+fn hyper_connection_value(parsed: &ParsedGguf, key: &str) -> Result<Option<u32>, InteropError> {
+    match parsed.metadata_value(key) {
+        Some(value) => value.as_u32().map(Some).ok_or_else(|| {
+            InteropError::UnsupportedServingConfig(format!("{key} must be an unsigned integer"))
+        }),
+        None => Ok(None),
+    }
+}
+
+/// `blk.0.hc_attn_up.weight`, when the header states it, holds
+/// `count * embedding` columns: the second ggml axis is the stream-major width
+/// the builders declare (`hyper_connection_layout_tests::REAL_HEADER`). A
+/// mismatch means the descriptor's stream count and the weights disagree.
+fn cross_check_hc_attn_up(
+    parsed: &ParsedGguf,
+    count: u32,
+    embedding: u32,
+) -> Result<(), InteropError> {
+    const NAME: &str = "blk.0.hc_attn_up.weight";
+    let Ok(tensor) = find_tensor(parsed, NAME) else {
+        return Ok(());
+    };
+    let expected = u64::from(count) * u64::from(embedding);
+    let columns = tensor.dims.get(1).copied().unwrap_or_default();
+    if columns != expected {
+        return Err(InteropError::UnsupportedServingConfig(format!(
+            "{NAME} dims {:?} do not hold {expected} columns ({count} streams of {embedding})",
+            tensor.dims
+        )));
+    }
+    Ok(())
+}
+
+/// The two optional hyper-connection values as one pair: both absent is `None`,
+/// and one without the other names the missing key.
+fn pair_hyper_connection(
+    count: Option<u32>,
+    count_key: &str,
+    rank: Option<u32>,
+    rank_key: &str,
+) -> Result<Option<(u32, u32)>, InteropError> {
+    match (count, rank) {
+        (None, None) => Ok(None),
+        (Some(count), Some(rank)) => Ok(Some((count, rank))),
+        (Some(_), None) => Err(InteropError::MissingMetadataKey {
+            key: rank_key.to_owned(),
+        }),
+        (None, Some(_)) => Err(InteropError::MissingMetadataKey {
+            key: count_key.to_owned(),
+        }),
+    }
+}
+
+/// A hyper connection needs more than one stream and a nonzero low rank.
+fn validate_hyper_connection(
+    count: u32,
+    count_key: &str,
+    rank: u32,
+    rank_key: &str,
+) -> Result<(), InteropError> {
+    if count <= 1 {
+        return Err(InteropError::UnsupportedServingConfig(format!(
+            "{count_key} = {count}: a hyper connection needs more than one stream"
+        )));
+    }
+    if rank == 0 {
+        return Err(InteropError::UnsupportedServingConfig(format!(
+            "{rank_key} = 0: a hyper connection needs a nonzero low rank"
+        )));
+    }
+    Ok(())
+}
+
+/// `{family}.hyper_connection.count` and `.low_rank` as one value: both absent
+/// is `None`, one without the other names the missing key, and a count <= 1 or
+/// a rank of 0 is refused as the incumbent does.
+fn hyper_connection(
+    parsed: &ParsedGguf,
+    prefix: &impl Fn(&str) -> String,
+    embedding: u32,
+) -> Result<Option<HyperConnection>, InteropError> {
+    let count_key = prefix("hyper_connection.count");
+    let rank_key = prefix("hyper_connection.low_rank");
+    let count = hyper_connection_value(parsed, &count_key)?;
+    let rank = hyper_connection_value(parsed, &rank_key)?;
+    let Some((count, rank)) = pair_hyper_connection(count, &count_key, rank, &rank_key)? else {
+        return Ok(None);
+    };
+    validate_hyper_connection(count, &count_key, rank, &rank_key)?;
+    cross_check_hc_attn_up(parsed, count, embedding)?;
+    Ok(Some(HyperConnection {
+        streams: count as usize,
+        rank: rank as usize,
+    }))
+}
+
 pub fn from_metadata(parsed: &ParsedGguf) -> Result<RecurrentRoutedIntervalHparams, InteropError> {
     let family = metadata_str(parsed, "general.architecture")?;
     hparams_with_profile(parsed, resolved_profile(parsed, family)?)
@@ -317,6 +419,7 @@ pub(crate) fn hparams_with_profile(
     );
     let selection_bound = selection_bound(parsed, &prefix)?;
     let recurrent_projections_fused = fused_recurrent_projections(parsed, &layer_kinds)?;
+    let hyper_connection = hyper_connection(parsed, &prefix, embedding)?;
     Ok(RecurrentRoutedIntervalHparams {
         family: family.to_owned(),
         profile,
@@ -360,6 +463,7 @@ pub(crate) fn hparams_with_profile(
         layer_kinds,
         selection_bound,
         fused_recurrent_projections: recurrent_projections_fused,
+        hyper_connection,
     })
 }
 

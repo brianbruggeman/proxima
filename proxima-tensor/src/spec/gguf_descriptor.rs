@@ -310,6 +310,7 @@ pub fn sliding_pattern_descriptor_from_gguf(
         prefill_width: None,
         selection_bound: None,
         fused_recurrent_projections: false,
+        hyper_connection: None,
         gated_attention: false,
         recurrence: None,
         loopcd: LoopCdConfig::default(),
