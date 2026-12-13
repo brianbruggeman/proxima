@@ -801,10 +801,18 @@ mod step_plan {
         let (program, sum) = matmul(dtype);
         let formats = LeafFormats::none();
         let numeric = NumericPolicy::bit_exact();
-        let shapes = |rows: u64| infer(&program, &[rows]).expect("program infers");
-        let (before, after) = (shapes(3), shapes(5));
-        let bound = cpu_step_binder(&program, &before, &[sum], step_options(numeric), &formats)
-            .expect("binds at three rows");
+        let bind_at = |rows: u64| {
+            cpu_step_binder(
+                &program,
+                &[rows],
+                &[sum],
+                step_options(numeric),
+                &formats,
+                None,
+            )
+        };
+        let (bound, before) = bind_at(3).expect("binds at three rows");
+        let (fresh, after) = bind_at(5).expect("binds at five rows");
         let changed: BTreeSet<NodeId> = (0..program.len() as u32)
             .map(NodeId)
             .filter(|node| before.of(*node) != after.of(*node))
@@ -819,8 +827,6 @@ mod step_plan {
             .expect("the patch is accepted");
         cpu_step_finish(&mut patched, numeric).expect("the patched ops finish");
 
-        let fresh = cpu_step_binder(&program, &after, &[sum], step_options(numeric), &formats)
-            .expect("binds at five rows");
         assert_eq!(patched, fresh);
     }
 
@@ -829,15 +835,15 @@ mod step_plan {
         let fixtures = all_fixtures();
         let mut checked = 0;
         for fixture in &fixtures {
-            let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
             let formats = leaf_formats(fixture);
             for numeric in [NumericPolicy::bit_exact(), NumericPolicy::llama_relaxed()] {
-                let bound = cpu_step_binder(
+                let (bound, _) = cpu_step_binder(
                     &fixture.program,
-                    &shapes,
+                    &fixture.symbols,
                     &fixture.outputs,
                     step_options(numeric),
                     &formats,
+                    None,
                 )
                 .expect("the shared binder binds");
                 let mut finished = bound.clone();
@@ -1042,14 +1048,13 @@ mod step_plan {
             ("lhs", QuantizedBlock::from(lhs.as_slice())),
             ("rhs", QuantizedBlock::from(rhs.as_slice())),
         ];
-        let shapes = infer(&program, &[5]).expect("the program infers");
         let mut checked = 0;
         for allow_fusion in [true, false] {
             let config = TensorExecutionConfig::builder()
                 .allow_fusion(allow_fusion)
                 .build();
             let [expected, actual] = [bind_step_ops, cpu_step_binder].map(|binder| {
-                cpu_tensor_reserved_bytes(&program, &shapes, &named, &[sum], &[], &config, binder)
+                cpu_tensor_reserved_bytes(&program, &[5], &named, &[sum], &[], &config, binder)
                     .expect("the envelope binds")
             });
             assert!(expected > 0, "the envelope reserves the owned payload");
@@ -1063,7 +1068,7 @@ mod step_plan {
     }
 
     #[test]
-    fn the_reserved_bytes_from_the_entry_shapes_match_the_bytes_from_infer() {
+    fn the_binders_shapes_are_the_narrowed_entrys_shapes_and_the_envelope_reserves_bytes() {
         let policy = binding_policy(
             NumericPolicy::bit_exact().with_accumulator_narrowing(),
             &Executes::CPU,
@@ -1102,43 +1107,32 @@ mod step_plan {
                 .build();
             let narrowed = narrow_accumulations(&program, policy);
             let entry_shapes = infer(&narrowed, &[5]).expect("the narrowed program infers");
-            let inferred_shapes = infer(&program, &[5]).expect("the program infers");
+            let (_, binder_shapes) = cpu_step_binder(
+                &program,
+                &[5],
+                &[sum],
+                step_options(NumericPolicy::bit_exact()),
+                &LeafFormats::none(),
+                None,
+            )
+            .expect("the binder binds");
             assert_eq!(
-                entry_shapes, inferred_shapes,
-                "the entry shapes are infer's shapes, allow_fusion {allow_fusion}"
+                entry_shapes, binder_shapes,
+                "the entry shapes are the shapes the binder returns, allow_fusion {allow_fusion}"
             );
-            let from_entry = cpu_tensor_reserved_bytes(
+            let reserved = cpu_tensor_reserved_bytes(
                 &program,
-                &entry_shapes,
+                &[5],
                 &named,
                 &[sum],
                 &[],
                 &config,
                 cpu_step_binder,
             )
-            .expect("the envelope binds from the entry shapes");
-            let from_infer = cpu_tensor_reserved_bytes(
-                &program,
-                &inferred_shapes,
-                &named,
-                &[sum],
-                &[],
-                &config,
-                cpu_step_binder,
-            )
-            .expect("the envelope binds from infer's shapes");
+            .expect("the envelope binds at the symbols");
             assert!(
-                from_entry > 0,
+                reserved > 0,
                 "the envelope reserves the owned payload, allow_fusion {allow_fusion}"
-            );
-            assert_eq!(
-                from_entry, from_infer,
-                "reserved bytes from the entry shapes match infer's, allow_fusion {allow_fusion}"
-            );
-            assert_ne!(
-                from_entry,
-                from_infer + 1,
-                "altered expected must differ, allow_fusion {allow_fusion}"
             );
             checked += 1;
         }

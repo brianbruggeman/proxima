@@ -992,18 +992,12 @@ mod inverted_entry {
             refused += 1;
         }
         let execution = cpu_execution(None, NumericPolicy::default());
-        let Ok(shapes) = infer(program, &[]) else {
+        if infer(program, &[]).is_err() {
             return refused;
-        };
-        let Ok(reserved) = cpu_tensor_reserved_bytes(
-            program,
-            &shapes,
-            named,
-            &[],
-            &[],
-            &execution,
-            cpu_step_binder,
-        ) else {
+        }
+        let Ok(reserved) =
+            cpu_tensor_reserved_bytes(program, &[], named, &[], &[], &execution, cpu_step_binder)
+        else {
             return refused;
         };
         let mut config = RuntimeConfig {

@@ -1,30 +1,43 @@
 //! The CPU step plan bound through the shared stage. `proxima_tensor::cpu::CpuStepPlan` binds
-//! with a supplied binder; this module supplies [`bind_and_lower`] under exactly
+//! with a supplied binder; this module supplies [`replan`] under exactly
 //! [`Executes::CPU`], the stage Metal, CUDA/HIP and WGSL bind through (`crate::bind_plan`).
 
 use proxima_numeric::NumericPolicy;
-use proxima_tensor::bind::LeafFormats;
+use proxima_tensor::bind::{LeafFormats, SymbolsTemplate};
 use proxima_tensor::cpu::{CpuStepPlan, StepOptions};
 use proxima_tensor::{
     BoundOp, Executes, NodeId, Op, Shapes, TensorError, correct_packed_matmul_layouts,
 };
 
-use crate::bind_plan::{BindConfig, bind_and_lower};
+use crate::bind_plan::{BindConfig, replan};
 
-/// [`bind_and_lower`] under [`Executes::CPU`] with the step's own fusion switches.
+/// [`replan`], the stage's one rebind entry, under [`Executes::CPU`] with the step's own fusion
+/// switches: shapes at `symbols` (through the plan's learned `template` when it has one), then
+/// the bind and lower. Returns the lowered ops and the [`Shapes`] they were bound against, so
+/// the caller never infers for the bind; Metal and CUDA rebind through the same entry.
 ///
 /// # Errors
-/// [`TensorError`] from the bind.
+/// [`TensorError`] from inference or the bind.
 pub fn cpu_step_binder(
     program: &[Op],
-    shapes: &Shapes,
+    symbols: &[u64],
     outputs: &[NodeId],
     options: StepOptions,
     formats: &LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
+    template: Option<&SymbolsTemplate>,
+) -> Result<(Vec<BoundOp>, Shapes), TensorError> {
     let config = BindConfig::new(options.numeric_policy, options.allow_fusion, formats)
         .with_fused_cached_attention(options.fuse_cached_attention);
-    bind_and_lower(program, shapes, outputs, &config, &Executes::CPU).map(|bound| bound.resolved)
+    let (bound, shapes, _) = replan(
+        program,
+        symbols,
+        outputs,
+        &config,
+        &Executes::CPU,
+        template,
+        |_| Ok::<(), TensorError>(()),
+    )?;
+    Ok((bound.resolved, shapes))
 }
 
 /// Brings ops a refit patched to what [`cpu_step_binder`] produces: the shared layout

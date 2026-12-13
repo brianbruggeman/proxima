@@ -149,15 +149,17 @@ pub fn finish_step_ops(
 /// Whatever the bind rejects at these shapes.
 pub fn bind_step_ops(
     program: &[Op],
-    shapes: &shape::Shapes,
+    symbols: &[u64],
     planning_outputs: &[NodeId],
     options: StepOptions,
     leaf_formats: &bind::LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
+    template: Option<&bind::SymbolsTemplate>,
+) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError> {
+    let shapes = bind::shapes_at(program, symbols, template)?;
     let mut bound = if options.allow_fusion {
         bind::bind_with_fusion_and_leaf_formats(
             program,
-            shapes,
+            &shapes,
             planning_outputs,
             options.fuse_cached_attention,
             options.numeric_policy,
@@ -167,7 +169,7 @@ pub fn bind_step_ops(
     } else {
         bind::bind_unfused(
             program,
-            shapes,
+            &shapes,
             planning_outputs,
             options.numeric_policy,
             leaf_formats,
@@ -177,7 +179,7 @@ pub fn bind_step_ops(
     for op in &mut bound {
         op.cpu_packed_dot = bind::packed_dot_schedule(op, options.numeric_policy, &Executes::CPU);
     }
-    Ok(bound)
+    Ok((bound, shapes))
 }
 
 impl Default for CpuStepPlan {

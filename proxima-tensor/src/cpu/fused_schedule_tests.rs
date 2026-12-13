@@ -61,16 +61,16 @@ pub(super) fn weight_bytes(format: NumericFormat) -> Vec<u8> {
 fn bind_under(
     executes: &Executes,
     program: &[Op],
-    shapes: &shape::Shapes,
+    symbols: &[u64],
     outputs: &[NodeId],
     options: StepOptions,
     formats: &bind::LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
-    let mut bound = bind_step_ops(program, shapes, outputs, options, formats)?;
+) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError> {
+    let (mut bound, shapes) = bind_step_ops(program, symbols, outputs, options, formats, None)?;
     for op in &mut bound {
         op.cpu_packed_dot = bind::packed_dot_schedule(op, options.numeric_policy, executes);
     }
-    Ok(bound)
+    Ok((bound, shapes))
 }
 
 #[test]
@@ -141,8 +141,8 @@ fn every_format_fuses_decode_then_fold_bit_equal_to_the_reference() {
                 (&mut BufferPools::default(), &mut None),
                 None,
                 (true, true, NumericPolicy::bit_exact(), None, None),
-                |program, shapes, outputs, options, formats| {
-                    bind_under(&executes, program, shapes, outputs, options, formats)
+                |program, symbols, outputs, options, formats, _template| {
+                    bind_under(&executes, program, symbols, outputs, options, formats)
                 },
             )
             .unwrap_or_else(|error| panic!("{format:?} {path} path failed: {error:?}"));
@@ -200,15 +200,16 @@ fn a_packed_reduce_bound_without_lowering_refuses_with_the_not_lowered_reason() 
         (&mut BufferPools::default(), &mut None),
         None,
         (true, true, NumericPolicy::bit_exact(), None, None),
-        |program, shapes, outputs, options, formats| {
-            let mut bound = bind_step_ops(program, shapes, outputs, options, formats)?;
+        |program, symbols, outputs, options, formats, template| {
+            let (mut bound, shapes) =
+                bind_step_ops(program, symbols, outputs, options, formats, template)?;
             for op in bound
                 .iter_mut()
                 .filter(|op| matches!(op.kind, BoundOpKind::Reduce { .. }))
             {
                 op.cpu_packed_dot = None;
             }
-            Ok(bound)
+            Ok((bound, shapes))
         },
     );
     match evaluated {
@@ -251,10 +252,9 @@ fn the_lowered_fused_decode_equals_the_grant_read_for_every_format() {
                 bytes: &weights,
             },
         ];
-        let (shapes, planning, formats) =
-            step_bind_request(&program, &shapes, &blocks, &[output])
-                .expect("the step request derives for the format");
-        let bound = bind_step_ops(&program, &shapes, &planning, options, &formats)
+        let (_, planning, formats) = step_bind_request(&program, &shapes, &blocks, &[output])
+            .expect("the step request derives for the format");
+        let (bound, _) = bind_step_ops(&program, &[], &planning, options, &formats, None)
             .expect("the matmul program binds for the format");
         let packed_reduce = bound
             .iter()

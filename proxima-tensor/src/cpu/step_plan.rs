@@ -1,16 +1,19 @@
 use super::*;
 
-/// The stage binder every cpu evaluator entry takes as its trailing parameter: shapes, planning
-/// outputs, step options and leaf formats in, bound ops out. The contract is that it returns
-/// final, layout-corrected ops, so no caller corrects them again; `cpu_step_binder` in `omega`
-/// meets it through `bind_and_lower` and `finish_bound`, and the test oracle's `bind_step_ops` meets it for tests.
+/// The stage binder every cpu evaluator entry takes as its trailing parameter: the program, its
+/// symbols, planning outputs, step options, leaf formats and the plan's learned
+/// [`bind::SymbolsTemplate`] (if any) in; the final, layout-corrected bound ops and the
+/// [`shape::Shapes`] they were bound against out. The binder owns the shape stage, so no caller
+/// infers for it and no caller corrects the ops again; `cpu_step_binder` in `omega` meets it
+/// through `replan` under `Executes::CPU`, and the test oracle's `bind_step_ops` meets it for tests.
 pub type StageBinder = fn(
     &[Op],
-    &shape::Shapes,
+    &[u64],
     &[NodeId],
     StepOptions,
     &bind::LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError>;
+    Option<&bind::SymbolsTemplate>,
+) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>;
 
 /// The identity of one weight block that shapes a prepared step: its node and the
 /// packed layout it carries. Float and integer inputs carry no layout decision.
@@ -180,26 +183,34 @@ impl CpuStepPlan {
                     .seed
                     .take()
                     .filter(|(seeded_symbols, ..)| seeded_symbols == symbols);
-                let inferred = seed.as_ref().map(|(_, shapes, ..)| shapes.clone());
                 let mut held = seed;
                 let mut reused = false;
                 let fallback = self.binder;
                 let prepared = bind_class(
-                    (ops, symbols, inferred),
+                    (ops, symbols),
                     outputs,
                     blocks,
                     options,
-                    |program, shapes, planning, bind_options, formats| match held.take() {
+                    |program, bind_symbols, planning, bind_options, formats, template| match held
+                        .take()
+                    {
                         Some((_, seed_shapes, seed_outputs, seed_options, seed_formats, bound))
-                            if seed_shapes == *shapes
+                            if seed_shapes.extents().len() == program.len()
                                 && seed_outputs == planning
                                 && seed_options == bind_options
                                 && seed_formats == *formats =>
                         {
                             reused = true;
-                            Ok(bound)
+                            Ok((bound, seed_shapes))
                         }
-                        _ => fallback(program, shapes, planning, bind_options, formats),
+                        _ => fallback(
+                            program,
+                            bind_symbols,
+                            planning,
+                            bind_options,
+                            formats,
+                            template,
+                        ),
                     },
                     self.finish,
                 )?;
@@ -275,8 +286,7 @@ impl CpuStepPlan {
                 self.refusals += 1;
                 self.binds += 1;
                 let prepared = prepare_step(
-                    ops,
-                    next_shapes,
+                    (ops, symbols, template.as_ref()),
                     &quantized_weights,
                     &state.outputs,
                     state.options,
@@ -366,30 +376,26 @@ fn class_weights<'call>(
 }
 
 fn bind_class(
-    request: (&[Op], &[u64], Option<shape::Shapes>),
+    request: (&[Op], &[u64]),
     outputs: &[NodeId],
     blocks: &[QuantizedBlock<'_>],
     options: StepOptions,
     binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
     finish: impl Fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 ) -> Result<StepPrepared, TensorError> {
-    let (ops, symbols, inferred) = request;
-    let shapes = match inferred {
-        Some(shapes) => shapes,
-        None => shape::infer(ops, symbols)?,
-    };
+    let (ops, symbols) = request;
     let quantized_weights = class_weights(ops, blocks)?;
     let weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     reject_non_float32(ops, &weight_nodes)?;
     prepare_step(
-        ops,
-        shapes,
+        (ops, symbols, None),
         &quantized_weights,
         outputs,
         options,
@@ -652,13 +658,21 @@ mod tests {
 
     fn counting_binder(
         program: &[Op],
-        shapes: &shape::Shapes,
+        symbols: &[u64],
         planning_outputs: &[NodeId],
         options: StepOptions,
         leaf_formats: &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError> {
+        template: Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError> {
         BINDER_CALLS.fetch_add(1, Ordering::Relaxed);
-        bind_step_ops(program, shapes, planning_outputs, options, leaf_formats)
+        bind_step_ops(
+            program,
+            symbols,
+            planning_outputs,
+            options,
+            leaf_formats,
+            template,
+        )
     }
 
     fn counting_finish(

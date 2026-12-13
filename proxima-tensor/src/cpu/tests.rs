@@ -4074,13 +4074,14 @@ static COUNTING_BINDER_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn counting_binder(
     program: &[Op],
-    shapes: &shape::Shapes,
+    symbols: &[u64],
     outputs: &[NodeId],
     options: StepOptions,
     formats: &bind::LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
+    template: Option<&bind::SymbolsTemplate>,
+) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError> {
     COUNTING_BINDER_CALLS.fetch_add(1, Ordering::Relaxed);
-    bind_step_ops(program, shapes, outputs, options, formats)
+    bind_step_ops(program, symbols, outputs, options, formats, template)
 }
 
 /// One program evaluated under two different binders builds two arenas: the cache key carries the
@@ -16806,13 +16807,13 @@ fn packed_arena_and_step_binds(
     let planning = quantized_gather_planning_outputs(program, &weights, outputs);
     let arena = bind_step(
         program,
-        &shapes,
+        &[],
         &planning,
         &bind::LeafFormats::from_block_map(&weights),
         bind_step_ops,
     )
     .expect("the arena's packed bind accepts the fixture");
-    let (step_shapes, planning, formats) = step_bind_request(program, &shapes, blocks, outputs)
+    let (_, planning, formats) = step_bind_request(program, &shapes, blocks, outputs)
         .expect("the step request derives for the fixture");
     assert_eq!(
         formats,
@@ -16821,11 +16822,13 @@ fn packed_arena_and_step_binds(
     );
     let step = bind_step_ops(
         program,
-        &step_shapes,
+        &[],
         &planning,
         arena_step_options(),
         &formats,
+        None,
     )
+    .map(|(ops, _)| ops)
     .expect("the step bind accepts the fixture");
     assert!(
         !arena.is_empty() && !step.is_empty(),
@@ -17215,11 +17218,13 @@ fn assert_arena_binds_as_the_step_path(program: &[Op], symbols: &[u64], outputs:
         .expect("the arena's bind accepts the fixture");
     let step = bind_step_ops(
         program,
-        &shapes,
+        symbols,
         outputs,
         arena_step_options(),
         &bind::LeafFormats::none(),
+        None,
     )
+    .map(|(ops, _)| ops)
     .expect("the step bind accepts the fixture");
 
     assert!(!arena.is_empty(), "no bound op was compared");

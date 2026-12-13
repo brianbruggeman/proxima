@@ -1250,7 +1250,7 @@ fn plan_cpu_configured(
     if let Some(limit) = execution.max_host_tensor_bytes {
         let requested = cpu_tensor_reserved_bytes(
             program,
-            &narrowed.1.1,
+            symbols,
             named,
             outputs,
             &[],
@@ -1516,20 +1516,9 @@ fn fill_candidate_identity(
             if let Some(execution) = &cpu.execution_config
                 && execution.max_host_tensor_bytes.is_some()
             {
-                let shapes = cpu
-                    .bind_memo
-                    .as_ref()
-                    .map(|(memo_shapes, ..)| memo_shapes)
-                    .ok_or_else(|| {
-                        TensorError::InvalidPlan(
-                            "cpu bind memo is empty after lowered_ops filled it: a configured \
-                             plan has no shapes to budget"
-                                .into(),
-                        )
-                    })?;
                 measurement.host_tensor_reserved_bytes = Some(cpu_tensor_reserved_bytes(
                     program,
-                    shapes,
+                    symbols,
                     named,
                     outputs,
                     &cpu.free_buffers.0,
@@ -1680,12 +1669,20 @@ pub struct CpuPlan {
     step: CpuStepPlan,
     execution_config: Option<TensorExecutionConfig>,
     input_contract: Vec<CpuInputContract>,
-    /// The last bind-and-lower the configured path ran: the shapes, effective outputs, step
-    /// options and leaf formats the binder was handed, and the ops it returned. The program is
-    /// this plan's own and the facts are always `Executes::CPU`, so those four are the whole key.
-    // the key is the binder's own four arguments plus its result; a named type would only carry them
+    /// The last bind-and-lower the configured path ran: the symbols, effective outputs, step
+    /// options and leaf formats the binder was handed, and the ops and shapes it returned. The
+    /// program is this plan's own and the facts are always `Executes::CPU`, so those four are the
+    /// whole key.
+    // the key is the binder's own four arguments plus its two results; a named type would only carry them
     #[allow(clippy::type_complexity)]
-    bind_memo: Option<(Shapes, Vec<NodeId>, StepOptions, LeafFormats, Vec<BoundOp>)>,
+    bind_memo: Option<(
+        Vec<u64>,
+        Vec<NodeId>,
+        StepOptions,
+        LeafFormats,
+        Vec<BoundOp>,
+        Shapes,
+    )>,
 }
 
 /// Resolves a program into a reusable [`Plan`] for `engine`, binding blocks
@@ -2750,33 +2747,42 @@ pub fn plan_named_exact_submitted(
 /// The one memoized bind-and-lower the CPU plan's executes and its identity both read: a key
 /// match returns what the stage returned for these exact inputs; only Ok is kept.
 #[cfg(feature = "cpu")]
-// the memo is the binder's own four arguments plus its result; see `CpuPlan::bind_memo`
+// the memo is the binder's own four arguments plus its two results; see `CpuPlan::bind_memo`
 #[allow(clippy::type_complexity)]
 fn memoized_cpu_bind(
-    memo: &mut Option<(Shapes, Vec<NodeId>, StepOptions, LeafFormats, Vec<BoundOp>)>,
+    memo: &mut Option<(
+        Vec<u64>,
+        Vec<NodeId>,
+        StepOptions,
+        LeafFormats,
+        Vec<BoundOp>,
+        Shapes,
+    )>,
     program: &[Op],
-    shapes: &Shapes,
-    outputs: &[NodeId],
-    options: StepOptions,
-    formats: &LeafFormats,
-) -> Result<Vec<BoundOp>, proxima_tensor::TensorError> {
-    if let Some((memo_shapes, memo_outputs, memo_options, memo_formats, ops)) = memo.as_ref()
-        && memo_shapes == shapes
+    symbols: &[u64],
+    request: (&[NodeId], StepOptions, &LeafFormats),
+    template: Option<&proxima_tensor::bind::SymbolsTemplate>,
+) -> Result<(Vec<BoundOp>, Shapes), proxima_tensor::TensorError> {
+    let (outputs, options, formats) = request;
+    if let Some((memo_symbols, memo_outputs, memo_options, memo_formats, ops, shapes)) =
+        memo.as_ref()
+        && memo_symbols == symbols
         && memo_outputs == outputs
         && *memo_options == options
         && memo_formats == formats
     {
-        return Ok(ops.clone());
+        return Ok((ops.clone(), shapes.clone()));
     }
-    let ops = cpu_step_binder(program, shapes, outputs, options, formats)?;
+    let (ops, shapes) = cpu_step_binder(program, symbols, outputs, options, formats, template)?;
     *memo = Some((
-        shapes.clone(),
+        symbols.to_vec(),
         outputs.to_vec(),
         options,
         formats.clone(),
         ops.clone(),
+        shapes.clone(),
     ));
-    Ok(ops)
+    Ok((ops, shapes))
 }
 
 #[cfg(feature = "cpu")]
@@ -2811,7 +2817,14 @@ impl CpuPlan {
             allow_fusion: config.allow_fusion,
             numeric_policy: Driver::Cpu.under(config.numeric, config.exact_activations),
         };
-        self.bind_memo = Some((shapes, outputs, options, formats, bound.resolved));
+        self.bind_memo = Some((
+            self.symbols.clone(),
+            outputs,
+            options,
+            formats,
+            bound.resolved,
+            shapes,
+        ));
         self
     }
 
@@ -2827,10 +2840,10 @@ impl CpuPlan {
         };
         let blocks = resolve_named_blocks(&self.program, named)?;
         let plan_shapes = match &self.bind_memo {
-            Some((memo_shapes, ..)) => memo_shapes.clone(),
+            Some((.., memo_shapes)) => memo_shapes.clone(),
             None => crate::bind_plan::shapes_at(&self.program, &self.symbols, None)?,
         };
-        let (shapes, outputs, formats) = proxima_tensor::cpu::step_bind_request(
+        let (_, outputs, formats) = proxima_tensor::cpu::step_bind_request(
             &self.program,
             &plan_shapes,
             &blocks,
@@ -2841,13 +2854,12 @@ impl CpuPlan {
             allow_fusion: config.allow_fusion,
             numeric_policy: Driver::Cpu.under(config.numeric, config.exact_activations),
         };
-        let ops = memoized_cpu_bind(
+        let (ops, _) = memoized_cpu_bind(
             &mut self.bind_memo,
             &self.program,
-            &shapes,
-            &outputs,
-            options,
-            &formats,
+            &self.symbols,
+            (&outputs, options, &formats),
+            None,
         )?;
         Ok(Some(ops))
     }
@@ -2861,15 +2873,23 @@ fn execute_plan_named_cpu(
 ) -> Result<Evaluated, BackendError> {
     let evaluated = if let Some(config) = &plan.execution_config {
         validate_input_contract(&plan.program, named, &plan.input_contract)?;
-        let inferred = plan.bind_memo.as_ref().map(|(shapes, ..)| shapes.clone());
+        let inferred = plan.bind_memo.as_ref().map(|(.., shapes)| shapes.clone());
         let memo = &mut plan.bind_memo;
-        let memoized_binder = |program: &[Op],
-                               shapes: &Shapes,
-                               outputs: &[NodeId],
-                               options: StepOptions,
-                               formats: &LeafFormats| {
-            memoized_cpu_bind(memo, program, shapes, outputs, options, formats)
-        };
+        let memoized_binder =
+            |program: &[Op],
+             symbols: &[u64],
+             outputs: &[NodeId],
+             options: StepOptions,
+             formats: &LeafFormats,
+             template: Option<&proxima_tensor::bind::SymbolsTemplate>| {
+                memoized_cpu_bind(
+                    memo,
+                    program,
+                    symbols,
+                    (outputs, options, formats),
+                    template,
+                )
+            };
         evaluate_quantized_named_with_shapes(
             (&plan.program, &plan.symbols, inferred),
             named,

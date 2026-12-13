@@ -239,11 +239,12 @@ pub fn evaluate_quantized_named_with_config<'block>(
     config: &TensorExecutionConfig,
     binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<Evaluated, TensorError> {
     evaluate_quantized_named_with_shapes(
         (program, symbols, None),
@@ -272,11 +273,12 @@ pub fn evaluate_quantized_named_with_shapes<'block>(
     config: &TensorExecutionConfig,
     binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<Evaluated, TensorError> {
     let (program, symbols, inferred) = request;
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
@@ -357,11 +359,12 @@ pub(super) fn evaluate_quantized_with_policy(
     ),
     binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<Evaluated, TensorError> {
     evaluate_quantized_with_shapes(inputs, None, scratch, expert_sources, options, binder)
 }
@@ -382,11 +385,12 @@ pub(super) fn evaluate_quantized_with_shapes(
     ),
     mut binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<Evaluated, TensorError> {
     let (program, symbols, blocks, outputs) = inputs;
     let (pools, validated_weight_nodes) = scratch;
@@ -414,7 +418,7 @@ pub(super) fn evaluate_quantized_with_shapes(
         }
         validate_host_tensor_budget(
             program,
-            &shapes,
+            symbols,
             blocks,
             outputs,
             &mut pools.0,
@@ -436,8 +440,7 @@ pub(super) fn evaluate_quantized_with_shapes(
         numeric_policy,
     };
     let mut prepared = prepare_step(
-        program,
-        shapes,
+        (program, symbols, None),
         &inputs.quantized_weights,
         outputs,
         options,
@@ -513,7 +516,7 @@ pub fn step_bind_request(
 /// [`bind::LeafFormats::none`].
 pub(super) fn bind_step(
     program: &[Op],
-    shapes: &shape::Shapes,
+    symbols: &[u64],
     outputs: &[NodeId],
     leaf_formats: &bind::LeafFormats,
     binder: StageBinder,
@@ -523,7 +526,7 @@ pub(super) fn bind_step(
         allow_fusion: true,
         numeric_policy: NumericPolicy::bit_exact(),
     };
-    binder(program, shapes, outputs, options, leaf_formats)
+    binder(program, symbols, outputs, options, leaf_formats, None).map(|(ops, _)| ops)
 }
 
 pub(super) fn bind_step_blocks<'call>(
@@ -582,31 +585,33 @@ pub(super) fn bind_step_blocks<'call>(
 }
 
 pub(super) fn prepare_step(
-    program: &[Op],
-    shapes: shape::Shapes,
+    request: (&[Op], &[u64], Option<&bind::SymbolsTemplate>),
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock<'_>>,
     outputs: &[NodeId],
     options: StepOptions,
     mut binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
     finish: impl Fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 ) -> Result<StepPrepared, TensorError> {
+    let (program, symbols, template) = request;
     let (root, effective_outputs) = effective_step_outputs(program, outputs)?;
     let quantized_weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     reject_non_float32_outputs(program, &quantized_weight_nodes, &effective_outputs)?;
     let planning_outputs =
         quantized_gather_planning_outputs(program, quantized_weights, &effective_outputs);
-    let mut unadjusted = binder(
+    let (mut unadjusted, shapes) = binder(
         program,
-        &shapes,
+        symbols,
         &planning_outputs,
         options,
         &bind::LeafFormats::from_block_map(quantized_weights),
+        template,
     )?;
     finish(&mut unadjusted, options.numeric_policy)?;
     Ok(assemble_step(
@@ -1307,22 +1312,22 @@ pub(super) fn run_prepared_step(
 /// Reserve owned float payload plus conservative sequential float workspace.
 /// Borrowed inputs and shape/index metadata are excluded. Pool capacity is
 /// included so callers can preflight a reused plan before its next execution.
-/// The shapes are the plan's own, inferred once by the entry that lowered
-/// the program; this budget never infers again.
+/// The shapes are the ones `binder` returns for `program` at `symbols`; this budget never infers.
 pub fn cpu_tensor_reserved_bytes(
     program: &[Op],
-    shapes: &shape::Shapes,
+    symbols: &[u64],
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
     free_buffers: &[Vec<f32>],
     config: &TensorExecutionConfig,
     binder: impl Fn(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<u64, TensorError> {
     let blocks = resolve_named_blocks(program, named)?;
     let root = program.len().checked_sub(1).ok_or(TensorError::Empty)?;
@@ -1337,10 +1342,17 @@ pub fn cpu_tensor_reserved_bytes(
         allow_fusion: config.allow_fusion,
         numeric_policy: config.numeric,
     };
-    let resolved = binder(program, shapes, &effective_outputs, options, &leaf_formats)?;
+    let (resolved, shapes) = binder(
+        program,
+        symbols,
+        &effective_outputs,
+        options,
+        &leaf_formats,
+        None,
+    )?;
     cpu_tensor_envelope(
         program,
-        shapes,
+        &shapes,
         &blocks,
         &effective_outputs,
         &resolved,
@@ -1350,18 +1362,19 @@ pub fn cpu_tensor_reserved_bytes(
 
 fn validate_host_tensor_budget(
     program: &[Op],
-    shapes: &shape::Shapes,
+    symbols: &[u64],
     blocks: &[QuantizedBlock<'_>],
     outputs: &[NodeId],
     free_buffers: &mut Vec<Vec<f32>>,
     policy: (NumericPolicy, bool, u64),
     mut binder: impl FnMut(
         &[Op],
-        &shape::Shapes,
+        &[u64],
         &[NodeId],
         StepOptions,
         &bind::LeafFormats,
-    ) -> Result<Vec<BoundOp>, TensorError>,
+        Option<&bind::SymbolsTemplate>,
+    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<(), TensorError> {
     let (numeric_policy, allow_fusion, limit) = policy;
     let root = program.len().checked_sub(1).ok_or(TensorError::Empty)?;
@@ -1381,7 +1394,15 @@ fn validate_host_tensor_budget(
         allow_fusion,
         numeric_policy,
     };
-    let resolved = binder(program, shapes, &effective_outputs, options, &leaf_formats)?;
+    let (resolved, bound_shapes) = binder(
+        program,
+        symbols,
+        &effective_outputs,
+        options,
+        &leaf_formats,
+        None,
+    )?;
+    let shapes = &bound_shapes;
     let minimum = cpu_tensor_envelope(program, shapes, blocks, &effective_outputs, &resolved, &[])?;
     if minimum > limit {
         return Err(TensorError::HostTensorLimit {

@@ -251,7 +251,7 @@ pub(super) fn prepare<'block>(
 
     let resolved = bind_step(
         program,
-        &shapes,
+        symbols,
         &effective_outputs,
         &bind::LeafFormats::none(),
         binder,
@@ -487,7 +487,7 @@ pub fn plan_trace_named_with_binder(
     binder: StageBinder,
 ) -> Result<Vec<PlanDecision>, TensorError> {
     let _ = named;
-    let shapes = shape::infer(program, symbols)?;
+    shape::infer(program, symbols)?;
     reject_non_float32(program, &BTreeSet::new())?;
     let root = program
         .len()
@@ -508,7 +508,7 @@ pub fn plan_trace_named_with_binder(
 
     let resolved = bind_step(
         program,
-        &shapes,
+        symbols,
         &effective_outputs,
         &bind::LeafFormats::none(),
         binder,
@@ -931,7 +931,7 @@ pub(super) fn build_static_arena_with_packed(
     let planning_outputs = quantized_gather_planning_outputs(program, packed, &effective_outputs);
     let resolved = bind_step(
         program,
-        &shapes,
+        symbols,
         &planning_outputs,
         &bind::LeafFormats::from_block_map(packed),
         binder,

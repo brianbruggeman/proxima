@@ -64,12 +64,13 @@ fn the_arena_binds_exactly_as_the_step_path_on_real_bge() {
             NumericPolicy::bit_exact(),
         )
         .expect("the arena's bind accepts bge");
-        let step = bind_step_ops(
+        let (step, _) = bind_step_ops(
             &lowered.program,
-            &shapes,
+            &[],
             &[output],
             options,
             &LeafFormats::none(),
+            None,
         )
         .expect("the step bind accepts bge");
 

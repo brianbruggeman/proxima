@@ -1587,7 +1587,7 @@ pub(super) fn run_typed_program<T: Element>(
 
     let resolved = bind_step(
         program,
-        &shapes,
+        symbols,
         &effective_outputs,
         &bind::LeafFormats::none(),
         binder,
@@ -1780,7 +1780,7 @@ where
 
     let resolved = bind_step(
         program,
-        &shapes,
+        symbols,
         &effective_outputs,
         &bind::LeafFormats::none(),
         binder,
