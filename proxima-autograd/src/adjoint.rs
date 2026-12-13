@@ -93,7 +93,7 @@ use proxima_numeric::DType;
 use proxima_primitives::pipe::Pipe;
 use proxima_tensor::map::{AxisIndex, IndexMap, IndexPattern};
 use proxima_tensor::op::{Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp};
-use proxima_tensor::shape::{self, Shapes};
+use proxima_tensor::shape::Shapes;
 
 use crate::affine_scatter;
 use crate::error::AutogradError;
@@ -213,26 +213,12 @@ impl Differentiated {
 }
 
 /// See this module's own doc for the rule per [`Op`] form.
-pub fn differentiate(program: &[Op], loss: NodeId) -> Result<Differentiated, AutogradError> {
-    differentiate_bound(program, loss, &[])
-}
-
-/// [`differentiate`] over a program whose [`proxima_tensor::op::Extent::Symbolic`]
-/// extents are bound by `symbols` (index = symbol id), the same slice
-/// [`shape::infer`] and `cpu::evaluate_named` take. The adjoint program keeps
-/// the symbolic extents; `symbols` only fixes the shapes the transform reads.
-///
-/// # Errors
-///
-/// Same as [`differentiate`]; an unbound symbol surfaces as
-/// [`AutogradError::ShapeInference`].
-#[must_use = "Result must be checked"]
-pub fn differentiate_bound(
+pub fn differentiate(
     program: &[Op],
     loss: NodeId,
-    symbols: &[u64],
+    shapes: &Shapes,
 ) -> Result<Differentiated, AutogradError> {
-    differentiate_core(program, loss, None, symbols)
+    differentiate_core(program, loss, None, shapes)
 }
 
 /// [`differentiate`], scoped to the [`Op::Input`] nodes named in `wanted`.
@@ -269,39 +255,30 @@ pub fn differentiate_wanted(
     program: &[Op],
     loss: NodeId,
     wanted: &[NodeId],
-) -> Result<Differentiated, AutogradError> {
-    differentiate_wanted_bound(program, loss, wanted, &[])
-}
-
-/// [`differentiate_wanted`] over a program bound by `symbols`, as
-/// [`differentiate_bound`] is to [`differentiate`].
-///
-/// # Errors
-///
-/// Same as [`differentiate_bound`].
-#[must_use = "Result must be checked"]
-pub fn differentiate_wanted_bound(
-    program: &[Op],
-    loss: NodeId,
-    wanted: &[NodeId],
-    symbols: &[u64],
+    shapes: &Shapes,
 ) -> Result<Differentiated, AutogradError> {
     let wanted: BTreeSet<NodeId> = wanted.iter().copied().collect();
-    differentiate_core(program, loss, Some(&wanted), symbols)
+    differentiate_core(program, loss, Some(&wanted), shapes)
 }
 
 fn differentiate_core(
     program: &[Op],
     loss: NodeId,
     wanted: Option<&BTreeSet<NodeId>>,
-    symbols: &[u64],
+    shapes: &Shapes,
 ) -> Result<Differentiated, AutogradError> {
+    let covered = shapes.extents().len();
+    if covered < program.len() {
+        return Err(AutogradError::ShapesShort {
+            program: program.len(),
+            shapes: covered,
+        });
+    }
     let loss_index = loss.0 as usize;
     if loss_index >= program.len() {
         return Err(AutogradError::UnknownLoss(loss));
     }
 
-    let shapes = shape::infer(program, symbols)?;
     let loss_rank = shapes.of(loss).len();
     if loss_rank != 0 {
         return Err(AutogradError::LossNotScalar {
@@ -332,7 +309,7 @@ fn differentiate_core(
                 &mut grad_of,
                 &mut gathered_of,
                 program,
-                &shapes,
+                shapes,
                 node,
                 *dtype,
                 *body,
@@ -344,7 +321,7 @@ fn differentiate_core(
                 &mut new_program,
                 &mut grad_of,
                 program,
-                &shapes,
+                shapes,
                 node,
                 reduce,
                 gradient,
@@ -1640,15 +1617,15 @@ impl Pipe for Differentiate {
     /// need a lifetime parameter on the impl itself for no benefit here —
     /// this crate's own `differentiate` free function still only borrows
     /// internally.
-    type In = (Vec<Op>, NodeId);
+    type In = (Vec<Op>, NodeId, Shapes);
     type Out = Differentiated;
     type Err = AutogradError;
 
     fn call(
         &self,
-        (program, loss): Self::In,
+        (program, loss, shapes): Self::In,
     ) -> impl Future<Output = Result<Self::Out, Self::Err>> {
-        async move { differentiate(&program, loss) }
+        async move { differentiate(&program, loss, &shapes) }
     }
 }
 
@@ -1699,9 +1676,11 @@ mod pipe_tests {
             }),
         );
 
-        let via_pipe = block_on_once(Differentiate.call((program.clone(), loss)))
+        let shapes = proxima_tensor::shape::infer(&program, &[]).expect("the program infers");
+        let via_pipe = block_on_once(Differentiate.call((program.clone(), loss, shapes.clone())))
             .expect("pipe form differentiates");
-        let via_function = differentiate(&program, loss).expect("free function differentiates");
+        let via_function =
+            differentiate(&program, loss, &shapes).expect("free function differentiates");
 
         assert_eq!(
             via_pipe.gradient_of_named("x"),
@@ -1718,6 +1697,7 @@ mod differentiate_wanted_tests {
 
     use proxima_tensor::op::Extent;
 
+    use super::inferred::{differentiate, differentiate_wanted};
     use super::*;
 
     fn leaf(program: &mut Vec<Op>, name: &str, shape: Vec<Extent>) -> NodeId {
@@ -1792,6 +1772,24 @@ mod differentiate_wanted_tests {
             axes(2, &[]),
         );
         (program, x, w, loss)
+    }
+
+    #[test]
+    fn shapes_inferred_from_a_shorter_prefix_are_refused_with_both_lengths() {
+        let (program, x, _w, loss) = build_matmul_loss();
+        let covered = program.len() - 1;
+        let short =
+            proxima_tensor::shape::infer(&program[..covered], &[]).expect("the prefix infers");
+        let expected = AutogradError::ShapesShort {
+            program: program.len(),
+            shapes: covered,
+        };
+
+        let full = super::differentiate(&program, loss, &short).map(|_| ());
+        let wanted = super::differentiate_wanted(&program, loss, &[x], &short).map(|_| ());
+
+        assert_eq!(full, Err(expected.clone()));
+        assert_eq!(wanted, Err(expected));
     }
 
     /// The load-bearing correctness proof: `differentiate_wanted`'s own
@@ -1929,6 +1927,7 @@ mod select_broadcast_condition_tests {
 
     use proxima_tensor::op::Extent;
 
+    use super::inferred::differentiate;
     use super::*;
 
     fn leaf(program: &mut Vec<Op>, name: &str, shape: Vec<Extent>) -> NodeId {
@@ -2117,6 +2116,7 @@ mod reduce_multiply_tests {
 
     use proxima_tensor::op::Extent;
 
+    use super::inferred::differentiate;
     use super::*;
 
     fn leaf(program: &mut Vec<Op>, name: &str, extent: usize) -> NodeId {
@@ -2249,6 +2249,7 @@ mod scatter_tests {
     use proxima_tensor::map;
     use proxima_tensor::op::Extent;
 
+    use super::inferred::differentiate;
     use super::*;
 
     fn f32_leaf(program: &mut Vec<Op>, name: &str, extent: usize) -> NodeId {
@@ -2544,6 +2545,7 @@ mod scan_add_tests {
 
     use proxima_tensor::op::Extent;
 
+    use super::inferred::differentiate;
     use super::*;
 
     fn leaf(program: &mut Vec<Op>, name: &str, extent: usize) -> NodeId {
@@ -2741,5 +2743,35 @@ mod scan_add_tests {
             matches!(error, AutogradError::ScanAdjointUnsupported { .. }),
             "{error:?}"
         );
+    }
+}
+
+/// The unit tests' own shape step: infer the program once, then differentiate against it.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) mod inferred {
+    use proxima_tensor::op::{NodeId, Op};
+
+    use super::{
+        Differentiated, differentiate as differentiate_over,
+        differentiate_wanted as differentiate_wanted_over,
+    };
+    use crate::error::AutogradError;
+
+    pub(crate) fn differentiate(
+        program: &[Op],
+        loss: NodeId,
+    ) -> Result<Differentiated, AutogradError> {
+        let shapes = proxima_tensor::shape::infer(program, &[]).expect("the program infers");
+        differentiate_over(program, loss, &shapes)
+    }
+
+    pub(crate) fn differentiate_wanted(
+        program: &[Op],
+        loss: NodeId,
+        wanted: &[NodeId],
+    ) -> Result<Differentiated, AutogradError> {
+        let shapes = proxima_tensor::shape::infer(program, &[]).expect("the program infers");
+        differentiate_wanted_over(program, loss, wanted, &shapes)
     }
 }

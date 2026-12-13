@@ -14,7 +14,7 @@ Incumbent: PyTorch. No PyTorch source is in this tree; the bench arm links a lib
 | train loop | `train_step` `proxima-autograd/src/train.rs:69`, `fit` `:171`; omega adds a `TrainConfig` seam behind the default-off `train` feature, `omega/Cargo.toml:471` | `loss.backward(); opt.step()`, upstream docs, not verified here |
 | backends | `Engine::{Cpu, Gpu}` `omega/src/backend.rs:152`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}` `:236` (Cuda and Hip behind `cuda-driver`); emitters `omega/src/msl/`, `omega/src/wgsl.rs`, `omega/src/cuda.rs` | CUDA, ROCm, MPS, CPU, upstream docs, not verified here |
 | backend selection | config edit (`RuntimeConfig` engine and driver), not a code change, `omega/README.md:10` | `.to(device)` on tensors, upstream docs, not verified here |
-| model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:365`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
+| model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:371`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
 | MLIR | `proxima-mlir` is a stub: `src/lib.rs` is one line (`#![cfg_attr(not(feature = "std"), no_std)]`) and `torch` occurs in the crate only in two description strings, `proxima-mlir/Cargo.toml:3` and `proxima-mlir/README.md:3`, which promise Linalg export plus torch and StableHLO import. `TODO.md:285` says "none; card above" | `torch.export`, upstream docs, not verified here |
 
 The `proxima-mlir` README and Cargo description promise a torch import path. The code does not contain one. The import card is `TODO.md:246`: count how many ops of a torch-mlir dump map to omega's op set with no new op. The only test file in the crate is `proxima-mlir/tests/mlir_tool.rs`, a pinned `mlir-opt` / `mlir-runner` harness (`mlir_tool.rs:1-2`), which exercises the tools, not an importer.
@@ -66,14 +66,14 @@ What omega adds or lacks for this job:
 - Adds: the backend is a config edit, not a `.to(device)` call on each tensor (`omega/README.md:10`).
 - Lacks: any tensor object or operator. Omega has "no tensor object and no operators" (`omega/README.md:35`), so you build `Op` values.
 
-Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/tensor_math`. Both arms run on CPU, one intra-op thread and one interop thread (`one_thread`, `torch_jobs.rs:109-113`), and a parity assert runs before any timing. The add is `bench_add` (`torch_jobs.rs:314`): `execute_plan_named` on the program of `omega/examples/omega_hello_tensor.rs:21-45`, planned by `plan_named_with_config` outside the timer (`torch_jobs.rs:322`), against a `tch` add on prebuilt tensors (`torch_jobs.rs:334-336`). The matmul ids are `bench_contraction_shape` (`torch_jobs.rs:281`), planned outside the timer the same way (`torch_jobs.rs:291`). The cells below come from one timed run (2026-12-04, commit 22edf3026c4, Apple M1 Max 10 cores, macOS 15.8), and the correctness run's parity values are in Measured.
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/tensor_math`. Both arms run on CPU, one intra-op thread and one interop thread (`one_thread`, `torch_jobs.rs:110-113`), and a parity assert runs before any timing. The add is `bench_add` (`torch_jobs.rs:315`): `execute_plan_named` on the program of `omega/examples/omega_hello_tensor.rs:21-45`, planned by `plan_named_with_config` outside the timer (`torch_jobs.rs:323`), against a `tch` add on prebuilt tensors (`torch_jobs.rs:335-337`). The matmul ids are `bench_contraction_shape` (`torch_jobs.rs:282`), planned outside the timer the same way (`torch_jobs.rs:292`). The cells below come from one timed run (2026-12-04, commit 22edf3026c4, Apple M1 Max 10 cores, macOS 15.8), and the correctness run's parity values are in Measured.
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `torch_jobs/tensor_math/{proxima,torch}/add_4` | elementwise add of two 4-element vectors (`torch_jobs.rs:330-336`) | 3.0030 µs | 564.50 ns | 5.32 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
-| `torch_jobs/tensor_math/{proxima,torch}/2x3_by_3x4` | matmul (`torch_jobs.rs:303-310`) | 5.8229 µs | 574.89 ns | 10.1 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
-| `torch_jobs/tensor_math/{proxima,torch}/64x64` | matmul (`torch_jobs.rs:303-310`) | 252.20 µs (range 192.26 to 337.58 µs, wide) | 1.6458 µs | 153 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
-| `torch_jobs/tensor_math/{proxima,torch}/256x256` | matmul (`torch_jobs.rs:303-310`) | 5.2465 ms | 35.616 µs | 147 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/add_4` | elementwise add of two 4-element vectors (`torch_jobs.rs:331-337`) | 3.0030 µs | 564.50 ns | 5.32 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/2x3_by_3x4` | matmul (`torch_jobs.rs:304-311`) | 5.8229 µs | 574.89 ns | 10.1 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/64x64` | matmul (`torch_jobs.rs:304-311`) | 252.20 µs (range 192.26 to 337.58 µs, wide) | 1.6458 µs | 153 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/256x256` | matmul (`torch_jobs.rs:304-311`) | 5.2465 ms | 35.616 µs | 147 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
 
 ### Train a network
 
@@ -93,7 +93,7 @@ let grad_b1 = differentiated
     .expect("b1 feeds the loss");
 ```
 
-Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:153-161`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features`). `differentiate` is `proxima-autograd/src/adjoint.rs:214`; the loop helpers are `train_step` (`proxima-autograd/src/train.rs:69`) and `fit` (`:171`).
+Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:156-164`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features`). `differentiate` is `proxima-autograd/src/adjoint.rs:214`; the loop helpers are `train_step` (`proxima-autograd/src/train.rs:69`) and `fit` (`:171`).
 
 What proxima adds or lacks for this job:
 
@@ -101,11 +101,11 @@ What proxima adds or lacks for this job:
 - Adds: Adam is nine elementwise nodes over `(param, grad, m, v)`, with no optimizer trait (`proxima-autograd/src/optimizer.rs:1-8`).
 - Lacks: an imperative `loss.backward(); opt.step()` pair on live values. You build the programs, then run them.
 
-Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/train_step` (`bench_train_step`, `torch_jobs.rs:646`). It times one training step (forward, backward, Adam update) through proxima's `train_step` (`torch_jobs.rs:727`) and through `tch`'s `step` (`torch_jobs.rs:750`), same 784-128-10 MLP, batch 32, f32, CPU, one thread, on real MNIST batches. The timed proxima call in the autograd lane's own bench is `train_step_lane.rs:620`. Parity runs first: 20 steps of loss on the same batches, compared at a relative tolerance of 1/1000 (`torch_jobs.rs:695-700`).
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/train_step` (`bench_train_step`, `torch_jobs.rs:652`). It times one training step (forward, backward, Adam update) through proxima's `train_step` (`torch_jobs.rs:732`) and through `tch`'s `step` (`torch_jobs.rs:755`), same 784-128-10 MLP, batch 32, f32, CPU, one thread, on real MNIST batches. The timed proxima call in the autograd lane's own bench is `train_step_lane.rs:620`. Parity runs first: 20 steps of loss on the same batches, compared at a relative tolerance of 1/1000 (`torch_jobs.rs:707-712`).
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `torch_jobs/train_step/{proxima,torch}/mlp_784-128-10_batch_32` | one step: forward, backward, Adam update of every parameter (`torch_jobs.rs:719-722`, `:736-738`) | 2.6803 ms | 341.65 µs (range 242.44 to 459.17 µs, wide) | 7.85 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/train_step/{proxima,torch}/mlp_784-128-10_batch_32` | one step: forward, backward, Adam update of every parameter (`torch_jobs.rs:731-740`, `:754-756`) | 2.6803 ms | 341.65 µs (range 242.44 to 459.17 µs, wide) | 7.85 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
 
 Loss parity before timing, from the `--test` correctness run of 2026-12-04 at commit 47bdab6e012 (`smoke.log` lines 300-301): first step proxima 2.4001122, torch 2.400112; step 20 proxima 1.1441125, torch 1.1441122; max relative diff over the 20 steps 0.00000047683716 (tolerance 1/1000). The same run printed `parity add_4`, `2x3_by_3x4`, `64x64` and `256x256` at max relative diff 0 (lines 279, 284, 289, 294) and `parity` of every tensor of the three load files at 0 (lines 307, 312, 317-320).
 
@@ -145,16 +145,16 @@ Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo r
 
 What proxima adds or lacks for this job:
 
-- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:365`).
+- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:371`).
 - Lacks: any torch import. `proxima-mlir` promises one in its description strings but contains none (see the MLIR row above and `TODO.md:246`).
 
-Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/load_weights` (`bench_load_weights`, `torch_jobs.rs:826`). Disclosure: the example above loads a GGUF checkpoint through `load_with_serving`, and `tch` has no GGUF reader. So the bench times the weights-file step, not model binding: read the file, parse it, copy each tensor out, on one safetensors file written by `tch` (`write_weights`, `torch_jobs.rs:242`) and read by both arms. The proxima arm is `load_proxima` (`torch_jobs.rs:767`: `parse_complete` plus a copy of each payload), the torch arm is `Tensor::read_safetensors` (`torch_jobs.rs:821-823`), and a parity assert on every tensor runs first (`assert_load_parity`, `torch_jobs.rs:789`).
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/load_weights` (`bench_load_weights`, `torch_jobs.rs:831`). Disclosure: the example above loads a GGUF checkpoint through `load_with_serving`, and `tch` has no GGUF reader. So the bench times the weights-file step, not model binding: read the file, parse it, copy each tensor out, on one safetensors file written by `tch` (`write_weights`, `torch_jobs.rs:243`) and read by both arms. The proxima arm is `load_proxima` (`torch_jobs.rs:772`: `parse_complete` plus a copy of each payload), the torch arm is `Tensor::read_safetensors` (`torch_jobs.rs:826-828`), and a parity assert on every tensor runs first (`assert_load_parity`, `torch_jobs.rs:794`).
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `torch_jobs/load_weights/{proxima,torch}/24_elems` | one safetensors file of 24 elements, disk to tensors in memory (`torch_jobs.rs:805-811`) | 15.729 µs | 13.507 µs | 1.16 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
-| `torch_jobs/load_weights/{proxima,torch}/4Mi_elems` | one safetensors file of 4Mi elements (`torch_jobs.rs:77`) | 5.1057 ms | 4.6532 ms | 1.10 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
-| `torch_jobs/load_weights/{proxima,torch}/mlp_784-128-10_batch_32` | one safetensors file of the four MLP parameters (`torch_jobs.rs:826-831`) | 50.835 µs | 58.575 µs | 0.868 (lower is better; proxima is faster) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/load_weights/{proxima,torch}/24_elems` | one safetensors file of 24 elements, disk to tensors in memory (`torch_jobs.rs:823-828`) | 15.729 µs | 13.507 µs | 1.16 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/load_weights/{proxima,torch}/4Mi_elems` | one safetensors file of 4Mi elements (`torch_jobs.rs:78`) | 5.1057 ms | 4.6532 ms | 1.10 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/load_weights/{proxima,torch}/mlp_784-128-10_batch_32` | one safetensors file of the four MLP parameters (`torch_jobs.rs:842-849`) | 50.835 µs | 58.575 µs | 0.868 (lower is better; proxima is faster) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
 
 ## Measured
 
@@ -165,7 +165,7 @@ The Microbench tables above carry one criterion run of `torch_jobs`: 2026-12-04,
 | parity: per-step loss against PyTorch on the same batches, 20 steps, max relative diff 0.00000047683716 (`--test` correctness run, no timing) | f32 | cpu | 1.1441125 at step 20 | 1.1441122 at step 20 | n/a | n/a | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | 1 |
 | train step p50, baseline sweep `train_step`, `sweep_baseline` `proxima-autograd/benches/train_step_lane.rs:606` | f32 | cpu | 3.0025 ms (mean 3.0007 ms, p95 3.1956 ms, CoV 4.16%) | no arm in `train_step_lane`; torch's step is the `torch_jobs/train_step` row | n/a, one-engine sweep | lower | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 sweep of 100 measured steps, started at 1-minute load average 27.69 |
 
-The parity row's producer is `torch_jobs.rs:695-700` (20 steps, same ordered batches, relative tolerance 1/1000, asserted before any timing); its value is from a correctness run, `--test`, which times nothing. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:724`, called at `:984`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:640`, `sweep_arena` `:686`, `report_sweep` `:786`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
+The parity row's producer is `torch_jobs.rs:675-712` (20 steps, same ordered batches, relative tolerance 1/1000, asserted before any timing); its value is from a correctness run, `--test`, which times nothing. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:728`, called at `:984`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:640`, `sweep_arena` `:686`, `report_sweep` `:786`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
 
 `omega/benches/train_step_llama.rs` (`omega/Cargo.toml:797-800`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
 
@@ -186,7 +186,7 @@ cargo bench -p proxima-autograd --bench train_step_lane --features train-step-be
 - Add `-- --test` to the first command to run every id once with no timing: a correctness run that prints the parity lines. The command is the bench's own header, `torch_jobs.rs:40-41`.
 
 - `[[bench]] train_step_lane`, `required-features = ["train-step-bench"]`: `proxima-autograd/Cargo.toml:84-87`; the feature is defined at `:40`. The command is the bench's own header, `train_step_lane.rs:26`.
-- The train-lane bench reads MNIST idx files from the directory `dataset_dir()` returns (`train_step_lane.rs:148-150`), the `PROXIMA_MNIST_DIR` environment variable (empty when unset), and clean-skips with a message when the files are absent (`:969-972`). The torch arm reads the same variable and panics when it is unset (`torch_jobs.rs:385-387`). A skipped run measured nothing and is not a run.
+- The train-lane bench reads MNIST idx files from the directory `dataset_dir()` returns (`train_step_lane.rs:148-150`), the `PROXIMA_MNIST_DIR` environment variable (empty when unset), and clean-skips with a message when the files are absent (`:969-972`). The torch arm reads the same variable and panics when it is unset (`torch_jobs.rs:386-388`). A skipped run measured nothing and is not a run.
 - Run it on a quiet host (`train_step_lane.rs:24`).
 - The accuracy test of the same network, omega side only (no PyTorch run to set beside it): `cargo nextest run -p proxima-autograd -E 'test(real_mnist_mlp_trains_and_classifies_at_reference_accuracy)' --no-capture`, command from `docs/omega/03-train.md:84-85`, test at `proxima-autograd/tests/real_mnist_training.rs:327`.
 - Metal parity tests for a training step are GPU runs: `scripts/guard-run.sh 300 -- cargo val -p proxima-omega --features metal -E 'test(a_training_step_runs_on_metal_at_cpu_parity)'` (command shape from `docs/omega/03-train.md:67-68`). They compare omega's Metal step with omega's CPU step, not with PyTorch.

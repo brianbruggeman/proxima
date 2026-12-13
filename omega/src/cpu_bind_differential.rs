@@ -990,7 +990,9 @@ mod step_plan {
             "->tk",
         )
         .expect("loss appends");
-        let differentiated = differentiate(&program, loss).expect("the loss differentiates");
+        let loss_shapes = infer(&program, &[]).expect("the loss program infers");
+        let differentiated =
+            differentiate(&program, loss, &loss_shapes).expect("the loss differentiates");
         let grad = differentiated
             .gradient_of_named("weight")
             .expect("the weight feeds the loss");

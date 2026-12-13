@@ -49,7 +49,10 @@
 extern crate alloc;
 
 use proxima_autograd::activation::{relu, softmax};
-use proxima_autograd::adjoint::{Differentiated, differentiate};
+mod inferred;
+
+use inferred::differentiate;
+use proxima_autograd::adjoint::Differentiated;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_tensor::cpu::{Evaluated, evaluate_named};
 use proxima_numeric::DType;

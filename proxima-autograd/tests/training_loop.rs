@@ -9,7 +9,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use proxima_autograd::activation::{relu, softmax};
-use proxima_autograd::adjoint::differentiate;
+mod inferred;
+
+use inferred::differentiate;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::sparse;
 use proxima_tensor::cpu::evaluate_named;

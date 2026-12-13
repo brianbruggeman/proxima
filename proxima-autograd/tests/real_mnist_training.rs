@@ -54,7 +54,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_autograd::activation::relu;
-use proxima_autograd::adjoint::differentiate_wanted;
+mod inferred;
+
+use inferred::differentiate_wanted;
 use proxima_autograd::loss::softmax_cross_entropy;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::train::fit;

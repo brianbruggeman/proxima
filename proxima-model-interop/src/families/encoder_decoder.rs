@@ -749,7 +749,7 @@ mod tests {
     use alloc::{format, vec};
     use core::ops::{Div, Mul};
 
-    use proxima_autograd::adjoint::differentiate_bound;
+    use proxima_autograd::adjoint::differentiate;
     use proxima_numeric::NumericPolicy;
     use proxima_tensor::config::TensorExecutionConfig;
     use proxima_tensor::cpu::{
@@ -1154,7 +1154,8 @@ mod tests {
         )
         .expect("the loss builds");
         let symbols = [PROMPT.len() as u64, 0];
-        let differentiated = differentiate_bound(&graph.program, loss, &symbols)
+        let shapes = proxima_tensor::infer(&graph.program, &symbols).expect("the decoder infers");
+        let differentiated = differentiate(&graph.program, loss, &shapes)
             .expect("the teacher-forced decoder differentiates");
         let watched = ["layer0.self_q.weight", "layer0.cross_q.weight"];
         let gradients: Vec<NodeId> = watched

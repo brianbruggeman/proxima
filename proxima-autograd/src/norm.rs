@@ -780,7 +780,7 @@ mod tests {
         );
 
         let differentiated =
-            crate::adjoint::differentiate(&program, loss).expect("scalar loss differentiates");
+            crate::adjoint::inferred::differentiate(&program, loss).expect("scalar loss differentiates");
         let target = differentiated
             .gradient_of_named(values_for)
             .expect("target feeds the loss");

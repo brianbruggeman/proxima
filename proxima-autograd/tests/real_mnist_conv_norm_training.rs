@@ -41,7 +41,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_autograd::activation::relu;
-use proxima_autograd::adjoint::differentiate;
+mod inferred;
+
+use inferred::differentiate;
 use proxima_autograd::conv::{conv2d, conv2d_output_shape};
 use proxima_autograd::loss::softmax_cross_entropy;
 use proxima_autograd::norm::{batchnorm2d_eval, batchnorm2d_train, dropout, update_running_stats};

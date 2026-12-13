@@ -69,6 +69,7 @@ use proxima_tensor::op::{Extent, NodeId, Op, append};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{BackendError, Plan, execute_plan_named, plan_named_with_config};
+use crate::bind_plan::shapes_at;
 use crate::config::RuntimeConfig;
 
 pub use proxima_autograd::optimizer::{AdamConfig, AdamwConfig};
@@ -342,6 +343,8 @@ pub enum TrainError {
     #[error("the training step produced no output for node {node:?}")]
     MissingOutput { node: NodeId },
     #[error(transparent)]
+    Shape(#[from] proxima_tensor::TensorError),
+    #[error(transparent)]
     Autograd(#[from] proxima_autograd::AutogradError),
     #[error(transparent)]
     Optimizer(#[from] OptimizerError),
@@ -567,7 +570,8 @@ pub fn build_optimizer_step(
     validate_forward_step_input(program)?;
 
     let wanted: Vec<NodeId> = resolved.iter().map(|(_, param, _, _)| *param).collect();
-    let differentiated = differentiate_wanted(program, loss, &wanted)?;
+    let shapes = shapes_at(program, &[], None)?;
+    let differentiated = differentiate_wanted(program, loss, &wanted, &shapes)?;
     let gradients = resolved
         .iter()
         .map(|(name, _, _, _)| {

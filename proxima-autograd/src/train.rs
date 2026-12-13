@@ -228,7 +228,7 @@ mod tests {
     use proxima_tensor::op::Extent;
 
     use super::*;
-    use crate::adjoint::differentiate;
+    use crate::adjoint::inferred::differentiate;
 
     fn leaf(program: &mut Vec<Op>, name: &str, extent: u32) -> NodeId {
         proxima_tensor::op::append(

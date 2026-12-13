@@ -4,8 +4,9 @@
 //! to `y` is lowered inline through [`super::lower_subgraph_nodes`] with the
 //! names rebound to the node's inputs, `y` is closed into a rank-0 loss by
 //! [`super::extra::lower_reduce_sum`], and
-//! [`proxima_autograd::adjoint::differentiate_wanted_bound`] returns the
-//! backward program, which replaces the lowered one.
+//! [`proxima_autograd::adjoint::differentiate_wanted`] returns the
+//! backward program, which replaces the lowered one. The shapes it reads come from the fold's
+//! incremental [`proxima_tensor::ShapeTable`], fed only the ops appended since the last gradient.
 //!
 //! The spec states no seed for a non-scalar `y`; summing `y` first (a ones
 //! seed) is this lowering's convention, not spec text.
@@ -15,9 +16,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_autograd::AutogradError;
-use proxima_autograd::adjoint::{Differentiated, differentiate_wanted_bound};
-use proxima_tensor::{NodeId, Op};
+use proxima_autograd::adjoint::{Differentiated, differentiate_wanted};
+use proxima_tensor::{NodeId, Op, Shapes, TensorError};
 
 use super::extra::{lower_reduce_sum, reject};
 use super::generate::constant_of;
@@ -211,7 +211,7 @@ fn lower_loss(
 fn refusal(
     node: &NodeProto<'_>,
     (wanted, body): (&Operands, &GraphProto<'_>),
-    error: &AutogradError,
+    error: &impl core::fmt::Display,
 ) -> LowerError {
     let shapes: Vec<String> = wanted
         .iter()
@@ -228,14 +228,25 @@ fn refusal(
     )
 }
 
+/// The shapes of every op lowered so far, feeding the fold's table only the ops appended since
+/// its last read.
+fn shapes_so_far(program: &[Op], fold: &mut FoldState) -> Result<Shapes, TensorError> {
+    for op in program.iter().skip(fold.shaped) {
+        fold.shape_table.push(op)?;
+        fold.shaped += 1;
+    }
+    Ok(fold.shape_table.shapes())
+}
+
 fn differentiate(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     loss: NodeId,
     (wanted, body): (&Operands, &GraphProto<'_>),
+    shapes: &Shapes,
 ) -> Result<Differentiated, LowerError> {
     let ids: Vec<NodeId> = wanted.iter().map(|(_, value)| value.node).collect();
-    let mut result = differentiate_wanted_bound(program, loss, &ids, &[])
+    let mut result = differentiate_wanted(program, loss, &ids, shapes)
         .map_err(|error| refusal(node, (wanted, body), &error))?;
     *program = core::mem::take(&mut result.program);
     Ok(result)
@@ -298,7 +309,16 @@ pub(super) fn lower_gradient(
     let loss = lower_loss(program, values, fold, node, (&plan.target, &body));
     restore(values, saved);
     let wanted: Operands = operands[..plan.differentiated].to_vec();
-    let result = differentiate(program, node, loss?, (&wanted, &body))?;
+    let loss = loss?;
+    if fold.shaped > program.len() {
+        return Err(reject(
+            node,
+            "the program shrank under the shape table".to_string(),
+        ));
+    }
+    let shapes =
+        shapes_so_far(program, fold).map_err(|error| refusal(node, (&wanted, &body), &error))?;
+    let result = differentiate(program, node, loss, (&wanted, &body), &shapes)?;
     bind_gradients(program, values, node, &result, &wanted)
 }
 

@@ -34,7 +34,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_autograd::AutogradError;
-use proxima_autograd::adjoint::differentiate;
+mod inferred;
+
+use inferred::differentiate;
 use proxima_tensor::cpu::evaluate_named;
 use proxima_numeric::DType;
 use proxima_tensor::map::{self, AxisTerm, IndexMap, IndexPattern};

@@ -238,7 +238,8 @@ fn build_fixture() -> Fixture {
 }
 
 fn differentiate_fixture(fixture: &Fixture) -> (Differentiated, GatheredContribution) {
-    let differentiated = differentiate(&fixture.program, fixture.loss)
+    let shapes = proxima_tensor::infer(&fixture.program, &[]).expect("the fixture infers");
+    let differentiated = differentiate(&fixture.program, fixture.loss, &shapes)
         .expect("the fixed routed loss differentiates");
     let gathered = differentiated
         .gathered_gradients_of(fixture.expert_stack)
@@ -1791,7 +1792,8 @@ fn scalar_pilot_batch(
 fn run_pilot_observation(codec: Codec) -> serde_json::Value {
     let (masters, packed_bytes) = pilot_seed17(codec);
     let fixture = build_pilot_batch_fixture();
-    let differentiated = differentiate(&fixture.program, fixture.mean_loss)
+    let shapes = proxima_tensor::infer(&fixture.program, &[]).expect("the fixture infers");
+    let differentiated = differentiate(&fixture.program, fixture.mean_loss, &shapes)
         .expect("the batched pilot mean cross-entropy differentiates");
     let gathered = differentiated
         .gathered_gradients_of(fixture.expert_stack)
@@ -1949,7 +1951,8 @@ fn packed_pilot_cross_entropy_64step_records_payload() {
         let mut first_moments = vec![0.0; 32];
         let mut second_moments = vec![0.0; 32];
         let fixture = build_pilot_batch_fixture();
-        let differentiated = differentiate(&fixture.program, fixture.mean_loss)
+        let shapes = proxima_tensor::infer(&fixture.program, &[]).expect("the fixture infers");
+        let differentiated = differentiate(&fixture.program, fixture.mean_loss, &shapes)
             .expect("64-step pilot graph differentiates");
         let gathered = differentiated
             .gathered_gradients_of(fixture.expert_stack)

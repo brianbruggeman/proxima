@@ -1358,7 +1358,7 @@ mod tests {
         );
 
         let differentiated =
-            crate::adjoint::differentiate(&program, loss).expect("conv2d program differentiates");
+            crate::adjoint::inferred::differentiate(&program, loss).expect("conv2d program differentiates");
         let grad_image = differentiated
             .gradient_of_named("image")
             .expect("image feeds the loss");
@@ -1548,7 +1548,7 @@ mod tests {
             crate::expr::broadcast(4),
         );
 
-        let differentiated = crate::adjoint::differentiate(&program, loss)
+        let differentiated = crate::adjoint::inferred::differentiate(&program, loss)
             .expect("stacked conv2d program differentiates");
         let grad_weight1 = differentiated
             .gradient_of_named("weight1")
@@ -1699,7 +1699,7 @@ mod tests {
             crate::expr::broadcast(4),
         );
 
-        let differentiated = crate::adjoint::differentiate(&program, loss)
+        let differentiated = crate::adjoint::inferred::differentiate(&program, loss)
             .expect("stacked conv2d program differentiates");
         let grad_weight1 = differentiated
             .gradient_of_named("weight1")
@@ -2004,7 +2004,7 @@ mod tests {
     ) -> Vec<(String, usize, f32)> {
         const STEP: f32 = 5e-3;
         let differentiated =
-            crate::adjoint::differentiate(program, loss).expect("conv1d program differentiates");
+            crate::adjoint::inferred::differentiate(program, loss).expect("conv1d program differentiates");
         let borrowed = |values: &[(&str, Vec<f32>)]| -> Vec<(String, Vec<f32>)> {
             values
                 .iter()

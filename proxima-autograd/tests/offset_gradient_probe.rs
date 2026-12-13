@@ -27,7 +27,9 @@
 
 extern crate alloc;
 
-use proxima_autograd::adjoint::differentiate;
+mod inferred;
+
+use inferred::differentiate;
 use proxima_tensor::cpu::evaluate_named;
 use proxima_numeric::DType;
 use proxima_tensor::map::{self, AxisTerm, IndexMap};
@@ -71,7 +73,7 @@ async fn an_offset_only_axis_with_no_anchor_is_rejected_by_shape_inference() {
             name: None,
         },
     );
-    let loss = op::append(
+    op::append(
         &mut program,
         Op::Reduce(proxima_tensor::op::Reduce {
             dtype: DType::FLOAT32,
@@ -84,12 +86,12 @@ async fn an_offset_only_axis_with_no_anchor_is_rejected_by_shape_inference() {
             name: None,
         }),
     );
-    let outcome = differentiate(&program, loss);
+    let outcome = proxima_tensor::shape::infer(&program, &[]);
     match outcome {
-        Err(proxima_autograd::error::AutogradError::ShapeInference(inner)) => {
-            std::eprintln!("offset-only axis correctly rejected: {inner}");
+        Err(proxima_tensor::TensorError::UnconstrainedDim { node, dim }) => {
+            std::eprintln!("offset-only axis correctly rejected at node {node:?} dim {dim}");
         }
-        Err(other) => panic!("expected a ShapeInference error, got a different error: {other}"),
+        Err(other) => panic!("expected UnconstrainedDim, got a different error: {other}"),
         Ok(_) => panic!(
             "an offset-only axis with no anchor must fail shape inference, not silently pick a size"
         ),

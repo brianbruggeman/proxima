@@ -28,7 +28,7 @@ use proxima_tensor::cpu::Evaluated;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
-    Extent, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    Extent, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, infer,
 };
 
 const CONTRACTION_SHAPES: [(&str, usize, usize, usize); 3] = [
@@ -290,7 +290,8 @@ fn proxima_gradient<'a, T>(program: &[Op], loss: NodeId, x: &'a [T]) -> Evaluate
 where
     QuantizedBlock<'a>: From<&'a [T]>,
 {
-    let differentiated = differentiate(program, loss).expect("scalar loss differentiates");
+    let shapes = infer(program, &[]).expect("the program infers");
+    let differentiated = differentiate(program, loss, &shapes).expect("scalar loss differentiates");
     let grad = differentiated
         .gradient_of_named("x")
         .expect("x feeds the loss");
@@ -319,7 +320,9 @@ fn bench_gradient_len(
     if len == 3 {
         assert_page_gradient(&want);
     }
-    let differentiated = differentiate(&program, loss).expect("scalar loss differentiates");
+    let shapes = infer(&program, &[]).expect("the program infers");
+    let differentiated =
+        differentiate(&program, loss, &shapes).expect("scalar loss differentiates");
     let grad = differentiated
         .gradient_of_named("x")
         .expect("x feeds the loss");

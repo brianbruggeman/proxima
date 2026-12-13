@@ -14,7 +14,9 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use proxima_autograd::adjoint::{differentiate, differentiate_wanted};
+mod inferred;
+
+use inferred::{differentiate, differentiate_wanted};
 use proxima_numeric::{DType, NumericFormat};
 use proxima_tensor::Evaluated;
 use proxima_tensor::cpu::evaluate_named;

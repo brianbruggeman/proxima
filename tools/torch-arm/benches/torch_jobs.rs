@@ -64,7 +64,7 @@ use proxima_safetensors::{SafetensorsModel, TensorPayload, write_complete};
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
-    Extent, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    Extent, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, infer,
 };
 use tch::kind::Element;
 use tch::nn::{self, OptimizerConfig};
@@ -478,9 +478,14 @@ const STATE_NAMES: [[&str; 3]; 4] = [
 // buffers and the step counter are inputs re-bound by name each step, exactly as the lane does
 fn build_training_program(dtype: DType) -> TrainingProgram {
     let network = build_network(dtype);
-    let differentiated =
-        differentiate_wanted(&network.program.ops, network.loss, &network.parameters)
-            .expect("scalar loss differentiates");
+    let shapes = infer(&network.program.ops, &[]).expect("the network infers");
+    let differentiated = differentiate_wanted(
+        &network.program.ops,
+        network.loss,
+        &network.parameters,
+        &shapes,
+    )
+    .expect("scalar loss differentiates");
     let mut program = Program::new(dtype);
     program.ops = differentiated.program.clone();
     let config = AdamConfig {

@@ -15,6 +15,7 @@ use proxima_tensor::cpu::{
     evaluate_quantized_named_with_scratch_and_experts,
 };
 use proxima_numeric::DType;
+use proxima_tensor::infer;
 use proxima_tensor::map::{self, AxisIndex, AxisTerm, IndexMap, IndexPattern};
 use proxima_tensor::op::{self, Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp};
 use proxima_tensor::process_usage;
@@ -472,7 +473,8 @@ pub fn build_model() -> Result<Model, Box<dyn Error>> {
         projection(1, &[0]),
         projection(1, &[]),
     );
-    let differentiated = differentiate(&program, loss)?;
+    let shapes = infer(&program, &[]).map_err(io::Error::other)?;
+    let differentiated = differentiate(&program, loss, &shapes)?;
     let gathered_gradient = differentiated
         .gathered_gradients_of(expert_weights)
         .next()

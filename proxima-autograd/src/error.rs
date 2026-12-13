@@ -1,5 +1,4 @@
 use proxima_tensor::NodeId;
-use proxima_tensor::TensorError;
 use proxima_tensor::op::ScalarOp;
 
 /// Every fault [`crate::adjoint::differentiate`] (or [`crate::sparse`]'s
@@ -8,9 +7,8 @@ use proxima_tensor::op::ScalarOp;
 /// Each variant names the node and the shape of the program that defeated
 /// it, mirroring [`proxima_tensor::TensorError`]'s own convention
 /// (`proxima-tensor/src/error.rs:12-13`) of naming the offending node rather
-/// than a bare "invalid program". Not `Copy`: it carries a `TensorError`,
-/// which is `Clone` but not `Copy` (that type's own derive,
-/// `proxima-tensor/src/error.rs:12`).
+/// than a bare "invalid program". Shape inference is the caller's own step
+/// (`proxima_tensor::infer`), so no variant carries its error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AutogradError {
     #[error("node {0} does not exist in the program handed to differentiate")]
@@ -103,6 +101,8 @@ pub enum AutogradError {
     )]
     SparseRowLengthMismatch { row_len: usize, found: usize },
 
-    #[error("differentiate could not infer shapes for the program handed to it: {0}")]
-    ShapeInference(#[from] TensorError),
+    #[error(
+        "the shapes cover {shapes} nodes but the program has {program}; infer the whole program"
+    )]
+    ShapesShort { program: usize, shapes: usize },
 }

@@ -39,7 +39,7 @@ Existing training primitives, each read at the cited line this session. Cite rul
 
 | primitive | where | what it gives |
 |---|---|---|
-| adjoint transform | `proxima-autograd/src/adjoint.rs:214-216` (`differentiate`), `:266-272` (`differentiate_wanted`), `:137-142` (`Differentiated`) | reverse-mode over a `&[Op]` program for a scalar loss node; `differentiate_wanted` restricts the transform to chosen weight nodes, which is how the target stays frozen |
+| adjoint transform | `proxima-autograd/src/adjoint.rs:216-222` (`differentiate`), `:254-261` (`differentiate_wanted`), `:137-142` (`Differentiated`) | reverse-mode over a `&[Op]` program for a scalar loss node; `differentiate_wanted` restricts the transform to chosen weight nodes, which is how the target stays frozen |
 | gathered gradients | `proxima-autograd/src/adjoint.rs:137-142` (the `Differentiated` struct, whose `gathered` field is at `:141`), `omega/tests/training_step_parity.rs:6-15` (the `# Known boundary` section of the module doc) | an embedding-table gather's gradient is a host-side scatter-add outside `Differentiated.program`; the draft's token embedding is one, so it is applied on the host, not in the graph |
 | loss | `proxima-autograd/src/loss.rs:153-163` (`softmax_cross_entropy`) | the scalar objective, built as graph nodes |
 | optimizer | `proxima-autograd/src/optimizer.rs:661-671` (`AdamwConfig`), `:694-855` (`adamw_step`) | the update as elementwise nodes over `Op::Input` leaves for moments and step |

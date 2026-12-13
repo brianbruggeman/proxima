@@ -86,7 +86,8 @@ fn differentiate_cutting(
 ) -> Result<(Differentiated, Vec<Refusal>), QatError> {
     let mut refusals = Vec::new();
     loop {
-        let error = match differentiate_wanted(&program, loss, wanted) {
+        let shapes: Shapes = infer(&program, &[])?;
+        let error = match differentiate_wanted(&program, loss, wanted, &shapes) {
             Ok(differentiated) => return Ok((differentiated, refusals)),
             Err(error) => error,
         };

@@ -1,4 +1,4 @@
-//! `differentiate_bound` reads shapes under a symbol binding, so a program
+//! `differentiate` reads the shapes its caller inferred under a symbol binding, so a program
 //! with `Extent::Symbolic` extents is differentiated as built. The program
 //! is the rmsnorm-shaped core granite uses: `loss = sum((x * w + eps)^2 + eps)`
 //! where `eps` is a rank-1 `[1]` input read through a 0-axis map at two
@@ -17,8 +17,7 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use proxima_autograd::AutogradError;
-use proxima_autograd::adjoint::{Differentiated, differentiate, differentiate_bound};
+use proxima_autograd::adjoint::{Differentiated, differentiate};
 use proxima_tensor::TensorError;
 use proxima_tensor::cpu::evaluate_named;
 use proxima_numeric::DType;
@@ -158,10 +157,13 @@ fn adjoint_symbols_bound_equals_constant_rewrite() {
     let (symbolic, symbolic_loss) = norm_loss(Extent::Symbolic(0));
     let (constant, constant_loss) = norm_loss(Extent::Static(8));
 
-    let bound =
-        differentiate_bound(&symbolic, symbolic_loss, &[8]).expect("bound program differentiates");
-    let rewritten =
-        differentiate(&constant, constant_loss).expect("constant program differentiates");
+    let symbolic_shapes = shape::infer(&symbolic, &[8]).expect("the bound program infers");
+    let constant_shapes = shape::infer(&constant, &[]).expect("the constant program infers");
+
+    let bound = differentiate(&symbolic, symbolic_loss, &symbolic_shapes)
+        .expect("bound program differentiates");
+    let rewritten = differentiate(&constant, constant_loss, &constant_shapes)
+        .expect("constant program differentiates");
 
     assert_eq!(bound.program.len(), rewritten.program.len());
     let from_bound = evaluated_gradients(&bound, &[8]);
@@ -177,7 +179,9 @@ fn adjoint_symbols_bound_equals_constant_rewrite() {
 fn adjoint_symbols_rank1_input_read_through_zero_axis_map_differentiates() {
     let (program, loss) = norm_loss(Extent::Static(8));
 
-    let differentiated = differentiate(&program, loss).expect("eps gradient is built");
+    let shapes = shape::infer(&program, &[]).expect("the program infers");
+
+    let differentiated = differentiate(&program, loss, &shapes).expect("eps gradient is built");
 
     let epsilon_gradient = differentiated
         .gradient_of_named("eps")
@@ -194,24 +198,21 @@ fn adjoint_symbols_rank1_input_read_through_zero_axis_map_differentiates() {
 fn adjoint_symbols_unbound_still_errors_unbound_symbol() {
     let (program, loss) = norm_loss(Extent::Symbolic(0));
 
-    let unbound = differentiate_bound(&program, loss, &[])
-        .err()
-        .expect("symbol 0 has no binding");
-    let plain = differentiate(&program, loss)
-        .err()
-        .expect("plain differentiate binds nothing");
+    let _ = loss;
 
-    let expected = AutogradError::ShapeInference(TensorError::UnboundSymbol { symbol: 0 });
-    assert_eq!(unbound, expected);
-    assert_eq!(plain, expected);
+    let unbound = shape::infer(&program, &[]).expect_err("symbol 0 has no binding");
+
+    assert_eq!(unbound, TensorError::UnboundSymbol { symbol: 0 });
 }
 
 #[test]
 fn adjoint_symbols_control_wrong_binding_changes_the_gradient_shape() {
     let (program, loss) = norm_loss(Extent::Symbolic(0));
 
-    let narrow = differentiate_bound(&program, loss, &[3]).expect("binding 3 differentiates");
-    let wide = differentiate_bound(&program, loss, &[8]).expect("binding 8 differentiates");
+    let narrow_bound = shape::infer(&program, &[3]).expect("binding 3 infers");
+    let wide_bound = shape::infer(&program, &[8]).expect("binding 8 infers");
+    let narrow = differentiate(&program, loss, &narrow_bound).expect("binding 3 differentiates");
+    let wide = differentiate(&program, loss, &wide_bound).expect("binding 8 differentiates");
 
     let narrow_shapes = shape::infer(&narrow.program, &[3]).expect("narrow infers");
     let wide_shapes = shape::infer(&wide.program, &[8]).expect("wide infers");

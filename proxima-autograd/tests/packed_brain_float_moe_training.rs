@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pilot_json as serde_json;
-use proxima_autograd::adjoint::differentiate;
+mod inferred;
+
+use inferred::differentiate;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::sparse::dedupe_and_sum_rows;
 use proxima_numeric::codec::Codec;

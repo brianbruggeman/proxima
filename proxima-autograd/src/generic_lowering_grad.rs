@@ -110,7 +110,7 @@ fn check(
     wrt: &[&str],
 ) -> Vec<Report> {
     let differentiated =
-        crate::adjoint::differentiate(program, loss).expect("scalar loss differentiates");
+        crate::adjoint::inferred::differentiate(program, loss).expect("scalar loss differentiates");
     let named = |values: &[(&str, Vec<f32>)]| -> Vec<(String, Vec<f32>)> {
         values
             .iter()
@@ -351,7 +351,7 @@ async fn tap_layers_gradient_matches_finite_differences_and_routes_only_to_tappe
     ];
     let reports = check("tap_layers", &program, loss, &bound, &["layer0", "layer2"]);
     assert_eq!(reports.len(), 2);
-    let differentiated = crate::adjoint::differentiate(&program, loss).expect("differentiates");
+    let differentiated = crate::adjoint::inferred::differentiate(&program, loss).expect("differentiates");
     assert!(
         differentiated.gradient_of_named("layer1").is_none(),
         "an untapped layer receives no gradient"
@@ -538,7 +538,7 @@ fn spec_gradient_error(
     target: &str,
 ) -> (usize, f32) {
     const SPEC_STEP: f32 = 5e-3;
-    let differentiated = crate::adjoint::differentiate(program, loss).expect("differentiates");
+    let differentiated = crate::adjoint::inferred::differentiate(program, loss).expect("differentiates");
     let grad = differentiated
         .gradient_of_named(target)
         .unwrap_or_else(|| panic!("{target} feeds the loss and has a gradient"));
@@ -623,7 +623,7 @@ async fn grad_cross_attention_cached_and_recomputed_kv_give_equal_outputs_and_qu
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
     let query_grad = |program: &[Op], loss: NodeId, values: &[(&str, Vec<f32>)]| {
-        let differentiated = crate::adjoint::differentiate(program, loss).expect("differentiates");
+        let differentiated = crate::adjoint::inferred::differentiate(program, loss).expect("differentiates");
         let grad = differentiated
             .gradient_of_named("q")
             .expect("q has a gradient");
@@ -668,7 +668,7 @@ fn relative_gradient_error(
     bound: &[(&str, Vec<f32>)],
     target: &str,
 ) -> (f32, usize) {
-    let differentiated = crate::adjoint::differentiate(program, loss).expect("loss differentiates");
+    let differentiated = crate::adjoint::inferred::differentiate(program, loss).expect("loss differentiates");
     let grad = differentiated
         .gradient_of_named(target)
         .expect("target feeds the loss and has a gradient");

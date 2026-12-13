@@ -53,7 +53,7 @@ pub use proxima_tensor::Lowered;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
     AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, Reduce, ReduceInit,
-    ScalarOp, append, projection,
+    ScalarOp, ShapeTable, append, projection,
 };
 use thiserror::Error;
 
@@ -351,6 +351,12 @@ struct FoldState {
     /// The same entries as [`Lowered::initializer_bytes`], pushed beside every
     /// `initializers` push.
     initializer_bytes: Vec<(String, DType, Vec<u8>)>,
+    /// The incremental shape stage over `program[..shaped]`: a `Gradient` node pushes only the
+    /// ops appended since the last one and reads the shapes, so no gradient re-infers the whole
+    /// program. The lowerer only appends to `program` between gradient nodes.
+    shape_table: ShapeTable,
+    /// How many leading ops of `program` `shape_table` has already judged.
+    shaped: usize,
 }
 
 /// Lower a parsed ONNX [`GraphProto`] into a [`proxima_tensor::Op`] program.

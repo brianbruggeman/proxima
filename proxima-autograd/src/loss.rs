@@ -280,7 +280,7 @@ mod tests {
         let loss = mse(&mut program, DType::FLOAT32, pred, target, 1, 3);
 
         let differentiated =
-            crate::adjoint::differentiate(&program, loss).expect("scalar loss differentiates");
+            crate::adjoint::inferred::differentiate(&program, loss).expect("scalar loss differentiates");
         let grad_pred = differentiated
             .gradient_of_named("pred")
             .expect("pred feeds the loss");
@@ -338,7 +338,7 @@ mod tests {
         let loss = softmax_cross_entropy(&mut program, DType::FLOAT32, logits, one_hot, 1, 0);
 
         let differentiated =
-            crate::adjoint::differentiate(&program, loss).expect("scalar loss differentiates");
+            crate::adjoint::inferred::differentiate(&program, loss).expect("scalar loss differentiates");
         let grad_logits = differentiated
             .gradient_of_named("logits")
             .expect("logits feeds the loss");
@@ -407,7 +407,7 @@ mod tests {
         let loss = softmax_cross_entropy(&mut program, DType::FLOAT32, logits, one_hot, 1, 0);
 
         let differentiated =
-            crate::adjoint::differentiate(&program, loss).expect("scalar loss differentiates");
+            crate::adjoint::inferred::differentiate(&program, loss).expect("scalar loss differentiates");
         let grad_logits = differentiated
             .gradient_of_named("logits")
             .expect("logits feeds the loss");

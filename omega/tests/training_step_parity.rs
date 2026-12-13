@@ -43,7 +43,7 @@ use proxima_autograd::adjoint::differentiate;
 use proxima_autograd::loss::softmax_cross_entropy;
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map};
+use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, infer, map};
 use proxima_numeric::{DType, NumericPolicy};
 
 const IN_DIM: usize = 3;
@@ -168,7 +168,9 @@ fn build_training_step() -> TrainingStep {
     let out_pre = dense(&mut program, h, w2, b2);
     let loss = softmax_cross_entropy(&mut program, DType::FLOAT32, out_pre, y, 1, 0);
 
-    let differentiated = differentiate(&program, loss).expect("scalar loss differentiates");
+    let shapes = infer(&program, &[]).expect("the program infers");
+    let differentiated =
+        differentiate(&program, loss, &shapes).expect("scalar loss differentiates");
     let grad_w1 = differentiated
         .gradient_of_named("w1")
         .expect("w1 feeds the loss");

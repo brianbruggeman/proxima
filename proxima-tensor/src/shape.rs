@@ -114,6 +114,12 @@ pub struct ShapeTable {
     shapes: RefCell<Shapes>,
 }
 
+impl Default for ShapeTable {
+    fn default() -> Self {
+        Self::new(&[])
+    }
+}
+
 impl ShapeTable {
     #[must_use]
     pub fn new(symbols: &[u64]) -> Self {

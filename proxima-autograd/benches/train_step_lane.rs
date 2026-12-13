@@ -58,6 +58,7 @@ use proxima_autograd::train::{State, train_step};
 use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized_named_with_scratch};
 use proxima_tensor::cpu::{StaticArena, bind_step_ops, build_static_arena, evaluate_named_with_arena};
 use proxima_numeric::DType;
+use proxima_tensor::infer;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
 
@@ -381,7 +382,8 @@ fn build_training_lane() -> TrainingLane {
     // `differentiate`'s own `x`/`y` gradients would be computed and then
     // never read, matching ROW 161's `grad_x`=8.58%-of-step finding.
     let wanted = [network.w1, network.b1, network.w2, network.b2];
-    let differentiated = differentiate_wanted(&network.program, network.loss, &wanted)
+    let shapes = infer(&network.program, &[]).expect("the network infers");
+    let differentiated = differentiate_wanted(&network.program, network.loss, &wanted, &shapes)
         .expect("scalar loss differentiates");
     let grad_w1 = differentiated
         .gradient_of_named("w1")
