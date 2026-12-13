@@ -190,8 +190,8 @@ impl Forest {
         Ok(forest)
     }
 
-    pub(super) fn tracks_true(&self, id: usize) -> bool {
-        self.tracks_true.get(id).is_some_and(|flag| *flag != 0)
+    pub(super) fn tracks_true(&self, node_id: usize) -> bool {
+        self.tracks_true.get(node_id).is_some_and(|flag| *flag != 0)
     }
 
     fn assign_members(
@@ -210,15 +210,15 @@ impl Forest {
     }
 
     pub(super) fn root_is_leaf(&self, root: usize) -> bool {
-        let at = |list: &[i64]| list.get(root).copied();
-        at(&self.true_leafs) != Some(0)
-            && at(&self.false_leafs) != Some(0)
-            && at(&self.true_ids) == at(&self.false_ids)
+        let entry_at_root = |list: &[i64]| list.get(root).copied();
+        entry_at_root(&self.true_leafs) != Some(0)
+            && entry_at_root(&self.false_leafs) != Some(0)
+            && entry_at_root(&self.true_ids) == entry_at_root(&self.false_ids)
     }
 
     fn walk_members(
         &self,
-        id: usize,
+        node_id: usize,
         sets: &mut impl Iterator<Item = Vec<ConstantLiteral>>,
         found: &mut BTreeMap<usize, Vec<ConstantLiteral>>,
         depth: usize,
@@ -226,36 +226,36 @@ impl Forest {
         if depth > self.modes.len() {
             return Err("TreeEnsemble nodes form a cycle".to_string());
         }
-        if Mode::from_code(self.mode_code(id)?).is_none() {
+        if Mode::from_code(self.mode_code(node_id)?).is_none() {
             return Err(format!(
                 "TreeEnsemble nodes_modes entry {} is not a mode",
-                self.mode_code(id)?
+                self.mode_code(node_id)?
             ));
         }
-        if self.mode_code(id)? == 6 {
+        if self.mode_code(node_id)? == 6 {
             let set = sets.next().ok_or_else(|| {
                 "TreeEnsemble has a MEMBER node without a membership set".to_string()
             })?;
-            found.insert(id, set);
+            found.insert(node_id, set);
         }
         for (child, leaf) in [
             (&self.true_ids, &self.true_leafs),
             (&self.false_ids, &self.false_leafs),
         ] {
-            let is_leaf = leaf.get(id).copied().unwrap_or(1) != 0;
+            let is_leaf = leaf.get(node_id).copied().unwrap_or(1) != 0;
             if !is_leaf {
-                let next = index_of(child.get(id).copied().unwrap_or(-1))?;
+                let next = index_of(child.get(node_id).copied().unwrap_or(-1))?;
                 self.walk_members(next, sets, found, depth + 1)?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn mode_code(&self, id: usize) -> Result<i64, String> {
+    pub(super) fn mode_code(&self, node_id: usize) -> Result<i64, String> {
         self.modes
-            .get(id)
+            .get(node_id)
             .copied()
-            .ok_or_else(|| format!("TreeEnsemble node {id} has no nodes_modes entry"))
+            .ok_or_else(|| format!("TreeEnsemble node {node_id} has no nodes_modes entry"))
     }
 }
 

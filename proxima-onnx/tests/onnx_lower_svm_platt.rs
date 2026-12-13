@@ -122,7 +122,11 @@ impl Case {
             .map(|(name, words)| (name.as_str(), words.as_slice()))
             .collect();
         named.push(("x", data));
-        let outputs: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+        let outputs: Vec<_> = lowered
+            .graph_outputs
+            .iter()
+            .map(|(_, output_id)| *output_id)
+            .collect();
         let evaluated =
             evaluate_named(&lowered.program, &[], &named, &outputs).expect("the program evaluates");
         let words = |index: usize| {

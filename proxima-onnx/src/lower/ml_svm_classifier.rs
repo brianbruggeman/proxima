@@ -250,8 +250,8 @@ fn pairwise_steps(
     let mut steps = Vec::new();
     for (index, vector) in vectors.chunks(plan.features).enumerate() {
         let output = local(node, &format!("Kernel{index}"));
-        let at = (input_of(node), index);
-        steps.extend(support_steps(kernel, node, at, (vector, &output)));
+        let input_slot = (input_of(node), index);
+        steps.extend(support_steps(kernel, node, input_slot, (vector, &output)));
     }
     let mut scores = Vec::new();
     for (pair, classes) in plan.pairs().enumerate() {

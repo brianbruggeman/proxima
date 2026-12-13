@@ -88,39 +88,39 @@ impl<'forest> Unroll<'forest> {
         column
     }
 
-    fn compare(&mut self, id: usize) -> Result<String, String> {
-        if let Some(cached) = self.conditions.get(&id) {
+    fn compare(&mut self, node_id: usize) -> Result<String, String> {
+        if let Some(cached) = self.conditions.get(&node_id) {
             return Ok(cached.clone());
         }
         let forest = self.forest;
         let feature = forest
             .features
-            .get(id)
+            .get(node_id)
             .copied()
-            .ok_or_else(|| format!("TreeEnsemble node {id} has no feature id"))?;
+            .ok_or_else(|| format!("TreeEnsemble node {node_id} has no feature id"))?;
         let column = self.column(feature);
-        let mode = Mode::from_code(forest.mode_code(id)?)
-            .ok_or_else(|| format!("TreeEnsemble node {id} has an unknown mode"))?;
+        let mode = Mode::from_code(forest.mode_code(node_id)?)
+            .ok_or_else(|| format!("TreeEnsemble node {node_id} has an unknown mode"))?;
         let relation = match mode {
-            Mode::Member => self.membership(id, &column)?,
+            Mode::Member => self.membership(node_id, &column)?,
             other => {
                 let split = forest
                     .splits
-                    .get(id)
+                    .get(node_id)
                     .copied()
-                    .ok_or_else(|| format!("TreeEnsemble node {id} has no split"))?;
+                    .ok_or_else(|| format!("TreeEnsemble node {node_id} has no split"))?;
                 let literal = self.literal(split);
                 self.relation(other, &column, &literal)
             }
         };
-        let condition = if forest.tracks_true(id) {
+        let condition = if forest.tracks_true(node_id) {
             self.tracking(&column, &relation)
         } else if forest.nan_follows_flag && matches!(mode, Mode::NotEqual) {
             self.untracked(&column, &relation)
         } else {
             relation
         };
-        self.conditions.insert(id, condition.clone());
+        self.conditions.insert(node_id, condition.clone());
         Ok(condition)
     }
 
@@ -149,7 +149,7 @@ impl<'forest> Unroll<'forest> {
     }
 
     fn relation(&mut self, mode: Mode, column: &str, literal: &str) -> String {
-        let (op, negate) = match mode {
+        let (operation, negate) = match mode {
             Mode::LessOrEqual => ("LessOrEqual", false),
             Mode::Less => ("Less", false),
             Mode::GreaterOrEqual => ("GreaterOrEqual", false),
@@ -159,7 +159,7 @@ impl<'forest> Unroll<'forest> {
         };
         let hit = self.name("Hit");
         self.steps
-            .push(BodyStep::new(op, &[column, literal], &[&hit]));
+            .push(BodyStep::new(operation, &[column, literal], &[&hit]));
         if !negate {
             return hit;
         }
@@ -168,8 +168,13 @@ impl<'forest> Unroll<'forest> {
         flipped
     }
 
-    fn membership(&mut self, id: usize, column: &str) -> Result<String, String> {
-        let set = self.forest.members.get(&id).cloned().unwrap_or_default();
+    fn membership(&mut self, node_id: usize, column: &str) -> Result<String, String> {
+        let set = self
+            .forest
+            .members
+            .get(&node_id)
+            .cloned()
+            .unwrap_or_default();
         let mut joined: Option<String> = None;
         for member in set {
             let literal = self.literal(member);
@@ -184,15 +189,17 @@ impl<'forest> Unroll<'forest> {
                 }
             });
         }
-        joined.ok_or_else(|| format!("TreeEnsemble MEMBER node {id} has an empty membership set"))
+        joined.ok_or_else(|| {
+            format!("TreeEnsemble MEMBER node {node_id} has an empty membership set")
+        })
     }
 
-    fn leaf(&mut self, id: usize, target: usize) -> Result<String, String> {
+    fn leaf(&mut self, node_id: usize, target: usize) -> Result<String, String> {
         let forest = self.forest;
         let entries = forest
             .leaves
-            .get(id)
-            .ok_or_else(|| format!("TreeEnsemble leaf {id} has no target id and weight"))?;
+            .get(node_id)
+            .ok_or_else(|| format!("TreeEnsemble leaf {node_id} has no target id and weight"))?;
         let own = entries.iter().find(|(owner, _)| *owner == target as i64);
         let value = own.map_or(forest.aggregate.neutral(), |(_, weight)| {
             self.per_leaf_share(*weight)
@@ -211,33 +218,39 @@ impl<'forest> Unroll<'forest> {
 
     fn branch(
         &mut self,
-        id: usize,
+        node_id: usize,
         leaf: bool,
         target: usize,
         depth: usize,
     ) -> Result<String, String> {
         if leaf {
-            return self.leaf(id, target);
+            return self.leaf(node_id, target);
         }
         if depth > self.forest.modes.len() {
             return Err("TreeEnsemble nodes form a cycle".to_string());
         }
         let forest = self.forest;
-        let condition = self.compare(id)?;
+        let condition = self.compare(node_id)?;
         let onward = |ids: &[i64], leafs: &[i64]| -> Result<(usize, bool), String> {
             let next = ids
-                .get(id)
+                .get(node_id)
                 .copied()
-                .ok_or_else(|| format!("TreeEnsemble node {id} has no child id"))?;
-            Ok((index_of(next)?, leafs.get(id).copied().unwrap_or(1) != 0))
+                .ok_or_else(|| format!("TreeEnsemble node {node_id} has no child id"))?;
+            Ok((
+                index_of(next)?,
+                leafs.get(node_id).copied().unwrap_or(1) != 0,
+            ))
         };
         let (true_id, true_leaf) = onward(&forest.true_ids, &forest.true_leafs)?;
         let (false_id, false_leaf) = onward(&forest.false_ids, &forest.false_leafs)?;
         let yes = self.branch(true_id, true_leaf, target, depth + 1)?;
-        let no = self.branch(false_id, false_leaf, target, depth + 1)?;
+        let otherwise = self.branch(false_id, false_leaf, target, depth + 1)?;
         let chosen = self.name("Chosen");
-        self.steps
-            .push(BodyStep::new("Where", &[&condition, &yes, &no], &[&chosen]));
+        self.steps.push(BodyStep::new(
+            "Where",
+            &[&condition, &yes, &otherwise],
+            &[&chosen],
+        ));
         Ok(chosen)
     }
 
@@ -258,9 +271,9 @@ impl<'forest> Unroll<'forest> {
         for root in &forest.roots {
             let value = self.tree(*root, target)?;
             let folded = self.name("Fold");
-            let op = forest.aggregate.fold_op();
+            let operation = forest.aggregate.fold_op();
             self.steps
-                .push(BodyStep::new(op, &[&total, &value], &[&folded]));
+                .push(BodyStep::new(operation, &[&total, &value], &[&folded]));
             total = folded;
         }
         if forest.aggregate == Aggregate::Average && forest.divide_after_sum {
@@ -353,8 +366,8 @@ mod tests {
         steps.iter().map(BodyStep::op_type).collect()
     }
 
-    fn count(listed: &[&str], op: &str) -> usize {
-        listed.iter().filter(|name| **name == op).count()
+    fn count(listed: &[&str], operation: &str) -> usize {
+        listed.iter().filter(|name| **name == operation).count()
     }
 
     #[test]

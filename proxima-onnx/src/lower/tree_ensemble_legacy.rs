@@ -117,9 +117,9 @@ pub(super) fn entries_named(
     }
     let rows = trees.iter().zip(&nodes).zip(&ids).zip(&weights);
     Ok(rows
-        .map(|(((tree, id), target), weight)| Entry {
+        .map(|(((tree, node_id), target), weight)| Entry {
             tree: *tree,
-            node: *id,
+            node: *node_id,
             target: *target,
             weight: *weight,
         })
@@ -207,7 +207,7 @@ impl Layout {
         let pairs = self.tree_ids.iter().zip(&self.node_ids);
         pairs
             .enumerate()
-            .map(|(position, (tree, id))| ((*tree, *id), position))
+            .map(|(position, (tree, node_id))| ((*tree, *node_id), position))
             .collect()
     }
 
@@ -231,10 +231,10 @@ impl Layout {
         }
         let key = (self.tree_ids[position], ids[position]);
         positions.get(&key).copied().ok_or_else(|| {
-            let (tree, id) = key;
+            let (tree, node_id) = key;
             reject(
                 node,
-                format!("tree {tree} node {id} is named as a child but absent"),
+                format!("tree {tree} node {node_id} is named as a child but absent"),
             )
         })
     }
@@ -273,8 +273,9 @@ impl Layout {
                 .iter()
                 .any(|(target, _)| *target == entry.target)
             {
-                let (tree, id, target) = (entry.tree, entry.node, entry.target);
-                let reason = format!("duplicate entry for tree {tree} node {id} target {target}");
+                let (tree, node_id, target) = (entry.tree, entry.node, entry.target);
+                let reason =
+                    format!("duplicate entry for tree {tree} node {node_id} target {target}");
                 return Err(reject(node, reason));
             }
             leaves[position].push((entry.target, entry.weight));
@@ -295,10 +296,10 @@ impl Layout {
         let Some((position, _)) = bare else {
             return Ok(());
         };
-        let (tree, id) = (self.tree_ids[position], self.node_ids[position]);
+        let (tree, node_id) = (self.tree_ids[position], self.node_ids[position]);
         Err(reject(
             node,
-            format!("leaf of tree {tree} node {id} has no target entry"),
+            format!("leaf of tree {tree} node {node_id} has no target entry"),
         ))
     }
 
@@ -309,10 +310,10 @@ impl Layout {
         (true_ids, false_ids): (&[i64], &[i64]),
     ) -> Result<(), LowerError> {
         let shared = |root: &&i64| {
-            let at = **root as usize;
-            self.modes[at].is_some()
-                && true_ids[at] == false_ids[at]
-                && self.modes[true_ids[at] as usize].is_none()
+            let slot = **root as usize;
+            self.modes[slot].is_some()
+                && true_ids[slot] == false_ids[slot]
+                && self.modes[true_ids[slot] as usize].is_none()
         };
         match roots.iter().find(shared) {
             Some(root) => {

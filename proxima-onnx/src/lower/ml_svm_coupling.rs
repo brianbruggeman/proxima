@@ -79,7 +79,7 @@ fn held(node: &NodeProto<'_>, round: usize, class: usize) -> String {
     }
 }
 
-fn at(node: &NodeProto<'_>, tag: &str, text: &str) -> String {
+fn tagged(node: &NodeProto<'_>, tag: &str, text: &str) -> String {
     local(node, &format!("{tag}{text}"))
 }
 
@@ -90,9 +90,9 @@ fn round_steps(node: &NodeProto<'_>, classes: usize, round: usize) -> Vec<BodySt
     let running = Running {
         weights: (0..classes).map(|class| held(node, round, class)).collect(),
         residuals: (0..classes)
-            .map(|class| at(node, &tag, &format!("Qp{class}")))
+            .map(|class| tagged(node, &tag, &format!("Qp{class}")))
             .collect(),
-        energy: at(node, &tag, "Energy"),
+        energy: tagged(node, &tag, "Energy"),
     };
     let (updates, running) = update_steps(node, classes, &tag, running);
     steps.extend(updates);
@@ -152,7 +152,7 @@ fn residual_steps(
         .map(|class| {
             (
                 held(node, round, class),
-                at(node, tag, &format!("Qp{class}")),
+                tagged(node, tag, &format!("Qp{class}")),
             )
         })
         .collect();
@@ -166,22 +166,30 @@ fn stop_steps(node: &NodeProto<'_>, classes: usize, tag: &str) -> Vec<BodyStep> 
     let mut steps = Vec::new();
     let mut errors = Vec::new();
     for class in 0..classes {
-        let residual = at(node, tag, &format!("Qp{class}"));
-        let gap = at(node, tag, &format!("Gap{class}"));
-        let error = at(node, tag, &format!("Error{class}"));
-        steps.push(step("Sub", &[&residual, &at(node, tag, "Energy")], &gap));
+        let residual = tagged(node, tag, &format!("Qp{class}"));
+        let gap = tagged(node, tag, &format!("Gap{class}"));
+        let error = tagged(node, tag, &format!("Error{class}"));
+        steps.push(step(
+            "Sub",
+            &[&residual, &tagged(node, tag, "Energy")],
+            &gap,
+        ));
         steps.push(step("Abs", &[&gap], &error));
         errors.push(error);
     }
-    let worst = at(node, tag, "Worst");
+    let worst = tagged(node, tag, "Worst");
     fold_into(&mut steps, "Max", &errors, &worst);
     let tolerance = local(node, "Tolerance");
-    steps.push(step("Less", &[&worst, &tolerance], &at(node, tag, "Stop")));
+    steps.push(step(
+        "Less",
+        &[&worst, &tolerance],
+        &tagged(node, tag, "Stop"),
+    ));
     steps
 }
 
 fn unit(node: &NodeProto<'_>, (tag, class): (&str, usize), text: &str) -> String {
-    at(node, tag, &format!("{text}U{class}"))
+    tagged(node, tag, &format!("{text}U{class}"))
 }
 
 fn update_steps(
@@ -283,7 +291,7 @@ fn keep_steps(
     (round, tag): (usize, &str),
     updated: &[String],
 ) -> Vec<BodyStep> {
-    let stop = at(node, tag, "Stop");
+    let stop = tagged(node, tag, "Stop");
     updated
         .iter()
         .enumerate()
