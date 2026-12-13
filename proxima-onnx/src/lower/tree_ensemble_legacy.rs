@@ -81,6 +81,67 @@ pub(super) fn ints_of(node: &NodeProto<'_>, name: &str) -> Vec<i64> {
     find_attr(node, name).map_or_else(Vec::new, |attribute| attribute.ints.clone())
 }
 
+fn refuse_uneven_entries(
+    node: &NodeProto<'_>,
+    names: [&str; 4],
+    lengths: [usize; 4],
+) -> Result<(), LowerError> {
+    if lengths.iter().any(|length| *length != lengths[0]) {
+        let [trees, nodes, ids, weights] = names;
+        let reason = format!(
+            "{trees}, {nodes}, {ids} and {weights} differ in length ({})",
+            lengths[0]
+        );
+        return Err(reject(node, reason));
+    }
+    Ok(())
+}
+
+pub(super) fn entries_named(
+    node: &NodeProto<'_>,
+    names: [&str; 4],
+    (bound_name, bound): (&str, usize),
+) -> Result<Vec<Entry>, LowerError> {
+    let [tree_name, node_name, id_name, weight_name] = names;
+    let trees = ints_of(node, tree_name);
+    let nodes = ints_of(node, node_name);
+    let ids = ints_of(node, id_name);
+    let tensor = format!("{weight_name}_as_tensor");
+    let weights = floats_or_tensor(node, weight_name, &tensor)?;
+    let lengths = [trees.len(), nodes.len(), ids.len(), weights.len()];
+    refuse_uneven_entries(node, names, lengths)?;
+    let outside = |target: &&i64| usize::try_from(**target).map_or(true, |held| held >= bound);
+    if let Some(target) = ids.iter().find(outside) {
+        let reason = format!("{id_name} entry {target} is outside {bound_name} {bound}");
+        return Err(reject(node, reason));
+    }
+    let rows = trees.iter().zip(&nodes).zip(&ids).zip(&weights);
+    Ok(rows
+        .map(|(((tree, id), target), weight)| Entry {
+            tree: *tree,
+            node: *id,
+            target: *target,
+            weight: *weight,
+        })
+        .collect())
+}
+
+pub(super) fn bases_named(
+    node: &NodeProto<'_>,
+    (bound_name, bound): (&str, usize),
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    let listed = floats_or_tensor(node, "base_values", "base_values_as_tensor")?;
+    match listed.len() {
+        0 => Ok(Vec::new()),
+        1 => Ok(alloc::vec![listed[0]; bound]),
+        held if held == bound => Ok(listed),
+        held => {
+            let reason = format!("base_values has {held} entries for {bound_name} {bound}");
+            Err(reject(node, reason))
+        }
+    }
+}
+
 fn mode_of(node: &NodeProto<'_>, name: &[u8]) -> Result<Option<i64>, LowerError> {
     MODES
         .iter()

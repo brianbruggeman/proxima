@@ -148,6 +148,7 @@ mod tensor_scatter;
 mod tfidf;
 mod topk;
 mod tree_ensemble;
+mod tree_ensemble_classifier;
 mod tree_ensemble_legacy;
 mod tree_ensemble_regressor;
 mod tree_ensemble_unroll;
@@ -1588,6 +1589,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ZipMap",
     "TreeEnsemble",
     "TreeEnsembleRegressor",
+    "TreeEnsembleClassifier",
     "NonZero",
     "ImageDecoder",
     "StringConcat",
@@ -1869,6 +1871,9 @@ fn lower_node(
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "TreeEnsembleRegressor" => {
             tree_ensemble_regressor::lower_tree_ensemble_regressor(program, values, fold, node)
+        }
+        "TreeEnsembleClassifier" => {
+            tree_ensemble_classifier::lower_tree_ensemble_classifier(program, values, fold, node)
         }
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),

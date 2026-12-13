@@ -16,16 +16,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_tensor::Op;
-use proxima_tensor::op::ConstantLiteral;
-
 use super::extra::reject;
 use super::function::lower_body;
 use super::tree_ensemble::Aggregate;
-use super::tree_ensemble_legacy::{Entry, floats_or_tensor, ints_of, legacy_forest};
+use super::tree_ensemble_legacy::{Entry, bases_named, entries_named, legacy_forest};
 use super::tree_ensemble_unroll::Unroll;
 use super::{FoldState, LowerError, Value, attr_int, attr_str, declared_dtype};
 use crate::messages::NodeProto;
+use proxima_tensor::Op;
 
 fn refuse_post_transform(node: &NodeProto<'_>) -> Result<(), LowerError> {
     let named = attr_str(node, "post_transform").unwrap_or(b"NONE");
@@ -87,45 +85,13 @@ fn target_count(node: &NodeProto<'_>) -> Result<usize, LowerError> {
 }
 
 fn entries_of(node: &NodeProto<'_>, targets: usize) -> Result<Vec<Entry>, LowerError> {
-    let trees = ints_of(node, "target_treeids");
-    let nodes = ints_of(node, "target_nodeids");
-    let ids = ints_of(node, "target_ids");
-    let weights = floats_or_tensor(node, "target_weights", "target_weights_as_tensor")?;
-    let lengths = [nodes.len(), ids.len(), weights.len()];
-    if lengths.iter().any(|length| *length != trees.len()) {
-        let reason = format!(
-            "target_treeids, target_nodeids, target_ids and target_weights differ in length ({})",
-            trees.len()
-        );
-        return Err(reject(node, reason));
-    }
-    let outside = |target: &&i64| usize::try_from(**target).map_or(true, |held| held >= targets);
-    if let Some(target) = ids.iter().find(outside) {
-        let reason = format!("target_ids entry {target} is outside n_targets {targets}");
-        return Err(reject(node, reason));
-    }
-    let rows = trees.iter().zip(&nodes).zip(&ids).zip(&weights);
-    Ok(rows
-        .map(|(((tree, id), target), weight)| Entry {
-            tree: *tree,
-            node: *id,
-            target: *target,
-            weight: *weight,
-        })
-        .collect())
-}
-
-fn bases_of(node: &NodeProto<'_>, targets: usize) -> Result<Vec<ConstantLiteral>, LowerError> {
-    let listed = floats_or_tensor(node, "base_values", "base_values_as_tensor")?;
-    match listed.len() {
-        0 => Ok(Vec::new()),
-        1 => Ok(alloc::vec![listed[0]; targets]),
-        held if held == targets => Ok(listed),
-        held => {
-            let reason = format!("base_values has {held} entries for n_targets {targets}");
-            Err(reject(node, reason))
-        }
-    }
+    let names = [
+        "target_treeids",
+        "target_nodeids",
+        "target_ids",
+        "target_weights",
+    ];
+    entries_named(node, names, ("n_targets", targets))
 }
 
 pub(super) fn lower_tree_ensemble_regressor(
@@ -139,7 +105,7 @@ pub(super) fn lower_tree_ensemble_regressor(
     let targets = target_count(node)?;
     let entries = entries_of(node, targets)?;
     let mut forest = legacy_forest(node, &entries, targets, aggregate_of(node)?)?;
-    forest.bases = bases_of(node, targets)?;
+    forest.bases = bases_named(node, ("n_targets", targets))?;
     let output = node.output.first().copied().unwrap_or("");
     let body = Unroll::new(&forest, node)
         .finish(output)

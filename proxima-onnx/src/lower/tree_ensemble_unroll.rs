@@ -59,6 +59,11 @@ impl<'forest> Unroll<'forest> {
         }
     }
 
+    pub(super) fn reading(mut self, input: &str) -> Self {
+        self.input = input.to_string();
+        self
+    }
+
     fn name(&mut self, role: &str) -> String {
         self.fresh += 1;
         format!("{}/tree_ensemble/{role}{}", self.scope, self.fresh)
@@ -283,7 +288,7 @@ impl<'forest> Unroll<'forest> {
         mean
     }
 
-    pub(super) fn finish(mut self, output: &str) -> Result<Vec<BodyStep>, String> {
+    pub(super) fn totals(mut self) -> Result<(Vec<BodyStep>, Vec<String>), String> {
         if self.forest.roots.is_empty() {
             return Err("TreeEnsemble has no tree_roots".to_string());
         }
@@ -291,14 +296,19 @@ impl<'forest> Unroll<'forest> {
         for target in 0..self.forest.targets {
             totals.push(self.target_total(target)?);
         }
+        Ok((self.steps, totals))
+    }
+
+    pub(super) fn finish(self, output: &str) -> Result<Vec<BodyStep>, String> {
+        let (mut steps, totals) = self.totals()?;
         let refs: Vec<&str> = totals.iter().map(String::as_str).collect();
         let join = if refs.len() == 1 {
             BodyStep::new("Identity", &refs, &[output])
         } else {
             BodyStep::new("Concat", &refs, &[output]).int("axis", 1)
         };
-        self.steps.push(join);
-        Ok(self.steps)
+        steps.push(join);
+        Ok(steps)
     }
 }
 

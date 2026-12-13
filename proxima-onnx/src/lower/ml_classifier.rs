@@ -22,13 +22,13 @@ use proxima_tensor::op::ConstantLiteral;
 
 use super::function::{BodyStep, lower_body};
 use super::ml::scope_name;
-use super::ml_classifier_post::{probit_steps, refuse_wide_constants, softmax_zero_steps};
+use super::ml_classifier_post::{Width, refuse_wide_constants, transform_steps};
 use super::ml_imputer::EXACT_LIMIT;
 use super::string_tensor::refuse;
 use super::{FoldState, LowerError, Value, attr_ints, declared_dtype, find_attr, lookup};
 use crate::messages::NodeProto;
 
-const FLOAT_CODE: i64 = 1;
+pub(super) const FLOAT_CODE: i64 = 1;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Post {
@@ -59,7 +59,7 @@ fn floats_of<'node>(node: &'node NodeProto<'_>, name: &str) -> &'node [ConstantL
     find_attr(node, name).map_or(&[], |attribute| attribute.floats.as_slice())
 }
 
-fn post_of(node: &NodeProto<'_>) -> Result<Post, LowerError> {
+pub(super) fn post_of(node: &NodeProto<'_>) -> Result<Post, LowerError> {
     let named = find_attr(node, "post_transform").map_or(&b"NONE"[..], |attribute| attribute.s);
     match named {
         b"" | b"NONE" => Ok(Post::None),
@@ -77,7 +77,7 @@ fn post_of(node: &NodeProto<'_>) -> Result<Post, LowerError> {
     }
 }
 
-fn refuse_string_labels(node: &NodeProto<'_>) -> Result<(), LowerError> {
+pub(super) fn refuse_string_labels(node: &NodeProto<'_>) -> Result<(), LowerError> {
     let strings =
         find_attr(node, "classlabels_strings").map_or(0, |attribute| attribute.strings.len());
     match strings {
@@ -89,10 +89,14 @@ fn refuse_string_labels(node: &NodeProto<'_>) -> Result<(), LowerError> {
     }
 }
 
-fn refuse_inexact_labels(node: &NodeProto<'_>, labels: &[i64]) -> Result<(), LowerError> {
+pub(super) fn refuse_inexact_labels(
+    node: &NodeProto<'_>,
+    (attribute, labels): (&str, &[i64]),
+) -> Result<(), LowerError> {
     match labels.iter().find(|label| label.abs() > EXACT_LIMIT) {
         Some(label) => {
-            let reason = format!("class label {label} is beyond the exact limit {EXACT_LIMIT}");
+            let reason =
+                format!("{attribute} label {label} is beyond the exact limit {EXACT_LIMIT}");
             Err(refuse(node, reason))
         }
         None => Ok(()),
@@ -180,20 +184,20 @@ pub(super) fn lower_linear_classifier(
     let plan = plan_of(node, &shape, (cast, wide))?;
     refuse_wide_constants(node, plan.post, plan.wide && !plan.is_pair())?;
     refuse_intercepts(node, plan.rows)?;
-    refuse_inexact_labels(node, plan.labels)?;
-    let mut body = score_steps(node, &plan);
+    refuse_inexact_labels(node, ("classlabels_ints", plan.labels))?;
+    let mut body = score_steps(node, &plan)?;
     body.extend(label_steps(node, &plan));
     lower_body(program, values, fold, &body)
 }
 
-fn scores_name(node: &NodeProto<'_>) -> String {
+pub(super) fn scores_name(node: &NodeProto<'_>) -> String {
     match node.output.get(1) {
         Some(output) => String::from(*output),
         None => scope_name(node, "linear_classifier", "Scores"),
     }
 }
 
-fn score_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
+fn score_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Result<Vec<BodyStep>, LowerError> {
     let name = |local: &str| scope_name(node, "linear_classifier", local);
     let raw_input = node.input.first().copied().unwrap_or("");
     let input = if plan.cast {
@@ -207,8 +211,8 @@ fn score_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
     }
     steps.extend(matmul_steps(node, plan, &input));
     steps.extend(pair_steps(node, plan));
-    steps.extend(post_steps(node, plan));
-    steps
+    steps.extend(post_steps(node, plan)?);
+    Ok(steps)
 }
 
 fn matmul_steps(node: &NodeProto<'_>, plan: &Plan<'_>, input: &str) -> Vec<BodyStep> {
@@ -294,38 +298,31 @@ fn narrow_step(node: &NodeProto<'_>, wide: bool) -> BodyStep {
     }
 }
 
-fn post_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
+fn post_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Result<Vec<BodyStep>, LowerError> {
     let paired = scope_name(node, "linear_classifier", "Paired");
     let scores = scores_name(node);
-    match plan.post {
-        Post::None => alloc::vec![rename(&paired, &scores)],
-        Post::Logistic => alloc::vec![BodyStep::new("Sigmoid", &[&paired], &[&scores])],
-        Post::Softmax => {
-            alloc::vec![BodyStep::new("Softmax", &[&paired], &[&scores]).int("axis", 1)]
-        }
-        Post::SoftmaxZero => softmax_zero_steps(node, &paired, &scores),
-        Post::Probit => probit_steps(node, &paired, &scores),
-    }
+    let shape = (plan.post, Width::Direct, plan.columns);
+    transform_steps(node, shape, (&paired, &scores))
 }
 
 fn label_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
     if plan.columns > 1 {
-        argmax_steps(node, plan)
+        argmax_steps(node, plan.labels)
     } else {
         threshold_steps(node, plan)
     }
 }
 
-fn argmax_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
+pub(super) fn argmax_steps(node: &NodeProto<'_>, labels: &[i64]) -> Vec<BodyStep> {
     let name = |local: &str| scope_name(node, "linear_classifier", local);
     let output = node.output.first().copied().unwrap_or("");
     let scores = scores_name(node);
-    if plan.labels.is_empty() {
+    if labels.is_empty() {
         return alloc::vec![argmax(&scores, output)];
     }
     alloc::vec![
         argmax(&scores, &name("Index")),
-        BodyStep::ints_constant(&name("Labels"), plan.labels),
+        BodyStep::ints_constant(&name("Labels"), labels),
         BodyStep::new("Gather", &[&name("Labels"), &name("Index")], &[output]),
     ]
 }

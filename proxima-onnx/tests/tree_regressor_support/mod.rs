@@ -24,7 +24,7 @@ static WIDE_BYTES: [u8; 48] = [0; 48];
 
 pub type Attributes = Vec<AttributeProto<'static>>;
 
-fn value_info<'a>(name: &'a str, element: i32, dims: &[i64]) -> ValueInfoProto<'a> {
+pub fn value_info<'a>(name: &'a str, element: i32, dims: &[i64]) -> ValueInfoProto<'a> {
     let dim = dims
         .iter()
         .map(|extent| Dimension {

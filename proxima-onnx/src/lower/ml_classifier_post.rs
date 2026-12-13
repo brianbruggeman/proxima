@@ -12,6 +12,7 @@
 //! by name.
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_tensor::op::ConstantLiteral;
@@ -22,6 +23,103 @@ use super::ml::scope_name;
 use super::ml_classifier::Post;
 use super::string_tensor::refuse;
 use crate::messages::NodeProto;
+
+const PAIRWISE_FROM: usize = 8;
+
+/// How the reference runs a transform. `Direct` is the `LinearClassifier` reference, whose
+/// `Sigmoid`, `Softmax` and single-width bodies lower as written. `Vectorized` is the
+/// numpy-array reference of the tree ensembles: `LOGISTIC` and `PROBIT` run under
+/// `np.vectorize` in the wide element type (`_common_classifier.py:12`, `:75`) and are refused
+/// by name until the wide path can carry them, and the class sums are explicit left-to-right
+/// `Add` chains that `SOFTMAX` refuses to lengthen past numpy's blocking.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Width {
+    Direct,
+    Vectorized,
+}
+
+pub(super) fn transform_steps(
+    node: &NodeProto<'_>,
+    (post, width, columns): (Post, Width, usize),
+    (paired, scores): (&str, &str),
+) -> Result<Vec<BodyStep>, LowerError> {
+    match (post, width) {
+        (Post::None, _) => Ok(alloc::vec![plain("Identity", &[paired], scores)]),
+        (Post::Logistic, Width::Direct) => Ok(alloc::vec![plain("Sigmoid", &[paired], scores)]),
+        (Post::Logistic, Width::Vectorized) => Err(refuse_wide_logistic(node)),
+        (Post::Softmax, Width::Direct) => Ok(alloc::vec![
+            plain("Softmax", &[paired], scores).int("axis", 1)
+        ]),
+        (Post::Softmax, Width::Vectorized) => softmax_steps(node, columns, paired, scores),
+        (Post::SoftmaxZero, _) => Ok(softmax_zero_steps(node, (width, columns), paired, scores)),
+        (Post::Probit, Width::Direct) => Ok(probit_steps(node, paired, scores)),
+        (Post::Probit, Width::Vectorized) => Err(refuse(
+            node,
+            String::from(
+                "post_transform PROBIT needs the reference's wide-precision erfinv constants 1.41421356 and 0.147; it lowers after PROXIMAONNX-195",
+            ),
+        )),
+    }
+}
+
+fn refuse_wide_logistic(node: &NodeProto<'_>) -> LowerError {
+    refuse(
+        node,
+        String::from(
+            "post_transform LOGISTIC runs in the wide element type in the reference (_common_classifier.py:12), and the CPU evaluator's wide island carries no gather index buffers, so a wide read of the gathered class columns panics; it lowers once that island carries them",
+        ),
+    )
+}
+
+fn softmax_steps(
+    node: &NodeProto<'_>,
+    columns: usize,
+    paired: &str,
+    scores: &str,
+) -> Result<Vec<BodyStep>, LowerError> {
+    if columns >= PAIRWISE_FROM {
+        let reason = format!(
+            "post_transform SOFTMAX over {columns} classes needs numpy's blocked pairwise class sum, which is unverified; {} or fewer classes lower",
+            PAIRWISE_FROM - 1
+        );
+        return Err(refuse(node, reason));
+    }
+    let name = |local: &str| scope_name(node, "linear_classifier", local);
+    let mut steps = alloc::vec![
+        reduce("ReduceMax", paired, &name("Peak")),
+        plain("Sub", &[paired, &name("Peak")], &name("Shifted")),
+        plain("Exp", &[&name("Shifted")], &name("Raised")),
+    ];
+    steps.extend(chain_steps(node, &name("Raised"), columns, &name("Total")));
+    steps.push(plain("Div", &[&name("Raised"), &name("Total")], scores));
+    Ok(steps)
+}
+
+fn chain_steps(node: &NodeProto<'_>, source: &str, columns: usize, total: &str) -> Vec<BodyStep> {
+    let name = |local: &str| scope_name(node, "linear_classifier", local);
+    let mut steps = Vec::new();
+    let mut running = String::new();
+    for column in 0..columns {
+        let (index, held) = (
+            name(&format!("Index{column}")),
+            name(&format!("Held{column}")),
+        );
+        steps.push(BodyStep::ints_constant(&index, &[column as i64]));
+        steps.push(plain("Gather", &[source, &index], &held).int("axis", 1));
+        let next = if column + 1 == columns {
+            String::from(total)
+        } else {
+            name(&format!("Running{column}"))
+        };
+        let step = match column {
+            0 => plain("Identity", &[&held], &next),
+            _ => plain("Add", &[&running, &held], &next),
+        };
+        steps.push(step);
+        running = next;
+    }
+    steps
+}
 
 const ZERO_BAND: ConstantLiteral = 1e-7;
 const PROBIT_LEAD: ConstantLiteral = 4.3307467;
@@ -56,13 +154,19 @@ fn reduce(op_type: &'static str, source: &str, output: &str) -> BodyStep {
         .int("keepdims", 1)
 }
 
-pub(super) fn softmax_zero_steps(
+fn softmax_zero_steps(
     node: &NodeProto<'_>,
+    (width, columns): (Width, usize),
     paired: &str,
     scores: &str,
 ) -> Vec<BodyStep> {
+    let name = |local: &str| scope_name(node, "linear_classifier", local);
     let mut steps = peak_steps(node, paired);
     steps.extend(entry_steps(node, paired));
+    steps.extend(match width {
+        Width::Direct => alloc::vec![reduce("ReduceSum", &name("Entries"), &name("Total"))],
+        Width::Vectorized => chain_steps(node, &name("Entries"), columns, &name("Total")),
+    });
     steps.extend(share_steps(node, scores));
     steps
 }
@@ -96,7 +200,6 @@ fn entry_steps(node: &NodeProto<'_>, paired: &str) -> Vec<BodyStep> {
 fn share_steps(node: &NodeProto<'_>, scores: &str) -> Vec<BodyStep> {
     let name = |local: &str| scope_name(node, "linear_classifier", local);
     alloc::vec![
-        reduce("ReduceSum", &name("Entries"), &name("Total")),
         plain("Div", &[&name("Entries"), &name("Total")], &name("Share")),
         BodyStep::float_constant(&name("Nothing"), 0.0),
         plain(
@@ -113,7 +216,7 @@ fn share_steps(node: &NodeProto<'_>, scores: &str) -> Vec<BodyStep> {
     ]
 }
 
-pub(super) fn probit_steps(node: &NodeProto<'_>, paired: &str, scores: &str) -> Vec<BodyStep> {
+fn probit_steps(node: &NodeProto<'_>, paired: &str, scores: &str) -> Vec<BodyStep> {
     let mut steps = argument_steps(node, paired);
     steps.extend(sign_steps(node));
     steps.extend(log_steps(node));
