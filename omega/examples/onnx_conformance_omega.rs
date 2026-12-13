@@ -1,7 +1,7 @@
 //! Runs the ONNX backend node tests through omega's planner and executor:
 //!
 //! ```sh
-//! cargo run -p proxima-omega --features cpu --example onnx_conformance_omega -- <node-dir> --backend cpu
+//! cargo run -p proxima-omega --features cpu --example onnx_conformance_omega -- --backend cpu <node-dir>
 //! ```
 //!
 //! The suite, the lowering and the comparison are `proxima-onnx`'s
@@ -97,13 +97,18 @@ fn evaluate_through_omega(
 }
 
 fn arguments() -> Result<(PathBuf, Target), String> {
+    let mut root = None;
+    let mut backend = None;
     let mut args = env::args().skip(1);
-    let root = args.next().map(PathBuf::from);
-    let flag = args.next();
-    let name = args.next();
-    match (root, flag.as_deref(), name) {
-        (Some(root), Some("--backend"), Some(name)) => Ok((root, parse_target(&name)?)),
-        _ => Err("usage: onnx_conformance_omega <node-dir> --backend <cpu|metal|cuda>".to_owned()),
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--backend" => backend = args.next(),
+            _ => root = Some(PathBuf::from(argument)),
+        }
+    }
+    match (root, backend) {
+        (Some(root), Some(name)) => Ok((root, parse_target(&name)?)),
+        _ => Err("usage: onnx_conformance_omega --backend <cpu|metal|cuda> <node-dir>".to_owned()),
     }
 }
 
