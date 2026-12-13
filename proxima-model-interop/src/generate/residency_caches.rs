@@ -2290,6 +2290,15 @@ impl<Value: Copy + Default> SsmLayerCache<Value> {
     pub(super) fn advance_conv_history(&mut self, qkv_mixed_new: &[Value], conv_history_len: usize) {
         self.conv_history.advance(qkv_mixed_new, conv_history_len);
     }
+
+    pub(super) fn advance_stage_history(
+        &mut self,
+        stage_conv_input_new: &[Value],
+        stage_history_len: usize,
+    ) {
+        self.stage_history
+            .advance(stage_conv_input_new, stage_history_len);
+    }
 }
 
 impl SsmLayerCache {
@@ -2726,6 +2735,54 @@ mod stage_history_tests {
     }
 
     #[test]
+    fn chunked_and_one_shot_agree_through_the_stage_history() {
+        let program = stage_program(1);
+        let names = LayerCacheNames::Ssm {
+            conv_history: String::from("conv"),
+            state: String::from("state"),
+            stage_history: Some(String::from("ple_cache.1.conv_history")),
+        };
+        let (stage_history_len, stage_history_row) =
+            layer_pad_row_widths(&program, &names).stage_history_shape();
+        assert_eq!(stage_history_row, 3, "the leaf's dim 1 is the row width");
+        let positions: Vec<_> = core::iter::successors(Some(0.5), |value| Some(value + 0.5))
+            .take(7 * stage_history_row)
+            .collect();
+
+        let mut one_shot: SsmLayerCache = SsmLayerCache::new(0, 0, stage_history_len);
+        one_shot.advance_stage_history(&positions, stage_history_len);
+        let mut chunked: SsmLayerCache = SsmLayerCache::new(0, 0, stage_history_len);
+        chunked.advance_stage_history(&positions[..3 * stage_history_row], stage_history_len);
+        chunked.advance_stage_history(&positions[3 * stage_history_row..], stage_history_len);
+
+        assert_eq!(
+            chunked.stage_history.as_slice(),
+            one_shot.stage_history.as_slice()
+        );
+        assert_eq!(chunked.stage_history.as_slice().len(), stage_history_len);
+    }
+
+    #[test]
+    fn a_stage_history_left_at_zero_differs() {
+        let stage_history_len = 6;
+        let mut advanced: SsmLayerCache = SsmLayerCache::new(0, 0, stage_history_len);
+        advanced.advance_stage_history(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], stage_history_len);
+        let zeroed: SsmLayerCache = SsmLayerCache::new(0, 0, stage_history_len);
+
+        let beyond: Vec<_> = advanced
+            .stage_history
+            .as_slice()
+            .iter()
+            .zip(zeroed.stage_history.as_slice())
+            .filter(|(advanced, zeroed)| (*advanced - *zeroed).abs() > 0.0)
+            .collect();
+        assert!(
+            !beyond.is_empty(),
+            "a history left at zero must differ from the advanced one"
+        );
+    }
+
+    #[test]
     fn a_stage_root_without_its_history_leaf_is_refused() {
         let layer = 5;
         let leaf = alloc::format!("ple_cache.{layer}.conv_history");
@@ -2909,9 +2966,25 @@ pub(super) enum LayerPadRowWidths {
         conv_history_len: usize,
         state_len: usize,
         stage_history_len: usize,
+        stage_history_row: usize,
     },
     /// the E2B checkpoint's cross-layer shared-KV layer -- no leaf, no row width.
     SharedFromLayer,
+}
+
+impl LayerPadRowWidths {
+    /// the stage history's window length and one appended row's width, both
+    /// zero for a layer with no stage leaf.
+    pub(super) fn stage_history_shape(&self) -> (usize, usize) {
+        match self {
+            Self::Ssm {
+                stage_history_len,
+                stage_history_row,
+                ..
+            } => (*stage_history_len, *stage_history_row),
+            _ => (0, 0),
+        }
+    }
 }
 
 /// Builds [`LayerPadRowWidths`] for one layer from its own
@@ -2954,6 +3027,10 @@ pub(super) fn layer_pad_row_widths(program: &[Op], names: &LayerCacheNames) -> L
             stage_history_len: stage_history
                 .as_deref()
                 .and_then(|name| cache_leaf_total_elements(program, name))
+                .unwrap_or(0),
+            stage_history_row: stage_history
+                .as_deref()
+                .and_then(|name| cache_leaf_row_elements(program, name))
                 .unwrap_or(0),
         },
         LayerCacheNames::SharedFromLayer => LayerPadRowWidths::SharedFromLayer,

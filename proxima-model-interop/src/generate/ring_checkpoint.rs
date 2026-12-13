@@ -434,6 +434,7 @@ mod tests {
                 conv_history_len: 4,
                 state_len: 3,
                 stage_history_len: 2,
+                stage_history_row: 1,
             },
             LayerPadRowWidths::DenseAttention {
                 even_odd_row: 2,

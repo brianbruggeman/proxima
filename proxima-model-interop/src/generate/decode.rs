@@ -172,8 +172,9 @@ where
 
 /// A verify step's evaluation kept past its readout: the nodes evaluated, how
 /// many positions the program ran, how many the caches advanced by, and per
-/// recurrent layer its index, `qkv_mixed` root, per-row state roots and the
-/// convolution and stage histories from before the step.
+/// recurrent layer its index, `qkv_mixed` root, stage conv input root,
+/// per-row state roots and the convolution and stage histories from before
+/// the step.
 type RetainedVerify<Value> = (
     Evaluated,
     usize,
@@ -181,6 +182,7 @@ type RetainedVerify<Value> = (
     Vec<(
         usize,
         NodeId,
+        Option<NodeId>,
         Vec<NodeId>,
         RollingHistory<Value>,
         RollingHistory<Value>,
@@ -909,6 +911,7 @@ impl<'file> LoadedModel<'file> {
                         conv_history_len,
                         state_len,
                         stage_history_len,
+                        ..
                     },
                 ) => {
                     #[cfg(feature = "instrument")]
@@ -4398,9 +4401,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 qkv_mixed,
                                 state_out,
                                 per_position_state_out,
-                                ..
+                                stage_conv_input,
                             } => {
                                 roots.push(*qkv_mixed);
+                                if let Some(stage_root) = stage_conv_input {
+                                    roots.push(*stage_root);
+                                }
                                 if speculative_step {
                                     roots.extend(
                                         per_position_state_out
@@ -5672,6 +5678,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 LayerCacheRoots::Ssm {
                                     qkv_mixed,
                                     state_out,
+                                    stage_conv_input,
                                     ..
                                 },
                                 LayerCacheState::Ssm(cache),
@@ -5747,6 +5754,16 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     cache.advance(qkv_mixed_data, state_out_data, conv_history_len);
                                 } else {
                                     cache.advance_conv_history(qkv_mixed_data, conv_history_len);
+                                }
+                                let (stage_history_len, _) =
+                                    layer_row_widths[layer].stage_history_shape();
+                                if let Some(stage_root) = stage_conv_input
+                                    && stage_history_len != 0
+                                {
+                                    let (stage_data, _) = evaluated.get(*stage_root).ok_or(
+                                        InteropError::MissingEvaluatedNode { node: *stage_root },
+                                    )?;
+                                    cache.advance_stage_history(stage_data, stage_history_len);
                                 }
                             }
                             (
@@ -6004,6 +6021,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                         LayerCacheRoots::Ssm {
                                             qkv_mixed,
                                             per_position_state_out,
+                                            stage_conv_input,
                                             ..
                                         },
                                     ) => {
@@ -6027,6 +6045,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                         resumes.push((
                                             layer,
                                             *qkv_mixed,
+                                            *stage_conv_input,
                                             per_position_state_out.clone(),
                                             cache.conv_history.clone(),
                                             cache.stage_history.clone(),
@@ -6643,10 +6662,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
             }
             if let Some((evaluated, forwarded, positions, resumes)) = retained_verify.take() {
                 let kept = forwarded - undelivered;
-                for (layer, qkv_root, state_roots, conv_history, stage_history) in resumes {
+                for (layer, qkv_root, stage_root, state_roots, conv_history, stage_history) in resumes {
                     if let (
                         LayerPadRowWidths::Ssm {
-                            conv_history_len, ..
+                            conv_history_len,
+                            stage_history_len,
+                            stage_history_row,
+                            ..
                         },
                         LayerCacheState::Ssm(cache),
                     ) = (&layer_row_widths[layer], &mut layer_caches[layer])
@@ -6665,6 +6687,17 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             state_data,
                             *conv_history_len,
                         );
+                        if let Some(stage_root) = stage_root
+                            && *stage_history_len != 0
+                        {
+                            let (stage_data, _) = evaluated.get(stage_root).ok_or(
+                                InteropError::MissingEvaluatedNode { node: stage_root },
+                            )?;
+                            cache.advance_stage_history(
+                                &stage_data[..kept * stage_history_row],
+                                *stage_history_len,
+                            );
+                        }
                     }
                 }
             }
@@ -7961,8 +7994,12 @@ fn kv_padding_probe_roots(logits_root: NodeId, layer_roots: &[LayerCacheRoots]) 
         LayerCacheRoots::Ssm {
             qkv_mixed,
             state_out,
+            stage_conv_input,
             ..
-        } => vec![*qkv_mixed, *state_out],
+        } => core::iter::once(*qkv_mixed)
+            .chain(*stage_conv_input)
+            .chain(core::iter::once(*state_out))
+            .collect(),
         LayerCacheRoots::SharedFromLayer(_) => Vec::new(),
     });
     core::iter::once(logits_root).chain(cache_roots).collect()

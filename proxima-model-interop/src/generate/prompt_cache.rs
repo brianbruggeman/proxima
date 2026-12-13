@@ -3122,6 +3122,7 @@ mod tests {
             conv_history_len: 4,
             state_len: 4,
             stage_history_len: 0,
+            stage_history_row: 0,
         }];
 
         assert_eq!(
