@@ -136,6 +136,7 @@ mod roi_pool;
 mod rotary;
 mod scatter;
 mod seeded;
+mod seeded_uniform;
 mod sequence;
 mod stft;
 mod string_normalizer;
@@ -1454,6 +1455,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Dropout",
     "Bernoulli",
     "RandomUniformLike",
+    "RandomUniform",
     "LayerNormalization",
     "Gelu",
     "Squeeze",
@@ -1714,7 +1716,10 @@ fn lower_node(
         "Slice" => lower_slice(program, values, fold, node),
         "Dropout" => lower_dropout(program, values, fold, node),
         "Bernoulli" => seeded::lower_bernoulli(program, values, fold, node),
-        "RandomUniformLike" => seeded::lower_random_uniform_like(program, values, fold, node),
+        "RandomUniformLike" => {
+            seeded_uniform::lower_random_uniform_like(program, values, fold, node)
+        }
+        "RandomUniform" => seeded_uniform::lower_random_uniform(program, values, fold, node),
         "LayerNormalization" => extra::lower_layer_normalization(program, values, node),
         "Gelu" => extra::lower_gelu(program, values, node),
         "Squeeze" => extra::lower_squeeze(program, values, fold, node),

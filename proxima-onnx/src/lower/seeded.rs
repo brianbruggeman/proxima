@@ -28,7 +28,6 @@ const FRACTION_BITS: u32 = 23;
 const EXPONENT_BIAS_PLUS_FRACTION: i32 = 150;
 const UNIT_BITS: i32 = 53;
 const DRAW_RANGE: u64 = 1 << UNIT_BITS;
-const UNIT: ConstantLiteral = 1.0 / 9_007_199_254_740_992.0;
 
 /// The seed of a node, which numpy's `RandomState(int)` takes as an unsigned 32-bit value. A node
 /// with no seed draws from an unseeded state, which no lowering can reproduce, so it is refused.
@@ -134,22 +133,6 @@ pub(super) fn lower_training_dropout(
     bind_keep_mask(program, values, fold, node, (&data.shape, keep))
 }
 
-/// `RandomUniformLike`: `RandomState(seed).rand(*shape)` rounded once to the element type, then
-/// `* (high - low) + low`. The draw is one folded leaf, so the output is that leaf.
-pub(super) fn lower_random_uniform_like(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    fold: &mut FoldState,
-    node: &NodeProto<'_>,
-) -> Result<(), LowerError> {
-    let like = lookup(values, node, 0)?.clone();
-    let high = attr_float(node, "high").unwrap_or(1.0);
-    let low = attr_float(node, "low").unwrap_or(0.0);
-    let draw = uniform_draw(program, fold, node, (&like, (low, high)))?;
-    bind_output(values, node, 0, draw.node, draw.shape);
-    Ok(())
-}
-
 /// `Bernoulli` as the reference runs it: `RandomState(seed).binomial(1, p=x)`, element by element
 /// over a probability array that is a lower-time constant. The stream position of element `i`
 /// depends on how many earlier elements drew, so `x` must be known here, and an `x` known only at
@@ -225,7 +208,7 @@ fn require_probability_dtype(
     }
 }
 
-fn wire_id(node: &NodeProto<'_>, wire: i64) -> Result<i32, LowerError> {
+pub(super) fn wire_id(node: &NodeProto<'_>, wire: i64) -> Result<i32, LowerError> {
     i32::try_from(wire)
         .map_err(|_| extra::reject(node, format!("dtype {wire} is not an element type id")))
 }
@@ -266,39 +249,7 @@ fn bernoulli_outcome(
     Ok(if kept { 1.0 } else { 0.0 })
 }
 
-struct Draw {
-    node: NodeId,
-    shape: Vec<u64>,
-}
-
-fn uniform_draw(
-    program: &mut Vec<Op>,
-    fold: &mut FoldState,
-    node: &NodeProto<'_>,
-    (like, (low, high)): (&Value, (ConstantLiteral, ConstantLiteral)),
-) -> Result<Draw, LowerError> {
-    let seed = float_seed(node)?;
-    let count = like.shape.iter().product::<u64>() as usize;
-    let span = high - low;
-    let drawn: Vec<ConstantLiteral> = draw_integers(seed, count)
-        .into_iter()
-        .map(|draw| draw as ConstantLiteral * UNIT * span + low)
-        .collect();
-    let name = format!("{}.uniform", output_stem(node)?);
-    let leaf = bind_folded_leaf(program, fold, &name, &like.shape, drawn);
-    require_leaf_dtype(program, node, like, leaf)?;
-    if let Some(wire) = attr_int(node, "dtype").filter(|wire| *wire != 0) {
-        let wanted = i32::try_from(wire)
-            .map_err(|_| extra::reject(node, format!("dtype {wire} is not an element type id")))?;
-        require_wire_dtype(program, node, wanted, leaf)?;
-    }
-    Ok(Draw {
-        node: leaf,
-        shape: like.shape.clone(),
-    })
-}
-
-fn require_wire_dtype(
+pub(super) fn require_wire_dtype(
     program: &[Op],
     node: &NodeProto<'_>,
     wire: i32,
@@ -313,7 +264,7 @@ fn require_wire_dtype(
 
 /// ONNX carries the random ops' seed as a float; numpy's `RandomState(seed=int(seed))` truncates
 /// it, and a NaN or absent seed is an unseeded state, which is refused.
-fn float_seed(node: &NodeProto<'_>) -> Result<u32, LowerError> {
+pub(super) fn float_seed(node: &NodeProto<'_>) -> Result<u32, LowerError> {
     let seed = attr_float(node, "seed")
         .filter(|seed| !seed.is_nan())
         .map(|seed| seed as i64);
@@ -344,7 +295,7 @@ fn bind_keep_mask(
     Ok(())
 }
 
-fn output_stem<'node>(node: &NodeProto<'node>) -> Result<&'node str, LowerError> {
+pub(super) fn output_stem<'node>(node: &NodeProto<'node>) -> Result<&'node str, LowerError> {
     let first = node.output.first().copied().filter(|name| !name.is_empty());
     first.ok_or_else(|| {
         extra::reject(
@@ -356,7 +307,7 @@ fn output_stem<'node>(node: &NodeProto<'node>) -> Result<&'node str, LowerError>
 
 /// The folded leaf carries the one element type a constant literal has; data of any other type
 /// would multiply against it silently, so it is refused by name.
-fn require_leaf_dtype(
+pub(super) fn require_leaf_dtype(
     program: &[Op],
     node: &NodeProto<'_>,
     data: &Value,

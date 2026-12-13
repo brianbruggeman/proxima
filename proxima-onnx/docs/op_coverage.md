@@ -61,6 +61,7 @@ Generated from `src/lower.rs`'s own `lower_node` match arms by `examples/generat
 | Dropout |
 | Bernoulli |
 | RandomUniformLike |
+| RandomUniform |
 | LayerNormalization |
 | Gelu |
 | Squeeze |
