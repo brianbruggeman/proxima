@@ -159,6 +159,8 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         reduce_folds_as_tree: original.reduce_folds_as_tree,
         reduce_width: original.reduce_width,
         reduce_unit_stride: original.reduce_unit_stride,
+        cooperative_dispatch: original.cooperative_dispatch,
+        mixed_expert_source: original.mixed_expert_source,
         reduce_lane_major: original.reduce_lane_major,
         reduce_unroll: original.reduce_unroll,
         reduce_epilogue_unroll: original.reduce_epilogue_unroll,

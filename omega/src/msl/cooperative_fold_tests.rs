@@ -8,7 +8,7 @@ use proxima_numeric::{DType};
 
 use super::*;
 
-fn sum_of_squares_op(width: u32) -> BoundOp {
+pub(super) fn sum_of_squares_op(width: u32) -> BoundOp {
     let mut program = Vec::new();
     let row = append(
         &mut program,

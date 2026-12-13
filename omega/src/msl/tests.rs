@@ -492,7 +492,7 @@ pub(super) use super::golden_support::matmul_op;
 /// [0]` and `feature_axes = [1]` — the `[token, feature]` output order
 /// `split_token_feature_axes` requires for `reassembled == output_axes` to
 /// hold.
-fn packed_row_multi_token_op(tokens: u32, k: u32, rows: u32) -> BoundOp {
+pub(super) fn packed_row_multi_token_op(tokens: u32, k: u32, rows: u32) -> BoundOp {
     let mut program = Vec::new();
     let weight = append(
         &mut program,
@@ -1680,7 +1680,7 @@ mod horizontal_merge_base_table_splice_tests {
 /// the gather SLOT number, never from which concrete `NodeId` each round
 /// names.
 #[cfg(feature = "metal-moe-mul-mat-id")]
-fn round_batched_matmul_op(round_count: u32) -> BoundOp {
+pub(super) fn round_batched_matmul_op(round_count: u32) -> BoundOp {
     let BoundOp {
         node,
         dtype,
@@ -5352,7 +5352,7 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
     );
 }
 
-fn cumsum_op(extent: u32) -> BoundOp {
+pub(super) fn cumsum_op(extent: u32) -> BoundOp {
     let mut program = Vec::new();
     let source = append(
         &mut program,
@@ -14470,7 +14470,7 @@ fn shared_level_reads_per_lane_equals_the_metal_level_body_for_every_level_forma
 }
 
 #[cfg(feature = "metal")]
-fn two_reduce_dim_permuted_weight_op(rows: u32, left: u32, right: u32) -> BoundOp {
+pub(super) fn two_reduce_dim_permuted_weight_op(rows: u32, left: u32, right: u32) -> BoundOp {
     let dtype = matmul_op(rows, left, right).dtype;
     let mut program = Vec::new();
     let weight = append(

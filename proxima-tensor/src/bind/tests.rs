@@ -8592,6 +8592,8 @@ mod bound_graph_golden {
             .replace(", reduce_folds_as_tree: false", "")
             .replace(", reduce_width: None", "")
             .replace(", reduce_unit_stride: false", "")
+            .replace(", cooperative_dispatch: None", "")
+            .replace(", mixed_expert_source: false", "")
             .replace(", reduce_lane_major: false", "")
             .replace(", attention_tile_rows: None", "")
             .replace(", reduce_unroll: None", "")

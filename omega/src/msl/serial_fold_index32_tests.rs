@@ -6,12 +6,12 @@ use proxima_numeric::{DType};
 
 use super::*;
 
-const PREFILL_COMBINE_EXTENTS: [u32; 3] = [1000, 8, 1024];
+pub(super) const PREFILL_COMBINE_EXTENTS: [u32; 3] = [1000, 8, 1024];
 
 /// `inputs[a] * inputs[b]` over `extents`, summed across `reduce_axes`: the
 /// serial combine fold's shape (two operands, `Add`, `Zero` init), built for
 /// any rank so the same fixture covers the sole-axis and multi-axis decode.
-fn product_fold_op(extents: &[u32], reduce_axes: &[u16]) -> BoundOp {
+pub(super) fn product_fold_op(extents: &[u32], reduce_axes: &[u16]) -> BoundOp {
     product_fold_op_seeded(extents, reduce_axes, ReduceInit::Zero)
 }
 

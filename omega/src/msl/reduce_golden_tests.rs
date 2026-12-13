@@ -21,7 +21,7 @@ const WRITE_VAR: &str = "PROXIMA_WRITE_MSL_REDUCE_GOLDEN";
 const SMALL_FOLD: u32 = 8;
 const GATHERED_FOLD: u32 = 2048;
 // 2^21 rows of 2048 reach 2^32 elements, past the 2^30 the 32-bit walk may span
-const OVER_REACH_VOCAB: u32 = 1 << 21;
+pub(super) const OVER_REACH_VOCAB: u32 = 1 << 21;
 // nine 32-element blocks: not a multiple of the 256 the row-blocked packed kernel needs, so `packed_row_block` declines
 const FLAT_BLOCK_RUN_FOLD: u32 = 288;
 const FLAT_BLOCK_ELEMENTS: u16 = 32;

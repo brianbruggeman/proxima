@@ -277,6 +277,17 @@ pub struct BoundOp {
     /// loop: the reduce is admitted, folds exactly one axis, and every operand's reach fits a 32-bit
     /// index. `false` until `lower` runs. Written by `lower`; stale if `extents` change after `lower` ran.
     pub reduce_unit_stride: bool,
+    /// Whether a `Reduce` takes the cooperative kernel structure (lanes read the operands together) rather than
+    /// the serial body: a dense tile launch always does, a tiled, packed-row, broadcast-epilogue or
+    /// mixed-source op does when `reduce_admits_tree`, and any other reduce when it
+    /// `reduce_folds_as_tree`, e.g. `Some(true)` for a dense batched score matmul and `Some(false)`
+    /// for a short last-axis sum under the bit-exact policy. `None` for a non-`Reduce` or before
+    /// `lower` runs. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub cooperative_dispatch: Option<bool>,
+    /// Whether this op reads a mixed-codec expert source, one no single format describes: set by
+    /// [`Self::without_source_format`], which strips the format the bind stamped. `lower` reads it
+    /// into [`Self::cooperative_dispatch`]. `false` for every op the bind produces.
+    pub mixed_expert_source: bool,
     /// Whether a tree-folded reduce lays its lanes along the last output axis and splits the
     /// reduction across the block's warps (the device's `Executes::reduce_lane_major_warps`): a
     /// broadcast-epilogue reduce over one strided reduction axis, every operand strided along it
@@ -1139,6 +1150,8 @@ impl BoundOp {
             reduce_folds_as_tree: false,
             reduce_width: None,
             reduce_unit_stride: false,
+            cooperative_dispatch: None,
+            mixed_expert_source: false,
             reduce_lane_major: false,
             reduce_unroll: None,
             reduce_epilogue_unroll: None,
@@ -1434,9 +1447,11 @@ impl BoundOp {
 
     /// This op with every operand reading `source` stripped to a raw read (format `None`): the
     /// expert-source emit's mixed-codec form, where no single format describes the gathered
-    /// payloads. It only removes a format the bind stamped; no caller can supply one.
+    /// payloads. It only removes a format the bind stamped; no caller can supply one. It also marks
+    /// the op [`Self::mixed_expert_source`], which `lower` reads into the cooperative dispatch.
     #[must_use]
     pub fn without_source_format(mut self, source: NodeId) -> Self {
+        self.mixed_expert_source = true;
         for operand in self
             .read_sources_mut()
             .filter(|operand| operand.0 == source)
@@ -1751,6 +1766,8 @@ impl BoundOp {
             reduce_folds_as_tree: self.reduce_folds_as_tree,
             reduce_width: self.reduce_width,
             reduce_unit_stride: self.reduce_unit_stride,
+            cooperative_dispatch: self.cooperative_dispatch,
+            mixed_expert_source: self.mixed_expert_source,
             reduce_lane_major: self.reduce_lane_major,
             reduce_unroll: self.reduce_unroll,
             reduce_epilogue_unroll: self.reduce_epilogue_unroll,

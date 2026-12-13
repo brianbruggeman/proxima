@@ -254,6 +254,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         let (rows, block, refusal) = packed_row_admission(op, executes);
         op.packed_row_rows = rows;
         op.packed_row_block = block;
+        op.cooperative_dispatch = cooperative_dispatch(op, executes);
         op.packed_row_header_hoist = packed_row_header_hoist(op, executes);
         op.packed_row_body = op
             .packed_row_block
@@ -266,6 +267,50 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
+}
+
+/// Whether a `Reduce` takes the cooperative kernel structure: a dense contraction tile always
+/// does (its tile launch never reads the generic fold's length rules), a tiled tile, a packed-row
+/// block, a broadcast epilogue or a mixed-source expert read does when the shape admits a tree
+/// fold, and any other reduce when it folds as a tree. A tiled tile counts only when its weight
+/// stage (the override, else the lowered stage) is a layout the device computes in
+/// ([`Executes::computes_in`]), the check the tiled reader makes after the tile is written. `None`
+/// for every other op. Reads the tile, the packed-row block and the schedule fields written above
+/// it in [`lower`].
+fn cooperative_dispatch(op: &BoundOp, executes: &Executes) -> Option<bool> {
+    let (BoundOpKind::Reduce {
+        epilogue_broadcast_axes,
+        ..
+    }
+    | BoundOpKind::RoundBatchedReduce {
+        epilogue_broadcast_axes,
+        ..
+    }) = &op.kind
+    else {
+        return None;
+    };
+    let tile = op.contraction_tile;
+    if tile.is_some_and(|tile| tile.plain_weight) {
+        return Some(true);
+    }
+    let override_stage = executes
+        .contraction
+        .and_then(|limits| limits.tiled.weight_stage_override);
+    let stage = override_stage.or(match op.contraction_weight_stage {
+        Some(Codec::Scalar(layout)) => Some(layout),
+        _ => None,
+    });
+    let tile_stages =
+        tile.is_some() && stage.is_some_and(|layout| executes.computes_in(&layout).is_some());
+    let special = tile_stages
+        || !epilogue_broadcast_axes.is_empty()
+        || op.packed_row_block.is_some()
+        || op.mixed_expert_source;
+    Some(if special {
+        op.reduce_admits_tree
+    } else {
+        op.reduce_folds_as_tree
+    })
 }
 
 /// Lanes that cooperate on one output of an admitted `Keep::Reduce` fold or one attention row of
