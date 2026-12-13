@@ -3,14 +3,20 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use proxima_tensor::cpu::evaluate_named_exact;
+use std::fs;
 
-use super::evaluator::word_feeds;
-use super::tests::{
+use proxima_onnx::TensorProto;
+use proxima_onnx::lower::decode_element_payload;
+use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named_exact};
+use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::{NodeId, Op};
+
+use super::evaluator::{EvaluateFailure, cpu_reference, word_feeds};
+use super::test_fixtures::{
     BOOL_ELEM_TYPE, LESS_MASK, comparison_model_bytes, left, model_bytes, right, sum,
     write_bool_test_dir, write_test_dir,
 };
-use super::*;
+use super::{Outcome, Stage, run_node_test, run_node_test_with, run_suite_with};
 
 const NO_KERNEL: &str = "no kernel for shape [2, 3]";
 const BEYOND_THE_WORD: i64 = (1 << 40) + 1;
