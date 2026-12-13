@@ -320,6 +320,13 @@ pub struct ModelDescriptor {
     /// selection stage exists.
     #[serde(default)]
     pub selection_bound: Option<usize>,
+    /// The checkpoint stores each recurrent layer's q/k/v-and-gate and
+    /// beta-and-alpha projections as one fused matrix each: one
+    /// `attn_qkv_gate` holding the q/k/v columns then the output-gate columns,
+    /// and one `ssm_beta_alpha` holding the beta columns then the alpha
+    /// columns.
+    #[serde(default)]
+    pub fused_recurrent_projections: bool,
     /// Lowers attention layers as the gated variant a recurrent-hybrid stack
     /// pairs with its recurrent layers: `attn_q` projects `[Q | gate]` per head,
     /// the gate multiplies the attention output through a sigmoid, per-head
@@ -814,6 +821,7 @@ pub fn gqa_descriptor_from_shape(
         expert_shared_feed_forward: 0,
         prefill_width: None,
         selection_bound: None,
+        fused_recurrent_projections: false,
         gated_attention: false,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

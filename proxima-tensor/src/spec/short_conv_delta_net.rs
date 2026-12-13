@@ -2018,12 +2018,14 @@ pub fn append_delta_net_mixer_with_taps(
         inv_sqrt_key_dim,
         inv_head_v_dim,
         attn_norm_weight,
-        wqkv,
-        wqkv_gate,
+        GdnInputProjections::Split {
+            qkv: wqkv,
+            gate: wqkv_gate,
+            beta: ssm_beta,
+            alpha: ssm_alpha,
+        },
         conv_weight,
         conv_history_in,
-        ssm_beta,
-        ssm_alpha,
         ssm_dt_bias,
         ssm_a,
         ssm_norm_weight,
@@ -2180,6 +2182,170 @@ pub(super) fn delta_net_place_position(
     )
 }
 
+/// The recurrent mixer's input projections.
+///
+/// `Split` is today's four leaves: q/k/v, the output gate, beta and alpha.
+/// `Fused` is two: one matrix holding the q/k/v columns then the output-gate
+/// columns, and one holding the beta columns then the alpha columns.
+#[derive(Debug, Clone, Copy)]
+pub enum GdnInputProjections {
+    /// Four separate leaves.
+    Split {
+        qkv: NodeId,
+        gate: NodeId,
+        beta: NodeId,
+        alpha: NodeId,
+    },
+    /// One qkv-and-gate matrix and one beta-and-alpha matrix.
+    Fused {
+        qkv_gate: NodeId,
+        beta_alpha: NodeId,
+    },
+}
+
+/// The einsum sides of one flat projection whose free output axis is `free`:
+/// activation, weight, reduce input, reduce output.
+fn flat_projection_sides(free: &str) -> [String; 4] {
+    [
+        alloc::format!("si->si{free}"),
+        alloc::format!("i{free}->si{free}"),
+        alloc::format!("si{free}->si{free}"),
+        alloc::format!("s{free}->si{free}"),
+    ]
+}
+
+/// The elementwise product of `normed` and one flat weight on axis `free`.
+fn flat_projection_product(
+    program: &mut Vec<Op>,
+    normed: NodeId,
+    weight: NodeId,
+    free: &str,
+) -> Result<NodeId, TensorError> {
+    let [activation, weight_side, ..] = flat_projection_sides(free);
+    elementwise(
+        program,
+        DType::FLOAT32,
+        ScalarOp::Multiply,
+        &[
+            (normed, activation.as_str()),
+            (weight, weight_side.as_str()),
+        ],
+    )
+}
+
+/// Contracts `normed` against one flat weight, naming the free output axis
+/// `free` -- the plain (unfolded) form of [`HadamardFold::project_folded`].
+fn flat_projection(
+    program: &mut Vec<Op>,
+    normed: NodeId,
+    weight: NodeId,
+    free: &str,
+) -> Result<NodeId, TensorError> {
+    let product = flat_projection_product(program, normed, weight, free)?;
+    let [.., reduce_input, reduce_output] = flat_projection_sides(free);
+    reduce(
+        program,
+        DType::FLOAT32,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        reduce_input.as_str(),
+        reduce_output.as_str(),
+    )
+}
+
+/// Cuts a fused `[s, first + second]` projection into its leading `first`
+/// columns and its trailing `second` columns.
+fn split_fused_projection(
+    program: &mut Vec<Op>,
+    wide: NodeId,
+    first: u32,
+    second: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    let leading = channel_slice(program, wide, first + second, 0, first)?;
+    let trailing = channel_slice(program, wide, first + second, first, second)?;
+    Ok((leading, trailing))
+}
+
+/// The mixer's `qkv_mixed` and `z` reads from the plain (unfolded) path.
+fn gdn_qkv_projection_flat(
+    program: &mut Vec<Op>,
+    normed: NodeId,
+    projections: GdnInputProjections,
+    qkv_dim: u32,
+    value_dim: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    match projections {
+        GdnInputProjections::Split { qkv, gate, .. } => Ok((
+            flat_projection(program, normed, qkv, "q")?,
+            flat_projection(program, normed, gate, "z")?,
+        )),
+        GdnInputProjections::Fused { qkv_gate, .. } => {
+            let wide = flat_projection(program, normed, qkv_gate, "o")?;
+            split_fused_projection(program, wide, qkv_dim, value_dim)
+        }
+    }
+}
+
+/// The folded Split reads: qkv on axis `q`, the output gate on axis `z`.
+fn gdn_qkv_split_folded(
+    program: &mut Vec<Op>,
+    rotated: NodeId,
+    fold: &HadamardFold,
+    qkv: NodeId,
+    gate: NodeId,
+) -> Result<(NodeId, NodeId), TensorError> {
+    Ok((
+        fold.project_folded(program, rotated, qkv, "s", "q")?,
+        fold.project_folded(program, rotated, gate, "s", "z")?,
+    ))
+}
+
+/// [`gdn_qkv_projection_flat`] over a Hadamard-rotated activation.
+fn gdn_qkv_projection_folded(
+    program: &mut Vec<Op>,
+    rotated: NodeId,
+    fold: &HadamardFold,
+    projections: GdnInputProjections,
+    qkv_dim: u32,
+    value_dim: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    match projections {
+        GdnInputProjections::Split { qkv, gate, .. } => {
+            gdn_qkv_split_folded(program, rotated, fold, qkv, gate)
+        }
+        GdnInputProjections::Fused { qkv_gate, .. } => {
+            let wide = fold.project_folded(program, rotated, qkv_gate, "s", "o")?;
+            split_fused_projection(program, wide, qkv_dim, value_dim)
+        }
+    }
+}
+
+/// The mixer's flat `beta` sigmoid and `alpha` read; `heads` is the split
+/// leaves' beta/alpha width (the engine's `ssm_time_step_rank`).
+fn gdn_beta_alpha_projection(
+    program: &mut Vec<Op>,
+    normed: NodeId,
+    one: NodeId,
+    projections: GdnInputProjections,
+    heads: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    match projections {
+        GdnInputProjections::Split { beta, alpha, .. } => {
+            let beta_flat = flat_projection(program, normed, beta, "n")?;
+            let beta_sigmoid = sigmoid(program, beta_flat, one, "sn->sn")?;
+            let alpha_flat = flat_projection(program, normed, alpha, "n")?;
+            Ok((beta_sigmoid, alpha_flat))
+        }
+        GdnInputProjections::Fused { beta_alpha, .. } => {
+            let wide = flat_projection(program, normed, beta_alpha, "n")?;
+            let (beta_flat, alpha_flat) = split_fused_projection(program, wide, heads, heads)?;
+            let beta_sigmoid = sigmoid(program, beta_flat, one, "sn->sn")?;
+            Ok((beta_sigmoid, alpha_flat))
+        }
+    }
+}
+
 /// Builds the Qwen3.5 SSM mixer while selecting the checkpoint's V-head order.
 #[allow(clippy::too_many_arguments)]
 pub fn append_delta_net_mixer_with_taps_and_layout(
@@ -2192,12 +2358,9 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
     inv_sqrt_key_dim: NodeId,
     inv_head_v_dim: NodeId,
     attn_norm_weight: Option<NodeId>,
-    wqkv: NodeId,
-    wqkv_gate: NodeId,
+    projections: GdnInputProjections,
     conv_weight: NodeId,
     conv_history_in: NodeId,
-    ssm_beta: NodeId,
-    ssm_alpha: NodeId,
     ssm_dt_bias: NodeId,
     ssm_a: NodeId,
     ssm_norm_weight: NodeId,
@@ -2242,6 +2405,7 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
     let head_k_dim = key_dim / kv_heads;
     let num_v_heads = kv_heads * group;
     let head_v_dim = value_dim / num_v_heads;
+    let qkv_dim = 2 * key_dim + value_dim;
 
     let normed = match attn_norm_weight {
         Some(weight) => rmsnorm(program, x, weight, inv_dim, eps)?,
@@ -2253,81 +2417,19 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
         None => None,
     };
     let (qkv_mixed, z) = match (fold, rotated_input) {
-        (Some(fold), Some(rotated)) => (
-            fold.project_folded(program, rotated, wqkv, "s", "q")?,
-            fold.project_folded(program, rotated, wqkv_gate, "s", "z")?,
-        ),
-        _ => {
-            let qkv_product = elementwise(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Multiply,
-                &[(normed, "si->siq"), (wqkv, "iq->siq")],
-            )?;
-            let qkv_mixed = reduce(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Add,
-                ReduceInit::Zero,
-                qkv_product,
-                "siq->siq",
-                "sq->siq",
-            )?;
-            let z_product = elementwise(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Multiply,
-                &[(normed, "si->siz"), (wqkv_gate, "iz->siz")],
-            )?;
-            let z = reduce(
-                program,
-                DType::FLOAT32,
-                ScalarOp::Add,
-                ReduceInit::Zero,
-                z_product,
-                "siz->siz",
-                "sz->siz",
-            )?;
-            (qkv_mixed, z)
+        (Some(fold), Some(rotated)) => {
+            gdn_qkv_projection_folded(program, rotated, fold, projections, qkv_dim, value_dim)?
         }
+        _ => gdn_qkv_projection_flat(program, normed, projections, qkv_dim, value_dim)?,
     };
     let z_gated = match output_gate {
         GdnOutputGate::Silu => silu(program, z, one, "sz->sz")?,
         GdnOutputGate::Sigmoid => sigmoid(program, z, one, "sz->sz")?,
     };
 
-    let beta_product = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(normed, "si->sin"), (ssm_beta, "in->sin")],
-    )?;
-    let beta_flat = reduce(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        beta_product,
-        "sin->sin",
-        "sn->sin",
-    )?;
-    let beta_sigmoid = sigmoid(program, beta_flat, one, "sn->sn")?;
+    let (beta_sigmoid, alpha_flat) =
+        gdn_beta_alpha_projection(program, normed, one, projections, num_v_heads)?;
 
-    let alpha_product = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(normed, "si->sin"), (ssm_alpha, "in->sin")],
-    )?;
-    let alpha_flat = reduce(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        alpha_product,
-        "sin->sin",
-        "sn->sin",
-    )?;
     let alpha_biased = elementwise(
         program,
         DType::FLOAT32,
@@ -2388,7 +2490,6 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
     )?;
 
     let activated = silu(program, conv_raw, one, "sq->sq")?;
-    let qkv_dim = 2 * key_dim + value_dim;
     let q_raw = channel_slice(program, activated, qkv_dim, 0, key_dim)?;
     let k_raw = channel_slice(program, activated, qkv_dim, key_dim, key_dim)?;
     let v_conv = channel_slice(program, activated, qkv_dim, 2 * key_dim, value_dim)?;

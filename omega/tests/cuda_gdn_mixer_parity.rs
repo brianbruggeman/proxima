@@ -8,8 +8,8 @@
 use omega::Codec;
 use omega::backend::{Engine, GpuDriver, execute_plan_named, plan_named};
 use proxima_tensor::spec::{
-    GdnOutputGate, SsmMixerTaps, append_delta_net_mixer_with_taps_and_layout, input_leaf,
-    count_constant, scalar_constant,
+    GdnInputProjections, GdnOutputGate, SsmMixerTaps, append_delta_net_mixer_with_taps_and_layout,
+    count_constant, input_leaf, scalar_constant,
 };
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, NodeId, QuantizedBlock, infer};
@@ -98,12 +98,14 @@ fn fixture(positions: u32) -> Fixture {
         inv_sqrt_key_dim,
         inv_head_v_dim,
         Some(attn_norm_weight),
-        wqkv,
-        wqkv_gate,
+        GdnInputProjections::Split {
+            qkv: wqkv,
+            gate: wqkv_gate,
+            beta: ssm_beta,
+            alpha: ssm_alpha,
+        },
         conv_weight,
         conv_history_in,
-        ssm_beta,
-        ssm_alpha,
         ssm_dt_bias,
         ssm_a,
         ssm_norm_weight,

@@ -3138,6 +3138,7 @@ pub fn recurrent_interval_forward_program_with_last_row(
         expert_shared_feed_forward: 0,
         prefill_width: None,
         selection_bound: None,
+        fused_recurrent_projections: false,
         gated_attention: true,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

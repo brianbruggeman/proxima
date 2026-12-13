@@ -5976,8 +5976,8 @@ mod gated_delta_net_tests {
     #[test]
     fn qwen35moe_mixer_census_at_real_shape_with_gated_delta_net_fusion() {
         use crate::spec::{
-            GdnOutputGate, append_delta_net_mixer_with_taps_and_layout, count_constant, input_leaf,
-            scalar_constant,
+            GdnInputProjections, GdnOutputGate, append_delta_net_mixer_with_taps_and_layout,
+            count_constant, input_leaf, scalar_constant,
         };
 
         let kv_heads: u32 = 16;
@@ -6102,12 +6102,14 @@ mod gated_delta_net_tests {
             inv_sqrt_key_dim,
             inv_head_v_dim,
             Some(attn_norm_weight),
-            wqkv,
-            wqkv_gate,
+            GdnInputProjections::Split {
+                qkv: wqkv,
+                gate: wqkv_gate,
+                beta: ssm_beta,
+                alpha: ssm_alpha,
+            },
             conv_weight,
             conv_history_in,
-            ssm_beta,
-            ssm_alpha,
             ssm_dt_bias,
             ssm_a,
             ssm_norm_weight,
@@ -6321,8 +6323,8 @@ mod gated_delta_net_tests {
     #[test]
     fn qwen35moe_mixer_op_census_prints_every_bound_op() {
         use crate::spec::{
-            GdnOutputGate, append_delta_net_mixer_with_taps_and_layout, count_constant, input_leaf,
-            scalar_constant,
+            GdnInputProjections, GdnOutputGate, append_delta_net_mixer_with_taps_and_layout,
+            count_constant, input_leaf, scalar_constant,
         };
 
         let kv_heads: u32 = 16;
@@ -6447,12 +6449,14 @@ mod gated_delta_net_tests {
             inv_sqrt_key_dim,
             inv_head_v_dim,
             Some(attn_norm_weight),
-            wqkv,
-            wqkv_gate,
+            GdnInputProjections::Split {
+                qkv: wqkv,
+                gate: wqkv_gate,
+                beta: ssm_beta,
+                alpha: ssm_alpha,
+            },
             conv_weight,
             conv_history_in,
-            ssm_beta,
-            ssm_alpha,
             ssm_dt_bias,
             ssm_a,
             ssm_norm_weight,

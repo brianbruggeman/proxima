@@ -72,6 +72,10 @@ pub struct RecurrentRoutedIntervalHparams {
     /// `{family}.attention.compress_ratios` value. `None` when the header
     /// states no indexer top_k.
     pub selection_bound: Option<usize>,
+    /// Whether every GDN layer stores its projections fused: one
+    /// `attn_qkv_gate` (q/k/v then gate) and one `ssm_beta_alpha` (beta then
+    /// alpha) instead of four separate leaves.
+    pub fused_recurrent_projections: bool,
 }
 
 fn per_layer_kv(
@@ -184,6 +188,77 @@ fn selection_bound(
     Ok(Some(top_k as usize + kpool as usize - 1))
 }
 
+/// The recurrent projection form `layer` declares: `Some(true)` fused,
+/// `Some(false)` split, `None` when it holds both forms or neither.
+fn recurrent_projection_form(parsed: &ParsedGguf, layer: usize) -> Option<bool> {
+    let holds = |name: &str| find_tensor(parsed, &format!("blk.{layer}.{name}.weight")).is_ok();
+    let fused = ["attn_qkv_gate", "ssm_beta_alpha"]
+        .iter()
+        .all(|name| holds(name));
+    let split = ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"]
+        .iter()
+        .all(|name| holds(name));
+    match (fused, split) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn projection_form(fused: bool) -> &'static str {
+    if fused { "fused" } else { "split" }
+}
+
+/// The refusal for a layer holding both projection forms or neither.
+fn no_single_projection_form(layer: usize) -> InteropError {
+    InteropError::UnsupportedServingConfig(format!(
+        "blk.{layer} must hold either the fused recurrent projections (attn_qkv_gate, ssm_beta_alpha) or the split set (attn_qkv, attn_gate, ssm_beta, ssm_alpha), not both or neither"
+    ))
+}
+
+/// The refusal for `layer`, holding `form`, beside `first`, holding the other.
+fn disagreeing_projection_forms(layer: usize, form: bool, first: usize) -> InteropError {
+    InteropError::UnsupportedServingConfig(format!(
+        "blk.{layer} holds the {} recurrent projections but blk.{first} holds the {}: every GDN layer must agree",
+        projection_form(form),
+        projection_form(!form),
+    ))
+}
+
+/// Adds `layer`'s form to `declared`, refusing a layer that disagrees with
+/// the first one.
+fn declare_projection_form(
+    parsed: &ParsedGguf,
+    layer: usize,
+    declared: Option<(bool, usize)>,
+) -> Result<Option<(bool, usize)>, InteropError> {
+    let form =
+        recurrent_projection_form(parsed, layer).ok_or_else(|| no_single_projection_form(layer))?;
+    match declared {
+        Some((expected, first)) if expected != form => {
+            Err(disagreeing_projection_forms(layer, form, first))
+        }
+        Some(_) => Ok(declared),
+        None => Ok(Some((form, layer))),
+    }
+}
+
+/// Whether every GDN layer stores its projections fused. A layer holding both
+/// forms or neither, or two layers disagreeing, is refused: the engine
+/// declares one form for all of them.
+fn fused_recurrent_projections(
+    parsed: &ParsedGguf,
+    layer_kinds: &[LayerKind],
+) -> Result<bool, InteropError> {
+    let mut declared: Option<(bool, usize)> = None;
+    for (layer, kind) in layer_kinds.iter().enumerate() {
+        if *kind == LayerKind::Gdn {
+            declared = declare_projection_form(parsed, layer, declared)?;
+        }
+    }
+    Ok(declared.is_some_and(|(fused, _)| fused))
+}
+
 pub fn from_metadata(parsed: &ParsedGguf) -> Result<RecurrentRoutedIntervalHparams, InteropError> {
     let family = metadata_str(parsed, "general.architecture")?;
     hparams_with_profile(parsed, resolved_profile(parsed, family)?)
@@ -210,7 +285,7 @@ pub(crate) fn hparams_with_profile(
     // layers; GDN layers instead carry `attn_qkv.weight`, so this remains
     // correct for future schedules without baking another architecture
     // exception into the parser.
-    let layer_kinds = (0..trunk_count)
+    let layer_kinds: Vec<LayerKind> = (0..trunk_count)
         .map(|layer| {
             let attention_name = format!("blk.{layer}.attn_q.weight");
             if find_tensor(parsed, &attention_name).is_ok() {
@@ -241,6 +316,7 @@ pub(crate) fn hparams_with_profile(
         Some(MetadataValue::Bool(true))
     );
     let selection_bound = selection_bound(parsed, &prefix)?;
+    let recurrent_projections_fused = fused_recurrent_projections(parsed, &layer_kinds)?;
     Ok(RecurrentRoutedIntervalHparams {
         family: family.to_owned(),
         profile,
@@ -283,6 +359,7 @@ pub(crate) fn hparams_with_profile(
         )?,
         layer_kinds,
         selection_bound,
+        fused_recurrent_projections: recurrent_projections_fused,
     })
 }
 

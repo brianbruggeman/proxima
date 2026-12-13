@@ -590,12 +590,14 @@ pub(super) fn hybrid_dense_forward(
                 inv_sqrt_key_dim,
                 inv_head_v_dim,
                 Some(attn_norm_weight),
-                wqkv,
-                wqkv_gate,
+                GdnInputProjections::Split {
+                    qkv: wqkv,
+                    gate: wqkv_gate,
+                    beta: ssm_beta,
+                    alpha: ssm_alpha,
+                },
                 conv_weight,
                 conv_history_in,
-                ssm_beta,
-                ssm_alpha,
                 ssm_dt_bias,
                 ssm_a,
                 ssm_norm_weight,
@@ -1043,6 +1045,68 @@ pub struct MoeLayerDiagnostics {
     pub routed_output: NodeId,
     pub shared_output: NodeId,
     pub block_output: NodeId,
+}
+
+/// One recurrent projection leaf, `blk.{layer}.{name}.weight` of shape
+/// `[embedding, width]`.
+fn gdn_projection_leaf(
+    program: &mut Vec<Op>,
+    layer: u32,
+    embedding: u32,
+    name: &str,
+    width: u32,
+) -> NodeId {
+    input_leaf(
+        program,
+        DType::FLOAT32,
+        alloc::vec![Extent::Static(embedding), Extent::Static(width)],
+        &alloc::format!("blk.{layer}.{name}.weight"),
+    )
+}
+
+/// The causal-convolution leaves: the `[qkv, kernel]` weight and the
+/// `[kernel - 1, qkv]` history the cache carries.
+fn gdn_conv_leaves(
+    program: &mut Vec<Op>,
+    layer: u32,
+    qkv_dim: u32,
+    kernel: u32,
+) -> (NodeId, NodeId) {
+    let weight = input_leaf(
+        program,
+        DType::FLOAT32,
+        alloc::vec![Extent::Static(qkv_dim), Extent::Static(kernel)],
+        &alloc::format!("blk.{layer}.ssm_conv1d.weight"),
+    );
+    let history = input_leaf(
+        program,
+        DType::FLOAT32,
+        alloc::vec![
+            Extent::Static(kernel.saturating_sub(1)),
+            Extent::Static(qkv_dim),
+        ],
+        &alloc::format!("ssm_cache.{layer}.conv_history"),
+    );
+    (weight, history)
+}
+
+/// The two fused leaves a checkpoint stores per recurrent layer: q/k/v then the
+/// output gate, and beta then alpha.
+fn gdn_fused_projection_leaves(
+    program: &mut Vec<Op>,
+    layer: u32,
+    embedding: u32,
+    qkv_dim: u32,
+    ssm_inner_size: u32,
+    ssm_time_step_rank: u32,
+) -> GdnInputProjections {
+    let leaf = |program: &mut Vec<Op>, name: &str, width: u32| {
+        gdn_projection_leaf(program, layer, embedding, name, width)
+    };
+    GdnInputProjections::Fused {
+        qkv_gate: leaf(program, "attn_qkv_gate", qkv_dim + ssm_inner_size),
+        beta_alpha: leaf(program, "ssm_beta_alpha", 2 * ssm_time_step_rank),
+    }
 }
 
 /// Gated-DeltaNet layers interleaved with gated dense attention over a routed
@@ -1493,57 +1557,56 @@ pub(super) fn hybrid_routed_forward(
             }
             LayerKind::Gdn => {
                 let qkv_dim = 2 * ssm_key_dim + descriptor.ssm_inner_size;
-                let wqkv = input_leaf(
-                    &mut program,
-                    DType::FLOAT32,
-                    alloc::vec![Extent::Static(embedding), Extent::Static(qkv_dim)],
-                    &alloc::format!("blk.{layer}.attn_qkv.weight"),
-                );
-                let wqkv_gate = input_leaf(
-                    &mut program,
-                    DType::FLOAT32,
-                    alloc::vec![
-                        Extent::Static(embedding),
-                        Extent::Static(descriptor.ssm_inner_size),
-                    ],
-                    &alloc::format!("blk.{layer}.attn_gate.weight"),
-                );
-                let conv_weight = input_leaf(
-                    &mut program,
-                    DType::FLOAT32,
-                    alloc::vec![
-                        Extent::Static(qkv_dim),
-                        Extent::Static(descriptor.ssm_conv_kernel),
-                    ],
-                    &alloc::format!("blk.{layer}.ssm_conv1d.weight"),
-                );
-                let conv_history_in = input_leaf(
-                    &mut program,
-                    DType::FLOAT32,
-                    alloc::vec![
-                        Extent::Static(descriptor.ssm_conv_kernel.saturating_sub(1)),
-                        Extent::Static(qkv_dim),
-                    ],
-                    &alloc::format!("ssm_cache.{layer}.conv_history"),
-                );
-                let ssm_beta = input_leaf(
-                    &mut program,
-                    DType::FLOAT32,
-                    alloc::vec![
-                        Extent::Static(embedding),
-                        Extent::Static(descriptor.ssm_time_step_rank),
-                    ],
-                    &alloc::format!("blk.{layer}.ssm_beta.weight"),
-                );
-                let ssm_alpha = input_leaf(
-                    &mut program,
-                    DType::FLOAT32,
-                    alloc::vec![
-                        Extent::Static(embedding),
-                        Extent::Static(descriptor.ssm_time_step_rank),
-                    ],
-                    &alloc::format!("blk.{layer}.ssm_alpha.weight"),
-                );
+                let fused = descriptor.fused_recurrent_projections;
+                let (projections, conv_weight, conv_history_in) = if fused {
+                    let projections = gdn_fused_projection_leaves(
+                        &mut program,
+                        layer,
+                        embedding,
+                        qkv_dim,
+                        descriptor.ssm_inner_size,
+                        descriptor.ssm_time_step_rank,
+                    );
+                    let (conv_weight, conv_history_in) =
+                        gdn_conv_leaves(&mut program, layer, qkv_dim, descriptor.ssm_conv_kernel);
+                    (projections, conv_weight, conv_history_in)
+                } else {
+                    let qkv =
+                        gdn_projection_leaf(&mut program, layer, embedding, "attn_qkv", qkv_dim);
+                    let gate = gdn_projection_leaf(
+                        &mut program,
+                        layer,
+                        embedding,
+                        "attn_gate",
+                        descriptor.ssm_inner_size,
+                    );
+                    let (conv_weight, conv_history_in) =
+                        gdn_conv_leaves(&mut program, layer, qkv_dim, descriptor.ssm_conv_kernel);
+                    let beta = gdn_projection_leaf(
+                        &mut program,
+                        layer,
+                        embedding,
+                        "ssm_beta",
+                        descriptor.ssm_time_step_rank,
+                    );
+                    let alpha = gdn_projection_leaf(
+                        &mut program,
+                        layer,
+                        embedding,
+                        "ssm_alpha",
+                        descriptor.ssm_time_step_rank,
+                    );
+                    (
+                        GdnInputProjections::Split {
+                            qkv,
+                            gate,
+                            beta,
+                            alpha,
+                        },
+                        conv_weight,
+                        conv_history_in,
+                    )
+                };
                 let ssm_dt_bias = input_leaf(
                     &mut program,
                     DType::FLOAT32,
@@ -1598,12 +1661,9 @@ pub(super) fn hybrid_routed_forward(
                     inv_sqrt_key_dim,
                     inv_head_v_dim,
                     Some(attn_norm_weight),
-                    wqkv,
-                    wqkv_gate,
+                    projections,
                     conv_weight,
                     conv_history_in,
-                    ssm_beta,
-                    ssm_alpha,
                     ssm_dt_bias,
                     ssm_a,
                     ssm_norm_weight,

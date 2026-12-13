@@ -11254,6 +11254,368 @@ async fn qwen35_ssm_mixer_one_evaluation_matches_repeated_single_position_steps(
     assert_relative_rows_match(static_state, &sequential_state, "state_out");
 }
 
+/// The small gated-DeltaNet shape the fused-projection mixer tests build:
+/// embedding 8, 2 key heads of key dim 4, group 2, value dim 8, conv kernel 4,
+/// 3 positions.
+const GDN_EMBEDDING: u32 = 8;
+const GDN_KV_HEADS: u32 = 2;
+const GDN_HEAD_K_DIM: u32 = 4;
+const GDN_GROUP: u32 = 2;
+const GDN_HEAD_V_DIM: u32 = 2;
+const GDN_CACHE: u32 = 4;
+const GDN_POSITIONS: u32 = 3;
+const GDN_KEY_DIM: u32 = GDN_KV_HEADS * GDN_HEAD_K_DIM;
+const GDN_VALUE_DIM: u32 = GDN_KV_HEADS * GDN_GROUP * GDN_HEAD_V_DIM;
+const GDN_HEADS: u32 = GDN_KV_HEADS * GDN_GROUP;
+const GDN_QKV_DIM: u32 = 2 * GDN_KEY_DIM + GDN_VALUE_DIM;
+
+/// `leading`'s `first` columns then `trailing`'s `second`, row by row.
+fn concat_columns<T: Copy>(leading: &[T], trailing: &[T], first: usize, second: usize) -> Vec<T> {
+    let rows = leading.len() / first;
+    assert_eq!(
+        trailing.len(),
+        rows * second,
+        "concatenated matrices agree on rows"
+    );
+    (0..rows)
+        .flat_map(|row| {
+            leading[row * first..(row + 1) * first]
+                .iter()
+                .chain(&trailing[row * second..(row + 1) * second])
+                .copied()
+        })
+        .collect()
+}
+
+/// The count of differing words between two `elements`-long bit patterns. N
+/// is asserted, so a short output cannot pass by comparing fewer elements.
+fn differing_words(expected: &[u32], found: &[u32], elements: usize) -> usize {
+    assert_eq!(expected.len(), elements, "compared elements");
+    assert_eq!(found.len(), elements, "compared elements");
+    expected
+        .iter()
+        .zip(found)
+        .filter(|(expected, found)| expected != found)
+        .count()
+}
+
+/// The bit patterns of one evaluated output. A non-finite element is a
+/// failure: two NaNs compare equal by bits, so a NaN output would make the
+/// equivalence and the altered control both read as if nothing changed.
+fn output_words(result: &crate::cpu::Evaluated, node: NodeId) -> Vec<u32> {
+    let values = result
+        .get(node)
+        .expect("the small gdn mixer output is present")
+        .0;
+    assert!(
+        values.iter().all(|value| value.is_finite()),
+        "the small gdn mixer output is finite"
+    );
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+/// The small mixer's shared leaves and scalar constants, declared once.
+struct GdnMixerLeaves {
+    x: NodeId,
+    eps: NodeId,
+    head_eps: NodeId,
+    one: NodeId,
+    inv_dim: NodeId,
+    inv_sqrt_key_dim: NodeId,
+    inv_head_v_dim: NodeId,
+    attn_norm_weight: NodeId,
+    conv_weight: NodeId,
+    conv_history: NodeId,
+    dt_bias: NodeId,
+    ssm_a: NodeId,
+    norm_weight: NodeId,
+    ssm_out: NodeId,
+    state_in: NodeId,
+}
+
+/// The small mixer's state shape: key dim, value dim, key heads, group.
+const GDN_STATE_SHAPE: [u32; 4] = [GDN_HEAD_K_DIM, GDN_HEAD_V_DIM, GDN_KV_HEADS, GDN_GROUP];
+/// The small mixer's convolution history shape: kernel - 1, qkv width.
+const GDN_HISTORY_SHAPE: [u32; 2] = [GDN_CACHE - 1, GDN_QKV_DIM];
+
+/// One input leaf of `shape`.
+fn gdn_leaf(program: &mut Vec<Op>, dense: DType, shape: &[u32], name: &str) -> NodeId {
+    input_leaf(
+        program,
+        dense,
+        shape.iter().map(|extent| Extent::Static(*extent)).collect(),
+        name,
+    )
+}
+
+/// One `[embedding, width]` input leaf.
+fn gdn_matrix_leaf(program: &mut Vec<Op>, dense: DType, width: u32, name: &str) -> NodeId {
+    gdn_leaf(program, dense, &[GDN_EMBEDDING, width], name)
+}
+
+/// Declares the small mixer's shared leaves.
+fn declare_gdn_mixer_leaves(program: &mut Vec<Op>, dense: DType) -> GdnMixerLeaves {
+    GdnMixerLeaves {
+        x: gdn_leaf(program, dense, &[GDN_POSITIONS, GDN_EMBEDDING], "x"),
+        eps: gdn_leaf(program, dense, &[GDN_POSITIONS], "eps"),
+        head_eps: gdn_leaf(program, dense, &[GDN_KV_HEADS, GDN_GROUP], "head_eps"),
+        one: scalar_constant(program, 1.0),
+        inv_dim: count_constant(program, GDN_EMBEDDING),
+        inv_sqrt_key_dim: scalar_constant(program, random_vec(16, 1)[0]),
+        inv_head_v_dim: count_constant(program, GDN_HEAD_V_DIM),
+        attn_norm_weight: gdn_leaf(program, dense, &[GDN_EMBEDDING], "attn_norm_weight"),
+        conv_weight: gdn_leaf(program, dense, &[GDN_QKV_DIM, GDN_CACHE], "conv_weight"),
+        conv_history: gdn_leaf(program, dense, &GDN_HISTORY_SHAPE, "conv_history_in"),
+        dt_bias: gdn_leaf(program, dense, &[GDN_HEADS], "ssm_dt_bias"),
+        ssm_a: gdn_leaf(program, dense, &[GDN_HEADS], "ssm_a"),
+        norm_weight: gdn_leaf(program, dense, &[GDN_HEAD_V_DIM], "ssm_norm_weight"),
+        ssm_out: gdn_leaf(program, dense, &[GDN_VALUE_DIM, GDN_EMBEDDING], "ssm_out"),
+        state_in: gdn_leaf(program, dense, &GDN_STATE_SHAPE, "state_in"),
+    }
+}
+
+/// Declares the projection leaves: four Split leaves, or the two Fused ones
+/// holding the same columns concatenated (qkv then gate, beta then alpha).
+fn declare_gdn_projections(
+    program: &mut Vec<Op>,
+    dense: DType,
+    fused: bool,
+) -> GdnInputProjections {
+    match fused {
+        true => GdnInputProjections::Fused {
+            qkv_gate: gdn_matrix_leaf(program, dense, GDN_QKV_DIM + GDN_VALUE_DIM, "qkv_gate"),
+            beta_alpha: gdn_matrix_leaf(program, dense, 2 * GDN_HEADS, "beta_alpha"),
+        },
+        false => GdnInputProjections::Split {
+            qkv: gdn_matrix_leaf(program, dense, GDN_QKV_DIM, "wqkv"),
+            gate: gdn_matrix_leaf(program, dense, GDN_VALUE_DIM, "gate"),
+            beta: gdn_matrix_leaf(program, dense, GDN_HEADS, "beta"),
+            alpha: gdn_matrix_leaf(program, dense, GDN_HEADS, "alpha"),
+        },
+    }
+}
+
+/// Appends the small mixer and returns its mixer and state outputs.
+fn append_small_gdn_mixer(
+    program: &mut Vec<Op>,
+    leaves: &GdnMixerLeaves,
+    projections: GdnInputProjections,
+) -> (NodeId, NodeId) {
+    let (mixer_out, taps) = append_delta_net_mixer_with_taps_and_layout(
+        program,
+        leaves.x,
+        leaves.inv_dim,
+        leaves.eps,
+        leaves.head_eps,
+        leaves.one,
+        leaves.inv_sqrt_key_dim,
+        leaves.inv_head_v_dim,
+        Some(leaves.attn_norm_weight),
+        projections,
+        leaves.conv_weight,
+        leaves.conv_history,
+        leaves.dt_bias,
+        leaves.ssm_a,
+        leaves.norm_weight,
+        leaves.ssm_out,
+        leaves.state_in,
+        GDN_KEY_DIM,
+        GDN_VALUE_DIM,
+        GDN_KV_HEADS,
+        GDN_GROUP,
+        GDN_CACHE,
+        GdnOutputGate::Silu,
+        false,
+        false,
+        None,
+        Some(GDN_POSITIONS),
+    )
+    .expect("the small gdn mixer lowers");
+    (mixer_out, taps.state_out)
+}
+
+/// The named leaves as evaluator operands.
+fn gdn_operands<'a, T>(
+    named: &[(&'static str, T)],
+) -> Vec<(&'static str, crate::cpu::QuantizedBlock<'a>)>
+where
+    T: Into<crate::cpu::QuantizedBlock<'a>> + Copy,
+{
+    named
+        .iter()
+        .map(|(name, value)| (*name, (*value).into()))
+        .collect()
+}
+
+/// Evaluates `program` with `named` leaves bound and returns the words of
+/// its mixer and state outputs.
+fn evaluate_gdn_outputs<'a, T>(
+    program: &[Op],
+    named: &[(&'static str, T)],
+    outputs: [NodeId; 2],
+) -> (Vec<u32>, Vec<u32>)
+where
+    T: Into<crate::cpu::QuantizedBlock<'a>> + Copy,
+{
+    let result = crate::cpu::evaluate_named_operands(
+        program,
+        &[u64::from(GDN_POSITIONS)],
+        &gdn_operands(named),
+        &outputs,
+    )
+    .expect("the small gdn mixer evaluates");
+    (
+        output_words(&result, outputs[0]),
+        output_words(&result, outputs[1]),
+    )
+}
+
+/// One small mixer's program and its mixer and state outputs.
+fn gdn_mixer_program(fused: bool) -> (Vec<Op>, [NodeId; 2]) {
+    let numerics = Numerics::default();
+    let dense = numerics
+        .activation
+        .to_dtype()
+        .expect("the reference activation is a scalar format");
+    let mut program = Vec::new();
+    let leaves = declare_gdn_mixer_leaves(&mut program, dense);
+    let projections = declare_gdn_projections(&mut program, dense, fused);
+    let (mixer_out, state_out) = append_small_gdn_mixer(&mut program, &leaves, projections);
+    (program, [mixer_out, state_out])
+}
+
+/// The fused projection matrices: qkv then gate, and beta then alpha (or
+/// alpha then beta when `beta_then_alpha` is false).
+fn fused_projection_values<T: Copy>(
+    wqkv: &[T],
+    gate: &[T],
+    beta: &[T],
+    alpha: &[T],
+    beta_then_alpha: bool,
+) -> (Vec<T>, Vec<T>) {
+    let qkv_gate = concat_columns(wqkv, gate, GDN_QKV_DIM as usize, GDN_VALUE_DIM as usize);
+    let beta_alpha = match beta_then_alpha {
+        true => concat_columns(beta, alpha, GDN_HEADS as usize, GDN_HEADS as usize),
+        false => concat_columns(alpha, beta, GDN_HEADS as usize, GDN_HEADS as usize),
+    };
+    (qkv_gate, beta_alpha)
+}
+
+/// Evaluates one small mixer, Split or Fused, and returns its mixer and state
+/// words.
+fn small_gdn_mixer_words(
+    fused: bool,
+    beta_then_alpha: bool,
+    beta_perturbed: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let (program, outputs) = gdn_mixer_program(fused);
+    let positive = |seed: u64, count: usize| -> Vec<_> {
+        random_vec(seed, count)
+            .into_iter()
+            .map(|value| value.abs() * 1e-3)
+            .collect()
+    };
+    let x = random_vec(1, (GDN_POSITIONS * GDN_EMBEDDING) as usize);
+    let eps = positive(2, GDN_POSITIONS as usize);
+    let head_eps = positive(3, GDN_HEADS as usize);
+    let attn_norm_weight = random_vec(4, GDN_EMBEDDING as usize);
+    let conv_weight = random_vec(5, (GDN_QKV_DIM * GDN_CACHE) as usize);
+    let conv_history = random_vec(6, ((GDN_CACHE - 1) * GDN_QKV_DIM) as usize);
+    let dt_bias = random_vec(7, GDN_HEADS as usize);
+    let ssm_a = random_vec(8, GDN_HEADS as usize);
+    let norm_weight = random_vec(9, GDN_HEAD_V_DIM as usize);
+    let ssm_out = random_vec(10, (GDN_VALUE_DIM * GDN_EMBEDDING) as usize);
+    let state = random_vec(
+        11,
+        (GDN_HEAD_K_DIM * GDN_HEAD_V_DIM * GDN_KV_HEADS * GDN_GROUP) as usize,
+    );
+    let wqkv = random_vec(12, (GDN_EMBEDDING * GDN_QKV_DIM) as usize);
+    let gate = random_vec(13, (GDN_EMBEDDING * GDN_VALUE_DIM) as usize);
+    let beta = random_vec(14, (GDN_EMBEDDING * GDN_HEADS) as usize);
+    let alpha = random_vec(15, (GDN_EMBEDDING * GDN_HEADS) as usize);
+    let (qkv_gate, mut beta_alpha) =
+        fused_projection_values(&wqkv, &gate, &beta, &alpha, beta_then_alpha);
+    if beta_perturbed {
+        beta_alpha[0] += 1.0;
+    }
+    let mut named = alloc::vec![
+        ("x", x.as_slice()),
+        ("eps", eps.as_slice()),
+        ("head_eps", head_eps.as_slice()),
+        ("attn_norm_weight", attn_norm_weight.as_slice()),
+        ("conv_weight", conv_weight.as_slice()),
+        ("conv_history_in", conv_history.as_slice()),
+        ("ssm_dt_bias", dt_bias.as_slice()),
+        ("ssm_a", ssm_a.as_slice()),
+        ("ssm_norm_weight", norm_weight.as_slice()),
+        ("ssm_out", ssm_out.as_slice()),
+        ("state_in", state.as_slice()),
+    ];
+    match fused {
+        true => {
+            named.push(("qkv_gate", qkv_gate.as_slice()));
+            named.push(("beta_alpha", beta_alpha.as_slice()));
+        }
+        false => {
+            named.push(("wqkv", wqkv.as_slice()));
+            named.push(("gate", gate.as_slice()));
+            named.push(("beta", beta.as_slice()));
+            named.push(("alpha", alpha.as_slice()));
+        }
+    }
+    evaluate_gdn_outputs(&program, &named, outputs)
+}
+
+/// N of each comparison: the mixer's 3 positions of value dim 8, and the
+/// state's key dim by value dim by key heads by group.
+const GDN_MIXER_ELEMENTS: usize = (GDN_POSITIONS * GDN_VALUE_DIM) as usize;
+const GDN_STATE_ELEMENTS: usize =
+    (GDN_HEAD_K_DIM * GDN_HEAD_V_DIM * GDN_KV_HEADS * GDN_GROUP) as usize;
+
+/// The measured differing counts of the small mixer: the beta/alpha order
+/// swapped, and one perturbed fused beta/alpha element, each differing in
+/// every mixer element. A run that reads fewer fails here.
+const ALTERED_CONCATENATION_DIFFERING: usize = GDN_MIXER_ELEMENTS;
+const PERTURBED_BETA_ALPHA_DIFFERING: usize = GDN_MIXER_ELEMENTS;
+
+#[test]
+fn fused_and_split_recurrent_projections_compute_the_same_mixer() {
+    let (split_mixer, split_state) = small_gdn_mixer_words(false, true, false);
+    let (fused_mixer, fused_state) = small_gdn_mixer_words(true, true, false);
+
+    let mixer = differing_words(&split_mixer, &fused_mixer, GDN_MIXER_ELEMENTS);
+    let state = differing_words(&split_state, &fused_state, GDN_STATE_ELEMENTS);
+
+    assert_eq!(
+        mixer, 0,
+        "differing mixer elements of {GDN_MIXER_ELEMENTS}: {mixer}"
+    );
+    assert_eq!(
+        state, 0,
+        "differing state elements of {GDN_STATE_ELEMENTS}: {state}"
+    );
+}
+
+#[test]
+fn an_altered_fused_concatenation_changes_the_mixer() {
+    let (split_mixer, _) = small_gdn_mixer_words(false, true, false);
+    let (altered_mixer, _) = small_gdn_mixer_words(true, false, false);
+    let (fused_mixer, _) = small_gdn_mixer_words(true, true, false);
+    let (perturbed_mixer, _) = small_gdn_mixer_words(true, true, true);
+
+    let altered = differing_words(&split_mixer, &altered_mixer, GDN_MIXER_ELEMENTS);
+    let perturbed = differing_words(&fused_mixer, &perturbed_mixer, GDN_MIXER_ELEMENTS);
+
+    assert_eq!(
+        perturbed, PERTURBED_BETA_ALPHA_DIFFERING,
+        "perturbing one beta/alpha element changed {perturbed} of {GDN_MIXER_ELEMENTS}"
+    );
+    assert_eq!(
+        altered, ALTERED_CONCATENATION_DIFFERING,
+        "swapping beta and alpha changed {altered} of {GDN_MIXER_ELEMENTS}"
+    );
+}
+
 /// proxima-debugger unit oracle (qwen35moe GDN prefill-scan-vs-sequential
 /// divergence): the SAME comparison
 /// [`qwen35_ssm_mixer_one_evaluation_matches_repeated_single_position_steps`]
@@ -11461,12 +11823,14 @@ async fn qwen35_ssm_mixer_one_evaluation_matches_repeated_single_position_steps_
             } else {
                 None
             },
-            wqkv,
-            wqkv_gate,
+            GdnInputProjections::Split {
+                qkv: wqkv,
+                gate: wqkv_gate,
+                beta: ssm_beta,
+                alpha: ssm_alpha,
+            },
             conv_weight,
             conv_history_in,
-            ssm_beta,
-            ssm_alpha,
             ssm_dt_bias,
             ssm_a,
             ssm_norm_weight,
@@ -17602,6 +17966,7 @@ mod gemma4_synthetic_parity {
         ];
         let descriptor = ModelDescriptor {
             selection_bound: None,
+            fused_recurrent_projections: false,
             vocab: VOCAB as u32,
             embedding: EMBEDDING as u32,
             feed_forward: FEED_FORWARD as u32,
@@ -20322,6 +20687,7 @@ mod head_repeats {
             .collect();
         ModelDescriptor {
             selection_bound: None,
+            fused_recurrent_projections: false,
             vocab: 16,
             embedding: 8,
             feed_forward: 16,
@@ -21275,6 +21641,7 @@ mod descriptor_config {
             .hadamard_latent_embedding(source.hadamard_latent_embedding)
             .expert_shared_feed_forward(source.expert_shared_feed_forward)
             .maybe_prefill_width(source.prefill_width)
+            .fused_recurrent_projections(source.fused_recurrent_projections)
             .gated_attention(source.gated_attention)
             .build()
     }
@@ -22080,6 +22447,7 @@ mod hybrid_dense_descriptor {
             .collect();
         ModelDescriptor {
             selection_bound: None,
+            fused_recurrent_projections: false,
             vocab: VOCAB,
             embedding: EMBEDDING,
             feed_forward: 16,
@@ -22443,6 +22811,7 @@ mod hybrid_routed_descriptor {
             .collect();
         ModelDescriptor {
             selection_bound: None,
+            fused_recurrent_projections: false,
             vocab: 16,
             embedding: 8,
             feed_forward: 0,

@@ -21,8 +21,11 @@ use proxima_tensor::spec::FamilyProfile;
 // so they no longer count as unclaimed, and layer 40's leaves no longer exist.
 // The 40 indexer tensors of the trunk attention layers are claimed under the
 // key-selection bound, so they leave unclaimed too.
-const CENSUS_UNCLAIMED: usize = 310;
-const CENSUS_UNBOUND: usize = 201;
+// The fused recurrent projections claim attn_qkv_gate and ssm_beta_alpha on
+// every GDN layer (60 unclaimed fewer) and replace the four split leaves (120
+// unbound fewer).
+const CENSUS_UNCLAIMED: usize = 250;
+const CENSUS_UNBOUND: usize = 81;
 const CENSUS_DRAFT: usize = 30;
 const CENSUS_BOUNDED: usize = 40;
 
@@ -86,6 +89,53 @@ fn routed_recurrent_metadata() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The fused projection rows of one layer: qkv-and-gate, beta-and-alpha.
+fn fused_projection_tensors(layer: u32) -> [(String, u64); 2] {
+    [
+        (format!("blk.{layer}.attn_qkv_gate.weight"), 4),
+        (format!("blk.{layer}.ssm_beta_alpha.weight"), 4),
+    ]
+}
+
+/// The split projection rows of one layer: qkv, gate, beta, alpha.
+fn split_projection_tensors(layer: u32) -> [(String, u64); 4] {
+    [
+        (format!("blk.{layer}.attn_qkv.weight"), 4),
+        (format!("blk.{layer}.attn_gate.weight"), 4),
+        (format!("blk.{layer}.ssm_beta.weight"), 4),
+        (format!("blk.{layer}.ssm_alpha.weight"), 4),
+    ]
+}
+
+/// One tensor-directory row per projection leaf: fused for `fused_layers`,
+/// split for `split_layers`.
+fn projection_tensors(fused_layers: &[u32], split_layers: &[u32]) -> Vec<(String, u64)> {
+    fused_layers
+        .iter()
+        .flat_map(|layer| fused_projection_tensors(*layer))
+        .chain(
+            split_layers
+                .iter()
+                .flat_map(|layer| split_projection_tensors(*layer)),
+        )
+        .collect()
+}
+
+/// [`parsed_header_with_extra_tensors`] over `metadata`, `projections` and
+/// `extra`, all as tensor-directory rows.
+fn parsed_routed_header(
+    metadata: Vec<(&'static str, Value)>,
+    projections: &[(String, u64)],
+    extra: &[(&str, u64)],
+) -> ParsedGguf {
+    let mut tensors: Vec<(&str, u64)> = projections
+        .iter()
+        .map(|(name, length)| (name.as_str(), *length))
+        .collect();
+    tensors.extend_from_slice(extra);
+    parsed_header_with_extra_tensors(metadata, 8, 16, &tensors)
+}
+
 /// The recurrence header; `reorder` is the `ssm.v_head_reordered` key the
 /// converter may or may not write.
 fn routed_recurrent_header(reorder: Option<bool>) -> ParsedGguf {
@@ -93,7 +143,7 @@ fn routed_recurrent_header(reorder: Option<bool>) -> ParsedGguf {
     if let Some(value) = reorder {
         metadata.push(("qwen35moe.ssm.v_head_reordered", Value::Bool(value)));
     }
-    parsed_header_with_extra_tensors(metadata, 8, 16, &[])
+    parsed_routed_header(metadata, &projection_tensors(&[], &[0, 1, 2, 3]), &[])
 }
 
 /// The recurrence header plus a draft-layer count, and `blk.3.attn_q.weight`
@@ -103,7 +153,11 @@ fn routed_recurrent_header_with_draft(nextn: Option<u32>) -> ParsedGguf {
     if let Some(value) = nextn {
         metadata.push(("qwen35moe.nextn_predict_layers", Value::U32(value)));
     }
-    parsed_header_with_extra_tensors(metadata, 8, 16, &[("blk.3.attn_q.weight", 16)])
+    parsed_routed_header(
+        metadata,
+        &projection_tensors(&[], &[0, 1, 2]),
+        &[("blk.3.attn_q.weight", 16)],
+    )
 }
 
 fn routed_descriptor(parsed: &ParsedGguf) -> proxima_tensor::spec::ModelDescriptor {
@@ -152,7 +206,7 @@ fn routed_recurrent_header_with_indexer(top_k: Option<u32>, ratios: &[i32]) -> P
             Value::Array(MetadataArray::I32(ratios.to_vec())),
         ));
     }
-    parsed_header_with_extra_tensors(metadata, 8, 16, &[])
+    parsed_routed_header(metadata, &projection_tensors(&[], &[0, 1, 2, 3]), &[])
 }
 
 fn routed_hparams(parsed: &ParsedGguf) -> super::RecurrentRoutedIntervalHparams {
@@ -205,6 +259,52 @@ fn no_indexer_keys_reads_no_selection_bound() {
     let parsed = routed_recurrent_header_with_indexer(None, &[]);
 
     assert_eq!(routed_hparams(&parsed).selection_bound, None);
+}
+
+/// The recurrence header with each GDN layer's projection tensors: fused for
+/// `fused_layers`, split for `split_layers`.
+fn routed_recurrent_header_with_projections(
+    fused_layers: &[u32],
+    split_layers: &[u32],
+) -> ParsedGguf {
+    parsed_routed_header(
+        routed_recurrent_metadata(),
+        &projection_tensors(fused_layers, split_layers),
+        &[],
+    )
+}
+
+#[test]
+fn every_gdn_layer_fused_reads_fused_recurrent_projections() {
+    let parsed = routed_recurrent_header_with_projections(&[0, 1, 2, 3], &[]);
+
+    let hparams = routed_hparams(&parsed);
+
+    assert!(hparams.fused_recurrent_projections);
+    assert!(routed_descriptor(&parsed).fused_recurrent_projections);
+}
+
+#[test]
+fn every_gdn_layer_split_reads_split_recurrent_projections() {
+    let parsed = routed_recurrent_header_with_projections(&[], &[0, 1, 2, 3]);
+
+    let hparams = routed_hparams(&parsed);
+
+    assert!(!hparams.fused_recurrent_projections);
+    assert!(!routed_descriptor(&parsed).fused_recurrent_projections);
+}
+
+#[test]
+fn a_fused_layer_beside_a_split_layer_is_refused() {
+    let parsed = routed_recurrent_header_with_projections(&[0], &[1, 2, 3]);
+    let profile = family_profile("qwen35moe").expect("the family row exists");
+
+    let error = super::hparams_with_profile(&parsed, profile)
+        .expect_err("a header mixing the two projection forms is refused");
+
+    let message = error.to_string();
+    assert!(message.contains("blk.1"), "{message}");
+    assert!(message.contains("split"), "{message}");
 }
 
 /// both profile sources: the facts-inferred one when the tensor-less header
@@ -348,8 +448,11 @@ const GDN_DT_BIAS_TENSORS: [(&str, u64); 4] = [
 
 #[test]
 fn a_recurrent_dt_bias_tensor_binds_without_a_rename() {
-    let parsed =
-        parsed_header_with_extra_tensors(routed_recurrent_metadata(), 8, 16, &GDN_DT_BIAS_TENSORS);
+    let parsed = parsed_routed_header(
+        routed_recurrent_metadata(),
+        &projection_tensors(&[], &[0, 1, 2, 3]),
+        &GDN_DT_BIAS_TENSORS,
+    );
     let census = routed_census(&parsed, &BindingProfile::default());
     for name in census
         .unclaimed_tensors
