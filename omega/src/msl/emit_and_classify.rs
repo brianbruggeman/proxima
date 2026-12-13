@@ -13,6 +13,7 @@ use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_render
 #[cfg(feature = "metal-tiled-gemm")]
 #[cfg(feature = "instrument")]
 use crate::lowering::tiled_tile::tiled_contraction_tile_for;
+#[cfg(feature = "metal-tiled-gemm")]
 use crate::lowering::token_split::axes_fold_contiguously;
 use crate::lowering::{lone_packed_weight, plain_weight_node};
 use crate::render::{self, Dialect};
