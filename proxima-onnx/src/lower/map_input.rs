@@ -188,6 +188,8 @@ pub(super) fn bind_map_input(
             ));
         }
     };
+    fold.element_types
+        .insert(format!("{}.values", input.name), element);
     fold.maps.insert(input.name.to_string(), keys.clone());
     Ok(leaves)
 }
