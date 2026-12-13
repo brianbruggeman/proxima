@@ -36,7 +36,7 @@ struct DispatchRecord {
     position: u64,
     expert_index: u64,
     codec: String,
-    packed_bytes: String,
+    span_len: u64,
 }
 
 struct StepResult {
@@ -489,14 +489,14 @@ fn packed_gathered_step_updates_only_selected_master_rows() {
         assert_eq!(&result.moment_two[8..12], &[0.0; 4]);
     }
     let expected_bf8 = [
-        (0, 1, "Bf8E5M2", "[64, 0, 188, 0]"),
-        (1, 1, "Bf8E5M2", "[64, 0, 188, 0]"),
-        (2, 0, "Bf8E5M2", "[60, 0, 0, 60]"),
+        (0, 1, "Bf8E5M2", 4),
+        (1, 1, "Bf8E5M2", 4),
+        (2, 0, "Bf8E5M2", 4),
     ];
     let expected_bf4 = [
-        (0, 1, "Bf4E2M1", "[4, 10]"),
-        (1, 1, "Bf4E2M1", "[4, 10]"),
-        (2, 0, "Bf4E2M1", "[2, 32]"),
+        (0, 1, "Bf4E2M1", 2),
+        (1, 1, "Bf4E2M1", 2),
+        (2, 0, "Bf4E2M1", 2),
     ];
     assert_dispatch_sequence(&bf8.dispatch_records, &expected_bf8);
     assert_dispatch_sequence(&bf4.dispatch_records, &expected_bf4);
@@ -505,14 +505,12 @@ fn packed_gathered_step_updates_only_selected_master_rows() {
 fn parse_dispatch_records(records: &[proxima_telemetry::log::LogRecord]) -> Vec<DispatchRecord> {
     records
         .iter()
-        .filter(|record| {
-            format!("{:?}", record.body).contains("selected packed brain-float expert span")
-        })
+        .filter(|record| format!("{:?}", record.body).contains("selected packed expert span"))
         .map(|record| {
             let mut position = None;
             let mut expert_index = None;
             let mut codec = None;
-            let mut packed_bytes = None;
+            let mut span_len = None;
             for tag in &record.attrs {
                 if let proxima_telemetry::tag::Tag::Scalar { key, value } = tag {
                     match (*key, value) {
@@ -525,10 +523,9 @@ fn parse_dispatch_records(records: &[proxima_telemetry::log::LogRecord]) -> Vec<
                         ("codec", proxima_telemetry::tag::ScalarValue::Bytes(value)) => {
                             codec = Some(String::from_utf8_lossy(value).into_owned());
                         }
-                        (
-                            "selected_packed_bytes",
-                            proxima_telemetry::tag::ScalarValue::Bytes(value),
-                        ) => packed_bytes = Some(String::from_utf8_lossy(value).into_owned()),
+                        ("selected_span_len", proxima_telemetry::tag::ScalarValue::U64(value)) => {
+                            span_len = Some(*value);
+                        }
                         _ => {}
                     }
                 }
@@ -537,19 +534,19 @@ fn parse_dispatch_records(records: &[proxima_telemetry::log::LogRecord]) -> Vec<
                 position: position.expect("dispatch record has position"),
                 expert_index: expert_index.expect("dispatch record has selected expert"),
                 codec: codec.expect("dispatch record names codec"),
-                packed_bytes: packed_bytes.expect("dispatch record retains selected bytes"),
+                span_len: span_len.expect("dispatch record names the selected span length"),
             }
         })
         .collect()
 }
 
-fn assert_dispatch_sequence(actual: &[DispatchRecord], expected: &[(u64, u64, &str, &str); 3]) {
+fn assert_dispatch_sequence(actual: &[DispatchRecord], expected: &[(u64, u64, &str, u64); 3]) {
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(expected) {
         assert_eq!(actual.position, expected.0);
         assert_eq!(actual.expert_index, expected.1);
         assert_eq!(actual.codec, expected.2);
-        assert_eq!(actual.packed_bytes, expected.3);
+        assert_eq!(actual.span_len, expected.3);
     }
 }
 
@@ -637,7 +634,7 @@ fn training_record(result: StepResult, seed: u64, backend: &str) -> serde_json::
                 "position": record.position,
                 "expert_index": record.expert_index,
                 "codec": record.codec,
-                "packed_bytes": record.packed_bytes,
+                "span_len": record.span_len,
             })
         })
         .collect::<Vec<_>>();

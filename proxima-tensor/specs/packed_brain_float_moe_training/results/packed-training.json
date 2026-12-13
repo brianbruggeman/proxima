@@ -180,20 +180,20 @@
       {
         "codec": "Bf8E5M2",
         "expert_index": 1,
-        "packed_bytes": "[64, 0, 188, 0]",
-        "position": 0
+        "position": 0,
+        "span_len": 4
       },
       {
         "codec": "Bf8E5M2",
         "expert_index": 1,
-        "packed_bytes": "[64, 0, 188, 0]",
-        "position": 1
+        "position": 1,
+        "span_len": 4
       },
       {
         "codec": "Bf8E5M2",
         "expert_index": 0,
-        "packed_bytes": "[60, 0, 0, 60]",
-        "position": 2
+        "position": 2,
+        "span_len": 4
       }
     ],
     "step": 1,
@@ -381,20 +381,20 @@
       {
         "codec": "Bf4E2M1",
         "expert_index": 1,
-        "packed_bytes": "[4, 10]",
-        "position": 0
+        "position": 0,
+        "span_len": 2
       },
       {
         "codec": "Bf4E2M1",
         "expert_index": 1,
-        "packed_bytes": "[4, 10]",
-        "position": 1
+        "position": 1,
+        "span_len": 2
       },
       {
         "codec": "Bf4E2M1",
         "expert_index": 0,
-        "packed_bytes": "[2, 32]",
-        "position": 2
+        "position": 2,
+        "span_len": 2
       }
     ],
     "step": 1,

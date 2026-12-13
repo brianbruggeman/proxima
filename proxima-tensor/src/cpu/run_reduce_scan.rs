@@ -1061,6 +1061,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             .get(activation_start..activation_start + k)
             .ok_or_else(shape_error)?;
         let mut expert_entry: Option<ExpertEntry<'_>> = None;
+        #[cfg(feature = "instrument")]
+        let mut selected_expert_index: Option<u64> = None;
         let weights: &[u8] = if let Some(gather) = weight_gather.as_ref() {
             let expert_indices = index_source(buffers, exact, gather.indices)?;
             let index_offset = usize::try_from(gather.index_layout.offset_of(&full_coordinate))
@@ -1069,6 +1071,10 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 .gathered(index_offset, (gather.indices, resolved.node), gather.extent)?
                 .ok_or_else(shape_error)?;
             record_expert_selection(resolved.node, expert_index as u32);
+            #[cfg(feature = "instrument")]
+            {
+                selected_expert_index = Some(expert_index as u64);
+            }
             #[cfg(feature = "instrument")]
             debug!(
                 weight_node = weight_node.0,
@@ -1142,6 +1148,20 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 .and_then(|activation_format| find_activation_dot_row(&codec, activation_format)),
             _ => None,
         };
+        #[cfg(feature = "instrument")]
+        if !wide_positions
+            && let Some(expert_index) = selected_expert_index
+            && let QuantizedBlock::Packed { codec, .. } = dispatch_block
+        {
+            debug!(
+                event = "packed_expert_dispatch",
+                position = position as u64,
+                expert_index = expert_index,
+                codec = ?codec,
+                selected_span_len = weights.len() as u64,
+                "cpu dispatched the selected packed expert span"
+            );
+        }
         let result = match dispatch_block {
             _ if wide_positions => {
                 if wide.is_none() {
