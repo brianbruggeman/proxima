@@ -96,7 +96,11 @@ fn evaluate(lowered: &Lowered, words: &[ConstantLiteral]) -> Vec<u32> {
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
     named.push(("X.values", words));
-    let output_ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let output_ids: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, output_id)| *output_id)
+        .collect();
     let evaluated =
         evaluate_named(&lowered.program, &[], &named, &output_ids).expect("the program evaluates");
     let (typed, _) = evaluated
@@ -188,10 +192,10 @@ fn a_sparse_key_at_or_past_max_map_is_a_lower_time_error() {
     let mut given = attributes("TO_FLOAT", "SPARSE");
     given.push(max_map(6));
 
-    let at = refusal(lower_cast(&info, int_structure(vec![6], 1), given.clone()));
+    let at_limit = refusal(lower_cast(&info, int_structure(vec![6], 1), given.clone()));
     let past = refusal(lower_cast(&info, int_structure(vec![2, 9], 2), given));
 
-    for (message, key) in [(at, "6"), (past, "9")] {
+    for (message, key) in [(at_limit, "6"), (past, "9")] {
         let lowered = message.to_lowercase();
         assert!(lowered.contains("castmap"), "{message}");
         assert!(lowered.contains("max_map"), "{message}");

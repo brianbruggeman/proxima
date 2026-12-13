@@ -124,6 +124,21 @@ fn key_count(
     Ok(count)
 }
 
+fn refuse_mismatched_values(graph: &GraphProto<'_>, input: &ValueInfoProto<'_>) -> LowerError {
+    let consumers: Vec<&str> = graph
+        .node
+        .iter()
+        .filter(|node| node.input.contains(&input.name))
+        .map(|node| node.op_type)
+        .collect();
+    let reason = format!(
+        "string map values cannot be live and other values cannot be lower-time strings; \
+         consumed by {}",
+        consumers.join(", ")
+    );
+    refuse_input(input, &reason)
+}
+
 fn live_values(
     graph: &GraphProto<'_>,
     input: &ValueInfoProto<'_>,
@@ -181,12 +196,7 @@ pub(super) fn bind_map_input(
             live_values(graph, input, (element, count), shape, (program, values))?
         }
         (MapValues::Strings(tensor), true) => string_values(input, count, tensor, fold)?,
-        _ => {
-            return Err(refuse_input(
-                input,
-                "string map values cannot be live and other values cannot be lower-time strings",
-            ));
-        }
+        _ => return Err(refuse_mismatched_values(graph, input)),
     };
     fold.element_types
         .insert(format!("{}.values", input.name), element);

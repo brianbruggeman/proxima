@@ -125,13 +125,19 @@ fn element_words(lowered: &Lowered, input: &[ConstantLiteral]) -> Vec<Vec<u32>> 
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
     named.push(("x", input));
-    let output_ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let output_ids: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, output_id)| *output_id)
+        .collect();
     let evaluated =
         evaluate_named(&lowered.program, &[], &named, &output_ids).expect("the program evaluates");
     output_ids
         .iter()
-        .map(|id| {
-            let (typed, _) = evaluated.get_typed(*id).expect("the output is present");
+        .map(|output_id| {
+            let (typed, _) = evaluated
+                .get_typed(*output_id)
+                .expect("the output is present");
             let words = typed.to_words().expect("the output has a word view");
             words.iter().map(|value| value.to_bits()).collect()
         })

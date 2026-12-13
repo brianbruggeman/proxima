@@ -90,7 +90,11 @@ fn evaluate(lowered: &Lowered, words: &[ConstantLiteral]) -> Vec<u32> {
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
     named.push(("X.values", words));
-    let output_ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let output_ids: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, output_id)| *output_id)
+        .collect();
     let evaluated =
         evaluate_named(&lowered.program, &[], &named, &output_ids).expect("the program evaluates");
     let (typed, _) = evaluated
@@ -212,8 +216,11 @@ fn live_values_for_a_string_valued_map_are_refused_at_the_boundary() {
         vec![int_vocabulary(&[1])],
     ));
 
-    assert!(message.contains("string"), "{message}");
-    assert!(message.contains("cannot be live"), "{message}");
+    let lowered_message = message.to_lowercase();
+    assert!(lowered_message.contains("dictvectorizer"), "{message}");
+    assert!(lowered_message.contains("string"), "{message}");
+    assert!(lowered_message.contains("live"), "{message}");
+    assert!(!lowered_message.contains("castmap"), "{message}");
 }
 
 #[test]

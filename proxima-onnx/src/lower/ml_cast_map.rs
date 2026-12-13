@@ -108,8 +108,8 @@ fn lowered_steps(
         ]
     };
     if target == Target::Integers {
-        let to = DataType::Int64 as i64;
-        steps.push(BodyStep::new("Cast", &[into], &[output]).int("to", to));
+        let target_type = DataType::Int64 as i64;
+        steps.push(BodyStep::new("Cast", &[into], &[output]).int("to", target_type));
     }
     steps
 }
