@@ -2662,7 +2662,7 @@ pub fn scheduled_forward_program_with_experts_and_head_repeats(
 /// per_layer_cache_roots)` instead of one implicit last-node root, since a
 /// caller now needs the per-layer [`CachedLayerRoots`] to grow its cache for
 /// the next call. A caller passes `symbols = [new_positions, cached_len]`
-/// to [`crate::shape::infer`]/[`crate::cpu::evaluate_quantized_named`], and
+/// to [`crate::shape::infer`]/`crate::cpu::evaluate_quantized_named`, and
 /// on the very first call binds every `kv_cache.*` name to a zero-length
 /// buffer (`cached_len == 0`) -- the cached-block reduces both fold over an
 /// empty range, which [`ReduceInit::Zero`]/[`ReduceInit::NegativeInfinity`]

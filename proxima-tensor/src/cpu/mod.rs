@@ -183,9 +183,9 @@ use half::{bf16, f16};
 use proxima_gguf::quant::{iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q4_k, q5_1, q5_k, q6_k, q8_0};
 
 use crate::bind::{
-    self, BoundOp, BoundOpKind, ComposedBody, Executes, MoeWeighting, ReadyBatch, StepArg,
-    block_node_ids, dead_resolved_nodes, index_node_ids, index_subgraph_ids, node_retirement,
-    push_indices_node, read_nodes,
+    self, BoundOp, BoundOpKind, ComposedBody, MoeWeighting, ReadyBatch, StepArg, block_node_ids,
+    dead_resolved_nodes, index_node_ids, index_subgraph_ids, node_retirement, push_indices_node,
+    read_nodes,
 };
 #[cfg(feature = "config")]
 use crate::config::TensorExecutionConfig;

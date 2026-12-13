@@ -1439,15 +1439,17 @@ impl<'file> LoadedModel<'file> {
                     {
                         let mut exact_scratch = proxima_tensor::cpu::BufferPools::default();
                         let mut exact_validated = None;
-                        let exact = evaluate_quantized_named_exact_with_scratch_and_experts(
-                            program,
-                            symbols,
-                            &segment_named,
-                            &requested_nodes,
-                            &mut exact_scratch,
-                            &mut exact_validated,
-                            None,
-                        )?;
+                        let exact =
+                            evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
+                                program,
+                                symbols,
+                                &segment_named,
+                                &requested_nodes,
+                                &mut exact_scratch,
+                                &mut exact_validated,
+                                None,
+                                omega::cpu_step::cpu_step_binder,
+                            )?;
                         trace!(
                             mapped = mapped_product.0,
                             runtime = ?evaluated.get(*mapped_product).map(|(values, _)| values
@@ -1482,15 +1484,17 @@ impl<'file> LoadedModel<'file> {
                     {
                         let mut scratch = proxima_tensor::cpu::BufferPools::default();
                         let mut validated = None;
-                        let expected = evaluate_quantized_named_exact_with_scratch_and_experts(
-                            program,
-                            symbols,
-                            &segment_named,
-                            &requested_nodes,
-                            &mut scratch,
-                            &mut validated,
-                            None,
-                        )?;
+                        let expected =
+                            evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
+                                program,
+                                symbols,
+                                &segment_named,
+                                &requested_nodes,
+                                &mut scratch,
+                                &mut validated,
+                                None,
+                                omega::cpu_step::cpu_step_binder,
+                            )?;
                         let mapped_output = mapping.get(&segment_output).copied().ok_or(
                             InteropError::MissingEvaluatedNode {
                                 node: segment_output,
@@ -1701,15 +1705,17 @@ impl<'file> LoadedModel<'file> {
                     {
                         let mut exact_scratch = proxima_tensor::cpu::BufferPools::default();
                         let mut exact_validated = None;
-                        let exact = evaluate_quantized_named_exact_with_scratch_and_experts(
-                            program,
-                            symbols,
-                            &segment_named,
-                            &requested_nodes,
-                            &mut exact_scratch,
-                            &mut exact_validated,
-                            Some(&mapped_expert_sources),
-                        )?;
+                        let exact =
+                            evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
+                                program,
+                                symbols,
+                                &segment_named,
+                                &requested_nodes,
+                                &mut exact_scratch,
+                                &mut exact_validated,
+                                Some(&mapped_expert_sources),
+                                omega::cpu_step::cpu_step_binder,
+                            )?;
                         trace!(
                             mapped = mapped_product.0,
                             runtime = ?result.as_ref().ok().and_then(|values| {
@@ -1731,15 +1737,17 @@ impl<'file> LoadedModel<'file> {
                     {
                         let mut scratch = proxima_tensor::cpu::BufferPools::default();
                         let mut validated = None;
-                        let expected = evaluate_quantized_named_exact_with_scratch_and_experts(
-                            program,
-                            symbols,
-                            &segment_named,
-                            &requested_nodes,
-                            &mut scratch,
-                            &mut validated,
-                            Some(&mapped_expert_sources),
-                        )?;
+                        let expected =
+                            evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
+                                program,
+                                symbols,
+                                &segment_named,
+                                &requested_nodes,
+                                &mut scratch,
+                                &mut validated,
+                                Some(&mapped_expert_sources),
+                                omega::cpu_step::cpu_step_binder,
+                            )?;
                         if debug_nonfinite && let Ok(actual) = &result {
                             let first_actual = first_nonfinite_node_value(actual, &requested_nodes);
                             let first_cpu = first_nonfinite_node_value(&expected, &requested_nodes);

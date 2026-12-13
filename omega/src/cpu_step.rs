@@ -42,5 +42,5 @@ pub fn cpu_step_finish(ops: &mut [BoundOp], policy: NumericPolicy) -> Result<(),
 /// [`cpu_step_finish`]; every construction site uses it.
 #[must_use]
 pub fn cpu_step_plan(policy: NumericPolicy) -> CpuStepPlan {
-    CpuStepPlan::with_numeric_policy(policy).with_binder(cpu_step_binder, cpu_step_finish)
+    CpuStepPlan::new_bound(policy, cpu_step_binder, cpu_step_finish)
 }

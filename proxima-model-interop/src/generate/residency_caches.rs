@@ -5106,7 +5106,7 @@ impl BackendRuntime {
             .and_then(|selected| {
                 let mut scratch = proxima_tensor::cpu::BufferPools::default();
                 let mut validated = None;
-                let expected = evaluate_quantized_named_exact_with_scratch_and_experts(
+                let expected = evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
                     program,
                     symbols,
                     named,
@@ -5114,6 +5114,7 @@ impl BackendRuntime {
                     &mut scratch,
                     &mut validated,
                     Some(expert_sources),
+                    omega::cpu_step::cpu_step_binder,
                 )
                 .ok()?;
                 let (values, _) = expected.get(selected)?;
@@ -6387,7 +6388,7 @@ impl BackendRuntime {
                 let mut scratch = proxima_tensor::cpu::BufferPools::default();
                 let mut validated = None;
                 let expected = if exact_activations {
-                    evaluate_quantized_named_exact_with_scratch_and_experts(
+                    evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
                         program,
                         symbols,
                         named,
@@ -6395,9 +6396,10 @@ impl BackendRuntime {
                         &mut scratch,
                         &mut validated,
                         Some(expert_sources),
+                        omega::cpu_step::cpu_step_binder,
                     )
                 } else {
-                    evaluate_quantized_named_with_scratch_and_experts(
+                    evaluate_quantized_named_with_scratch_and_experts_with_binder(
                         program,
                         symbols,
                         named,
@@ -6405,6 +6407,7 @@ impl BackendRuntime {
                         &mut scratch,
                         &mut validated,
                         Some(expert_sources),
+                        omega::cpu_step::cpu_step_binder,
                     )
                 }
                 .ok()?;
@@ -6667,15 +6670,18 @@ impl BackendRuntime {
         >,
     ) -> Result<Evaluated, InteropError> {
         if self.exact_activations {
-            return Ok(evaluate_quantized_named_exact_with_scratch_and_experts(
-                program,
-                symbols,
-                named,
-                outputs,
-                &mut self.free_buffers,
-                &mut self.validated_weight_nodes,
-                expert_sources,
-            )?);
+            return Ok(
+                evaluate_quantized_named_exact_with_scratch_and_experts_with_binder(
+                    program,
+                    symbols,
+                    named,
+                    outputs,
+                    &mut self.free_buffers,
+                    &mut self.validated_weight_nodes,
+                    expert_sources,
+                    omega::cpu_step::cpu_step_binder,
+                )?,
+            );
         }
         Ok(
             proxima_tensor::cpu::evaluate_quantized_named_with_kernel_policy(
@@ -6687,6 +6693,7 @@ impl BackendRuntime {
                 expert_sources,
                 false,
                 self.cpu_numeric_policy,
+                omega::cpu_step::cpu_step_binder,
             )?,
         )
     }

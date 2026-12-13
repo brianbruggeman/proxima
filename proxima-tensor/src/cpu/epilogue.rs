@@ -1377,7 +1377,7 @@ pub fn arena_named_input<'arena>(arena: &'arena StaticArena, name: &str) -> Opti
     arena_output(arena, node)
 }
 
-/// One [`evaluate_quantized`]-bound block: either a plain `f32`/`i32`
+/// One `evaluate_quantized`-bound block: either a plain `f32`/`i32`
 /// [`Op::Input`] buffer, exactly what [`evaluate_with_binder`]'s own `blocks: &[&[f32]]`
 /// carries, or the raw packed bytes of a quantized weight matrix tagged with
 /// the [`Codec`] that names its on-disk layout. [`evaluate_with_binder`]'s `blocks`

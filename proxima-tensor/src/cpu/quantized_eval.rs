@@ -12,207 +12,6 @@ use smallvec::SmallVec;
 /// steps allocates neither after the first.
 pub type BufferPools = (Vec<Vec<f32>>, Vec<TypedBuffer>);
 
-/// [`evaluate_with_binder`]'s counterpart for a program with one `Q4_K`-quantized weight
-/// operand — the entry point that actually reaches the fused decode path, which
-/// [`evaluate_with_binder`]/[`evaluate_parallel_with_binder`] cannot: their `blocks: &[&[f32]]`
-/// parameter is f32-only by construction, so neither has anywhere to put a
-/// packed byte buffer. This function is that seam: [`Codec::Q4K`]
-/// entries are held back from the f32 buffer table and instead collected
-/// into a `NodeId -> &[u8]` side table that `run_reduce` consults (via
-/// `quantized_operand`) for the one `Reduce` node `is_quantized_matmul_operand`
-/// already proves is shaped for it — every other node in `program` still
-/// runs the exact same f32 path [`evaluate_with_binder`] does, unchanged.
-///
-/// `evaluate_typed`'s `TypedBuffer` seam was considered and rejected for
-/// this: even `typed_program_plan`'s `Widened` shape only crosses dtypes
-/// once, at a `Reduce` node's own accumulator boundary, but a quantized
-/// matmul is mixed *within* one fused reduce body — `UInt8`-packed weight
-/// times `Float32` activation into a `Float32` output — which is exactly
-/// the shape `reject_non_float32`'s quantized-weight exemption carves out,
-/// not a program `evaluate_typed` would ever accept. See that function's own
-/// doc (`typed_program_plan`'s `TypedPlan`) for the two shapes it does
-/// accept.
-///
-/// Every call starts and ends with an empty node-output pool and an
-/// unvalidated structure cache — see [`evaluate_quantized_with_scratch`]
-/// for the same contract with caller-carried state that survives across
-/// calls to the same `program`.
-pub fn evaluate_quantized(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-) -> Result<Evaluated, TensorError> {
-    let mut pools = BufferPools::default();
-    let mut validated_weight_nodes: Option<BTreeSet<NodeId>> = None;
-    evaluate_quantized_with_scratch(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        &mut pools,
-        &mut validated_weight_nodes,
-    )
-}
-
-/// [`evaluate_quantized`] with the CPU's `Q4_K`/`Q5_K`/`Q6_K` dots run
-/// through their exact dequantize-then-fold kernels
-/// (the one fused decode path, [`fused_decode_rows`]) rather than the
-/// `q{4,5,6}k-int8-dot` activation-quantized fast path those features
-/// default on. Exists so a cross-backend parity harness (Metal's kernels
-/// are exact against an f64 dequant reference) can compare against a CPU
-/// reference that is ALSO exact, instead of misattributing the int8 path's
-/// own ~1e-3 relative error to the other backend.
-pub fn evaluate_quantized_exact(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-) -> Result<Evaluated, TensorError> {
-    let mut pools = BufferPools::default();
-    let mut validated_weight_nodes: Option<BTreeSet<NodeId>> = None;
-    evaluate_quantized_exact_with_scratch(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        &mut pools,
-        &mut validated_weight_nodes,
-    )
-}
-
-/// Same contract as [`evaluate_quantized`], plus two capabilities a caller
-/// cannot get from that function, both aimed at the same shape of caller: a
-/// decode loop that evaluates the *same* `program` once per generated
-/// token, where only `symbols` (`cached_len` growing by one) actually
-/// changes between calls and every weight stays put.
-///
-/// `free_buffers` is [`evaluate_with_scratch_with_binder`]'s own reuse pool, applied to
-/// this evaluator's loop the same way this crate's internal `evaluate_pooled`
-/// already applies it to [`evaluate_with_binder`]/[`evaluate_parallel_with_binder`] — a private
-/// `take_or_allocate` helper hands a node its output storage from the pool
-/// instead of a fresh `vec![0.0; n]`, and a private `retire_into` helper
-/// returns a retired node's owned storage to the pool instead of dropping
-/// it. `evaluate_quantized` did neither: every one of a program's nodes
-/// paid a fresh heap allocation on every call, measured at 3.2-3.7 ms/step
-/// of a ~68 ms cached-decode step on the real checkpoint this crate's own
-/// `DIAG … loop_overhead_ms` reports.
-///
-/// `validated_weight_nodes` caches this module's private
-/// `reject_non_float32` gate's outcome across calls. That gate's cost is
-/// `O(quantized weight count * program.len())` — for every node this
-/// call's `blocks` tags as a packed weight, a private
-/// `is_quantized_matmul_operand` helper rescans the whole program to prove
-/// it is used in a matmul shape — and neither `program` nor which nodes are
-/// weight-typed changes between decode steps, so the same outcome is valid
-/// on every call after the first. Measured at 1.9-2.0 ms/step on the real
-/// checkpoint's 1196-node cached-forward program, roughly half of
-/// `DIAG … setup_ms`. A call whose `blocks` classifies a different set of
-/// nodes as weight-typed than the cached run (a genuinely different
-/// program shape, not a decode step) invalidates the cache and pays the
-/// full gate again — the comparison against the cached
-/// `BTreeSet<NodeId>` is what decides that,
-/// not a size or pointer check that a coincidental match could fool.
-///
-/// `evaluate_quantized` is exactly this function with `free_buffers` and
-/// `validated_weight_nodes` starting, and ending, empty — the same
-/// relationship [`evaluate_with_binder`] has to [`evaluate_with_scratch_with_binder`].
-pub fn evaluate_quantized_with_scratch(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_with_scratch_impl(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-        false,
-        None,
-    )
-}
-
-/// [`evaluate_quantized_with_scratch`]'s exact-activation counterpart --
-/// see [`evaluate_quantized_exact`] for why this path exists.
-pub fn evaluate_quantized_exact_with_scratch(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_with_scratch_impl(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-        true,
-        None,
-    )
-}
-
-/// [`evaluate_quantized_with_scratch`] plus one capability neither it nor
-/// [`evaluate_quantized_exact_with_scratch`] carries: a caller (the model's
-/// own decode loop, via `proxima-model-interop`'s `ExpertSlab`) hands a
-/// per-step `expert_sources` table -- weight `NodeId` to that node's own
-/// [`ExpertSource`] snapshot -- and every gathered MoE reduce in `program`
-/// resolves through it instead of through the plain contiguous-stack read.
-/// `expert_sources: None` is exactly [`evaluate_quantized_with_scratch`];
-/// this function exists so that caller never needs a second copy of the
-/// setup/loop/finish body above it to get the extra argument through.
-pub fn evaluate_quantized_with_scratch_and_experts(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_with_scratch_impl(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-        false,
-        expert_sources,
-    )
-}
-
-/// [`evaluate_quantized_with_scratch_and_experts`]'s exact-activation
-/// counterpart, exactly as [`evaluate_quantized_exact_with_scratch`] is to
-/// [`evaluate_quantized_with_scratch`].
-pub fn evaluate_quantized_exact_with_scratch_and_experts(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_with_scratch_impl(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-        true,
-        expert_sources,
-    )
-}
-
 /// [`evaluate_quantized_with_scratch_impl`]'s own pre-materialization pass:
 /// operands consumed through floating point buffers must be materialized;
 /// packed reduction and identity-gather executors read packed bytes directly.
@@ -354,35 +153,6 @@ pub(super) fn layer_norm_cluster_keepalive(
     keepalive
 }
 
-// `expert_sources` is this slice's own addition, pushing this shared body
-// one argument past clippy's default threshold; every one of its five
-// public callers already threads its own six/seven positional arguments
-// straight through, so a params struct here would cost more call-site
-// churn than the eighth argument costs a reader.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn evaluate_quantized_with_scratch_impl(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-    exact_activations: bool,
-    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_with_scratch_impl_with_fusion(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-        exact_activations,
-        expert_sources,
-        true,
-    )
-}
-
 /// `evaluate_quantized_with_scratch_impl` plus an explicit
 /// `fuse_cached_attention` bool -- the CPU-side counterpart to
 /// `omega/src/metal/prepare_uniforms_pack.rs`'s own `fuse_cached_attention`
@@ -403,6 +173,7 @@ pub fn evaluate_quantized_with_scratch_impl_with_fusion(
     exact_activations: bool,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     fuse_cached_attention: bool,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     evaluate_quantized_with_policy(
         (program, symbols, blocks, outputs),
@@ -414,11 +185,11 @@ pub fn evaluate_quantized_with_scratch_impl_with_fusion(
             None,
             None,
         ),
-        bind_step_ops,
+        binder,
     )
 }
 
-/// [`evaluate_quantized_named_with_scratch_and_experts`] with the kernels of the
+/// [`evaluate_quantized_named_with_scratch_and_experts_with_binder`] with the kernels of the
 /// one-shot step running under `kernel_policy`: a caller whose plan grants
 /// `reassociation` or `approx_functions` hands them here. The step still binds
 /// [`NumericPolicy::bit_exact`], so the bound ops are the ones the plain entry
@@ -434,6 +205,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     exact_activations: bool,
     kernel_policy: NumericPolicy,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
     evaluate_quantized_with_policy(
@@ -446,7 +218,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
             None,
             Some(kernel_policy),
         ),
-        bind_step_ops,
+        binder,
     )
 }
 
@@ -454,7 +226,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
 /// Execute named inputs with [`TensorExecutionConfig`] and caller-owned scratch.
 /// The tensor ceiling is checked before payload allocation on every call;
 /// operations without a bounded workspace return [`TensorError::NotLowerable`].
-/// `binder` binds the step, the envelope and the budget check alike; [`bind_step_ops`] is the default.
+/// `binder` binds the step, the envelope and the budget check alike.
 // the seven of the plain entry point plus the binder; bundling them would mint a type
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_quantized_named_with_config<'block>(
@@ -670,7 +442,8 @@ pub(super) fn evaluate_quantized_with_shapes(
         outputs,
         options,
         binder,
-        finish_step_ops,
+        // a one-shot step has no refit patch, and the binder's contract is final ops
+        |_ops, _policy| Ok(()),
     )?;
     // a one-shot entry has no plan, and has always run the reordering dot tile, so its kernels keep reassociation
     prepared.numeric_policy =
@@ -843,54 +616,6 @@ pub(super) fn prepare_step(
         unadjusted,
         options.numeric_policy,
     ))
-}
-
-/// The default plan's finish: re-applies the layout correction [`bind_step_ops`] ran, to ops a refit patched.
-///
-/// # Errors
-/// A packed operand whose axis roles the contraction does not determine.
-pub(super) fn finish_step_ops(
-    ops: &mut [BoundOp],
-    _numeric_policy: NumericPolicy,
-) -> Result<(), TensorError> {
-    bind::correct_packed_matmul_layouts(ops)
-}
-
-/// The CPU step's own bind: what a [`CpuStepPlan`] runs unless its caller supplies another.
-///
-/// # Errors
-/// Whatever the bind rejects at these shapes.
-pub fn bind_step_ops(
-    program: &[Op],
-    shapes: &shape::Shapes,
-    planning_outputs: &[NodeId],
-    options: StepOptions,
-    leaf_formats: &bind::LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
-    let mut bound = if options.allow_fusion {
-        bind::bind_with_fusion_and_leaf_formats(
-            program,
-            shapes,
-            planning_outputs,
-            options.fuse_cached_attention,
-            options.numeric_policy,
-            leaf_formats,
-            &Executes::CPU,
-        )
-    } else {
-        bind::bind_unfused(
-            program,
-            shapes,
-            planning_outputs,
-            options.numeric_policy,
-            leaf_formats,
-        )
-    }?;
-    bind::correct_packed_matmul_layouts(&mut bound)?;
-    for op in &mut bound {
-        op.cpu_packed_dot = bind::packed_dot_schedule(op, options.numeric_policy, &Executes::CPU);
-    }
-    Ok(bound)
 }
 
 pub(super) fn assemble_step(
@@ -1880,38 +1605,6 @@ fn cpu_tensor_envelope(
     checked_tensor_add(owned_bytes, maximum_workspace, NodeId(0))
 }
 
-/// [`evaluate_quantized`]'s counterpart for binding by name instead of
-/// position — the same resolution loop: walk `program`'s [`Op::Input`]
-/// nodes in order, look each one's name up in `named`, and hand the
-/// resolved positional `blocks: &[QuantizedBlock]` straight to
-/// [`evaluate_quantized`]. [`evaluate_named_with_binder`] no longer routes through
-/// here (see that function's own doc: it reaches `evaluate_named_via_arena`
-/// (private) directly, since it only ever has
-/// `Float32` blocks to hand this loop) — this function remains the entry
-/// point for a caller mixing in a real quantized (non-`Float32`) weight
-/// block, a capability [`StaticArena`] does not carry.
-pub fn evaluate_quantized_named<'block>(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'block>)],
-    outputs: &[NodeId],
-) -> Result<Evaluated, TensorError> {
-    let mut pools = BufferPools::default();
-    let mut validated_weight_nodes: Option<BTreeSet<NodeId>> = None;
-    evaluate_quantized_named_with_scratch(
-        program,
-        symbols,
-        named,
-        outputs,
-        &mut pools,
-        &mut validated_weight_nodes,
-    )
-}
-
-/// [`evaluate_quantized_named`]'s counterpart to
-/// [`evaluate_quantized_with_scratch`] — the same name-to-[`Op::Input`]
-/// resolution loop, handing the resolved positional `blocks` and both
-/// caller-carried pools straight through rather than duplicating either
 /// Resolves a name-keyed block set into the positional order a program's
 /// [`Op::Input`] nodes appear in.
 ///
@@ -1978,13 +1671,14 @@ pub fn resolve_named_blocks_with_experts<'block>(
 }
 
 /// evaluator's body a third time.
-pub fn evaluate_quantized_named_with_scratch<'block>(
+pub fn evaluate_quantized_named_with_scratch_with_binder<'block>(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, QuantizedBlock<'block>)],
     outputs: &[NodeId],
     pools: &mut BufferPools,
     validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     // this name resolution runs before `evaluate_quantized`'s own setup
     // timer starts, so it is invisible to every counter that function
@@ -1998,75 +1692,27 @@ pub fn evaluate_quantized_named_with_scratch<'block>(
     let blocks = resolve_named_blocks(program, named)?;
     #[cfg(feature = "instrument")]
     instrument::record_evaluate_quantized_resolve(instrument::elapsed_ticks(resolve_started));
-    evaluate_quantized_with_scratch(
+    evaluate_quantized_with_scratch_impl_with_fusion(
         program,
         symbols,
         &blocks,
         outputs,
         pools,
         validated_weight_nodes,
+        false,
+        None,
+        true,
+        binder,
     )
 }
 
-/// [`evaluate_quantized_named_with_scratch`]'s exact-activation counterpart
-/// -- see [`evaluate_quantized_exact`] for why this path exists. The
-/// caller-facing seam a serving-config-level `exact_activations` toggle
-/// (`proxima-model-interop`'s cross-backend quality harness) reaches
-/// through, since a real forward step binds its weights by name, never by
-/// position.
-pub fn evaluate_quantized_named_exact_with_scratch<'block>(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'block>)],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-) -> Result<Evaluated, TensorError> {
-    let blocks = resolve_named_blocks(program, named)?;
-    evaluate_quantized_exact_with_scratch(
-        program,
-        symbols,
-        &blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-    )
-}
-
-/// [`evaluate_quantized_named_with_scratch`] plus
-/// [`evaluate_quantized_with_scratch_and_experts`]'s `expert_sources` -- the
+/// [`evaluate_quantized_named_with_scratch_with_binder`] plus
+/// `expert_sources` -- the
 /// entry point `proxima-model-interop`'s decode loop calls once it has a
 /// `LoadedModel`-owned `ExpertSlab` to snapshot for the step.
-pub fn evaluate_quantized_named_with_scratch_and_experts<'block>(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'block>)],
-    outputs: &[NodeId],
-    pools: &mut BufferPools,
-    validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
-    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-) -> Result<Evaluated, TensorError> {
-    let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
-    evaluate_quantized_with_scratch_and_experts(
-        program,
-        symbols,
-        &blocks,
-        outputs,
-        pools,
-        validated_weight_nodes,
-        expert_sources,
-    )
-}
-
-/// [`evaluate_quantized_named_with_scratch_and_experts`] plus an explicit
-/// `fuse_cached_attention` bool routed to [`bind::bind_with_fusion`] --
-/// lets a caller comparing the fused and unfused CPU arm of the SAME
-/// `outputs` (the attention parity cross-check in `proxima-model-interop`'s
-/// decode loop) select the arm through this parameter instead of the
-/// process-global `PROXIMA_DISABLE_CACHED_ATTENTION_FUSION` env var.
-// the bool mirrors bind_with_fusion's own positional flag; bundling it would mint a type
+// the seven of the plain entry point plus the binder; bundling them would mint a type
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_quantized_named_with_scratch_and_experts_with_fusion<'block>(
+pub fn evaluate_quantized_named_with_scratch_and_experts_with_binder<'block>(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, QuantizedBlock<'block>)],
@@ -2074,7 +1720,7 @@ pub fn evaluate_quantized_named_with_scratch_and_experts_with_fusion<'block>(
     pools: &mut BufferPools,
     validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-    fuse_cached_attention: bool,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
     evaluate_quantized_with_scratch_impl_with_fusion(
@@ -2086,14 +1732,18 @@ pub fn evaluate_quantized_named_with_scratch_and_experts_with_fusion<'block>(
         validated_weight_nodes,
         false,
         expert_sources,
-        fuse_cached_attention,
+        true,
+        binder,
     )
 }
 
-/// [`evaluate_quantized_named_with_scratch_and_experts`]'s exact-activation
-/// counterpart, exactly as [`evaluate_quantized_named_exact_with_scratch`]
-/// is to [`evaluate_quantized_named_with_scratch`].
-pub fn evaluate_quantized_named_exact_with_scratch_and_experts<'block>(
+/// [`evaluate_quantized_named_with_scratch_and_experts_with_binder`]'s exact-activation
+/// counterpart: the CPU's `Q4_K`/`Q5_K`/`Q6_K` dots run their exact
+/// dequantize-then-fold kernels instead of the int8 activation-quantized fast path, so a
+/// cross-backend parity harness compares against a CPU reference that is also exact.
+// the seven of the plain entry point plus the binder; bundling them would mint a type
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_quantized_named_exact_with_scratch_and_experts_with_binder<'block>(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, QuantizedBlock<'block>)],
@@ -2101,16 +1751,20 @@ pub fn evaluate_quantized_named_exact_with_scratch_and_experts<'block>(
     pools: &mut BufferPools,
     validated_weight_nodes: &mut Option<BTreeSet<NodeId>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
+    binder: StageBinder,
 ) -> Result<Evaluated, TensorError> {
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
-    evaluate_quantized_exact_with_scratch_and_experts(
+    evaluate_quantized_with_scratch_impl_with_fusion(
         program,
         symbols,
         &blocks,
         outputs,
         pools,
         validated_weight_nodes,
+        true,
         expert_sources,
+        true,
+        binder,
     )
 }
 

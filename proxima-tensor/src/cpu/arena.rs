@@ -349,14 +349,14 @@ pub fn evaluate_with_binder(
 /// buffer reuse, law 6∘5 weight packing, and dead/static-node skip, all
 /// reached through a bounded process-wide cache (`ARENA_CACHE`/
 /// `checkout_arena`, both private) rather than a caller-owned handle.
-/// `evaluate_quantized_named`/[`evaluate_quantized_with_scratch`] remain the
+/// `evaluate_quantized_named`/`evaluate_quantized_with_scratch` remain the
 /// entry point for a caller that mixes in real quantized weight blocks — a
 /// capability [`StaticArena`] does not carry — but this function never
 /// reaches that loop, since it never has anything but `Float32` blocks to
 /// hand it.
 ///
 /// `peak_live_buffers()` on the result is the plan's retirement-schedule
-/// high-water mark, counted the way [`evaluate_quantized_named`] counts it,
+/// high-water mark, counted the way `evaluate_quantized_named` counts it,
 /// so the f32 and packed loops report the same number for one program.
 ///
 /// `binder` is the [`StageBinder`] every evaluator entry takes as its trailing parameter, so one

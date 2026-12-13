@@ -3,7 +3,7 @@ use super::*;
 /// The stage binder every cpu evaluator entry takes as its trailing parameter: shapes, planning
 /// outputs, step options and leaf formats in, bound ops out. The contract is that it returns
 /// final, layout-corrected ops, so no caller corrects them again; `cpu_step_binder` in `omega`
-/// meets it through `bind_and_lower` and `finish_bound`, and [`bind_step_ops`] meets it for tests.
+/// meets it through `bind_and_lower` and `finish_bound`, and the test oracle's `bind_step_ops` meets it for tests.
 pub type StageBinder = fn(
     &[Op],
     &shape::Shapes,
@@ -28,7 +28,7 @@ pub(super) struct PlanState {
 
 /// A CPU step that is bound once per structural class and executed many times.
 ///
-/// [`evaluate_quantized_named_with_scratch_and_experts`] re-runs `infer`, `bind`,
+/// [`evaluate_quantized_named_with_scratch_and_experts_with_binder`] re-runs `infer`, `bind`,
 /// the retirement schedule and the fusion schedules on every call. This type keeps
 /// that work between calls: a call with the same program key, outputs and weight
 /// kinds reuses it outright when the symbols are unchanged, and patches only the
@@ -57,24 +57,20 @@ pub struct CpuStepPlan {
     finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 }
 
-impl Default for CpuStepPlan {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CpuStepPlan {
+    /// A plan whose kernels run under `numeric_policy` and whose full binds run `binder`; `finish`
+    /// then sees the bound ops of every full bind and of every refit patch, before the step is
+    /// assembled. Its steps BIND bit exact plus the policy's `flash_narrowing` (so a caller that
+    /// grants the f32 online attention gets the arithmetic a gpu binds); `reassociation` and
+    /// `approx_functions` reach the kernels only, exactly as
+    /// `evaluate_quantized_named_with_kernel_policy` splits them for a one-shot step. Omega's
+    /// `cpu_step_plan` supplies the shared stage's binder and finish.
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_numeric_policy(NumericPolicy::bit_exact())
-    }
-
-    /// A plan whose kernels run under `numeric_policy`. Its steps BIND bit exact plus the
-    /// policy's `flash_narrowing` (so a caller that grants the f32 online attention gets the
-    /// arithmetic a gpu binds); `reassociation` and `approx_functions` reach the kernels only,
-    /// exactly as `evaluate_quantized_named_with_kernel_policy` splits them for a one-shot step.
-    #[must_use]
-    pub fn with_numeric_policy(numeric_policy: NumericPolicy) -> Self {
+    pub fn new_bound(
+        numeric_policy: NumericPolicy,
+        binder: StageBinder,
+        finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
+    ) -> Self {
         Self {
             numeric_policy,
             state: None,
@@ -82,8 +78,8 @@ impl CpuStepPlan {
             refits: 0,
             refusals: 0,
             seed: None,
-            binder: bind_step_ops,
-            finish: finish_step_ops,
+            binder,
+            finish,
         }
     }
 
@@ -116,20 +112,6 @@ impl CpuStepPlan {
         }
     }
 
-    /// Replaces how this plan binds. `binder` runs on every full bind in place of
-    /// [`bind_step_ops`]; `finish` then sees the bound ops of every full bind and of every
-    /// refit patch, before the step is assembled. The defaults are [`bind_step_ops`] and the layout correction it ends with.
-    #[must_use]
-    pub fn with_binder(
-        mut self,
-        binder: StageBinder,
-        finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
-    ) -> Self {
-        self.binder = binder;
-        self.finish = finish;
-        self
-    }
-
     /// The policy the binder sees: a rewrite the kernel policy permits must not change which ops bind.
     fn bind_policy(&self) -> NumericPolicy {
         NumericPolicy::bit_exact()
@@ -159,7 +141,7 @@ impl CpuStepPlan {
     /// plan never serves a different one. `shape` is `(symbols, outputs)`.
     ///
     /// # Errors
-    /// Whatever [`evaluate_quantized_named_with_scratch_and_experts`] rejects.
+    /// Whatever [`evaluate_quantized_named_with_scratch_and_experts_with_binder`] rejects.
     pub fn execute(
         &mut self,
         program: (&[Op], u64),
@@ -691,7 +673,8 @@ mod tests {
     fn a_plan_with_supplied_hooks_binds_and_refits_exactly_as_the_default_plan_does() {
         let (program, _, sum) = matmul();
         let mut default_plan = CpuStepPlan::new();
-        let mut hooked_plan = CpuStepPlan::new().with_binder(counting_binder, counting_finish);
+        let mut hooked_plan =
+            CpuStepPlan::new_bound(NumericPolicy::bit_exact(), counting_binder, counting_finish);
 
         for rows in [3, 5] {
             let expected =

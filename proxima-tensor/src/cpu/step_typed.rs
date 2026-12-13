@@ -8,7 +8,7 @@ pub type TypedFeeds<'feed> = &'feed [(&'feed str, &'feed TypedBuffer)];
 
 impl CpuStepPlan {
     /// [`Self::execute`] with some inputs fed as [`TypedBuffer`]s, the typed feeds
-    /// [`evaluate_named_exact`] takes: a feed is held in its own element row, never narrowed to a
+    /// `evaluate_named_exact` takes: a feed is held in its own element row, never narrowed to a
     /// word, so an integer past the word's significand reaches an integer row as it is. A typed
     /// buffer whose dtype is not its leaf's, or whose name no leaf carries, is refused by name.
     ///

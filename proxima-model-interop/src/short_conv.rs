@@ -16,9 +16,10 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use omega::cpu_step::cpu_step_binder;
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
-use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized_named_with_scratch};
+use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized_named_with_scratch_with_binder};
 use proxima_tensor::op::{NodeId, Op};
 use proxima_tensor::spec::{LayerSchedule, ModelDescriptor};
 
@@ -329,13 +330,14 @@ pub fn short_conv_forward_values(
     let mut outputs: Vec<NodeId> = vec![logits_root];
     outputs.extend_from_slice(extra_node_ids);
 
-    let evaluated = evaluate_quantized_named_with_scratch(
+    let evaluated = evaluate_quantized_named_with_scratch_with_binder(
         &program,
         &symbols,
         &named_blocks,
         &outputs,
         &mut free_buffers,
         &mut validated_weight_nodes,
+        cpu_step_binder,
     )?;
 
     let (logits, _shape) = evaluated
