@@ -362,6 +362,7 @@ fn tract_record_timing_has_b1_and_b32_cells_with_3_warmup_and_5_timed_passes_eac
 }
 
 const CPU_TOLERANCE: f32 = 1e-5;
+#[cfg(feature = "metal")]
 const METAL_TOLERANCE: f32 = 1e-3;
 const OUTPUT_NAME: &str = "last_hidden_state";
 const UNIT_NORM_TOLERANCE: f32 = 1e-6;
@@ -375,6 +376,7 @@ enum MaskPolicy {
 #[derive(Clone, Copy)]
 enum Target {
     Cpu,
+    #[cfg(feature = "metal")]
     Metal,
 }
 
@@ -382,6 +384,7 @@ impl Target {
     fn label(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
+            #[cfg(feature = "metal")]
             Self::Metal => "metal",
         }
     }
@@ -389,6 +392,7 @@ impl Target {
     fn path_target(self) -> shared_path::Target {
         match self {
             Self::Cpu => shared_path::Target::CPU,
+            #[cfg(feature = "metal")]
             Self::Metal => shared_path::Target::METAL,
         }
     }
