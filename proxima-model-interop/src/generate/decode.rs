@@ -173,12 +173,18 @@ where
 /// A verify step's evaluation kept past its readout: the nodes evaluated, how
 /// many positions the program ran, how many the caches advanced by, and per
 /// recurrent layer its index, `qkv_mixed` root, per-row state roots and the
-/// convolution history from before the step.
+/// convolution and stage histories from before the step.
 type RetainedVerify<Value> = (
     Evaluated,
     usize,
     usize,
-    Vec<(usize, NodeId, Vec<NodeId>, RollingHistory<Value>)>,
+    Vec<(
+        usize,
+        NodeId,
+        Vec<NodeId>,
+        RollingHistory<Value>,
+        RollingHistory<Value>,
+    )>,
 );
 
 /// The request-level `draft_n`/`draft_n_accepted` event: llama-server's own
@@ -755,9 +761,12 @@ impl<'file> LoadedModel<'file> {
         // ([`LayerCacheNames::SharedFromLayer`]'s own doc).
         let mut layer_cache_kinds: Vec<DeclaredCacheKind> =
             Vec::with_capacity(self.layer_roots.len());
+        let mut stage_histories: Vec<Option<String>> =
+            Vec::with_capacity(self.layer_roots.len());
         for (layer, roots) in self.layer_roots.iter().enumerate() {
             let bound = bound_cache_kind(roots);
             let declared = declared_cache_kind(&program_input_names, layer);
+            stage_histories.push(stage_history_leaf(&program_input_names, roots, layer)?);
             match (bound, declared) {
                 (DeclaredCacheKind::SharedFromLayer, None) => {
                     // by design: this layer reads a donor layer's own
@@ -803,6 +812,7 @@ impl<'file> LoadedModel<'file> {
                 DeclaredCacheKind::Ssm => LayerCacheNames::Ssm {
                     conv_history: alloc::format!("ssm_cache.{layer}.conv_history"),
                     state: alloc::format!("ssm_cache.{layer}.state"),
+                    stage_history: stage_histories[layer].clone(),
                 },
                 DeclaredCacheKind::SharedFromLayer => LayerCacheNames::SharedFromLayer,
             })
@@ -893,25 +903,30 @@ impl<'file> LoadedModel<'file> {
                     LayerCacheNames::Ssm {
                         conv_history,
                         state,
+                        stage_history,
                     },
                     LayerPadRowWidths::Ssm {
                         conv_history_len,
                         state_len,
+                        stage_history_len,
                     },
                 ) => {
                     #[cfg(feature = "instrument")]
                     debug!(
                         conv_history_name = %conv_history,
                         state_name = %state,
+                        stage_history_name = ?stage_history,
                         conv_history_len = *conv_history_len,
                         state_len = *state_len,
+                        stage_history_len = *stage_history_len,
                         "ssm cache seeded at its program-declared shape"
                     );
                     #[cfg(not(feature = "instrument"))]
-                    let _ = (conv_history, state);
+                    let _ = (conv_history, state, stage_history);
                     Ok(LayerCacheState::Ssm(SsmLayerCache::new(
                         *conv_history_len,
                         *state_len,
+                        *stage_history_len,
                     )))
                 }
                 (LayerCacheNames::SharedFromLayer, LayerPadRowWidths::SharedFromLayer) => {
@@ -4134,6 +4149,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             LayerCacheState::Ssm(cache) => {
                                 host_slice_bytes(cache.conv_history.as_slice())
                                     + host_slice_bytes(&cache.state)
+                                    + host_slice_bytes(cache.stage_history.as_slice())
                             }
                             LayerCacheState::SharedFromLayer => 0,
                         })
@@ -6013,6 +6029,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                             *qkv_mixed,
                                             per_position_state_out.clone(),
                                             cache.conv_history.clone(),
+                                            cache.stage_history.clone(),
                                         ));
                                         let retained_elements =
                                             emitted.len() * (qkv_data.len() / new_count);
@@ -6626,7 +6643,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             }
             if let Some((evaluated, forwarded, positions, resumes)) = retained_verify.take() {
                 let kept = forwarded - undelivered;
-                for (layer, qkv_root, state_roots, history) in resumes {
+                for (layer, qkv_root, state_roots, conv_history, stage_history) in resumes {
                     if let (
                         LayerPadRowWidths::Ssm {
                             conv_history_len, ..
@@ -6641,7 +6658,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         let (qkv_data, _) = evaluated
                             .get(qkv_root)
                             .ok_or(InteropError::MissingEvaluatedNode { node: qkv_root })?;
-                        cache.conv_history = history;
+                        cache.conv_history = conv_history;
+                        cache.stage_history = stage_history;
                         cache.advance(
                             &qkv_data[..kept * (qkv_data.len() / positions)],
                             state_data,

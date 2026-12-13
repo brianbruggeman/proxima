@@ -292,7 +292,7 @@ mod tests {
     fn prefix_state_file_refuses_layers_without_row_planes() {
         let state = PrefixState {
             ids: vec![2],
-            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(2, 2))],
+            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(2, 2, 0))],
             cached_len: 1,
         };
         let mut out = Vec::new();

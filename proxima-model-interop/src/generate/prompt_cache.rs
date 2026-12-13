@@ -435,9 +435,11 @@ impl PrefixState {
                     float_bytes(&[cache.history.capacity()])
                         + cache.roll_indices.capacity() * size_of::<i32>()
                 }
-                LayerCacheState::Ssm(cache) => {
-                    float_bytes(&[cache.conv_history.capacity(), cache.state.capacity()])
-                }
+                LayerCacheState::Ssm(cache) => float_bytes(&[
+                    cache.conv_history.capacity(),
+                    cache.state.capacity(),
+                    cache.stage_history.capacity(),
+                ]),
                 LayerCacheState::SharedFromLayer => 0,
             })
             .sum();
@@ -3113,12 +3115,13 @@ mod tests {
     fn a_recurrent_layer_blocks_any_rewind_but_not_an_extension() {
         let mut state = PrefixState {
             ids: vec![1, 2, 3, 4],
-            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(4, 4))],
+            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(4, 4, 0))],
             cached_len: 4,
         };
         let widths = vec![LayerPadRowWidths::Ssm {
             conv_history_len: 4,
             state_len: 4,
+            stage_history_len: 0,
         }];
 
         assert_eq!(

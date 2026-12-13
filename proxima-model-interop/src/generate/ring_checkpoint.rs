@@ -123,7 +123,8 @@ impl RingCheckpoint {
 fn fixed_layer_bytes(cache: &LayerCacheState) -> usize {
     match cache {
         LayerCacheState::Ssm(ssm) => {
-            (ssm.conv_history.capacity() + ssm.state.capacity()) * size_of::<f32>()
+            (ssm.conv_history.capacity() + ssm.state.capacity() + ssm.stage_history.capacity())
+                * size_of::<f32>()
         }
         LayerCacheState::ShortConv(short_conv) => {
             short_conv.history.capacity() * size_of::<f32>()
@@ -394,7 +395,7 @@ mod tests {
     fn a_checkpoint_is_refused_for_state_a_window_of_rows_cannot_restore() {
         let recurrent = PrefixState {
             ids: vec![1, 2, 3],
-            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(4, 4))],
+            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(4, 4, 0))],
             cached_len: 3,
         };
         let empty = PrefixState {
@@ -432,6 +433,7 @@ mod tests {
             LayerPadRowWidths::Ssm {
                 conv_history_len: 4,
                 state_len: 3,
+                stage_history_len: 2,
             },
             LayerPadRowWidths::DenseAttention {
                 even_odd_row: 2,
@@ -443,8 +445,9 @@ mod tests {
 
     #[test]
     fn speculative_checkpoint_restores_recurrent_and_dense_without_a_ring() {
-        let mut recurrent = SsmLayerCache::new(4, 3);
+        let mut recurrent = SsmLayerCache::new(4, 3, 2);
         recurrent.conv_history.replace_from(&[4.0, 5.0, 6.0, 7.0]);
+        recurrent.stage_history.replace_from(&[1.0, 2.0]);
         recurrent.state.copy_from_slice(&[10.0, 20.0, 30.0]);
         let mut branch = PrefixState {
             ids: vec![1, 2],
@@ -458,7 +461,7 @@ mod tests {
         let checkpoint = RingCheckpoint::capture_for_speculation(&branch)
             .expect("a recurrent and dense branch can rewind without a ring");
         assert_eq!(checkpoint.position(), 2);
-        assert_eq!(checkpoint.byte_len(), 7 * size_of::<f32>());
+        assert_eq!(checkpoint.byte_len(), 9 * size_of::<f32>());
         match &mut branch.layer_caches[0] {
             LayerCacheState::Ssm(cache) => cache.advance(&[8.0, 9.0], &[40.0, 50.0, 60.0], 4),
             _ => panic!("the first fixture layer is recurrent"),
@@ -474,6 +477,7 @@ mod tests {
         match &branch.layer_caches[0] {
             LayerCacheState::Ssm(cache) => {
                 assert_eq!(cache.conv_history.as_slice(), [4.0, 5.0, 6.0, 7.0]);
+                assert_eq!(cache.stage_history.as_slice(), [1.0, 2.0]);
                 assert_eq!(cache.state, [10.0, 20.0, 30.0]);
             }
             _ => panic!("the restored first layer remains recurrent"),
@@ -527,7 +531,7 @@ mod tests {
         let mut branch = PrefixState {
             ids: Vec::new(),
             layer_caches: vec![
-                LayerCacheState::Ssm(SsmLayerCache::new(4, 3)),
+                LayerCacheState::Ssm(SsmLayerCache::new(4, 3, 2)),
                 LayerCacheState::DenseAttention(dense_layer(0)),
             ],
             cached_len: 0,
@@ -550,6 +554,7 @@ mod tests {
         match &branch.layer_caches[0] {
             LayerCacheState::Ssm(cache) => {
                 assert_eq!(cache.conv_history.as_slice(), [0.0; 4]);
+                assert_eq!(cache.stage_history.as_slice(), [0.0; 2]);
                 assert_eq!(cache.state, [0.0; 3]);
             }
             _ => panic!("the restored fixture layer is recurrent"),

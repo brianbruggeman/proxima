@@ -190,7 +190,7 @@ fn tier_disk_drops_an_entry_whose_layers_have_no_row_planes() {
     let ssm = CacheEntry::new(
         PrefixState {
             ids: TRACE_E.to_vec(),
-            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(2, 2))],
+            layer_caches: vec![LayerCacheState::Ssm(SsmLayerCache::new(2, 2, 0))],
             cached_len: TRACE_E.len(),
         },
         base_key(),

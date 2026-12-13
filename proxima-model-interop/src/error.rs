@@ -934,6 +934,20 @@ pub enum InteropError {
         expected: &'static [&'static str],
     },
 
+    /// `layer`'s `crate::lowering::BoundProgram::layer_roots` entry carries
+    /// the stage's conv input (`stage_conv_input`) exactly when the program
+    /// declares its `ple_cache.{layer}.conv_history` `Op::Input` leaf -- one
+    /// without the other means the decode loop would either never feed a
+    /// declared stage leaf or feed a leaf no op reads.
+    #[error(
+        "layer {layer} stage history mismatch: layer_roots carries the stage conv input {carries}, program declares ple_cache.{layer}.conv_history {declares}"
+    )]
+    StageHistoryLeafMismatch {
+        layer: usize,
+        carries: bool,
+        declares: bool,
+    },
+
     /// `crate::expert_slab::ExpertSlab::page_expert`/`evict_expert` was
     /// called while a decode step was in progress -- the slab's own borrow
     /// contract (`ExpertSlab`'s doc: an `ExpertSource` snapshot is valid for

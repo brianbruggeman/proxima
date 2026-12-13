@@ -1111,7 +1111,7 @@ mod tests {
         let mut recurrent = state(30);
         recurrent
             .layer_caches
-            .push(LayerCacheState::Ssm(SsmLayerCache::new(4, 4)));
+            .push(LayerCacheState::Ssm(SsmLayerCache::new(4, 4, 0)));
 
         assert!(state(30).rows_are_movable());
         assert!(!recurrent.rows_are_movable());

@@ -2255,13 +2255,15 @@ impl<Value: Copy + Default> RollingHistory<Value> {
 pub(super) struct SsmLayerCache<Value = f32> {
     pub(super) conv_history: RollingHistory<Value>,
     pub(super) state: Vec<Value>,
+    pub(super) stage_history: RollingHistory<Value>,
 }
 
 impl<Value: Copy + Default> SsmLayerCache<Value> {
-    pub(super) fn new(conv_history_len: usize, state_len: usize) -> Self {
+    pub(super) fn new(conv_history_len: usize, state_len: usize, stage_history_len: usize) -> Self {
         Self {
             conv_history: RollingHistory::zeroed(conv_history_len),
             state: alloc::vec![Value::default(); state_len],
+            stage_history: RollingHistory::zeroed(stage_history_len),
         }
     }
 
@@ -2295,7 +2297,8 @@ impl SsmLayerCache {
         &'cache self,
         conv_history_name: &'cache str,
         state_name: &'cache str,
-    ) -> [(&'cache str, QuantizedBlock<'cache>); 2] {
+        stage_history_name: Option<&'cache str>,
+    ) -> impl Iterator<Item = (&'cache str, QuantizedBlock<'cache>)> + 'cache {
         [
             (
                 conv_history_name,
@@ -2303,6 +2306,11 @@ impl SsmLayerCache {
             ),
             (state_name, QuantizedBlock::Float32(self.state.as_slice())),
         ]
+        .into_iter()
+        .chain(
+            stage_history_name
+                .map(|name| (name, QuantizedBlock::from(self.stage_history.as_slice()))),
+        )
     }
 }
 
@@ -2448,8 +2456,10 @@ pub(super) fn layer_cache_checksum(cache: &LayerCacheState) -> (usize, f64) {
         ),
         LayerCacheState::ShortConv(cache) => (cache.history.len(), sum_abs(&cache.history)),
         LayerCacheState::Ssm(cache) => (
-            cache.conv_history.len() + cache.state.len(),
-            sum_abs(cache.conv_history.as_slice()) + sum_abs(&cache.state),
+            cache.conv_history.len() + cache.state.len() + cache.stage_history.len(),
+            sum_abs(cache.conv_history.as_slice())
+                + sum_abs(&cache.state)
+                + sum_abs(cache.stage_history.as_slice()),
         ),
         LayerCacheState::SharedFromLayer => (0, 0.0),
     }
@@ -2519,6 +2529,7 @@ pub(super) enum LayerCacheNames {
     Ssm {
         conv_history: String,
         state: String,
+        stage_history: Option<String>,
     },
     ShortConv {
         history: String,
@@ -2622,6 +2633,142 @@ pub(super) fn declared_cache_kind(
         Some(DeclaredCacheKind::Ssm)
     } else {
         None
+    }
+}
+
+/// The stage's conv-history leaf name for `layer`: `Some` exactly when
+/// `roots` carries the stage's conv input and the program declares the leaf.
+/// Either alone is a bind defect -- the decode loop would never feed a
+/// declared stage leaf, or feed one no op reads.
+///
+/// # Errors
+///
+/// [`InteropError::StageHistoryLeafMismatch`] naming the layer when the two
+/// disagree.
+pub(super) fn stage_history_leaf(
+    program_input_names: &BTreeSet<&str>,
+    roots: &LayerCacheRoots,
+    layer: usize,
+) -> Result<Option<String>, InteropError> {
+    let leaf = alloc::format!("ple_cache.{layer}.conv_history");
+    let declares = program_input_names.contains(leaf.as_str());
+    let carries = matches!(roots, LayerCacheRoots::Ssm { stage_conv_input: Some(_), .. });
+    if declares != carries {
+        return Err(InteropError::StageHistoryLeafMismatch {
+            layer,
+            carries,
+            declares,
+        });
+    }
+    Ok(declares.then_some(leaf))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod stage_history_tests {
+    use super::*;
+
+    fn stage_program(layer: usize) -> Vec<Op> {
+        let dtype = crate::transform::DEFAULT_PLAIN_DTYPE;
+        vec![Op::Input {
+            dtype,
+            shape: vec![Extent::Static(2), Extent::Static(3)],
+            name: Some(alloc::format!("ple_cache.{layer}.conv_history")),
+        }]
+    }
+
+    fn stage_roots(stage_conv_input: Option<NodeId>) -> LayerCacheRoots {
+        LayerCacheRoots::Ssm {
+            qkv_mixed: NodeId(0),
+            state_out: NodeId(0),
+            per_position_state_out: Vec::new(),
+            stage_conv_input,
+        }
+    }
+
+    #[test]
+    fn a_stage_layer_feeds_a_zeroed_stage_history_by_name() {
+        let layer = 3;
+        let leaf = alloc::format!("ple_cache.{layer}.conv_history");
+        let program = stage_program(layer);
+        let names = LayerCacheNames::Ssm {
+            conv_history: String::from("conv"),
+            state: String::from("state"),
+            stage_history: Some(leaf.clone()),
+        };
+        let LayerPadRowWidths::Ssm {
+            stage_history_len, ..
+        } = layer_pad_row_widths(&program, &names)
+        else {
+            panic!("an ssm name set sizes an ssm row");
+        };
+        assert_eq!(stage_history_len, 2 * 3, "the leaf's total elements");
+
+        let cache = SsmLayerCache::new(0, 0, stage_history_len);
+        assert_eq!(cache.stage_history.as_slice(), [0.0; 6]);
+        let blocks: Vec<_> = cache.named_blocks("conv", "state", Some(&leaf)).collect();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[2].0, leaf.as_str());
+
+        let absent = LayerCacheNames::Ssm {
+            conv_history: String::from("conv"),
+            state: String::from("state"),
+            stage_history: None,
+        };
+        let LayerPadRowWidths::Ssm {
+            stage_history_len, ..
+        } = layer_pad_row_widths(&program, &absent)
+        else {
+            panic!("an ssm name set sizes an ssm row");
+        };
+        assert_eq!(stage_history_len, 0, "an absent leaf has no length");
+        assert_eq!(cache.named_blocks("conv", "state", None).count(), 2);
+    }
+
+    #[test]
+    fn a_stage_root_without_its_history_leaf_is_refused() {
+        let layer = 5;
+        let leaf = alloc::format!("ple_cache.{layer}.conv_history");
+        let declared: BTreeSet<&str> = core::iter::once(leaf.as_str()).collect();
+        let undeclared = BTreeSet::new();
+
+        let missing_leaf = stage_history_leaf(&undeclared, &stage_roots(Some(NodeId(0))), layer)
+            .expect_err("a stage root needs its declared leaf");
+        assert!(
+            matches!(
+                missing_leaf,
+                InteropError::StageHistoryLeafMismatch {
+                    layer: 5,
+                    carries: true,
+                    declares: false
+                }
+            ),
+            "{missing_leaf:?}"
+        );
+
+        let missing_root = stage_history_leaf(&declared, &stage_roots(None), layer)
+            .expect_err("a declared leaf needs its stage root");
+        assert!(
+            matches!(
+                missing_root,
+                InteropError::StageHistoryLeafMismatch {
+                    layer: 5,
+                    carries: false,
+                    declares: true
+                }
+            ),
+            "{missing_root:?}"
+        );
+
+        assert_eq!(
+            stage_history_leaf(&declared, &stage_roots(Some(NodeId(0))), layer)
+                .expect("both present"),
+            Some(leaf)
+        );
+        assert_eq!(
+            stage_history_leaf(&undeclared, &stage_roots(None), layer).expect("both absent"),
+            None
+        );
     }
 }
 
@@ -2761,6 +2908,7 @@ pub(super) enum LayerPadRowWidths {
     Ssm {
         conv_history_len: usize,
         state_len: usize,
+        stage_history_len: usize,
     },
     /// the E2B checkpoint's cross-layer shared-KV layer -- no leaf, no row width.
     SharedFromLayer,
@@ -2799,9 +2947,14 @@ pub(super) fn layer_pad_row_widths(program: &[Op], names: &LayerCacheNames) -> L
         LayerCacheNames::Ssm {
             conv_history,
             state,
+            stage_history,
         } => LayerPadRowWidths::Ssm {
             conv_history_len: cache_leaf_total_elements(program, conv_history).unwrap_or(0),
             state_len: cache_leaf_total_elements(program, state).unwrap_or(0),
+            stage_history_len: stage_history
+                .as_deref()
+                .and_then(|name| cache_leaf_total_elements(program, name))
+                .unwrap_or(0),
         },
         LayerCacheNames::SharedFromLayer => LayerPadRowWidths::SharedFromLayer,
     }
@@ -2972,11 +3125,16 @@ pub(super) fn push_kv_named_blocks<'call>(
                 LayerCacheNames::Ssm {
                     conv_history,
                     state,
+                    stage_history,
                 },
                 LayerCacheState::Ssm(cache),
                 LayerPadRowWidths::Ssm { .. },
             ) => {
-                named_blocks.extend(cache.named_blocks(conv_history, state));
+                named_blocks.extend(cache.named_blocks(
+                    conv_history,
+                    state,
+                    stage_history.as_deref(),
+                ));
             }
             (
                 LayerCacheNames::ShortConv {

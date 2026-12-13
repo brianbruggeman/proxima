@@ -812,7 +812,7 @@ pub(super) mod tests {
 
     #[test]
     fn ssm_state_replacement_preserves_fixed_capacity() {
-        let mut cache = SsmLayerCache::new(4, 3);
+        let mut cache = SsmLayerCache::new(4, 3, 0);
         let state_capacity = cache.state.capacity();
         cache.advance(&[1.0, 2.0], &[3.0, 4.0, 5.0], 4);
         assert_eq!(cache.state, vec![3.0, 4.0, 5.0]);

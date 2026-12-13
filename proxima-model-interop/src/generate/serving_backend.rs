@@ -167,7 +167,7 @@ mod tests {
         alloc::vec![
             LayerCacheState::Attention(LayerCache::test_new()),
             LayerCacheState::ShortConv(ShortConvLayerCache::new(4, 2)),
-            LayerCacheState::Ssm(SsmLayerCache::new(4, 2)),
+            LayerCacheState::Ssm(SsmLayerCache::new(4, 2, 0)),
         ]
     }
 
