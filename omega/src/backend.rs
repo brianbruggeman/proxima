@@ -3349,10 +3349,20 @@ pub fn cuda_carried_host_bytes(plan: &Plan) -> Option<u64> {
     }
 }
 
+#[cfg(feature = "cpu")]
+mod typed_feeds;
+#[cfg(feature = "cpu")]
+pub use typed_feeds::execute_plan_named_typed;
+
 #[cfg(all(test, feature = "cpu"))]
 // hand-built fixtures: an expect failure IS the test failing, same as `mod tests` below.
 #[allow(clippy::expect_used)]
 mod programmable_tests;
+
+#[cfg(all(test, feature = "cpu"))]
+// hand-built fixtures: an expect failure IS the test failing, same as `mod tests` below.
+#[allow(clippy::expect_used)]
+mod typed_tests;
 
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 // hand-built fixtures: an expect failure IS the test failing, same as `mod tests` below.

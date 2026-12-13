@@ -4,13 +4,13 @@ use super::*;
 /// packed layout it carries. Float and integer inputs carry no layout decision.
 type WeightKind = (NodeId, Codec, usize, usize);
 
-struct PlanState {
+pub(super) struct PlanState {
     program_key: u64,
     symbols: Vec<u64>,
     outputs: Vec<NodeId>,
     weight_kinds: Vec<WeightKind>,
     options: StepOptions,
-    prepared: StepPrepared,
+    pub(super) prepared: StepPrepared,
     template: Option<bind::SymbolsTemplate>,
 }
 
@@ -24,7 +24,7 @@ struct PlanState {
 /// A call whose class differs, or whose patch is refused, binds afresh.
 pub struct CpuStepPlan {
     numeric_policy: NumericPolicy,
-    state: Option<PlanState>,
+    pub(super) state: Option<PlanState>,
     binds: u64,
     refits: u64,
     refusals: u64,
@@ -172,26 +172,10 @@ impl CpuStepPlan {
         scratch: &mut BufferPools,
         expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     ) -> Result<Evaluated, TensorError> {
-        let (ops, program_key) = program;
-        let (symbols, outputs) = shape;
-        let blocks = resolve_named_blocks_with_experts(ops, named, expert_sources)?;
-        self.settle(ops, program_key, symbols, outputs, &blocks)?;
-        let state = self.state.as_ref().ok_or(TensorError::Empty)?;
-        let mut inputs = bind_step_blocks(ops, &state.prepared.shapes, &blocks, &mut scratch.1)?;
-        materialize_step_inputs(ops, &state.prepared, &mut inputs, &mut scratch.0)?;
-        run_prepared_step(
-            &state.prepared,
-            ops,
-            inputs,
-            scratch,
-            expert_sources,
-            None,
-            #[cfg(feature = "instrument")]
-            0,
-        )
+        self.execute_typed(program, shape, (named, &[]), scratch, expert_sources)
     }
 
-    fn settle(
+    pub(super) fn settle(
         &mut self,
         ops: &[Op],
         program_key: u64,

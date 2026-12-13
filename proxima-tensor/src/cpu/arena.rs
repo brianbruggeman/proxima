@@ -396,17 +396,14 @@ pub fn evaluate_named_exact(
     evaluate_named_via_arena(program, symbols, &all, (exact, outputs))
 }
 
-fn exact_input_node(
+pub(super) fn exact_input_node(
     program: &[Op],
     name: &str,
     buffer: &TypedBuffer,
 ) -> Result<NodeId, TensorError> {
-    let index = program
-        .iter()
-        .position(|leaf| matches!(leaf, Op::Input { .. }) && leaf.name() == Some(name))
-        .ok_or_else(|| TensorError::UnboundInputName(name.to_string()))?;
-    let node = NodeId(index as u32);
-    let expected = program[index].dtype();
+    let node =
+        node_named(program, name).ok_or_else(|| TensorError::UnboundInputName(name.to_string()))?;
+    let expected = program[node.0 as usize].dtype();
     match buffer.dtype() == expected {
         true => Ok(node),
         false => Err(TensorError::FormatMismatch {
@@ -2061,69 +2058,24 @@ where
     }
 }
 
-/// An input node an exact feed bound, with the word slot length it gave up when the word table
-/// cannot hold the feed exactly.
-type FedInput = (NodeId, Option<usize>);
-
-/// Binds each `exact` input into the exact table; an input whose words are not exact gives up
-/// its word slot, so a word reader is refused by [`slot_words`] naming the node instead of reading
-/// a rounded value.
 fn bind_exact_inputs(
     arena: &mut StaticArena,
     exact: &[(&str, &TypedBuffer)],
     fed: &mut Vec<FedInput>,
 ) -> Result<(), TensorError> {
-    for (name, buffer) in exact {
-        let node = arena
-            .input_names
+    let names = &arena.input_names;
+    let node_of = |name: &str| {
+        names
             .iter()
             .find(|(_, candidate)| candidate == name)
             .map(|(node, _)| *node)
-            .ok_or_else(|| TensorError::UnboundInputName((*name).to_string()))?;
-        let index = node.0 as usize;
-        let program_len = arena.buffers.len();
-        if ComputeElement::of(buffer.dtype()).is_wide()
-            && hold_wide(&mut arena.wide, program_len, index, buffer)
-        {
-            fed.push((node, None));
-            continue;
-        }
-        let slot = arena
-            .exact
-            .get_mut(index)
-            .ok_or(TensorError::SlotMissing { node })?;
-        *slot = Some((*buffer).clone());
-        let given_up = match buffer.words_are_exact() {
-            true => None,
-            false => arena.buffers[index].take().map(|words| words.len()),
-        };
-        fed.push((node, given_up));
-    }
-    Ok(())
-}
-
-/// Holds a wide-row `buffer` in the wide table, where the wide row reads its inputs, instead of
-/// the exact table: the wide table is the one a wide node's reader consults. `false` when the
-/// buffer is not the table's element.
-fn hold_wide<E: Element>(
-    wide: &mut Vec<Option<Cow<'static, [E]>>>,
-    program_len: usize,
-    index: usize,
-    buffer: &TypedBuffer,
-) -> bool {
-    let Some(values) = E::unwrap_block(buffer) else {
-        return false;
     };
-    if wide.is_empty() {
-        wide.resize(program_len, None);
-    }
-    match wide.get_mut(index) {
-        Some(slot) => {
-            *slot = Some(Cow::Owned(values.to_vec()));
-            true
-        }
-        None => false,
-    }
+    let tables = (
+        arena.buffers.as_mut_slice(),
+        arena.exact.as_mut_slice(),
+        &mut arena.wide,
+    );
+    bind_typed_inputs(tables, node_of, exact, fed)
 }
 
 /// Puts every exact-fed input's word slot back and empties its exact slot, so the cached arena

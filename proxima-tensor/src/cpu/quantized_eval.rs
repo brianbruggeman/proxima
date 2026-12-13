@@ -566,6 +566,9 @@ pub(super) struct StepInputs<'call> {
     /// The exact sibling of `buffers`, indexed by node: a node held here is in
     /// no word slot.
     pub(super) exact: Vec<Option<TypedBuffer>>,
+    /// Typed feeds bound by name when the step starts: they land in the exact or wide table, which
+    /// only the running step owns.
+    pub(super) typed: Vec<(&'call str, &'call TypedBuffer)>,
     quantized_weights: BTreeMap<NodeId, QuantizedBlock<'call>>,
 }
 
@@ -799,6 +802,7 @@ pub(super) fn bind_step_blocks<'call>(
     Ok(StepInputs {
         buffers,
         exact,
+        typed: Vec::new(),
         quantized_weights,
     })
 }
@@ -1002,8 +1006,17 @@ pub(super) fn run_prepared_step(
     let StepInputs {
         mut buffers,
         mut exact,
+        typed,
         quantized_weights,
     } = inputs;
+    let mut wide = Vec::new();
+    let mut fed = Vec::new();
+    bind_typed_inputs(
+        (&mut buffers[..], &mut exact[..], &mut wide),
+        |name| node_named(program, name),
+        &typed,
+        &mut fed,
+    )?;
     let StepPrepared {
         shapes,
         root,
@@ -1099,7 +1112,6 @@ pub(super) fn run_prepared_step(
     // hits/step (ROW 140's own measured hit count).
     #[cfg(feature = "cohort-staged-graph")]
     let mut staged_quantize_cache: Vec<Option<Arc<[u8]>>> = vec![None; program.len()];
-    let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
     let mut position = 0usize;
     while position < resolved.len() {
         #[cfg(feature = "cohort-staged-graph")]
@@ -2148,7 +2160,7 @@ pub(super) fn evaluate_pooled(
         super::run_int8_activation_dot::quantized_activation_layouts(&resolved);
     let mut peak_live_buffers = live_count(&buffers);
     let mut live_now = peak_live_buffers;
-    let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
+    let mut wide = Vec::new();
     let mut exact: Vec<Option<TypedBuffer>> = vec![None; buffers.len()];
     let node_elements = ComputeElement::plan_nodes(program);
     for (position, computed) in resolved.iter().enumerate() {

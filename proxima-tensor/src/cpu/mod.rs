@@ -256,6 +256,8 @@ mod compute_element;
 mod exact_store;
 mod float64_island;
 mod row_elementwise;
+mod step_typed;
+mod typed_inputs;
 use crate::bind::coalesce_dims;
 pub use arena::*;
 use elementwise_matmul::*;
@@ -270,6 +272,7 @@ use gemm_q8_0_act::*;
 pub use gemm_q8k::*;
 #[cfg(target_arch = "aarch64")]
 use reduce_scale_split::*;
+use typed_inputs::*;
 // every item gemm_tile exports `pub` is aarch64-gated; glob re-exporting an
 // empty pub set fails to compile on other targets. `PackedWidthPanels` stays
 // `pub(super)` on every target (one `run_reduce` signature everywhere), so
@@ -282,6 +285,7 @@ pub use quantized_eval::*;
 pub use run_node::*;
 pub use run_reduce_scan::*;
 pub use step_plan::{CpuStepPlan, probe_kv_padding, probe_kv_padding_for};
+pub use step_typed::{NamedBlocks, TypedFeeds};
 pub use typed_eval::*;
 use width_kernels::*;
 
@@ -299,6 +303,8 @@ mod tests;
 mod bitcast_tests;
 #[cfg(test)]
 mod exact_feed_tests;
+#[cfg(test)]
+mod typed_step_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
