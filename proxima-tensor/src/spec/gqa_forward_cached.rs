@@ -1121,7 +1121,7 @@ pub fn append_hyper_connection_mix(
 ) -> Result<(NodeId, Option<NodeId>), TensorError> {
     let xn = hyper_connection_norm(program, x, inv_dim, eps, w_norm, dtype)?;
     let product = hyper_connection_down(program, xn, w_down_inject, streams, embedding, dtype)?;
-    let fused = hyper_connection_stream_sum(program, product, dtype)?;
+    let fused = hyper_connection_stream_contract(program, product, dtype)?;
     let (lo, inject) = hyper_connection_split(program, fused, rank, inject_rows)?;
     let lo_silu = hyper_connection_scaled_silu(program, lo, inv_hc, one, dtype)?;
     let up = hyper_connection_up(program, lo_silu, w_up, streams, embedding, dtype)?;
@@ -1228,28 +1228,22 @@ fn hyper_connection_down(
     )
 }
 
-fn hyper_connection_stream_sum(
+/// One flat contraction over the stream and embedding axes: the weight's row
+/// index is `{embedding}*h+i`, so reducing `h` and `i` separately would leave
+/// `h` an output axis the packed matmul cannot keep.
+fn hyper_connection_stream_contract(
     program: &mut Vec<Op>,
     product: NodeId,
     dtype: DType,
 ) -> Result<NodeId, TensorError> {
-    let sum_i = reduce(
+    reduce(
         program,
         dtype,
         ScalarOp::Add,
         ReduceInit::Zero,
         product,
         "shir->shir",
-        "shr->shir",
-    )?;
-    reduce(
-        program,
-        dtype,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        sum_i,
-        "shr->shr",
-        "sr->shr",
+        "sr->shir",
     )
 }
 

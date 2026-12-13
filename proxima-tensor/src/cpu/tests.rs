@@ -16640,6 +16640,156 @@ fn arena_materializes_a_packed_operand_flat_and_reads_it_at_its_packed_layout() 
     }
 }
 
+/// The hyper-connection down projection is one flat contraction of
+/// `streams * embedding` against the packed weight's rows, so a Q8_0 down
+/// weight evaluates through the packed path instead of being refused for an
+/// output axis the activation and the weight both vary along.
+#[test]
+fn a_packed_hyper_connection_down_runs_as_one_flat_matmul() {
+    let tokens = 2usize;
+    let streams = 2usize;
+    let embedding = 32usize;
+    let low_rank = 2usize;
+    let inject_rows = 2usize;
+    let columns = low_rank + inject_rows;
+    let dtype = proxima_numeric::Numerics::default()
+        .activation
+        .to_dtype()
+        .expect("the reference activation is a scalar format");
+    let x_data = random_vec(0x51, tokens * streams * embedding);
+    let w_norm_data = random_vec(0x52, embedding * streams);
+    let w_down_data = random_vec(0x53, streams * embedding * columns);
+    let w_up_data = random_vec(0x54, low_rank * streams * embedding);
+    let eps_data = vec![1e-6; tokens];
+
+    let mut program = Vec::new();
+    let x = input_leaf(
+        &mut program,
+        dtype,
+        vec![
+            Extent::Symbolic(0),
+            Extent::Static(streams as u32),
+            Extent::Static(embedding as u32),
+        ],
+        "x",
+    );
+    let w_norm = input_leaf(
+        &mut program,
+        dtype,
+        vec![
+            Extent::Static(embedding as u32),
+            Extent::Static(streams as u32),
+        ],
+        "w_norm",
+    );
+    let w_down = input_leaf(
+        &mut program,
+        dtype,
+        vec![
+            Extent::Static((streams * embedding) as u32),
+            Extent::Static(columns as u32),
+        ],
+        "w_down_inject",
+    );
+    let w_up = input_leaf(
+        &mut program,
+        dtype,
+        vec![
+            Extent::Static(low_rank as u32),
+            Extent::Static((streams * embedding) as u32),
+        ],
+        "w_up",
+    );
+    let inv_dim = count_constant(&mut program, embedding as u32);
+    let eps = crate::spec::symbolic_leaf(&mut program, dtype, "eps");
+    let streams_scalar = scalar_constant(&mut program, streams as _);
+    let inv_streams = append_elementwise(
+        &mut program,
+        dtype,
+        ScalarOp::Reciprocal,
+        &[(streams_scalar, "->")],
+    )
+    .expect("the streams reciprocal lowers");
+    let one = scalar_constant(&mut program, 1.0);
+    let (mixed, inject) = crate::spec::append_hyper_connection_mix(
+        &mut program,
+        x,
+        inv_dim,
+        eps,
+        inv_streams,
+        one,
+        w_norm,
+        w_down,
+        w_up,
+        streams as u32,
+        embedding as u32,
+        low_rank as u32,
+        inject_rows as u32,
+        dtype,
+    )
+    .expect("the hyper-connection mix lowers");
+    let inject = inject.expect("the inject form carries a down readout");
+
+    let packed_down: Vec<_> = (0..columns)
+        .flat_map(|column| w_down_data.iter().skip(column).step_by(columns).copied())
+        .collect();
+    let weight_bytes = q8_0_rows(&packed_down);
+    let decoded = q8_0_decoded(&weight_bytes, streams * embedding * columns);
+    let weight_values: Vec<_> = (0..streams * embedding)
+        .flat_map(|row| {
+            decoded
+                .iter()
+                .skip(row)
+                .step_by(streams * embedding)
+                .copied()
+        })
+        .collect();
+    let packed: [(&str, QuantizedBlock<'_>); 5] = [
+        ("x", x_data.as_slice().into()),
+        ("w_norm", w_norm_data.as_slice().into()),
+        ("w_down_inject", packed_block_over(&weight_bytes)),
+        ("w_up", w_up_data.as_slice().into()),
+        ("eps", eps_data.as_slice().into()),
+    ];
+    let reference: [(&str, QuantizedBlock<'_>); 5] = [
+        ("x", x_data.as_slice().into()),
+        ("w_norm", w_norm_data.as_slice().into()),
+        ("w_down_inject", weight_values.as_slice().into()),
+        ("w_up", w_up_data.as_slice().into()),
+        ("eps", eps_data.as_slice().into()),
+    ];
+    let outputs = [mixed, inject];
+    let symbols = [tokens as u64];
+    let packed_evaluated = evaluate_quantized_named(&program, &symbols, &packed, &outputs)
+        .expect("a packed hyper-connection down evaluates as one flat matmul");
+    let reference_evaluated = evaluate_quantized_named(&program, &symbols, &reference, &outputs)
+        .expect("the dequantized down weight evaluates");
+    for node in outputs {
+        let (packed_values, _) = packed_evaluated
+            .get(node)
+            .expect("the requested output is returned");
+        let (reference_values, _) = reference_evaluated
+            .get(node)
+            .expect("the requested output is returned");
+        let max_abs_difference = packed_values
+            .iter()
+            .zip(reference_values)
+            .map(|(packed, reference)| (packed - reference).abs())
+            .reduce(|worst, difference| worst.max(difference))
+            .unwrap_or_default();
+        let max_magnitude = reference_values
+            .iter()
+            .map(|value| value.abs())
+            .reduce(|largest, value| largest.max(value))
+            .unwrap_or_default();
+        assert!(
+            max_abs_difference <= 0.01 * max_magnitude,
+            "node {node:?}: packed Q8_0 down weight against its dequantized weight, \
+             max abs difference {max_abs_difference} over magnitude {max_magnitude}"
+        );
+    }
+}
+
 /// What `build_static_arena_with_packed` binds against what the step path binds, over the same blocks.
 fn packed_arena_and_step_binds(
     program: &[Op],
