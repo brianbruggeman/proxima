@@ -15,7 +15,7 @@ use proxima_numeric::DType;
 use proxima_tensor::bind::LeafFormats;
 #[cfg(proxima_lower_front)]
 use proxima_tensor::{
-    Executes, Form, Op, QuantizedBlock, Shapes, block_node_ids, index_subgraph_ids,
+    Executes, Form, IndexMap, Op, QuantizedBlock, Shapes, block_node_ids, index_subgraph_ids,
 };
 use proxima_tensor::{NodeId, TensorError};
 
@@ -78,6 +78,48 @@ pub(crate) fn reject_unsupported_gpu_dtype(
                 node,
                 reason: "the device holds only float operands within its word, \
                          except for a gather's indices and the integers that compute them",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A gather's gathered axis, resolved in `shapes`, must fit the largest integer the device word
+/// holds exactly: every GPU backend carries the index in that word, a float, so a wider row
+/// would let a fetched index round to a neighbouring one. The CPU reads an integer index exactly
+/// and bounds it by the index dtype's own range instead (`shape::check_gather_extent`).
+#[cfg(proxima_lower_front)]
+pub(crate) fn reject_inexact_gather_extent(
+    program: &[Op],
+    shapes: &Shapes,
+    facts: &Executes,
+) -> Result<(), TensorError> {
+    let Some(word) = facts.word_layout else {
+        return Ok(());
+    };
+    let limit = word.exact_integer_limit();
+    let gathered = |operand: NodeId, map: &IndexMap| {
+        let IndexMap::Computed { gathered_dim, .. } = map else {
+            return None;
+        };
+        Some(shapes.of(operand)[*gathered_dim as usize])
+    };
+    for (position, expr) in program.iter().enumerate() {
+        let extents: Vec<u64> = match expr {
+            Op::Elementwise { operands, .. } => operands
+                .iter()
+                .filter_map(|(operand, map)| gathered(*operand, map))
+                .collect(),
+            Op::Reduce(reduce) => gathered(reduce.operand, &reduce.in_map).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        if let Some(extent) = extents
+            .into_iter()
+            .find(|extent| u128::from(*extent) > limit)
+        {
+            return Err(TensorError::GatherExtentExceedsDeviceWord {
+                node: NodeId(position as u32),
+                extent,
             });
         }
     }

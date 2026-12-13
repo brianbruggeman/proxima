@@ -180,15 +180,16 @@ pub struct IndexPattern {
 /// cannot nest inside another gather. This is enforced by the type, not a
 /// runtime check.
 ///
-/// `indices` is an integer [`proxima_numeric::DType`] logically, but every
-/// backend this crate ships (`cpu.rs`'s interpreter, `omega`'s Metal driver)
-/// carries every buffer as f32 — including `indices` — rather than plumbing
-/// a second integer-buffer kind through the stack for this one case. f32's
-/// 24-bit mantissa represents every integer up to `2^24` (16,777,216)
-/// exactly, so [`crate::shape::infer`] rejects any gathered axis wider than
-/// that (`TensorError::GatherExtentExceedsExactFloat`) rather than let a
-/// fetched index silently lose precision and select the wrong row. Lifting
-/// the ceiling means adding real integer buffers, not raising a constant.
+/// `indices` is an integer [`proxima_numeric::DType`], and [`crate::shape::infer`]
+/// bounds a gathered axis by that dtype's own exact range
+/// ([`proxima_numeric::DType::exact_integer_limit`]), refusing a wider one
+/// (`TensorError::GatherExtentExceedsIndexRange`). A float index instead keeps
+/// the f32 word limit (`TensorError::GatherExtentExceedsExactFloat`): f32's
+/// 24-bit mantissa represents every integer up to `2^24` (16,777,216) exactly,
+/// so a wider gathered axis could silently lose precision and select the wrong
+/// row. The CPU reads an integer index exactly; a GPU backend carries it in
+/// its device word, so it refuses past that word's exact integer range
+/// (`TensorError::GatherExtentExceedsDeviceWord`).
 ///
 /// Scatter — a data-dependent *output* map on a [`crate::op::Reduce`] — is
 /// the write-side twin of gather, using this exact same variant: `Reduce`'s

@@ -653,7 +653,8 @@ pub struct StaticArena {
     pub(super) input_names: Vec<(NodeId, String)>,
     pub(super) buffers: Vec<Option<Vec<f32>>>,
     /// The exact sibling of `buffers`, indexed by node: a node held here is in
-    /// no word slot.
+    /// no word slot, except an integer input, which keeps its word slot for
+    /// word readers while its exact buffer serves index readers.
     pub(super) exact: Vec<Option<TypedBuffer>>,
     /// Every [`input_names`] node [`build_static_arena_with_constants`]'s own
     /// `constant_inputs` loop already bound with real data before this arena
@@ -1345,8 +1346,12 @@ where
         let data = match found {
             Some(QuantizedBlock::Float32(data)) => data,
             Some(QuantizedBlock::Int32(values)) => {
-                let slot = arena.buffers[node.0 as usize].as_mut();
-                fill_integer_input(*node, slot, values)?;
+                fill_integer_input(
+                    *node,
+                    arena.buffers[node.0 as usize].as_mut(),
+                    &mut arena.exact[node.0 as usize],
+                    values,
+                )?;
                 continue;
             }
             Some(QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. }) => continue,
@@ -1408,12 +1413,13 @@ where
 fn fill_integer_input(
     node: NodeId,
     slot: Option<&mut Vec<f32>>,
+    exact: &mut Option<TypedBuffer>,
     values: &[i32],
 ) -> Result<(), TensorError> {
     let slot = slot.ok_or(TensorError::NotLowerable {
-        node,
-        reason: "static arena has no pre-sized slot for this integer input node -- build_static_arena did not size it",
-    })?;
+            node,
+            reason: "static arena has no pre-sized slot for this integer input node -- build_static_arena did not size it",
+        })?;
     if slot.len() != values.len() {
         return Err(TensorError::InputSizeMismatch {
             node,
@@ -1424,7 +1430,20 @@ fn fill_integer_input(
     slot.iter_mut()
         .zip(values)
         .for_each(|(cell, value)| *cell = *value as f32);
+    hold_integer_exact(exact, values);
     Ok(())
+}
+
+/// Keeps an integer input's exact values beside its word slot, reusing the entry's allocation
+/// across calls: an index reader takes these, a word reader takes the slot.
+fn hold_integer_exact(entry: &mut Option<TypedBuffer>, values: &[i32]) {
+    match entry.get_or_insert_with(|| TypedBuffer::Int32(Vec::new())) {
+        TypedBuffer::Int32(buffer) => {
+            buffer.clear();
+            buffer.extend_from_slice(values);
+        }
+        other => *other = TypedBuffer::Int32(values.to_vec()),
+    }
 }
 
 fn materialize_packed_inputs(

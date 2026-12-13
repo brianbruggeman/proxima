@@ -117,6 +117,29 @@ impl FloatLayout {
         }
     }
 
+    /// The largest whole number every integer up to it is represented exactly: an integer
+    /// layout's own positive maximum, a float's significand reach (`2^(mantissa_bits + 1)`,
+    /// capped by its exponent range). A row past it would round to a neighbour.
+    #[must_use]
+    pub const fn exact_integer_limit(&self) -> u128 {
+        if self.is_integer() {
+            return self.largest_positive();
+        }
+        if !self.is_float() {
+            return 0;
+        }
+        let reach = self.mantissa_bits as u32 + 1;
+        let top = self.top_exponent();
+        let reach = if top < 0 {
+            0
+        } else if (top as u32) < reach {
+            top as u32
+        } else {
+            reach
+        };
+        1u128 << reach
+    }
+
     const fn largest_negative_magnitude(&self) -> u128 {
         match self.sign {
             SignEncoding::Absent => 0,

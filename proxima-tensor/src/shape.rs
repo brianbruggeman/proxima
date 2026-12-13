@@ -448,8 +448,9 @@ impl ShapeTable {
     }
 
     /// A [`IndexMap::Computed`]'s `gathered_dim` extent, read off `operand`'s
-    /// already-resolved shape, must fit in [`GATHER_EXTENT_EXACT_FLOAT_LIMIT`]
-    /// — see that constant's docs for why. `check_map` has already confirmed
+    /// already-resolved shape, must fit the index dtype's exact range: a float
+    /// index only to its significand ([`GATHER_EXTENT_EXACT_FLOAT_LIMIT`]), an
+    /// integer index to its own range. `check_map` has already confirmed
     /// `gathered_dim` is in range for `operand`'s rank before this runs.
     fn check_gather_extent(
         &self,
@@ -457,13 +458,29 @@ impl ShapeTable {
         operand: NodeId,
         map: &IndexMap,
     ) -> Result<(), TensorError> {
-        if let IndexMap::Computed { gathered_dim, .. } = map {
-            let extent = self.shapes.borrow().of(operand)[*gathered_dim as usize];
-            if extent > GATHER_EXTENT_EXACT_FLOAT_LIMIT {
-                return Err(TensorError::GatherExtentExceedsExactFloat { node: here, extent });
+        let IndexMap::Computed {
+            indices,
+            gathered_dim,
+            ..
+        } = map
+        else {
+            return Ok(());
+        };
+        let extent = self.shapes.borrow().of(operand)[*gathered_dim as usize];
+        let dtype = self.dtypes.borrow()[indices.0 as usize];
+        match dtype.is_integer() {
+            true if u128::from(extent) > dtype.exact_integer_limit() => {
+                Err(TensorError::GatherExtentExceedsIndexRange {
+                    node: here,
+                    extent,
+                    dtype,
+                })
             }
+            false if extent > GATHER_EXTENT_EXACT_FLOAT_LIMIT => {
+                Err(TensorError::GatherExtentExceedsExactFloat { node: here, extent })
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -2189,14 +2206,39 @@ mod tests {
     }
 
     #[test]
-    fn a_gathered_extent_past_two_to_the_24_is_rejected() {
-        let (program, _ids, _gathered) = embedding_lookup_program((1 << 24) + 1, 2, 1);
-        let error = infer(&program, &[]).expect_err("extent past 2^24 is rejected");
+    fn an_integer_indexed_gather_past_the_float_limit_is_admitted() {
+        let (program, _ids, gathered) = embedding_lookup_program((1 << 24) + 8, 2, 1);
+        let shapes = infer(&program, &[]).expect("an integer index holds rows past the word limit");
+        assert_eq!(shapes.of(gathered), &[1, 2]);
+    }
+
+    #[test]
+    fn a_float_indexed_gather_past_the_float_limit_is_refused() {
+        let (mut program, ids, _gathered) = embedding_lookup_program((1 << 24) + 8, 2, 1);
+        let float_dtype = program[0].dtype();
+        let Op::Input { dtype, .. } = &mut program[ids.0 as usize] else {
+            panic!("the ids node is an input leaf");
+        };
+        *dtype = float_dtype;
+        let error = infer(&program, &[]).expect_err("a word index is exact only to 2^24");
         assert!(
             matches!(
                 error,
                 TensorError::GatherExtentExceedsExactFloat { extent, .. }
-                    if extent == (1 << 24) + 1
+                    if extent == (1 << 24) + 8
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_integer_indexed_gather_past_its_index_range_is_refused() {
+        let (program, _ids, _gathered) = embedding_lookup_program(1 << 31, 1, 1);
+        let error = infer(&program, &[]).expect_err("a row past the Int32 range is refused");
+        assert!(
+            matches!(
+                error,
+                TensorError::GatherExtentExceedsIndexRange { extent, .. } if extent == 1 << 31
             ),
             "{error}"
         );

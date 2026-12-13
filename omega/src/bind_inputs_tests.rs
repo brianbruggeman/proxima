@@ -1,11 +1,12 @@
 use alloc::borrow::Cow;
 
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::{DType, NumericPolicy, Numerics};
 use proxima_tensor::bind::{LeafFormats, narrow_accumulations};
 use proxima_tensor::spec::{elementwise, non_causal_attention_halves, reduce_like};
 use proxima_tensor::test_support::widened_sum_of_squares;
 use proxima_tensor::{
-    Executes, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, TensorError, append, infer,
+    AxisTerm, Executes, Extent, IndexMap, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp,
+    TensorError, append, cpu::TypedBuffer, infer, map,
 };
 
 use super::{BindConfig, bind_inputs, bind_lowered, binding_policy, configured_policy};
@@ -206,6 +207,60 @@ fn old_assembly<'a>(
     #[cfg(feature = "top-fraction-fusion")]
     let config = config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
     (narrowed, config)
+}
+
+#[test]
+fn a_gather_past_the_device_word_is_refused_on_the_gpu() {
+    let numerics = Numerics::default();
+    let dense = numerics
+        .activation
+        .to_dtype()
+        .expect("the reference activation has a dtype");
+    let word = numerics
+        .activation
+        .one_element_float_layout()
+        .expect("the reference activation is one scalar layout");
+    let index_dtype = TypedBuffer::Int32(Vec::new()).dtype();
+    let mut program = Vec::new();
+    let table = input(&mut program, dense, &[16_777_224]);
+    let indices = input(&mut program, index_dtype, &[4]);
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype: dense,
+            body: ScalarOp::Negate,
+            operands: vec![(
+                table,
+                IndexMap::Computed {
+                    indices,
+                    index_map: map::projection(1, &[0]),
+                    base: map::IndexPattern {
+                        iter_rank: 1,
+                        axes: vec![map::AxisIndex {
+                            terms: core::iter::once(AxisTerm::projection(0)).collect(),
+                            offset: 0,
+                            len: None,
+                        }],
+                    },
+                    gathered_dim: 0,
+                },
+            )],
+            name: None,
+        },
+    );
+    let shapes = infer(&program, &[]).expect("the gather infers");
+    let facts = Executes::CPU.with_word_layout(Some(word));
+
+    let rejection = crate::block_contract::reject_inexact_gather_extent(&program, &shapes, &facts);
+
+    assert!(
+        matches!(
+            rejection,
+            Err(TensorError::GatherExtentExceedsDeviceWord { node, extent })
+                if node == NodeId(2) && extent == 16_777_224
+        ),
+        "{rejection:?}"
+    );
 }
 
 #[test]

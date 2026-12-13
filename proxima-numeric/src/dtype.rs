@@ -123,6 +123,16 @@ impl DType {
         }
     }
 
+    /// The largest whole number every value up to it is represented exactly; `Bool` holds
+    /// only 0 and 1.
+    #[must_use]
+    pub const fn exact_integer_limit(self) -> u128 {
+        match self {
+            Self::Layout(layout) => layout.exact_integer_limit(),
+            Self::Bool => 1,
+        }
+    }
+
     /// Whether an integer layout has a signed representation.
     #[must_use]
     pub const fn is_signed_integer(self) -> bool {

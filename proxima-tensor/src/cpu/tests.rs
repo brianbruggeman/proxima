@@ -7431,6 +7431,79 @@ fn an_elementwise_add_over_an_exact_int32_block_refuses_by_format() {
     );
 }
 
+/// A [2^24 + 8, 1] table whose row `r` holds `r % 1000`, gathered at index 2^24 + 5: an f32 word
+/// rounds that index to 2^24 + 4 (row 220), so 221 proves the index was read exactly -- through
+/// the static arena (`evaluate_named_operands`) and the one-shot path (`evaluate_quantized_named`).
+#[test]
+fn a_row_past_two_to_the_twenty_fourth_is_gathered_exactly() {
+    use proxima_numeric::Numerics;
+    let numerics = Numerics::default();
+    let dense = numerics
+        .activation
+        .to_dtype()
+        .expect("the reference activation has a dtype");
+    let index_dtype = TypedBuffer::Int32(Vec::new()).dtype();
+    let rows = (1 << 24) + 8;
+    let table: Vec<_> = (0..rows).map(|row| (row % 1000) as _).collect();
+    let ids = [((1 << 24) + 5) as _];
+    let mut program = Vec::new();
+    let table_leaf = append(
+        &mut program,
+        Op::Input {
+            dtype: dense,
+            shape: vec![Extent::Static(rows as _), Extent::Static(1)],
+            name: Some("table".into()),
+        },
+    );
+    let ids_leaf = append(
+        &mut program,
+        Op::Input {
+            dtype: index_dtype,
+            shape: vec![Extent::Static(1)],
+            name: Some("ids".into()),
+        },
+    );
+    let gathered = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: dense,
+            body: ScalarOp::Identity,
+            operands: vec![(
+                table_leaf,
+                IndexMap::Computed {
+                    indices: ids_leaf,
+                    index_map: map::projection(1, &[0]),
+                    base: map::IndexPattern {
+                        iter_rank: 1,
+                        axes: vec![
+                            map::AxisIndex::default(),
+                            map::AxisIndex {
+                                terms: core::iter::once(AxisTerm::projection(0)).collect(),
+                                offset: 0,
+                                len: None,
+                            },
+                        ],
+                    },
+                    gathered_dim: 0,
+                },
+            )],
+            name: None,
+        },
+    );
+    let named = [
+        ("table", QuantizedBlock::from(table.as_slice())),
+        ("ids", QuantizedBlock::Int32(&ids)),
+    ];
+
+    let arena = evaluate_named_operands(&program, &[], &named, &[gathered])
+        .expect("the static arena gathers the row");
+    let one_shot = evaluate_quantized_named(&program, &[], &named, &[gathered])
+        .expect("the one-shot path gathers the row");
+
+    assert_eq!(arena.root(), &[221.0]);
+    assert_eq!(one_shot.root(), &[221.0]);
+}
+
 /// A destination wider than the source with no two source elements ever
 /// sharing a destination: every cell is either `init`'s identity (`0`,
 /// untouched) or exactly one source value, no fold ever runs twice.

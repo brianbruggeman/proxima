@@ -247,6 +247,26 @@ pub enum TensorError {
     )]
     GatherExtentExceedsExactFloat { node: NodeId, extent: u64 },
 
+    /// An integer index holds only the rows its own range does: a gathered axis wider than
+    /// that would wrap or truncate a fetched index onto a different row, so it is refused
+    /// rather than read.
+    #[error(
+        "node {node} gathers a dim with extent {extent}, past the largest row a {dtype:?} index holds"
+    )]
+    GatherExtentExceedsIndexRange {
+        node: NodeId,
+        extent: u64,
+        dtype: DType,
+    },
+
+    /// A GPU backend carries every value in one device word, a float, so a fetched index is
+    /// exact only up to that word's significand: a wider gathered axis would silently address
+    /// a neighbouring row.
+    #[error(
+        "node {node} gathers a dim with extent {extent}, past what a device word holds exactly"
+    )]
+    GatherExtentExceedsDeviceWord { node: NodeId, extent: u64 },
+
     /// [`crate::cpu::ExpertSource`]'s own shape guard: an entry's
     /// `out_dim`/`in_dim` must agree with the program's own resolved
     /// `rows`/`k` for the gathered reduce it is bound to -- a mismatch means

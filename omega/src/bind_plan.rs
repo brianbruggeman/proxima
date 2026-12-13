@@ -476,6 +476,9 @@ pub fn replan<E: From<TensorError>>(
 ) -> Result<(Bound, Shapes, Vec<NodeId>), E> {
     let shapes = shapes_at(program, symbols, template)?;
     check_shapes(&shapes)?;
+    #[cfg(proxima_lower_front)]
+    crate::block_contract::reject_inexact_gather_extent(program, &shapes, facts)
+        .map_err(E::from)?;
     let root = program
         .len()
         .checked_sub(1)
