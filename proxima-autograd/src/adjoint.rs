@@ -158,7 +158,9 @@ impl Differentiated {
     /// The dense gradient node for `node`, if the loss depends on it
     /// through at least one non-gathered (`IndexMap::Affine`) read. A node
     /// read *only* through a gather has no entry here — see
-    /// [`Self::gathered_gradients_of`] instead.
+    /// [`Self::gathered_gradients_of`] instead. Covers every [`Op::Input`]
+    /// the loss reaches, plus any non-input node named in the `wanted` list
+    /// of [`differentiate_wanted`].
     #[must_use]
     pub fn gradient_of(&self, node: NodeId) -> Option<NodeId> {
         self.gradients
@@ -375,7 +377,10 @@ fn differentiate_core(
     let gradients = program[..=loss_index]
         .iter()
         .enumerate()
-        .filter(|(_, op)| matches!(op, Op::Input { .. }))
+        .filter(|(index, op)| {
+            matches!(op, Op::Input { .. })
+                || wanted.is_some_and(|set| set.contains(&NodeId(*index as u32)))
+        })
         .filter_map(|(index, _)| grad_of[index].map(|gradient| (NodeId(index as u32), gradient)))
         .collect();
 
