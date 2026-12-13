@@ -110,6 +110,118 @@ pub fn build_static_arena_with_constants(
     )
 }
 
+/// Same admission pipeline [`evaluate_named_with_binder`] runs -- [`shape::infer`],
+/// [`bind::bind`], [`dead_resolved_nodes`], [`node_retirement`], and the
+/// epilogue/layer-norm rewrite worklist -- but returns every decision those
+/// passes made instead of allocating buffers and interpreting `resolved`.
+/// `named` is accepted only for signature parity with [`evaluate_named_with_binder`]:
+/// every decision here depends on `program`/`symbols`/`outputs` alone, never
+/// on tensor bytes, so a caller comparing two output sets on the identical
+/// program can call this twice and diff the two `Vec<PlanDecision>` directly.
+/// It is test support: it infers the shapes for its own admission check, which
+/// no library evaluator does.
+///
+/// # Errors
+/// The same errors [`evaluate_named_with_binder`] raises during planning: shape
+/// inference failure, an unsupported node format, or an out-of-range output.
+pub fn plan_trace_named_with_binder(
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, &[ConstantLiteral])],
+    outputs: &[NodeId],
+    binder: StageBinder,
+) -> Result<Vec<PlanDecision>, TensorError> {
+    let _ = named;
+    shape::infer(program, symbols)?;
+    let (_, effective_outputs) = admit_outputs(program, &BTreeSet::new(), outputs)?;
+    let (resolved, _) = bind_step(
+        program,
+        symbols,
+        &effective_outputs,
+        &bind::LeafFormats::none(),
+        binder,
+    )?;
+    let mut decisions = Vec::new();
+
+    let bound_nodes: BTreeSet<NodeId> = resolved.iter().map(|computed| computed.node).collect();
+    for index in 0..program.len() {
+        let node = NodeId(index as u32);
+        if bound_nodes.contains(&node) {
+            continue;
+        }
+        let into = resolved
+            .iter()
+            .find(|computed| {
+                computed
+                    .operands()
+                    .iter()
+                    .any(|(operand, ..)| *operand == node)
+            })
+            .map(|computed| computed.node);
+        decisions.push(PlanDecision {
+            node,
+            kind: "raw_op",
+            decision: "absorbed",
+            into,
+            consumers: 0,
+        });
+    }
+
+    for node in dead_resolved_nodes(&resolved, &effective_outputs) {
+        decisions.push(PlanDecision {
+            node,
+            kind: "resolved_node",
+            decision: "dead",
+            into: None,
+            consumers: 0,
+        });
+    }
+
+    for (position, retired_here) in node_retirement(&resolved, &effective_outputs)
+        .iter()
+        .enumerate()
+    {
+        for &node in retired_here {
+            decisions.push(PlanDecision {
+                node,
+                kind: "resolved_node",
+                decision: "retired",
+                into: resolved.get(position).map(|computed| computed.node),
+                consumers: 0,
+            });
+        }
+    }
+
+    let (epilogue_fuse, layer_norm_cluster, _fires) = run_rewrite_worklist(
+        &resolved,
+        program.len(),
+        &effective_outputs,
+        &BTreeMap::new(),
+    );
+    for (&reduce_node, &(index, ..)) in &epilogue_fuse {
+        decisions.push(PlanDecision {
+            node: reduce_node,
+            kind: "epilogue_fuse",
+            decision: "fused",
+            into: resolved.get(index).map(|computed| computed.node),
+            consumers: 1,
+        });
+    }
+    for (&r2_node, cluster) in &layer_norm_cluster {
+        decisions.push(PlanDecision {
+            node: r2_node,
+            kind: "layer_norm_cluster",
+            decision: "fused",
+            into: resolved
+                .get(cluster.tail_index)
+                .map(|computed| computed.node),
+            consumers: 1,
+        });
+    }
+
+    Ok(decisions)
+}
+
 /// [`plan_trace_named_with_binder`] under [`bind_step_ops`].
 pub fn plan_trace_named(
     program: &[Op],

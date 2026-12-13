@@ -113,7 +113,7 @@ use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::config::TensorExecutionConfig;
 #[cfg(feature = "cpu")]
 use proxima_tensor::cpu::{
-    BufferPools, StepOptions, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_shapes,
+    BufferPools, StepOptions, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
 };
 #[cfg(any(
     feature = "cpu",
@@ -2873,7 +2873,6 @@ fn execute_plan_named_cpu(
 ) -> Result<Evaluated, BackendError> {
     let evaluated = if let Some(config) = &plan.execution_config {
         validate_input_contract(&plan.program, named, &plan.input_contract)?;
-        let inferred = plan.bind_memo.as_ref().map(|(.., shapes)| shapes.clone());
         let memo = &mut plan.bind_memo;
         let memoized_binder =
             |program: &[Op],
@@ -2890,8 +2889,9 @@ fn execute_plan_named_cpu(
                     template,
                 )
             };
-        evaluate_quantized_named_with_shapes(
-            (&plan.program, &plan.symbols, inferred),
+        evaluate_quantized_named_with_config(
+            &plan.program,
+            &plan.symbols,
             named,
             &plan.outputs,
             (&mut plan.free_buffers, &mut plan.validated_weight_nodes),

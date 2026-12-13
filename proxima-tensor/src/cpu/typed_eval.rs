@@ -1536,8 +1536,6 @@ pub(super) fn run_typed_program<T: Element>(
     outputs: &[NodeId],
     binder: StageBinder,
 ) -> Result<Vec<TypedRow<Vec<T>>>, TensorError> {
-    let shapes = shape::infer(program, symbols)?;
-
     let root = program
         .len()
         .checked_sub(1)
@@ -1562,6 +1560,13 @@ pub(super) fn run_typed_program<T: Element>(
         });
     }
 
+    let (resolved, shapes) = bind_step(
+        program,
+        symbols,
+        &effective_outputs,
+        &bind::LeafFormats::none(),
+        binder,
+    )?;
     let index_nodes = index_node_ids(program);
     let index_buffers = canonical_index_buffers(program, &shapes, &block_nodes, blocks)?;
 
@@ -1584,14 +1589,6 @@ pub(super) fn run_typed_program<T: Element>(
         }
         buffers[node.0 as usize] = Some(Cow::Borrowed(data));
     }
-
-    let resolved = bind_step(
-        program,
-        symbols,
-        &effective_outputs,
-        &bind::LeafFormats::none(),
-        binder,
-    )?;
 
     let retires = node_retirement(&resolved, &effective_outputs);
     let mut free_buffers: Vec<Vec<T>> = Vec::new();
@@ -1713,8 +1710,6 @@ where
     TAcc: Element,
     Convert<TIn, TAcc>: Pipe<In = TIn, Out = TAcc, Err = core::convert::Infallible>,
 {
-    let shapes = shape::infer(program, symbols)?;
-
     let root = program
         .len()
         .checked_sub(1)
@@ -1739,6 +1734,13 @@ where
         });
     }
 
+    let (resolved, shapes) = bind_step(
+        program,
+        symbols,
+        &effective_outputs,
+        &bind::LeafFormats::none(),
+        binder,
+    )?;
     let index_nodes = index_node_ids(program);
     let index_buffers = canonical_index_buffers(program, &shapes, &block_nodes, blocks)?;
 
@@ -1777,14 +1779,6 @@ where
             buffers_out[node.0 as usize] = Some(Cow::Borrowed(data));
         }
     }
-
-    let resolved = bind_step(
-        program,
-        symbols,
-        &effective_outputs,
-        &bind::LeafFormats::none(),
-        binder,
-    )?;
 
     let retires = node_retirement(&resolved, &effective_outputs);
     let mut free_in: Vec<Vec<TIn>> = Vec::new();

@@ -246,45 +246,9 @@ pub fn evaluate_quantized_named_with_config<'block>(
         Option<&bind::SymbolsTemplate>,
     ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
 ) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_named_with_shapes(
-        (program, symbols, None),
-        named,
-        outputs,
-        scratch,
-        expert_sources,
-        config,
-        binder,
-    )
-}
-
-/// [`evaluate_quantized_named_with_config`] for a caller that already holds the shapes inferred
-/// for `program` at `symbols` (the third of the first tuple): they are used instead of inferring
-/// again, which is only sound when they came from that exact program and those symbols.
-///
-/// # Errors
-/// As [`evaluate_quantized_named_with_config`].
-#[cfg(feature = "config")]
-pub fn evaluate_quantized_named_with_shapes<'block>(
-    request: (&[Op], &[u64], Option<shape::Shapes>),
-    named: &[(&str, QuantizedBlock<'block>)],
-    outputs: &[NodeId],
-    scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
-    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-    config: &TensorExecutionConfig,
-    binder: impl FnMut(
-        &[Op],
-        &[u64],
-        &[NodeId],
-        StepOptions,
-        &bind::LeafFormats,
-        Option<&bind::SymbolsTemplate>,
-    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
-) -> Result<Evaluated, TensorError> {
-    let (program, symbols, inferred) = request;
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
-    evaluate_quantized_with_shapes(
+    evaluate_quantized_with_policy(
         (program, symbols, &blocks, outputs),
-        inferred,
         scratch,
         expert_sources,
         (            true,
@@ -357,32 +321,6 @@ pub(super) fn evaluate_quantized_with_policy(
         Option<u64>,
         Option<NumericPolicy>,
     ),
-    binder: impl FnMut(
-        &[Op],
-        &[u64],
-        &[NodeId],
-        StepOptions,
-        &bind::LeafFormats,
-        Option<&bind::SymbolsTemplate>,
-    ) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError>,
-) -> Result<Evaluated, TensorError> {
-    evaluate_quantized_with_shapes(inputs, None, scratch, expert_sources, options, binder)
-}
-
-/// [`evaluate_quantized_with_policy`] over shapes the caller already inferred for exactly
-/// `inputs`' program and symbols; `None` infers them here.
-pub(super) fn evaluate_quantized_with_shapes(
-    inputs: (&[Op], &[u64], &[QuantizedBlock<'_>], &[NodeId]),
-    inferred: Option<shape::Shapes>,
-    scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
-    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-    options: (
-        bool,
-        bool,
-        NumericPolicy,
-        Option<u64>,
-        Option<NumericPolicy>,
-    ),
     mut binder: impl FnMut(
         &[Op],
         &[u64],
@@ -405,10 +343,7 @@ pub(super) fn evaluate_quantized_with_shapes(
     let setup_started = instrument::read_ticks();
     #[cfg(feature = "instrument")]
     let setup_alloc_guard = instrument::AllocSiteGuard::enter(instrument::AllocSite::Prepare);
-    let shapes = match inferred {
-        Some(shapes) => shapes,
-        None => shape::infer(program, symbols)?,
-    };
+    let quantized_weights = quantized_block_map(program, blocks)?;
     if let Some(limit) = max_host_tensor_bytes {
         if expert_sources.is_some_and(|sources| !sources.is_empty()) {
             return Err(TensorError::NotLowerable {
@@ -426,10 +361,8 @@ pub(super) fn evaluate_quantized_with_shapes(
             &mut binder,
         )?;
     }
-    let mut inputs = bind_step_blocks(program, &shapes, blocks, &mut pools.1)?;
     effective_step_outputs(program, outputs)?;
-    let quantized_weight_nodes: BTreeSet<NodeId> =
-        inputs.quantized_weights.keys().copied().collect();
+    let quantized_weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     if validated_weight_nodes.as_ref() != Some(&quantized_weight_nodes) {
         reject_non_float32(program, &quantized_weight_nodes)?;
         *validated_weight_nodes = Some(quantized_weight_nodes);
@@ -441,13 +374,14 @@ pub(super) fn evaluate_quantized_with_shapes(
     };
     let mut prepared = prepare_step(
         (program, symbols, None),
-        &inputs.quantized_weights,
+        &quantized_weights,
         outputs,
         options,
         binder,
         // a one-shot step has no refit patch, and the binder's contract is final ops
         |_ops, _policy| Ok(()),
     )?;
+    let mut inputs = bind_step_blocks(program, &prepared.shapes, blocks, &mut pools.1)?;
     // a one-shot entry has no plan, and has always run the reordering dot tile, so its kernels keep reassociation
     prepared.numeric_policy =
         kernel_policy.unwrap_or_else(|| numeric_policy.with_reassociation(true));
@@ -520,13 +454,42 @@ pub(super) fn bind_step(
     outputs: &[NodeId],
     leaf_formats: &bind::LeafFormats,
     binder: StageBinder,
-) -> Result<Vec<BoundOp>, TensorError> {
+) -> Result<(Vec<BoundOp>, shape::Shapes), TensorError> {
     let options = StepOptions {
         fuse_cached_attention: true,
         allow_fusion: true,
         numeric_policy: NumericPolicy::bit_exact(),
     };
-    binder(program, symbols, outputs, options, leaf_formats, None).map(|(ops, _)| ops)
+    binder(program, symbols, outputs, options, leaf_formats, None)
+}
+
+/// The packed weight blocks of `blocks`, keyed by the input node each feeds. They decide the
+/// leaf formats a step binds under, so they are read before the binder returns any shapes.
+///
+/// # Errors
+/// [`TensorError::InputCountMismatch`] when `blocks` does not match the program's inputs.
+pub(super) fn quantized_block_map<'call>(
+    program: &[Op],
+    blocks: &[QuantizedBlock<'call>],
+) -> Result<BTreeMap<NodeId, QuantizedBlock<'call>>, TensorError> {
+    let block_nodes = block_node_ids(program);
+    if blocks.len() != block_nodes.len() {
+        return Err(TensorError::InputCountMismatch {
+            expected: block_nodes.len(),
+            found: blocks.len(),
+        });
+    }
+    Ok(block_nodes
+        .iter()
+        .zip(blocks.iter().copied())
+        .filter(|(_, block)| {
+            matches!(
+                block,
+                QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. }
+            )
+        })
+        .map(|(node, block)| (*node, block))
+        .collect())
 }
 
 pub(super) fn bind_step_blocks<'call>(
@@ -535,14 +498,8 @@ pub(super) fn bind_step_blocks<'call>(
     blocks: &[QuantizedBlock<'call>],
     typed_pool: &mut Vec<TypedBuffer>,
 ) -> Result<StepInputs<'call>, TensorError> {
+    let quantized_weights = quantized_block_map(program, blocks)?;
     let block_nodes = block_node_ids(program);
-    if blocks.len() != block_nodes.len() {
-        return Err(TensorError::InputCountMismatch {
-            expected: block_nodes.len(),
-            found: blocks.len(),
-        });
-    }
-    let mut quantized_weights: BTreeMap<NodeId, QuantizedBlock> = BTreeMap::new();
     let mut buffers: Vec<Option<Cow<[f32]>>> = vec![None; program.len()];
     let mut exact: Vec<Option<TypedBuffer>> = vec![None; program.len()];
     for (node, block) in block_nodes.iter().zip(blocks.iter().copied()) {
@@ -571,9 +528,7 @@ pub(super) fn bind_step_blocks<'call>(
                 held.copy_from_slice(data);
                 exact[node.0 as usize] = Some(Element::wrap(held));
             }
-            QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. } => {
-                quantized_weights.insert(*node, block);
-            }
+            QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. } => {}
         }
     }
     Ok(StepInputs {

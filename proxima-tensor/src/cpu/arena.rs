@@ -179,8 +179,42 @@ pub(super) struct Prepared<'block> {
     pub(super) retires: Vec<Vec<NodeId>>,
 }
 
-/// The preamble [`evaluate_with_binder`] and [`evaluate_parallel_with_binder`] share: shape
-/// inference, output resolution, block binding, stride resolution, and
+/// The program's root and the outputs a call asks for (the root alone when `outputs` is
+/// empty), after the format gate over the program and over those outputs. `packed` names the
+/// nodes that carry a quantized weight, which the gate exempts; see `reject_non_float32`.
+/// A node the structural gate exempted as an unreferenced dead leaf can still be exactly what
+/// THIS call asked to get back, so the output gate is a separate, always-run, per-call check.
+///
+/// # Errors
+/// [`TensorError::Empty`], [`TensorError::UnknownOutput`], or the format gate's refusal.
+pub(super) fn admit_outputs(
+    program: &[Op],
+    packed: &BTreeSet<NodeId>,
+    outputs: &[NodeId],
+) -> Result<(NodeId, Vec<NodeId>), TensorError> {
+    reject_non_float32(program, packed)?;
+    let root = program
+        .len()
+        .checked_sub(1)
+        .map(|last| NodeId(last as u32))
+        .ok_or(TensorError::Empty)?;
+    if let Some(unknown) = outputs
+        .iter()
+        .find(|output| output.0 as usize >= program.len())
+    {
+        return Err(TensorError::UnknownOutput(*unknown));
+    }
+    let effective_outputs: Vec<NodeId> = if outputs.is_empty() {
+        vec![root]
+    } else {
+        outputs.to_vec()
+    };
+    reject_non_float32_outputs(program, packed, &effective_outputs)?;
+    Ok((root, effective_outputs))
+}
+
+/// The preamble [`evaluate_with_binder`] and [`evaluate_parallel_with_binder`] share: output
+/// resolution, stride resolution and the shapes the binder returns for it, block binding, and
 /// per-node buffer retirement. Neither evaluator's own body decides any of
 /// this — the two diverge only in how one already-resolved [`BoundOp`]
 /// node gets executed.
@@ -199,34 +233,10 @@ pub(super) fn prepare<'block>(
     outputs: &[NodeId],
     binder: StageBinder,
 ) -> Result<Prepared<'block>, TensorError> {
-    let shapes = shape::infer(program, symbols)?;
     // `evaluate`/`evaluate_parallel`'s own `blocks: &[&[f32]]` is f32-only,
-    // so neither has a quantized weight to offer this gate yet — see
-    // `reject_non_float32`'s doc for what the empty set here is standing in
-    // for and what `matmul_q4k_f32` covers instead.
-    reject_non_float32(program, &BTreeSet::new())?;
-
-    let root = program
-        .len()
-        .checked_sub(1)
-        .map(|last| NodeId(last as u32))
-        .ok_or(TensorError::Empty)?;
-    for output in outputs {
-        if output.0 as usize >= program.len() {
-            return Err(TensorError::UnknownOutput(*output));
-        }
-    }
-    let effective_outputs: Vec<NodeId> = if outputs.is_empty() {
-        vec![root]
-    } else {
-        outputs.to_vec()
-    };
-    // a node the structural pass above exempted as an unreferenced dead leaf
-    // can still be exactly what THIS call asked to get back — see
-    // `reject_non_float32_outputs`'s own doc for why that stays a separate,
-    // always-run, per-call check rather than folding `outputs` into the
-    // cached pass above.
-    reject_non_float32_outputs(program, &BTreeSet::new(), &effective_outputs)?;
+    // so neither has a quantized weight to offer this gate yet — the empty
+    // set here is what `admit_outputs` is told is packed.
+    let (root, effective_outputs) = admit_outputs(program, &BTreeSet::new(), outputs)?;
 
     let block_nodes = block_node_ids(program);
     if blocks.len() != block_nodes.len() {
@@ -236,6 +246,13 @@ pub(super) fn prepare<'block>(
         });
     }
 
+    let (resolved, shapes) = bind_step(
+        program,
+        symbols,
+        &effective_outputs,
+        &bind::LeafFormats::none(),
+        binder,
+    )?;
     let mut buffers: Vec<Option<Cow<'block, [f32]>>> = vec![None; program.len()];
     for (node, data) in block_nodes.iter().zip(blocks.iter()) {
         let expected = element_count(shapes.of(*node));
@@ -248,14 +265,6 @@ pub(super) fn prepare<'block>(
         }
         buffers[node.0 as usize] = Some(Cow::Borrowed(data));
     }
-
-    let resolved = bind_step(
-        program,
-        symbols,
-        &effective_outputs,
-        &bind::LeafFormats::none(),
-        binder,
-    )?;
     let retires = node_retirement(&resolved, &effective_outputs);
     Ok(Prepared {
         root,
@@ -460,138 +469,6 @@ pub struct PlanDecision {
     pub decision: &'static str,
     pub into: Option<NodeId>,
     pub consumers: u32,
-}
-
-/// Same admission pipeline [`evaluate_named_with_binder`] runs -- [`shape::infer`],
-/// [`bind::bind`], [`dead_resolved_nodes`], [`node_retirement`], and the
-/// epilogue/layer-norm rewrite worklist -- but returns every decision those
-/// passes made instead of allocating buffers and interpreting `resolved`.
-/// `named` is accepted only for signature parity with [`evaluate_named_with_binder`]:
-/// every decision here depends on `program`/`symbols`/`outputs` alone, never
-/// on tensor bytes, so a caller comparing two output sets on the identical
-/// program can call this twice and diff the two `Vec<PlanDecision>` directly
-/// -- built for a downstream consumer whose own test harness cannot easily
-/// enable this crate's `instrument` feature to read the equivalent `debug!`
-/// events `epilogue_fuse_plan`/`layer_norm_cluster_plan`/
-/// [`dead_resolved_nodes`]/[`node_retirement`] already emit at the identical
-/// decision points.
-///
-/// # Errors
-/// The same errors [`evaluate_named_with_binder`] raises during planning: shape
-/// inference failure, a non-`Float32` node, or an out-of-range output.
-pub fn plan_trace_named_with_binder(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, &[f32])],
-    outputs: &[NodeId],
-    binder: StageBinder,
-) -> Result<Vec<PlanDecision>, TensorError> {
-    let _ = named;
-    shape::infer(program, symbols)?;
-    reject_non_float32(program, &BTreeSet::new())?;
-    let root = program
-        .len()
-        .checked_sub(1)
-        .map(|last| NodeId(last as u32))
-        .ok_or(TensorError::Empty)?;
-    for output in outputs {
-        if output.0 as usize >= program.len() {
-            return Err(TensorError::UnknownOutput(*output));
-        }
-    }
-    let effective_outputs: Vec<NodeId> = if outputs.is_empty() {
-        vec![root]
-    } else {
-        outputs.to_vec()
-    };
-    reject_non_float32_outputs(program, &BTreeSet::new(), &effective_outputs)?;
-
-    let resolved = bind_step(
-        program,
-        symbols,
-        &effective_outputs,
-        &bind::LeafFormats::none(),
-        binder,
-    )?;
-    let mut decisions = Vec::new();
-
-    let bound_nodes: BTreeSet<NodeId> = resolved.iter().map(|computed| computed.node).collect();
-    for index in 0..program.len() {
-        let node = NodeId(index as u32);
-        if bound_nodes.contains(&node) {
-            continue;
-        }
-        let into = resolved
-            .iter()
-            .find(|computed| {
-                computed
-                    .operands()
-                    .iter()
-                    .any(|(operand, ..)| *operand == node)
-            })
-            .map(|computed| computed.node);
-        decisions.push(PlanDecision {
-            node,
-            kind: "raw_op",
-            decision: "absorbed",
-            into,
-            consumers: 0,
-        });
-    }
-
-    for node in dead_resolved_nodes(&resolved, &effective_outputs) {
-        decisions.push(PlanDecision {
-            node,
-            kind: "resolved_node",
-            decision: "dead",
-            into: None,
-            consumers: 0,
-        });
-    }
-
-    for (position, retired_here) in node_retirement(&resolved, &effective_outputs)
-        .iter()
-        .enumerate()
-    {
-        for &node in retired_here {
-            decisions.push(PlanDecision {
-                node,
-                kind: "resolved_node",
-                decision: "retired",
-                into: resolved.get(position).map(|computed| computed.node),
-                consumers: 0,
-            });
-        }
-    }
-
-    let (epilogue_fuse, layer_norm_cluster, _fires) = run_rewrite_worklist(
-        &resolved,
-        program.len(),
-        &effective_outputs,
-        &BTreeMap::new(),
-    );
-    for (&reduce_node, &(index, ..)) in &epilogue_fuse {
-        decisions.push(PlanDecision {
-            node: reduce_node,
-            kind: "epilogue_fuse",
-            decision: "fused",
-            into: resolved.get(index).map(|computed| computed.node),
-            consumers: 1,
-        });
-    }
-    for (&r2_node, cluster) in &layer_norm_cluster {
-        decisions.push(PlanDecision {
-            node: r2_node,
-            kind: "layer_norm_cluster",
-            decision: "fused",
-            into: resolved
-                .get(cluster.tail_index)
-                .map(|computed| computed.node),
-            consumers: 1,
-        });
-    }
-
-    Ok(decisions)
 }
 
 /// Same contract as [`evaluate_with_binder`], plus one capability a caller cannot get
@@ -897,26 +774,16 @@ pub(super) fn build_static_arena_with_packed(
     binder: StageBinder,
 ) -> Result<StaticArena, TensorError> {
     let packed_nodes: BTreeSet<NodeId> = packed.keys().copied().collect();
-    let shapes = shape::infer(program, symbols)?;
-    reject_non_float32(program, &packed_nodes)?;
+    let (root, effective_outputs) = admit_outputs(program, &packed_nodes, outputs)?;
 
-    let root = program
-        .len()
-        .checked_sub(1)
-        .map(|last| NodeId(last as u32))
-        .ok_or(TensorError::Empty)?;
-    for output in outputs {
-        if output.0 as usize >= program.len() {
-            return Err(TensorError::UnknownOutput(*output));
-        }
-    }
-    let effective_outputs: Vec<NodeId> = if outputs.is_empty() {
-        vec![root]
-    } else {
-        outputs.to_vec()
-    };
-    reject_non_float32_outputs(program, &packed_nodes, &effective_outputs)?;
-
+    let planning_outputs = quantized_gather_planning_outputs(program, packed, &effective_outputs);
+    let (resolved, shapes) = bind_step(
+        program,
+        symbols,
+        &planning_outputs,
+        &bind::LeafFormats::from_block_map(packed),
+        binder,
+    )?;
     let block_nodes = block_node_ids(program);
     let mut input_names = Vec::with_capacity(block_nodes.len());
     let mut buffers: Vec<Option<Vec<f32>>> = vec![None; program.len()];
@@ -927,15 +794,6 @@ pub(super) fn build_static_arena_with_packed(
         input_names.push((*node, String::from(name)));
         buffers[node.0 as usize] = Some(vec![0.0f32; element_count(shapes.of(*node))]);
     }
-
-    let planning_outputs = quantized_gather_planning_outputs(program, packed, &effective_outputs);
-    let resolved = bind_step(
-        program,
-        symbols,
-        &planning_outputs,
-        &bind::LeafFormats::from_block_map(packed),
-        binder,
-    )?;
     let dead = dead_resolved_nodes(&resolved, &effective_outputs);
     super::run_int8_activation_dot::refuse_live_quantized_activation_readers(&resolved, &dead)?;
     let static_nodes = static_resolved_nodes(&resolved, &dead);

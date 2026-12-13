@@ -16805,7 +16805,7 @@ fn packed_arena_and_step_binds(
     assert!(!weights.is_empty(), "no packed leaf was compared");
     let shapes = shape::infer(program, &[]).expect("the packed fixture infers");
     let planning = quantized_gather_planning_outputs(program, &weights, outputs);
-    let arena = bind_step(
+    let (arena, _) = bind_step(
         program,
         &[],
         &planning,
