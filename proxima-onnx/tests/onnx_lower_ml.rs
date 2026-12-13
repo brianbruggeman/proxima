@@ -101,7 +101,11 @@ fn run_graph(
             .zip(&decoded)
             .map(|((name, _), data)| (*name, data.as_slice())),
     );
-    let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let ids: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, output_id)| *output_id)
+        .collect();
     let evaluated =
         evaluate_named(&lowered.program, &[], &named, &ids).expect("the program evaluates");
     let (typed, _) = evaluated.get_typed(ids[0]).expect("the output is present");

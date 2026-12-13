@@ -21,7 +21,11 @@ macro_rules! evaluate_graph {
             .iter()
             .map(|(name, data)| (name.as_str(), data.as_slice()))
             .collect();
-        let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+        let ids: Vec<_> = lowered
+            .graph_outputs
+            .iter()
+            .map(|(_, output_id)| *output_id)
+            .collect();
         let evaluated = evaluate_named(&lowered.program, &[], &named, &ids)
             .map_err(|error| format!("{error:?}"))?;
         ids.iter()

@@ -102,8 +102,10 @@ fn run(
     let evaluated = evaluate_named(&lowered.program, &[], &named, &ids)
         .expect("the lowered program evaluates on the cpu backend");
     ids.iter()
-        .map(|id| {
-            let (buffer, _) = evaluated.get_typed(*id).expect("the output is present");
+        .map(|output_id| {
+            let (buffer, _) = evaluated
+                .get_typed(*output_id)
+                .expect("the output is present");
             buffer.to_words().expect("the output holds numeric words")
         })
         .collect()

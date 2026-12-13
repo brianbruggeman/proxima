@@ -538,7 +538,11 @@ fn run_node(
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let ids: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, output_id)| *output_id)
+        .collect();
     let evaluated = evaluate_named(&lowered.program, &[], &named, &ids)
         .expect("the lowered program evaluates on the cpu backend");
     ids.iter()

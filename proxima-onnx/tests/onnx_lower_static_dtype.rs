@@ -70,12 +70,18 @@ fn run_output_with(
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let ids: Vec<_> = lowered.graph_outputs.iter().map(|(_, id)| *id).collect();
+    let ids: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, output_id)| *output_id)
+        .collect();
     let evaluated =
         evaluate_named(&lowered.program, &[], &named, &ids).expect("the program evaluates");
     ids.iter()
-        .map(|id| {
-            let (typed, _) = evaluated.get_typed(*id).expect("the output is present");
+        .map(|output_id| {
+            let (typed, _) = evaluated
+                .get_typed(*output_id)
+                .expect("the output is present");
             let words = typed.to_words().expect("the output has a word view");
             (typed.clone(), words)
         })
