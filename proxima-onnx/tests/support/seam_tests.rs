@@ -11,7 +11,7 @@ use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named_exact};
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{NodeId, Op};
 
-use super::evaluator::{EvaluateFailure, cpu_reference, word_feeds};
+use super::evaluator::{DEVICE_WITHOUT_TYPED_INPUT, EvaluateFailure, cpu_reference, word_feeds};
 use super::test_fixtures::{
     BOOL_ELEM_TYPE, LESS_MASK, comparison_model_bytes, left, model_bytes, right, sum,
     write_bool_test_dir, write_test_dir,
@@ -207,7 +207,12 @@ fn word_feeds_hold_the_named_words_then_each_exact_value() {
     let scale: [ConstantLiteral; 2] = [2.0, 3.0];
     let index = index_buffer(5);
 
-    let feeds = word_feeds(&[("scale", &scale)], &[("index", &index)]).expect("both feeds bind");
+    let feeds = word_feeds(
+        &[("scale", &scale)],
+        &[("index", &index)],
+        DEVICE_WITHOUT_TYPED_INPUT,
+    )
+    .expect("both feeds bind");
 
     assert_eq!(
         feeds,
@@ -224,10 +229,17 @@ fn a_typed_feed_the_word_cannot_carry_is_refused_by_input_name() {
     let beyond = index_buffer(BEYOND_THE_WORD);
     let within = index_buffer(BEYOND_THE_WORD - (1 << 40));
 
-    let refused = word_feeds(&[], &[("wide_index", &beyond)]);
-    let bound = word_feeds(&[], &[("wide_index", &within)]);
+    let refused = word_feeds(&[], &[("wide_index", &beyond)], DEVICE_WITHOUT_TYPED_INPUT);
+    let bound = word_feeds(&[], &[("wide_index", &within)], DEVICE_WITHOUT_TYPED_INPUT);
 
     assert_eq!(
+        refused,
+        Err(EvaluateFailure::Refused(
+            "input wide_index is refused: the device has no typed input buffer, so an input held past the word cannot be bound"
+                .to_owned()
+        ))
+    );
+    assert_ne!(
         refused,
         Err(EvaluateFailure::Refused(
             "input wide_index is held at a width the word feed cannot carry exactly; this evaluator binds words only"

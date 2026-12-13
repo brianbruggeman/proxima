@@ -16,7 +16,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::{self, ExitCode};
 
-use omega::backend::{BackendError, Engine, GpuDriver, execute_plan_named, plan_named_exact};
+use omega::backend::{
+    BackendError, Engine, GpuDriver, execute_plan_named, execute_plan_named_typed, plan_named_exact,
+};
 use proxima_numeric::NumericPolicy;
 use proxima_tensor::cpu::{Evaluated, TypedBuffer};
 use proxima_tensor::op::ConstantLiteral;
@@ -25,7 +27,7 @@ use proxima_tensor::{NodeId, Op, QuantizedBlock};
 #[path = "../../proxima-onnx/tests/support/conformance.rs"]
 mod conformance;
 
-use conformance::evaluator::{EvaluateFailure, word_feeds};
+use conformance::evaluator::{DEVICE_WITHOUT_TYPED_INPUT, EvaluateFailure, word_feeds};
 use conformance::{report, run_suite_with};
 
 #[derive(Clone, Copy)]
@@ -75,9 +77,66 @@ fn evaluate_through_omega(
     program: &[Op],
     symbols: &[u64],
     named: &[(&str, &[ConstantLiteral])],
+    fed: (&[(&str, &TypedBuffer)], &[NodeId]),
+) -> Result<Evaluated, EvaluateFailure> {
+    match target.engine {
+        Engine::Cpu => evaluate_on_cpu(program, symbols, named, fed),
+        _ => evaluate_on_device(target, program, symbols, named, fed),
+    }
+}
+
+fn evaluate_on_cpu(
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, &[ConstantLiteral])],
     (exact, outputs): (&[(&str, &TypedBuffer)], &[NodeId]),
 ) -> Result<Evaluated, EvaluateFailure> {
-    let feeds = word_feeds(named, exact)?;
+    let typed_words = exact
+        .iter()
+        .map(|(name, buffer)| {
+            let words = buffer.to_words().ok_or_else(|| {
+                EvaluateFailure::Refused(format!(
+                    "input {name} has no word view for the planner to read"
+                ))
+            })?;
+            Ok(((*name).to_owned(), words))
+        })
+        .collect::<Result<Vec<_>, EvaluateFailure>>()?;
+    let word_blocks = named
+        .iter()
+        .map(|(name, words)| (*name, QuantizedBlock::from(*words)))
+        .collect::<Vec<_>>();
+    let planning = word_blocks
+        .iter()
+        .copied()
+        .chain(
+            typed_words
+                .iter()
+                .map(|(name, words)| (name.as_str(), QuantizedBlock::from(words.as_slice()))),
+        )
+        .collect::<Vec<_>>();
+    let mut plan = plan_named_exact(
+        Engine::Cpu,
+        None,
+        program,
+        symbols,
+        &planning,
+        outputs,
+        NumericPolicy::bit_exact(),
+    )
+    .map_err(|source| refuse(&source))?;
+    execute_plan_named_typed(&mut plan, &word_blocks, exact)
+        .map_err(|source| EvaluateFailure::Failed(source.to_string()))
+}
+
+fn evaluate_on_device(
+    target: Target,
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, &[ConstantLiteral])],
+    (exact, outputs): (&[(&str, &TypedBuffer)], &[NodeId]),
+) -> Result<Evaluated, EvaluateFailure> {
+    let feeds = word_feeds(named, exact, DEVICE_WITHOUT_TYPED_INPUT)?;
     let blocks = feeds
         .iter()
         .map(|(name, words)| (name.as_str(), QuantizedBlock::from(words.as_slice())))

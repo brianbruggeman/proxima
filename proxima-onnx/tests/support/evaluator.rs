@@ -59,36 +59,42 @@ pub fn cpu_reference(
     evaluate_named_exact(program, symbols, named, fed).map_err(EvaluateFailure::from)
 }
 
+/// The capability a device plan lacks when an input is held past the word: card 198's ruling is
+/// that a refusal names what the device cannot do, never a format.
+pub const DEVICE_WITHOUT_TYPED_INPUT: &str =
+    "the device has no typed input buffer, so an input held past the word cannot be bound";
+
 /// Every feed as words, for an evaluator that binds words only: the named word
 /// feeds, then each exactly typed feed read through its own element row.
 ///
 /// # Errors
 ///
-/// [`EvaluateFailure::Refused`] naming the input when a typed feed holds a
-/// value the word cannot carry exactly; a value is never narrowed.
+/// [`EvaluateFailure::Refused`] naming the input and the capability `lacking`
+/// when a typed feed holds a value the word cannot carry exactly; a value is
+/// never narrowed.
 pub fn word_feeds(
     named: &[(&str, &[ConstantLiteral])],
     exact: &[(&str, &TypedBuffer)],
+    lacking: &str,
 ) -> Result<Vec<(String, Vec<ConstantLiteral>)>, EvaluateFailure> {
     let held = named
         .iter()
         .map(|(name, words)| Ok(((*name).to_string(), words.to_vec())));
-    let typed = exact.iter().map(|(name, buffer)| exact_words(name, buffer));
+    let typed = exact
+        .iter()
+        .map(|(name, buffer)| exact_words(name, buffer, lacking));
     held.chain(typed).collect()
 }
 
 fn exact_words(
     name: &str,
     buffer: &TypedBuffer,
+    lacking: &str,
 ) -> Result<(String, Vec<ConstantLiteral>), EvaluateFailure> {
     buffer
         .words_are_exact()
         .then(|| buffer.to_words())
         .flatten()
         .map(|words| (name.to_string(), words))
-        .ok_or_else(|| {
-            EvaluateFailure::Refused(format!(
-                "input {name} is held at a width the word feed cannot carry exactly; this evaluator binds words only"
-            ))
-        })
+        .ok_or_else(|| EvaluateFailure::Refused(format!("input {name} is refused: {lacking}")))
 }
