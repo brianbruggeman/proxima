@@ -109,6 +109,26 @@ pub struct HyperConnection {
     pub rank: usize,
 }
 
+/// The checkpoint's per-layer hashed n-gram stage, as data on
+/// [`ModelDescriptor::ngram_stage`]: at each of `layers` the stage mixes the
+/// stream residual through `heads` hashed rows of the per-layer token
+/// embedding table, each `width` wide, then a depthwise causal convolution of
+/// `conv_kernel` and dilation `dilation`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NgramStage {
+    /// `<family>.ple.layers`, the layers the stage runs at; each is recurrent.
+    pub layers: Vec<u32>,
+    /// `(ngram_size - 1) * heads_per_ngram`, the hashed rows per position.
+    pub heads: usize,
+    /// `<family>.embedding_length_per_layer_input`, one row's width.
+    pub width: usize,
+    /// `<family>.ple.conv_kernel`, the depthwise convolution kernel.
+    pub conv_kernel: u32,
+    /// `<family>.ple.ngram_size`, the convolution dilation.
+    pub dilation: u32,
+}
+
 /// Roots at completed recurrence boundaries, present on a recurrent program so
 /// a caller can read the states a contrast was taken between. Reading them back
 /// is the caller's choice; ordinary serving requests only the logits and cache
@@ -347,6 +367,12 @@ pub struct ModelDescriptor {
     #[cfg_attr(feature = "config", setting(skip))]
     #[serde(default)]
     pub hyper_connection: Option<HyperConnection>,
+    /// The checkpoint's per-layer hashed n-gram stage (`<family>.ple.*`);
+    /// `None` is no stage. The routed engine lowers a `Some` in part 2; every
+    /// engine refuses it by name until then.
+    #[cfg_attr(feature = "config", setting(skip))]
+    #[serde(default)]
+    pub ngram_stage: Option<NgramStage>,
     /// Lowers attention layers as the gated variant a recurrent-hybrid stack
     /// pairs with its recurrent layers: `attn_q` projects `[Q | gate]` per head,
     /// the gate multiplies the attention output through a sigmoid, per-head
@@ -843,6 +869,7 @@ pub fn gqa_descriptor_from_shape(
         selection_bound: None,
         fused_recurrent_projections: false,
         hyper_connection: None,
+        ngram_stage: None,
         gated_attention: false,
         recurrence: None,
         loopcd: LoopCdConfig::default(),
@@ -907,6 +934,17 @@ fn refuse_hyper_connection(descriptor: &ModelDescriptor) -> Result<(), TensorErr
         descriptor.hyper_connection.is_some(),
         "build_forward(hyper-connection)",
         "hyper-connection streams",
+    )
+}
+
+/// Refuses a [`ModelDescriptor::ngram_stage`] on every engine until the routed
+/// engine lowers it: a checkpoint that carries the stage must not build
+/// without it silently. Part 2 narrows this to the non-routed engines.
+fn refuse_ngram_stage(descriptor: &ModelDescriptor) -> Result<(), TensorError> {
+    refuse_when(
+        descriptor.ngram_stage.is_some(),
+        "build_forward(ngram-stage)",
+        "hashed n-gram stage",
     )
 }
 
@@ -1067,6 +1105,7 @@ pub fn build_forward_with_row_cut_and_key_pad(
     key_pad_id: Option<u32>,
 ) -> Result<ForwardProgram, TensorError> {
     validate_recurrence(descriptor)?;
+    refuse_ngram_stage(descriptor)?;
     if descriptor.gated_attention
         || descriptor
             .layers

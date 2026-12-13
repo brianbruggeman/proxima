@@ -138,6 +138,7 @@ pub fn descriptor_from_architecture(
         selection_bound: architecture.selection_bound,
         fused_recurrent_projections: architecture.fused_recurrent_projections,
         hyper_connection: architecture.hyper_connection,
+        ngram_stage: architecture.ngram_stage.clone(),
         gated_attention: true,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

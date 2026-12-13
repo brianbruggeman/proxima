@@ -77,6 +77,7 @@ fn synthetic_architecture(layer_count: u32) -> RecurrentRoutedIntervalHparams {
         selection_bound: None,
         fused_recurrent_projections: false,
         hyper_connection: None,
+        ngram_stage: None,
     }
 }
 

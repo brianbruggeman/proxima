@@ -274,7 +274,7 @@ mod follow_up_conditioning_tests;
 mod forward_from_ids_tests;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 mod greedy_device;
-mod hashed_ngram_rows;
+pub(crate) mod hashed_ngram_rows;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 mod program_cache;
 mod kv_ring;

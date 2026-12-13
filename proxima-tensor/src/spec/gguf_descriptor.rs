@@ -311,6 +311,7 @@ pub fn sliding_pattern_descriptor_from_gguf(
         selection_bound: None,
         fused_recurrent_projections: false,
         hyper_connection: None,
+        ngram_stage: None,
         gated_attention: false,
         recurrence: None,
         loopcd: LoopCdConfig::default(),

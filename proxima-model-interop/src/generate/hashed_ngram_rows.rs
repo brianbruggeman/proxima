@@ -20,8 +20,8 @@ use crate::error::InteropError;
 /// multipliers that hash a context window into them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HashedNgramRows {
-    ngram_size: u32,
-    heads_per_ngram: u32,
+    pub(crate) ngram_size: u32,
+    pub(crate) heads_per_ngram: u32,
     layer_multipliers: Vec<u64>,
     head_offsets: Vec<u64>,
     head_vocab_sizes: Vec<u64>,
@@ -200,7 +200,7 @@ fn head_count(ngram_size: u32, heads_per_ngram: u32) -> usize {
     (ngram_size as usize - 1) * heads_per_ngram as usize
 }
 
-fn ple_key(family: &str, name: &str) -> String {
+pub(crate) fn ple_key(family: &str, name: &str) -> String {
     format!("{family}.ple.{name}")
 }
 

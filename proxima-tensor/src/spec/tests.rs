@@ -18049,6 +18049,7 @@ mod gemma4_synthetic_parity {
             selection_bound: None,
             fused_recurrent_projections: false,
             hyper_connection: None,
+            ngram_stage: None,
             vocab: VOCAB as u32,
             embedding: EMBEDDING as u32,
             feed_forward: FEED_FORWARD as u32,
@@ -20771,6 +20772,7 @@ mod head_repeats {
             selection_bound: None,
             fused_recurrent_projections: false,
             hyper_connection: None,
+            ngram_stage: None,
             vocab: 16,
             embedding: 8,
             feed_forward: 16,
@@ -22533,6 +22535,7 @@ mod hybrid_dense_descriptor {
             selection_bound: None,
             fused_recurrent_projections: false,
             hyper_connection: None,
+            ngram_stage: None,
             vocab: VOCAB,
             embedding: EMBEDDING,
             feed_forward: 16,
@@ -22898,6 +22901,7 @@ pub(super) mod hybrid_routed_descriptor {
             selection_bound: None,
             fused_recurrent_projections: false,
             hyper_connection: None,
+            ngram_stage: None,
             vocab: 16,
             embedding: 8,
             feed_forward: 0,
@@ -23390,6 +23394,65 @@ mod hyper_connection_descriptor {
             "the head mix is the output norm, so it is the hidden root"
         );
         assert_eq!(lowered.layer_diagnostics.len(), 2);
+    }
+}
+
+mod ngram_stage_descriptor {
+    use super::*;
+
+    fn stage() -> NgramStage {
+        NgramStage {
+            layers: alloc::vec![0],
+            heads: 16,
+            width: 128,
+            conv_kernel: 4,
+            dilation: 3,
+        }
+    }
+
+    /// One descriptor per engine family, each lowering before the stage is set.
+    fn engines() -> Vec<(&'static str, ModelDescriptor)> {
+        alloc::vec![
+            (
+                "cacheless",
+                head_repeats::descriptor(CacheStrategy::Cacheless, CacheMask::Padded, 1)
+            ),
+            (
+                "two_range",
+                head_repeats::descriptor(CacheStrategy::Cached, CacheMask::Padded, 1)
+            ),
+            ("single_range", forward_scales::descriptor(0, 0)),
+            (
+                "dense hybrid",
+                hybrid_dense_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention])
+            ),
+            (
+                "routed hybrid",
+                hybrid_routed_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention])
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_engine_refuses_the_ngram_stage_by_name() {
+        for (label, mut descriptor) in engines() {
+            assert!(
+                build_forward(&descriptor).is_ok(),
+                "{label}: the stage-less program lowers"
+            );
+
+            descriptor.ngram_stage = Some(stage());
+            let outcome = build_forward(&descriptor);
+
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(TensorError::UnsupportedInBuilder { feature, .. })
+                        if feature.contains("n-gram stage")
+                ),
+                "{label}: {outcome:?}"
+            );
+        }
     }
 }
 

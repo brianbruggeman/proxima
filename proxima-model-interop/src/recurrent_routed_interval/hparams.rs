@@ -3,12 +3,13 @@ use alloc::vec::Vec;
 
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
-use proxima_tensor::spec::{FamilyProfile, HyperConnection};
+use proxima_tensor::spec::{FamilyProfile, HyperConnection, NgramStage};
 
 use crate::bind::{
     find_tensor, metadata_f32_optional, metadata_str, metadata_u32, metadata_u32_optional_or,
 };
 use crate::error::InteropError;
+use crate::generate::hashed_ngram_rows::{HashedNgramRows, ple_key};
 use crate::inferred_profile::resolved_profile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,9 @@ pub struct RecurrentRoutedIntervalHparams {
     /// when the header states neither. `Some` means the residual is carried as
     /// parallel streams no engine lowers yet.
     pub hyper_connection: Option<HyperConnection>,
+    /// `{family}.ple.*` as one value; `None` when the header declares no
+    /// `ple.ngram_size`. The routed engine lowers it in part 2.
+    pub ngram_stage: Option<NgramStage>,
 }
 
 fn per_layer_kv(
@@ -361,6 +365,120 @@ fn hyper_connection(
     }))
 }
 
+/// `{family}.ple.layers` as layer indices; a negative index is refused.
+fn ngram_stage_layers(parsed: &ParsedGguf, key: &str) -> Result<Vec<u32>, InteropError> {
+    match parsed.metadata_value(key) {
+        Some(MetadataValue::Array(MetadataArray::I32(values))) => values
+            .iter()
+            .map(|value| {
+                u32::try_from(*value).map_err(|_| {
+                    InteropError::UnsupportedServingConfig(format!(
+                        "{key} = {value}: a layer index must be nonnegative"
+                    ))
+                })
+            })
+            .collect(),
+        Some(MetadataValue::Array(MetadataArray::U32(values))) => Ok(values.clone()),
+        _ => Err(InteropError::MissingMetadataKey {
+            key: key.to_owned(),
+        }),
+    }
+}
+
+/// Every stage layer is below `block_count` and recurrent: the stage's conv
+/// history lives in that layer's recurrent cache row, as the oracle requires.
+fn validate_ngram_layers(
+    layers: &[u32],
+    block_count: u32,
+    layer_kinds: &[LayerKind],
+    key: &str,
+) -> Result<(), InteropError> {
+    for layer in layers {
+        if *layer >= block_count {
+            return Err(InteropError::UnsupportedServingConfig(format!(
+                "{key} = {layer}: the layer is at or past block_count {block_count}"
+            )));
+        }
+        if layer_kinds.get(*layer as usize) != Some(&LayerKind::Gdn) {
+            return Err(InteropError::UnsupportedServingConfig(format!(
+                "{key} = {layer}: the stage's conv history is a recurrent cache row, and this is an attention layer"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `per_layer_token_embd.weight`'s ggml dim 0 is one per-layer row's width,
+/// and the gather picks `heads` rows per position: the table row and the
+/// per-layer width key must agree.
+fn cross_check_ngram_table(parsed: &ParsedGguf, width: u32, key: &str) -> Result<(), InteropError> {
+    const NAME: &str = "per_layer_token_embd.weight";
+    let Ok(tensor) = find_tensor(parsed, NAME) else {
+        return Ok(());
+    };
+    let row = tensor.dims.first().copied().unwrap_or_default();
+    if row != u64::from(width) {
+        return Err(InteropError::UnsupportedServingConfig(format!(
+            "{NAME} dims {:?} do not hold rows of {width} ({key} = {width})",
+            tensor.dims
+        )));
+    }
+    Ok(())
+}
+
+/// The stage's declared layers, row width and convolution kernel.
+fn ngram_stage_shape(
+    parsed: &ParsedGguf,
+    family: &str,
+) -> Result<(Vec<u32>, u32, u32), InteropError> {
+    let layers = ngram_stage_layers(parsed, &ple_key(family, "layers"))?;
+    let width = metadata_u32(
+        parsed,
+        &format!("{family}.embedding_length_per_layer_input"),
+    )?;
+    let conv_kernel = metadata_u32(parsed, &ple_key(family, "conv_kernel"))?;
+    Ok((layers, width, conv_kernel))
+}
+
+/// The stage's declared shape as the descriptor value: `heads` and the
+/// dilation come from the row producer's own n-gram reads.
+fn ngram_stage_value(
+    hashed: &HashedNgramRows,
+    layers: Vec<u32>,
+    width: u32,
+    conv_kernel: u32,
+) -> NgramStage {
+    NgramStage {
+        layers,
+        heads: (hashed.ngram_size as usize - 1) * hashed.heads_per_ngram as usize,
+        width: width as usize,
+        conv_kernel,
+        dilation: hashed.ngram_size,
+    }
+}
+
+/// `{family}.ple.*` as one value: `None` when the header declares no
+/// `ple.ngram_size`, and every other key read only then.
+fn ngram_stage(
+    parsed: &ParsedGguf,
+    family: &str,
+    block_count: u32,
+    layer_kinds: &[LayerKind],
+) -> Result<Option<NgramStage>, InteropError> {
+    let Some(hashed) = HashedNgramRows::from_header(parsed)? else {
+        return Ok(None);
+    };
+    let (layers, width, conv_kernel) = ngram_stage_shape(parsed, family)?;
+    let layers_key = ple_key(family, "layers");
+    validate_ngram_layers(&layers, block_count, layer_kinds, &layers_key)?;
+    cross_check_ngram_table(
+        parsed,
+        width,
+        &format!("{family}.embedding_length_per_layer_input"),
+    )?;
+    Ok(Some(ngram_stage_value(&hashed, layers, width, conv_kernel)))
+}
+
 pub fn from_metadata(parsed: &ParsedGguf) -> Result<RecurrentRoutedIntervalHparams, InteropError> {
     let family = metadata_str(parsed, "general.architecture")?;
     hparams_with_profile(parsed, resolved_profile(parsed, family)?)
@@ -420,6 +538,7 @@ pub(crate) fn hparams_with_profile(
     let selection_bound = selection_bound(parsed, &prefix)?;
     let recurrent_projections_fused = fused_recurrent_projections(parsed, &layer_kinds)?;
     let hyper_connection = hyper_connection(parsed, &prefix, embedding)?;
+    let ngram_stage = ngram_stage(parsed, family, trunk_count, &layer_kinds)?;
     Ok(RecurrentRoutedIntervalHparams {
         family: family.to_owned(),
         profile,
@@ -464,6 +583,7 @@ pub(crate) fn hparams_with_profile(
         selection_bound,
         fused_recurrent_projections: recurrent_projections_fused,
         hyper_connection,
+        ngram_stage,
     })
 }
 

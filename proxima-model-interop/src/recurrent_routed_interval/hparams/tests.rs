@@ -15,7 +15,7 @@ use crate::profiles::{BindingProfile, binding_profile, family_profile};
 use crate::test_support::{
     hyper_connection_gguf_path, parsed_gguf_header, parsed_header, parsed_header_with_extra_tensors,
 };
-use proxima_tensor::spec::{FamilyProfile, HyperConnection};
+use proxima_tensor::spec::{FamilyProfile, HyperConnection, NgramStage};
 
 // The 7 unclaimed are the hashed per-layer stage's tensors
 // (per_layer_token_embd.weight and the six blk.1.ple_*.weight), which a later
@@ -161,8 +161,12 @@ fn routed_recurrent_header_with_draft(nextn: Option<u32>) -> ParsedGguf {
 fn routed_descriptor(parsed: &ParsedGguf) -> proxima_tensor::spec::ModelDescriptor {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(parsed, profile).expect("the header reads");
-    crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
-        .expect("the descriptor builds")
+    let mut descriptor =
+        crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+            .expect("the descriptor builds");
+    // the routed engine lowers the stage in part 2
+    descriptor.ngram_stage = None;
+    descriptor
 }
 
 #[test]
@@ -366,6 +370,161 @@ fn no_hyper_connection_keys_reads_none() {
     assert_eq!(routed_descriptor(&parsed).hyper_connection, None);
 }
 
+/// A complete `ple.*` declaration: the two keys the row producer reads plus
+/// the stage's layers, conv kernel and per-layer width.
+fn ngram_stage_metadata(
+    layers: &[i32],
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    width: u32,
+) -> Vec<(&'static str, Value)> {
+    let heads = ((ngram_size - 1) * heads_per_ngram) as usize;
+    vec![
+        (
+            "qwen35moe.ple.layers",
+            Value::Array(MetadataArray::I32(layers.to_vec())),
+        ),
+        ("qwen35moe.ple.ngram_size", Value::U32(ngram_size)),
+        ("qwen35moe.ple.heads_per_ngram", Value::U32(heads_per_ngram)),
+        ("qwen35moe.ple.conv_kernel", Value::U32(4)),
+        ("qwen35moe.ple.eos_token_id", Value::U32(7)),
+        (
+            "qwen35moe.embedding_length_per_layer_input",
+            Value::U32(width),
+        ),
+        (
+            "qwen35moe.ple.layer_multipliers",
+            Value::Array(MetadataArray::U64(vec![1; ngram_size as usize])),
+        ),
+        (
+            "qwen35moe.ple.head_offsets",
+            Value::Array(MetadataArray::U64((0..heads as u64).collect())),
+        ),
+        (
+            "qwen35moe.ple.head_vocab_sizes",
+            Value::Array(MetadataArray::U64(vec![1000; heads])),
+        ),
+    ]
+}
+
+/// The recurrence header plus the stage declaration and one
+/// `per_layer_token_embd` row of `table_width`.
+fn routed_recurrent_header_with_ngram_stage(
+    layers: &[i32],
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    width: u32,
+    table_width: u64,
+) -> ParsedGguf {
+    let mut metadata = routed_recurrent_metadata();
+    metadata.extend(ngram_stage_metadata(
+        layers,
+        ngram_size,
+        heads_per_ngram,
+        width,
+    ));
+    parsed_routed_header(
+        metadata,
+        &projection_tensors(&[], &[0, 1, 2, 3]),
+        &[("per_layer_token_embd.weight", table_width)],
+    )
+}
+
+#[test]
+fn ngram_stage_keys_read_as_layers_heads_width_kernel_and_dilation() {
+    let parsed = routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, 128);
+
+    assert_eq!(
+        routed_hparams(&parsed).ngram_stage,
+        Some(NgramStage {
+            layers: vec![1],
+            heads: 16,
+            width: 128,
+            conv_kernel: 4,
+            dilation: 3,
+        })
+    );
+}
+
+#[test]
+fn no_ngram_size_key_reads_no_stage() {
+    let parsed = routed_recurrent_header(None);
+
+    assert_eq!(routed_hparams(&parsed).ngram_stage, None);
+}
+
+#[test]
+fn a_stage_layer_at_the_block_count_is_refused_naming_the_key() {
+    let parsed = routed_recurrent_header_with_ngram_stage(&[4], 3, 8, 128, 128);
+
+    let message = routed_hparams_err(&parsed).to_string();
+
+    assert!(message.contains("ple.layers = 4"), "{message}");
+    assert!(message.contains("block_count 4"), "{message}");
+}
+
+#[test]
+fn a_stage_on_an_attention_layer_is_refused_naming_the_layer() {
+    let mut metadata = routed_recurrent_metadata();
+    metadata.extend(ngram_stage_metadata(&[3], 3, 8, 128));
+    let parsed = parsed_routed_header(
+        metadata,
+        &projection_tensors(&[], &[0, 1, 2]),
+        &[
+            ("blk.3.attn_q.weight", 16),
+            ("per_layer_token_embd.weight", 128),
+        ],
+    );
+
+    let message = routed_hparams_err(&parsed).to_string();
+
+    assert!(message.contains("ple.layers = 3"), "{message}");
+    assert!(message.contains("attention"), "{message}");
+}
+
+#[test]
+fn a_stage_width_that_disagrees_with_the_table_is_refused() {
+    let parsed = routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, 64);
+
+    let message = routed_hparams_err(&parsed).to_string();
+
+    assert!(message.contains("per_layer_token_embd.weight"), "{message}");
+    assert!(message.contains("128"), "{message}");
+}
+
+#[test]
+#[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
+fn a_hashed_stage_header_prints_its_keys_and_tensor_dims() {
+    let parsed = parsed_gguf_header(&hyper_connection_gguf_path());
+    for (key, value) in &parsed.metadata {
+        if key.contains(".ple.") {
+            println!("{key}={value:?}");
+        }
+    }
+    for tensor in &parsed.tensors {
+        if tensor.name.contains("ple") || tensor.name == "per_layer_token_embd.weight" {
+            println!("tensor {} dims={:?}", tensor.name, tensor.dims);
+        }
+    }
+    let hparams = routed_hparams(&parsed);
+    assert_eq!(
+        hparams.ngram_stage,
+        Some(NgramStage {
+            layers: vec![1],
+            heads: 16,
+            width: 128,
+            conv_kernel: 4,
+            dilation: 3,
+        })
+    );
+    let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+        .expect("the descriptor builds");
+    assert_eq!(
+        descriptor.ngram_stage, hparams.ngram_stage,
+        "the descriptor carries the header's stage"
+    );
+}
+
 /// both profile sources: the facts-inferred one when the tensor-less header
 /// matches a template, and always the per-family row.
 fn qwen35moe_profiles(
@@ -414,8 +573,11 @@ fn qwen35moe_header_with_v_head_reordered_true_makes_ssm_out_head_major() {
 fn routed_census(parsed: &ParsedGguf, binding: &BindingProfile) -> BindCensus {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(parsed, profile).expect("the routed header reads");
-    let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
-        .expect("the routed descriptor builds");
+    let mut descriptor =
+        crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+            .expect("the routed descriptor builds");
+    // the routed engine lowers the stage in part 2
+    descriptor.ngram_stage = None;
     let forward =
         proxima_tensor::spec::build_forward(&descriptor).expect("the routed forward builds");
     bind_census(
