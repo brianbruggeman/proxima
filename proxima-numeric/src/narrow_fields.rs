@@ -9,19 +9,19 @@
 use crate::convert::{Overflow, Rounding};
 use crate::float_layout::{FloatLayout, NanNarrow, SignEncoding, Specials};
 
-const fn exponent_ones(layout: &FloatLayout) -> u64 {
+pub(crate) const fn exponent_ones(layout: &FloatLayout) -> u64 {
     (1u64 << layout.exponent_bits) - 1
 }
 
-const fn mantissa_mask(layout: &FloatLayout) -> u64 {
+pub(crate) const fn mantissa_mask(layout: &FloatLayout) -> u64 {
     (1u64 << layout.mantissa_bits) - 1
 }
 
-const fn sign_shift(layout: &FloatLayout) -> u32 {
+pub(crate) const fn sign_shift(layout: &FloatLayout) -> u32 {
     layout.exponent_bits as u32 + layout.mantissa_bits as u32
 }
 
-const fn infinity_code(layout: &FloatLayout) -> u64 {
+pub(crate) const fn infinity_code(layout: &FloatLayout) -> u64 {
     exponent_ones(layout) << layout.mantissa_bits
 }
 
@@ -44,7 +44,7 @@ const fn overflow_for(layout: &FloatLayout, overflow: Overflow) -> u64 {
     }
 }
 
-const fn quiet_bit(layout: &FloatLayout) -> u64 {
+pub(crate) const fn quiet_bit(layout: &FloatLayout) -> u64 {
     (1u64 << layout.mantissa_bits) >> 1
 }
 

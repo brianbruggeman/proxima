@@ -86,6 +86,7 @@ mod symmetric_fit;
 pub mod tables;
 mod two_level;
 pub mod value;
+pub mod wide;
 
 pub use block_layout::{BlockLayout, Coded, Field, Plane, SubFit, SubSearch};
 pub use convert::{Overflow, Rounding, narrow_to_format, narrow_to_layout};
