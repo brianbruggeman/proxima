@@ -12,7 +12,7 @@ use super::token_split::axes_fold_contiguously;
 use super::{Codec, gather_count, gather_slots};
 
 /// Why a device that states [`TiledContractionFacts`] renders no simdgroup contraction tile for an
-/// op: one variant per condition [`tiled_contraction_tile_for`] checks, in the order it checks
+/// op: one variant per condition `tiled_contraction_tile_for` checks, in the order it checks
 /// them, so a caller printing `{rejection:?}` sees which condition gave up on a real op.
 /// `NotPackedRowBlock` wraps the more basic packed-row gate's own rejection when that one fails
 /// first, since the tile can only narrow that gate's `Ok`. `NotLowered` is the renderer's own
