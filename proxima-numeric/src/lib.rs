@@ -71,6 +71,7 @@ pub mod int8_dot;
 pub mod lane;
 pub mod lane_run;
 mod layout_exactness;
+mod narrow_fields;
 pub mod numeric;
 pub mod numerics;
 #[cfg(feature = "alloc")]

@@ -1,0 +1,42 @@
+{
+  "wide": {
+    "exponent_bits": 11,
+    "mantissa_bits": 52,
+    "specials": "InfinityOnOverflow",
+    "bias_override": null,
+    "sign": "Magnitude",
+    "nan": { "narrow": "Preserve", "widen": "Quiet" }
+  },
+  "narrow": {
+    "exponent_bits": 8,
+    "mantissa_bits": 23,
+    "specials": "InfinityOnOverflow",
+    "bias_override": null,
+    "sign": "Magnitude",
+    "nan": { "narrow": "Preserve", "widen": "Quiet" }
+  },
+  "short": {
+    "exponent_bits": 5,
+    "mantissa_bits": 10,
+    "specials": "InfinityOnOverflow",
+    "bias_override": null,
+    "sign": "Magnitude",
+    "nan": { "narrow": "Preserve", "widen": "Quiet" }
+  },
+  "nan_only": {
+    "exponent_bits": 4,
+    "mantissa_bits": 3,
+    "specials": "NanOnly",
+    "bias_override": null,
+    "sign": "Magnitude",
+    "nan": { "narrow": "Preserve", "widen": "Quiet" }
+  },
+  "integer": {
+    "exponent_bits": 0,
+    "mantissa_bits": 7,
+    "specials": "None",
+    "bias_override": -6,
+    "sign": "TwosComplement",
+    "nan": { "narrow": "Preserve", "widen": "Quiet" }
+  }
+}
