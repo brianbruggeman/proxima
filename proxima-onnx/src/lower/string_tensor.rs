@@ -23,10 +23,12 @@ use crate::types::DataType;
 
 mod category_mapper;
 mod label_encoder;
+mod one_hot_encoder;
 mod regex_full_match;
 
 pub(super) use category_mapper::lower_category_mapper_numeric;
 pub(super) use label_encoder::refuse_over_numeric;
+pub(super) use one_hot_encoder::lower_one_hot_encoder_numeric;
 
 /// A string tensor's dims and its elements in row-major order.
 pub type StringTensor = (Vec<u64>, Vec<String>);
@@ -244,6 +246,9 @@ pub(super) fn fold_over_strings(
         }
         "CategoryMapper" => {
             category_mapper::fold_category_mapper(program, values, fold, node).map(|()| true)
+        }
+        "OneHotEncoder" => {
+            one_hot_encoder::fold_one_hot_encoder(program, values, fold, node).map(|()| true)
         }
         _ => Ok(false),
     }

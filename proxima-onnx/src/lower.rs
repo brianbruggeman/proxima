@@ -1606,6 +1606,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "RegexFullMatch",
     "LabelEncoder",
     "CategoryMapper",
+    "OneHotEncoder",
     "MelWeightMatrix",
     "Trilu",
     "EyeLike",
@@ -1895,6 +1896,9 @@ fn lower_node(
         "LabelEncoder" => string_tensor::refuse_over_numeric(node),
         "CategoryMapper" => {
             string_tensor::lower_category_mapper_numeric(program, values, fold, node)
+        }
+        "OneHotEncoder" => {
+            string_tensor::lower_one_hot_encoder_numeric(program, values, fold, node)
         }
         "MelWeightMatrix" => {
             mel_weight_matrix::lower_mel_weight_matrix(program, values, fold, node)
