@@ -22,7 +22,7 @@ use super::{
 };
 use crate::messages::NodeProto;
 
-const UNIT: ConstantLiteral = 1.0 / 9_007_199_254_740_992.0;
+pub(super) const UNIT: ConstantLiteral = 1.0 / 9_007_199_254_740_992.0;
 const ONNX_FLOAT_TYPE: i64 = 1;
 
 /// `RandomUniformLike`: the output has the input's shape and, unless `dtype` says otherwise, its

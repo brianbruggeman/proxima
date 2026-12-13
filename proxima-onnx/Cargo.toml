@@ -80,6 +80,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 unicode-normalization = { version = "0.1.25", default-features = false }
 regex-automata = { version = "0.4.16", default-features = false, features = ["meta", "unicode"] }
 proxima-autograd = { version = "0.1.0", path = "../proxima-autograd", default-features = false, features = ["alloc"] }
+libm = { version = "0.2.16", default-features = false }
 
 [lints]
 workspace = true
