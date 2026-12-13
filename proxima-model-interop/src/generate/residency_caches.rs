@@ -789,7 +789,8 @@ fn submission_for(
         dispatch_type,
         command_buffer_chunks,
         decode_shaped: symbols.first().copied() == Some(1),
-        ..omega::backend::Submission::default()
+        #[cfg(feature = "metal-attn-variants")]
+        attention_variant: None,
     }
 }
 
