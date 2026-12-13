@@ -37,7 +37,7 @@ pub fn causal_conv1d(
     weight: NodeId,
     l_cache: u32,
 ) -> Result<NodeId, TensorError> {
-    causal_conv1d_with_history(program, x, weight, l_cache, 1, None)
+    causal_conv1d_with_history(program, x, weight, l_cache, 1, None, &[1])
 }
 
 /// `tap * dilation` as data, except at dilation 1 where the identity keeps an
@@ -59,9 +59,19 @@ fn dilated_tap_index(
     )
 }
 
+/// Iteration letters for x's trailing channel axes; `l` and `s` already name
+/// the tap and sequence axes.
+const CHANNEL_AXIS_LETTERS: &str = "de";
+
 /// [`causal_conv1d`] with an explicit dilation: tap `l` reads
 /// `s - (l_cache - 1 - l) * dilation`, and `history` must hold
 /// `(l_cache - 1) * dilation` positions.
+///
+/// `x` is `[tokens, c0, c1, ...]`: its channels may span one or two trailing
+/// axes, whose extents `channel_extents` gives outermost first. The weight
+/// and the history stay flat over the product of those axes -- one weight
+/// per flat channel per tap -- addressed as `e1*c0 + c1`. A single channel
+/// axis needs no extent (`&[1]`): the operand's own width already sizes it.
 pub(super) fn causal_conv1d_with_history(
     program: &mut Vec<Op>,
     x: NodeId,
@@ -69,6 +79,7 @@ pub(super) fn causal_conv1d_with_history(
     l_cache: u32,
     dilation: u32,
     history: Option<NodeId>,
+    channel_extents: &[u32],
 ) -> Result<NodeId, TensorError> {
     if l_cache == 0 {
         return Err(TensorError::InvalidConvConfig { l_cache });
@@ -76,6 +87,45 @@ pub(super) fn causal_conv1d_with_history(
     if dilation == 0 {
         return Err(TensorError::InvalidConvDilation { dilation });
     }
+    if channel_extents.is_empty() || channel_extents.len() > CHANNEL_AXIS_LETTERS.len() {
+        return Err(TensorError::InvalidConvChannelAxes {
+            axes: channel_extents.len(),
+        });
+    }
+    let letters = &CHANNEL_AXIS_LETTERS[..channel_extents.len()];
+    let iter_rank = 2 + channel_extents.len() as u16;
+    let space = alloc::format!("sl{letters}");
+    let identity = alloc::format!("{space}->{space}");
+    let out_space = alloc::format!("s{letters}->{space}");
+    let valid_space = alloc::format!("sl->{space}");
+    let mut strides = alloc::vec![1i32; channel_extents.len()];
+    for position in (0..channel_extents.len().saturating_sub(1)).rev() {
+        strides[position] = strides[position + 1] * channel_extents[position + 1] as i32;
+    }
+    let mut channel_expression = alloc::string::String::new();
+    for (letter, stride) in letters.chars().zip(strides.iter()) {
+        if !channel_expression.is_empty() {
+            channel_expression.push('+');
+        }
+        if *stride != 1 {
+            channel_expression.push_str(&alloc::format!("{stride}*"));
+        }
+        channel_expression.push(letter);
+    }
+    let weight_map = alloc::format!("{channel_expression},l->{space}");
+    // one affine axis sums x's trailing channel axes; its declared length
+    // sizes the innermost, and the split sizes the outer one from the flat
+    // operand's width. the single-axis case is a plain projection.
+    let channel_axis = AxisIndex {
+        terms: strides
+            .iter()
+            .enumerate()
+            .map(|(position, stride)| AxisTerm::scaled(2 + position as u16, *stride))
+            .collect(),
+        offset: 0,
+        len: (channel_extents.len() > 1)
+            .then(|| Extent::Static(channel_extents.last().copied().unwrap_or(1))),
+    };
 
     let sequence_index = op::append(
         program,
@@ -184,17 +234,16 @@ pub(super) fn causal_conv1d_with_history(
 
     let gathered_map = IndexMap::Computed {
         indices: clamped_position,
-        index_map: map::projection(3, &[0, 1]),
+        index_map: map::projection(iter_rank, &[0, 1]),
         base: IndexPattern {
-            iter_rank: 3,
-            axes: alloc::vec![
-                AxisIndex::default(),
-                AxisIndex {
-                    terms: core::iter::once(AxisTerm::projection(2)).collect(),
+            iter_rank,
+            axes: core::iter::once(AxisIndex::default())
+                .chain((0..channel_extents.len()).map(|position| AxisIndex {
+                    terms: core::iter::once(AxisTerm::projection(2 + position as u16)).collect(),
                     offset: 0,
                     len: None,
-                },
-            ],
+                }))
+                .collect(),
         },
         gathered_dim: 0,
     };
@@ -230,10 +279,15 @@ pub(super) fn causal_conv1d_with_history(
             "sl->sl",
             "sl->sl",
         )?;
-        let mut history_map = gathered_map;
-        if let IndexMap::Computed { indices, .. } = &mut history_map {
-            *indices = history_position;
-        }
+        let history_map = IndexMap::Computed {
+            indices: history_position,
+            index_map: map::projection(iter_rank, &[0, 1]),
+            base: IndexPattern {
+                iter_rank,
+                axes: alloc::vec![AxisIndex::default(), channel_axis.clone()],
+            },
+            gathered_dim: 0,
+        };
         let history_window = op::append(
             program,
             Op::Elementwise {
@@ -247,18 +301,21 @@ pub(super) fn causal_conv1d_with_history(
             program,
             DType::FLOAT32,
             ScalarOp::Multiply,
-            &[(history_window, "sld->sld"), (weight, "dl->sld")],
+            &[
+                (history_window, identity.as_str()),
+                (weight, weight_map.as_str()),
+            ],
         )?
     } else {
         scalar_constant(program, 0.0)
     };
     let missing_map = if history.is_some() && l_cache > 1 {
-        "sld->sld"
+        identity.clone()
     } else {
-        "->sld"
+        alloc::format!("->{space}")
     };
-    // `weight`'s own declared shape is `[embedding, l_cache]` (`d` axis
-    // first/outer, `l` axis last/fastest) -- `dl->sld`, not `ld->sld` --
+    // `weight`'s own declared shape is `[channels, l_cache]` (channel axis
+    // first/outer, `l` axis last/fastest) -- `...,l->...`, not `l,...->...` --
     // matching `row_major_strides`'s (`bind.rs`) own last-axis-fastest
     // convention against the REAL on-disk tensor's physical layout: GGUF's
     // own `ne[0] = l_cache` is ggml's fastest axis (confirmed against
@@ -270,16 +327,16 @@ pub(super) fn causal_conv1d_with_history(
         program,
         DType::FLOAT32,
         ScalarOp::Multiply,
-        &[(windowed, "sld->sld"), (weight, "dl->sld")],
+        &[(windowed, identity.as_str()), (weight, weight_map.as_str())],
     )?;
     let masked_tap = elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Select,
         &[
-            (is_valid, "sl->sld"),
-            (tap_product, "sld->sld"),
-            (missing_tap, missing_map),
+            (is_valid, valid_space.as_str()),
+            (tap_product, identity.as_str()),
+            (missing_tap, missing_map.as_str()),
         ],
     )?;
     reduce(
@@ -288,8 +345,8 @@ pub(super) fn causal_conv1d_with_history(
         ScalarOp::Add,
         ReduceInit::Zero,
         masked_tap,
-        "sld->sld",
-        "sd->sld",
+        identity.as_str(),
+        out_space.as_str(),
     )
 }
 
@@ -1496,7 +1553,7 @@ pub(super) fn append_delta_net_conv_raw(
 ) -> Result<(NodeId, NodeId, NodeId), TensorError> {
     let qkv_dim = 2 * key_dim + value_dim;
     let convolved =
-        causal_conv1d_with_history(program, qkv_mixed, conv_weight, l_cache, 1, history)?;
+        causal_conv1d_with_history(program, qkv_mixed, conv_weight, l_cache, 1, history, &[1])?;
     let activated = silu(program, convolved, one, "sd->sd")?;
     split_qkv_channels(program, activated, qkv_dim, key_dim, value_dim)
 }

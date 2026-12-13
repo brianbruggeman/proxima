@@ -6493,7 +6493,7 @@ async fn causal_conv1d_cached_history_matches_each_hand_computed_window() {
         alloc::vec![Extent::Static(1), Extent::Static(3)],
         "weight",
     );
-    let cached = causal_conv1d_with_history(&mut program, input, weight, 3, 1, Some(history))
+    let cached = causal_conv1d_with_history(&mut program, input, weight, 3, 1, Some(history), &[1])
         .expect("cached convolution lowers");
     let empty =
         causal_conv1d(&mut program, input, weight, 3).expect("zero-padded convolution lowers");
@@ -6626,6 +6626,7 @@ mod dilated_conv {
             kernel,
             dilation,
             Some(history),
+            &[1],
         )
         .expect("dilated convolution lowers");
         (program, output)
@@ -6782,7 +6783,7 @@ mod dilated_conv {
         let kernel = KERNEL as u32;
         let x = leaf(&mut program, dtype, Extent::Symbolic(0), channels, "x");
         let weight = leaf(&mut program, dtype, Extent::Static(1), kernel, "weight");
-        let error = causal_conv1d_with_history(&mut program, x, weight, kernel, 0, None)
+        let error = causal_conv1d_with_history(&mut program, x, weight, kernel, 0, None, &[1])
             .expect_err("dilation=0 collapses every tap onto one position");
         assert!(
             matches!(error, TensorError::InvalidConvDilation { dilation: 0 }),

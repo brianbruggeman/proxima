@@ -423,6 +423,13 @@ pub enum TensorError {
     #[error("short convolution needs dilation >= 1, got {dilation}")]
     InvalidConvDilation { dilation: u32 },
 
+    /// `crate::spec::causal_conv1d_with_history`'s channel axes: x's channels
+    /// span one or two trailing axes, read through one affine expression that
+    /// resolves the innermost axis by its declared length and the outer one by
+    /// the operand's split.
+    #[error("short convolution supports one or two channel axes, got {axes}")]
+    InvalidConvChannelAxes { axes: usize },
+
     /// [`crate::spec::LayerKind::from_tensor_names`] found neither an
     /// attention marker (`blk.{layer}.attn_q.weight`) nor a short-convolution
     /// marker (`blk.{layer}.shortconv.conv.weight`) among the tensor names it
