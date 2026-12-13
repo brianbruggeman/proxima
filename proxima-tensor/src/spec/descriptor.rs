@@ -1105,7 +1105,6 @@ pub fn build_forward_with_row_cut_and_key_pad(
     key_pad_id: Option<u32>,
 ) -> Result<ForwardProgram, TensorError> {
     validate_recurrence(descriptor)?;
-    refuse_ngram_stage(descriptor)?;
     if descriptor.gated_attention
         || descriptor
             .layers
@@ -1132,10 +1131,12 @@ pub fn build_forward_with_row_cut_and_key_pad(
             hybrid_routed_forward(descriptor)
         } else {
             refuse_hyper_connection(descriptor)?;
+            refuse_ngram_stage(descriptor)?;
             hybrid_dense_forward(descriptor)
         };
     }
     refuse_hyper_connection(descriptor)?;
+    refuse_ngram_stage(descriptor)?;
     match (descriptor.cache_strategy, descriptor.cache_mask) {
         (CacheStrategy::Cached, CacheMask::Padded) => {
             refuse_when(

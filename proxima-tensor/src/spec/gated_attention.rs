@@ -822,6 +822,511 @@ pub(super) mod hyper_connection_tests {
             "a swapped inject block must move the streams, max abs difference {hidden_max}"
         );
     }
+
+    /// The tiny stage's extents, as the test descriptor declares them.
+    #[derive(Clone, Copy)]
+    struct StageGeometry {
+        tokens: usize,
+        streams: usize,
+        embedding: usize,
+        heads: usize,
+        width: usize,
+        conv_kernel: usize,
+        dilation: usize,
+    }
+
+    /// The stage layer's leaves, in the program's row-major order.
+    struct StageWeights<Value> {
+        key: Vec<Value>,
+        value: Vec<Value>,
+        norm_key: Vec<Value>,
+        norm_query: Vec<Value>,
+        norm_conv: Vec<Value>,
+        conv: Vec<Value>,
+    }
+
+    /// The scalars a generic reference cannot build without naming its
+    /// element type: the two embedding scales, one, the gate's floor, and the
+    /// sign the twin changes at zero.
+    struct StageScalars<Value> {
+        inv_embedding: Value,
+        inv_sqrt_embedding: Value,
+        one: Value,
+        negative_one: Value,
+        floor: Value,
+        sgn_at_zero: Value,
+    }
+
+    /// One grouped RMS norm: over `embedding` per stream, times the
+    /// `[embedding, streams]` weight, at the per-token epsilon.
+    fn grouped_norm_reference<Value>(
+        x: &[Value],
+        weight: &[Value],
+        eps: &[Value],
+        geometry: StageGeometry,
+        scalars: &StageScalars<Value>,
+        root: impl Fn(Value) -> Value,
+    ) -> Vec<Value>
+    where
+        Value: Copy
+            + Default
+            + PartialOrd
+            + core::ops::Add<Output = Value>
+            + core::ops::Mul<Output = Value>
+            + core::ops::Div<Output = Value>
+            + core::iter::Sum,
+    {
+        let StageGeometry {
+            tokens,
+            streams,
+            embedding,
+            ..
+        } = geometry;
+        let mut out = alloc::vec![Value::default(); x.len()];
+        for (token, eps) in eps.iter().enumerate().take(tokens) {
+            for stream in 0..streams {
+                let base = (token * streams + stream) * embedding;
+                let mean_square: Value = (0..embedding)
+                    .map(|i| x[base + i] * x[base + i])
+                    .sum::<Value>()
+                    * scalars.inv_embedding;
+                let inv_rms = scalars.one / root(mean_square + *eps);
+                for i in 0..embedding {
+                    out[base + i] = x[base + i] * inv_rms * weight[i * streams + stream];
+                }
+            }
+        }
+        out
+    }
+
+    /// The oracle's stage (`qwen4exp.cpp`'s `build_ple`), in the element type
+    /// the leaves carry: the key and value projections, the three grouped
+    /// norms, the score, the gate with an exact zero sign, the gated value,
+    /// the dilated depthwise convolution with a zero history, and
+    /// `hidden + gated + silu(conv)`. `sgn_at_zero` is the oracle's 0; the
+    /// twin passes 1 to prove the sign matters at 0.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the oracle walk's inputs are the geometry, its three tensors, eps, and the scalar pieces inference cannot build from literals"
+    )]
+    fn stage_reference<Value>(
+        geometry: StageGeometry,
+        emb: &[Value],
+        hidden: &[Value],
+        weights: &StageWeights<Value>,
+        eps: &[Value],
+        scalars: &StageScalars<Value>,
+        root: impl Fn(Value) -> Value,
+        sigmoid: impl Fn(Value) -> Value,
+    ) -> Vec<Value>
+    where
+        Value: Copy
+            + Default
+            + PartialOrd
+            + core::ops::Add<Output = Value>
+            + core::ops::Sub<Output = Value>
+            + core::ops::Mul<Output = Value>
+            + core::ops::Div<Output = Value>
+            + core::iter::Sum,
+    {
+        let StageGeometry {
+            tokens,
+            streams,
+            embedding,
+            heads,
+            width,
+            conv_kernel,
+            dilation,
+        } = geometry;
+        let channels = streams * embedding;
+        let zero = Value::default();
+        let mut key = alloc::vec![zero; tokens * channels];
+        let mut value = alloc::vec![zero; tokens * embedding];
+        for token in 0..tokens {
+            for head in 0..heads {
+                for column in 0..width {
+                    let row = emb[(token * heads + head) * width + column];
+                    let input = head * width + column;
+                    for stream in 0..streams {
+                        for i in 0..embedding {
+                            let slot = (token * streams + stream) * embedding + i;
+                            key[slot] = key[slot]
+                                + row * weights.key[input * channels + stream * embedding + i];
+                        }
+                    }
+                    for i in 0..embedding {
+                        let slot = token * embedding + i;
+                        value[slot] = value[slot] + row * weights.value[input * embedding + i];
+                    }
+                }
+            }
+        }
+        let key = grouped_norm_reference(&key, &weights.norm_key, eps, geometry, scalars, &root);
+        let query =
+            grouped_norm_reference(hidden, &weights.norm_query, eps, geometry, scalars, &root);
+        let mut gate = alloc::vec![zero; tokens * streams];
+        for token in 0..tokens {
+            for stream in 0..streams {
+                let s = (0..embedding)
+                    .map(|i| {
+                        key[(token * streams + stream) * embedding + i]
+                            * query[(token * streams + stream) * embedding + i]
+                    })
+                    .fold(zero, |sum, product| sum + product)
+                    * scalars.inv_sqrt_embedding;
+                let sign = if s > zero {
+                    scalars.one
+                } else if s < zero {
+                    scalars.negative_one
+                } else {
+                    scalars.sgn_at_zero
+                };
+                let magnitude = if s > zero { s } else { zero - s };
+                let clamped = if magnitude > scalars.floor {
+                    magnitude
+                } else {
+                    scalars.floor
+                };
+                gate[token * streams + stream] = sigmoid(sign * root(clamped));
+            }
+        }
+        let mut gated = alloc::vec![zero; tokens * channels];
+        for token in 0..tokens {
+            for stream in 0..streams {
+                for i in 0..embedding {
+                    gated[(token * streams + stream) * embedding + i] =
+                        value[token * embedding + i] * gate[token * streams + stream];
+                }
+            }
+        }
+        let normalized =
+            grouped_norm_reference(&gated, &weights.norm_conv, eps, geometry, scalars, &root);
+        let mut out = alloc::vec![zero; tokens * channels];
+        for token in 0..tokens {
+            for channel in 0..channels {
+                let conv = (0..conv_kernel)
+                    .filter(|tap| token >= tap * dilation)
+                    .map(|tap| {
+                        normalized[(token - tap * dilation) * channels + channel]
+                            * weights.conv[channel * conv_kernel + (conv_kernel - 1 - tap)]
+                    })
+                    .fold(zero, |sum, term| sum + term);
+                out[token * channels + channel] = hidden[token * channels + channel]
+                    + gated[token * channels + channel]
+                    + conv * sigmoid(conv);
+            }
+        }
+        out
+    }
+
+    /// The routed hybrid with a hashed stage at layer 1 (the recurrent layer)
+    /// beside the compositional reference: every block's mixer and MoE is
+    /// CPU-evaluated as in [`streamed_routed_case`], and the stage is the
+    /// reference's own oracle walk. Position 0's token embedding row and
+    /// its seed caches are zeroed, so layer 0 leaves it at zero and layer 1's
+    /// stage score is exactly zero there -- the position that tells sgn(0)
+    /// apart. Returns the head's max abs difference and count beyond
+    /// tolerance, plus the count at that position, formatted for the report.
+    fn staged_routed_case(sgn_at_zero: bool) -> (String, usize, usize) {
+        let tokens = 5usize;
+        // symbol 0 is the token axis, symbol 1 the decode cache length
+        let symbols = [tokens as u64, 1];
+        let mut descriptor = crate::spec::tests::hybrid_routed_descriptor::descriptor(&[
+            LayerKind::Attention,
+            LayerKind::Gdn,
+        ]);
+        let connection = HyperConnection {
+            streams: 2,
+            rank: 3,
+        };
+        descriptor.hyper_connection = Some(connection);
+        let streams = connection.streams;
+        let rank = connection.rank;
+        let embedding = descriptor.embedding as usize;
+        let (heads, width, conv_kernel, dilation) = (2usize, 4usize, 4u32, 3u32);
+        descriptor.ngram_stage = Some(NgramStage {
+            layers: alloc::vec![1],
+            heads,
+            width,
+            conv_kernel,
+            dilation,
+        });
+        let stage_layer = 1u32;
+        let geometry = StageGeometry {
+            tokens,
+            streams,
+            embedding,
+            heads,
+            width,
+            conv_kernel: conv_kernel as usize,
+            dilation: dilation as usize,
+        };
+        let lowered = build_forward(&descriptor).expect("the staged routed hybrid lowers");
+        let hidden = lowered.hidden.expect("the head mix is the hidden root");
+
+        // every leaf gets seeded data in the program's row-major order; a
+        // stream weight keeps its flat ggml order for the reference beside the
+        // transposed copy the program binds.
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        let mut named = Vec::new();
+        let mut reference_weights = Vec::new();
+        for operation in &lowered.program {
+            let Op::Input {
+                name: Some(name),
+                shape,
+                ..
+            } = operation
+            else {
+                continue;
+            };
+            let mut data = filled(&mut state, leaf_len(shape, &symbols));
+            match name.as_str() {
+                "ids" => data = (0..tokens).map(|token| token as _).collect(),
+                "eps" => data = alloc::vec![1e-6; tokens],
+                "cached_len" => data = alloc::vec![0.0; 1],
+                "ple_rows" => {
+                    data = (0..tokens * heads)
+                        .map(|index| (index % tokens) as _)
+                        .collect();
+                }
+                "ple_cache.1.conv_history" => data = alloc::vec![0.0; data.len()],
+                _ if name.starts_with("kv_cache.0.") => data = alloc::vec![0.0; data.len()],
+                _ => {}
+            }
+            if name == "token_embd.weight" {
+                data[..embedding].fill(0.0);
+            }
+            if name.contains(".hc_") || name.starts_with("output_hc_") {
+                reference_weights.push((name.clone(), data.clone()));
+                let rows = leaf_len(&shape[..1], &symbols);
+                let columns = leaf_len(&shape[1..], &symbols);
+                named.push((name.clone(), transposed(&data, rows, columns)));
+            } else {
+                named.push((name.clone(), data));
+            }
+        }
+        let borrowed: Vec<_> = named
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let mut outputs = alloc::vec![hidden];
+        for diagnostic in &lowered.layer_diagnostics {
+            outputs.extend([
+                diagnostic.mixer_output,
+                diagnostic.routed_output,
+                diagnostic.shared_output,
+            ]);
+        }
+        let evaluated = crate::cpu::evaluate_named(&lowered.program, &symbols, &borrowed, &outputs)
+            .expect("the staged routed program evaluates on the cpu");
+
+        let leaf = |name: &str| {
+            named.iter().find(|(leaf, _)| leaf == name).map_or_else(
+                || panic!("{name} is a leaf of the routed program"),
+                |(_, data)| data.as_slice(),
+            )
+        };
+        let weight = |name: &str| {
+            reference_weights
+                .iter()
+                .find(|(leaf, _)| leaf == name)
+                .map_or_else(
+                    || panic!("{name} is a stream weight of the routed program"),
+                    |(_, data)| data.as_slice(),
+                )
+        };
+
+        let ids: Vec<_> = leaf("ids").iter().map(|value| *value as usize).collect();
+        let table = leaf("token_embd.weight");
+        let per_layer = leaf("per_layer_token_embd.weight");
+        let rows: Vec<_> = leaf("ple_rows")
+            .iter()
+            .map(|value| *value as usize)
+            .collect();
+        let rows = rows.as_slice();
+        let emb: Vec<_> = (0..tokens)
+            .flat_map(|token| {
+                (0..heads).flat_map(move |head| {
+                    per_layer[rows[token * heads + head] * width..][..width]
+                        .iter()
+                        .copied()
+                })
+            })
+            .collect();
+        let emb_reference: Vec<_> = emb.iter().map(|value| (*value).into()).collect();
+        let eps_reference: Vec<_> = leaf("eps").iter().map(|value| (*value).into()).collect();
+        let stage_weights = StageWeights {
+            key: leaf("blk.1.ple_key.weight")
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+            value: leaf("blk.1.ple_value.weight")
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+            norm_key: leaf("blk.1.ple_norm_key.weight")
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+            norm_query: leaf("blk.1.ple_norm_query.weight")
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+            norm_conv: leaf("blk.1.ple_norm_conv.weight")
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+            conv: leaf("blk.1.ple_conv1d.weight")
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+        };
+        let eps = 1e-6;
+        let inv_sqrt_embedding = 1.0 / libm::sqrt(embedding as _);
+        let scalars = StageScalars {
+            inv_embedding: inv_sqrt_embedding * inv_sqrt_embedding,
+            inv_sqrt_embedding,
+            one: 1.0,
+            negative_one: -1.0,
+            floor: 1e-6,
+            sgn_at_zero: if sgn_at_zero { 1.0 } else { 0.0 },
+        };
+
+        let mut residual: Vec<_> = (0..tokens)
+            .flat_map(|token| {
+                let row = &table[ids[token] * embedding..][..embedding];
+                (0..streams).flat_map(move |_| row.iter().copied())
+            })
+            .collect();
+        for (layer, diagnostic) in lowered.layer_diagnostics.iter().enumerate() {
+            let mixer = evaluated
+                .get(diagnostic.mixer_output)
+                .expect("the mixer output is a requested output")
+                .0;
+            // the recurrent pre-residual tap is rank-one in the symbolic
+            // single-step program; the combine reads it broadcast over tokens.
+            let block_out: Vec<_> = if mixer.len() == embedding {
+                (0..tokens).flat_map(|_| mixer.iter().copied()).collect()
+            } else {
+                mixer.to_vec()
+            };
+            let staged: Vec<_> = if stage_layer == layer as u32 {
+                let hidden: Vec<_> = residual.iter().map(|value| (*value).into()).collect();
+                stage_reference(
+                    geometry,
+                    &emb_reference,
+                    &hidden,
+                    &stage_weights,
+                    &eps_reference,
+                    &scalars,
+                    libm::sqrt,
+                    |value| 1.0 / (1.0 + (-value).exp()),
+                )
+                .iter()
+                .map(|value| *value as _)
+                .collect()
+            } else {
+                residual.clone()
+            };
+            let (_, inject) = hc_mix_reference(
+                tokens,
+                streams,
+                embedding,
+                rank,
+                streams,
+                &staged,
+                weight(&alloc::format!("blk.{layer}.hc_attn_norm.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_attn_down_inject.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_attn_up.weight")),
+                eps,
+            );
+            let inject = inject.expect("a layer mix carries an inject block");
+            let residual_after_mixer =
+                hc_combine_reference(tokens, streams, embedding, &staged, &block_out, &inject);
+            let narrowed: Vec<_> = residual_after_mixer
+                .iter()
+                .map(|value| *value as _)
+                .collect();
+
+            let routed = evaluated
+                .get(diagnostic.routed_output)
+                .expect("the routed output is a requested output")
+                .0;
+            let shared = evaluated
+                .get(diagnostic.shared_output)
+                .expect("the shared output is a requested output")
+                .0;
+            let ffn: Vec<_> = routed
+                .iter()
+                .zip(shared)
+                .map(|(routed, shared)| routed + shared)
+                .collect();
+
+            let (_, ffn_inject) = hc_mix_reference(
+                tokens,
+                streams,
+                embedding,
+                rank,
+                streams,
+                &narrowed,
+                weight(&alloc::format!("blk.{layer}.hc_ffn_norm.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_ffn_down_inject.weight")),
+                weight(&alloc::format!("blk.{layer}.hc_ffn_up.weight")),
+                eps,
+            );
+            let ffn_inject = ffn_inject.expect("a layer mix carries an inject block");
+            let combined =
+                hc_combine_reference(tokens, streams, embedding, &narrowed, &ffn, &ffn_inject);
+            // the program carries the residual at the activation format, so
+            // the next layer reads the narrowed combine, not its activation form
+            residual = combined.iter().map(|value| *value as _).collect();
+        }
+        let (head, no_inject) = hc_mix_reference(
+            tokens,
+            streams,
+            embedding,
+            rank,
+            0,
+            &residual,
+            weight("output_hc_norm.weight"),
+            weight("output_hc_down.weight"),
+            weight("output_hc_up.weight"),
+            eps,
+        );
+        assert!(no_inject.is_none(), "the head mix carries no inject rows");
+        let hidden_values = evaluated
+            .get(hidden)
+            .expect("the hidden root is a requested output")
+            .0;
+        let (max_abs, beyond) = max_abs_and_beyond(hidden_values, &head, 1e-5);
+        let (_, forced) = max_abs_and_beyond(&hidden_values[..embedding], &head[..embedding], 1e-5);
+        println!(
+            "stage: max abs difference {max_abs:.3e} beyond {beyond}, at the zero-score position {forced}"
+        );
+        (alloc::format!("{max_abs:.3e}"), beyond, forced)
+    }
+
+    /// The hashed stage at layer 1 against the oracle's walk: the
+    /// two-layer stream program with the stage's own math in the reference.
+    #[test]
+    fn a_hashed_stage_matches_the_reference() {
+        let (max_abs, beyond, _) = staged_routed_case(false);
+        assert_eq!(
+            beyond, 0,
+            "count beyond tolerance, max abs difference {max_abs}"
+        );
+    }
+
+    /// The control: the reference takes sgn(0) = 1 instead of the oracle's 0,
+    /// so the forced zero-score position must leave it.
+    #[test]
+    fn a_stage_with_sgn_one_at_zero_differs() {
+        let (max_abs, _, forced) = staged_routed_case(true);
+        assert!(
+            forced > 0,
+            "sgn(0) = 1 must move the zero-score position, max abs difference {max_abs}, count {forced}"
+        );
+    }
 }
 
 /// [`append_gqa_cached_layer`]'s Qwen3.5 dense-attention counterpart --

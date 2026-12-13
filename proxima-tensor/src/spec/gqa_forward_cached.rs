@@ -1130,7 +1130,7 @@ pub fn append_hyper_connection_mix(
     Ok((mixed, inject))
 }
 
-fn hyper_connection_inverse_rms(
+pub(super) fn hyper_connection_inverse_rms(
     program: &mut Vec<Op>,
     x: NodeId,
     inv_dim: NodeId,
@@ -1154,7 +1154,7 @@ fn hyper_connection_inverse_rms(
     elementwise(program, dtype, ScalarOp::Reciprocal, &[(rms, "sh->sh")])
 }
 
-fn hyper_connection_norm(
+pub(super) fn hyper_connection_norm(
     program: &mut Vec<Op>,
     x: NodeId,
     inv_dim: NodeId,

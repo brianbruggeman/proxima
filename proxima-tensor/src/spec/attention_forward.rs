@@ -2950,6 +2950,10 @@ pub enum LayerCacheRoots {
         qkv_mixed: NodeId,
         state_out: NodeId,
         per_position_state_out: Vec<NodeId>,
+        /// The hashed stage's normalized gated rows at a stage layer: the
+        /// decode loop appends them to `ple_cache.{layer}.conv_history`
+        /// instead of `qkv_mixed`.
+        stage_conv_input: Option<NodeId>,
     },
     /// the E2B checkpoint's cross-layer shared-KV layer
     /// (`KeySourceKind::SharedFromLayer`/`ValueSourceKind::SharedFromLayer`,

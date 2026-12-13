@@ -23102,6 +23102,28 @@ pub(super) mod hybrid_routed_descriptor {
         );
     }
 
+    /// A descriptor with `ngram_stage: None` lowers exactly the program it
+    /// lowered at B: the stage branch is data-guarded, never a rewritten path.
+    #[test]
+    #[cfg(not(feature = "moe-stacked-experts"))]
+    fn a_routed_program_without_the_stage_is_unchanged() {
+        let program = build_forward(&descriptor(&[
+            LayerKind::Gdn,
+            LayerKind::Gdn,
+            LayerKind::Gdn,
+            LayerKind::Attention,
+        ]))
+        .expect("the routed hybrid lowers")
+        .program;
+        let tip = program_fingerprint(&program);
+        assert_eq!(
+            tip,
+            BASE_ROUTED_STREAMS_NONE_FINGERPRINT,
+            "differing-op count={} tip={tip:?}",
+            differing_op_count(tip)
+        );
+    }
+
     #[test]
     fn a_pinned_prefill_width_makes_the_position_axis_static() {
         let symbolic = descriptor(&[LayerKind::Gdn, LayerKind::Attention]);
@@ -23435,16 +23457,25 @@ mod ngram_stage_descriptor {
     }
 
     #[test]
-    fn every_engine_refuses_the_ngram_stage_by_name() {
+    fn every_engine_but_the_routed_one_refuses_the_ngram_stage_by_name() {
         for (label, mut descriptor) in engines() {
             assert!(
                 build_forward(&descriptor).is_ok(),
                 "{label}: the stage-less program lowers"
             );
-
+            if label == "routed hybrid" {
+                descriptor.hyper_connection = Some(HyperConnection {
+                    streams: 2,
+                    rank: 3,
+                });
+            }
             descriptor.ngram_stage = Some(stage());
             let outcome = build_forward(&descriptor);
 
+            if label == "routed hybrid" {
+                assert!(outcome.is_ok(), "{label}: {outcome:?}");
+                continue;
+            }
             assert!(
                 matches!(
                     &outcome,

@@ -17,12 +17,13 @@ use crate::test_support::{
 };
 use proxima_tensor::spec::{FamilyProfile, HyperConnection, NgramStage};
 
-// The 7 unclaimed are the hashed per-layer stage's tensors
-// (per_layer_token_embd.weight and the six blk.1.ple_*.weight), which a later
-// card lowers. No leaf is unbound. blk.40's 30 tensors are claimed as
-// draft-layer tensors, and the 40 indexer tensors of the trunk attention
-// layers are claimed under the key-selection bound.
-const CENSUS_UNCLAIMED: usize = 7;
+// Nothing is unclaimed: the hashed per-layer stage claims
+// per_layer_token_embd.weight and the six blk.1.ple_*.weight. No leaf is
+// unbound: the stage's conv history (ple_cache.{layer}.conv_history) is a step
+// input. blk.40's 30 tensors are claimed as draft-layer tensors, and the 40
+// indexer tensors of the trunk attention layers are claimed under the
+// key-selection bound.
+const CENSUS_UNCLAIMED: usize = 0;
 const CENSUS_UNBOUND: usize = 0;
 const CENSUS_DRAFT: usize = 30;
 const CENSUS_BOUNDED: usize = 40;
@@ -161,12 +162,8 @@ fn routed_recurrent_header_with_draft(nextn: Option<u32>) -> ParsedGguf {
 fn routed_descriptor(parsed: &ParsedGguf) -> proxima_tensor::spec::ModelDescriptor {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(parsed, profile).expect("the header reads");
-    let mut descriptor =
-        crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
-            .expect("the descriptor builds");
-    // the routed engine lowers the stage in part 2
-    descriptor.ngram_stage = None;
-    descriptor
+    crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+        .expect("the descriptor builds")
 }
 
 #[test]
@@ -573,11 +570,8 @@ fn qwen35moe_header_with_v_head_reordered_true_makes_ssm_out_head_major() {
 fn routed_census(parsed: &ParsedGguf, binding: &BindingProfile) -> BindCensus {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(parsed, profile).expect("the routed header reads");
-    let mut descriptor =
-        crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
-            .expect("the routed descriptor builds");
-    // the routed engine lowers the stage in part 2
-    descriptor.ngram_stage = None;
+    let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(&hparams, None)
+        .expect("the routed descriptor builds");
     let forward =
         proxima_tensor::spec::build_forward(&descriptor).expect("the routed forward builds");
     bind_census(

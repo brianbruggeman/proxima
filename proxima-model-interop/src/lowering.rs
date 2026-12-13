@@ -496,6 +496,7 @@ pub(crate) fn step_input_names(descriptor: &ModelDescriptor, program: &[Op]) -> 
             ) || name.starts_with("kv_cache.")
                 || name.starts_with("ssm_cache.")
                 || name.starts_with("shortconv_cache.")
+                || name.starts_with("ple_cache.")
                 || name.starts_with("gdn_prefill.")
                 || descriptor.layers.iter().any(|layer| {
                     layer.attention.rope_table.cos_name == **name

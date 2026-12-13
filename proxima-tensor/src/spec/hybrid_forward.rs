@@ -643,8 +643,7 @@ pub(super) fn hybrid_dense_forward(
             );
             let (gate, up) = match fold.as_ref() {
                 Some(fold) => {
-                    let rotated =
-                        fold.rotate_flat(&mut program, normed2, fold.embedding(), "s")?;
+                    let rotated = fold.rotate_flat(&mut program, normed2, fold.embedding(), "s")?;
                     (
                         fold.project_folded(&mut program, rotated, w_gate, "s", "g")?,
                         fold.project_folded(&mut program, rotated, w_up, "s", "g")?,
@@ -693,12 +692,8 @@ pub(super) fn hybrid_dense_forward(
             )?;
             let ffn_out = match fold.as_ref() {
                 Some(fold) => {
-                    let rotated = fold.rotate_flat(
-                        &mut program,
-                        ffn_hidden,
-                        fold.feed_forward(),
-                        "s",
-                    )?;
+                    let rotated =
+                        fold.rotate_flat(&mut program, ffn_hidden, fold.feed_forward(), "s")?;
                     fold.project_folded(&mut program, rotated, w_down, "s", "d")?
                 }
                 None => {
@@ -732,6 +727,7 @@ pub(super) fn hybrid_dense_forward(
                     qkv_mixed: taps.qkv_mixed,
                     state_out: taps.state_out,
                     per_position_state_out: taps.per_position_state_out,
+                    stage_conv_input: None,
                 },
             )
         };
@@ -757,8 +753,7 @@ pub(super) fn hybrid_dense_forward(
     );
     let logits = match fold.as_ref() {
         Some(fold) => {
-            let rotated =
-                fold.rotate_flat(&mut program, normed_last, fold.embedding(), "s")?;
+            let rotated = fold.rotate_flat(&mut program, normed_last, fold.embedding(), "s")?;
             fold.project_folded(&mut program, rotated, lm_head, "s", "v")?
         }
         None => {
@@ -1252,6 +1247,387 @@ fn hyper_connection_stream_mean(
     )
 }
 
+/// One hashed stage layer's checkpoint leaves, at the real header's ggml
+/// extents: the two projections, the three grouped-norm weights and the
+/// depthwise convolution's weight and carried history.
+struct NgramStageLeaves {
+    key: NodeId,
+    value: NodeId,
+    norm_key: NodeId,
+    norm_query: NodeId,
+    norm_conv: NodeId,
+    conv_weight: NodeId,
+    conv_history: NodeId,
+}
+
+/// The stage's scalar constants, built once: the oracle's `1/sqrt(n_embd)`
+/// score scale and the `1` the sigmoid and silu add.
+struct NgramStageConstants {
+    inv_sqrt_embedding: NodeId,
+    one: NodeId,
+}
+
+/// The stage's per-layer leaves; every one takes the file's format through
+/// binding, so no line here names one.
+fn ngram_stage_leaves(
+    program: &mut Vec<Op>,
+    layer: u32,
+    stage: &NgramStage,
+    geometry: &HyperConnectionGeometry,
+) -> NgramStageLeaves {
+    let embedding = geometry.embedding;
+    let streams = geometry.streams;
+    let channels = streams * embedding;
+    let in_width = (stage.heads * stage.width) as u32;
+    let weight = |program: &mut Vec<Op>, name: &str, shape: Vec<Extent>| {
+        input_leaf(
+            program,
+            geometry.dtype,
+            shape,
+            &alloc::format!("blk.{layer}.ple_{name}.weight"),
+        )
+    };
+    let norm = |program: &mut Vec<Op>, name: &str| {
+        weight(
+            program,
+            name,
+            alloc::vec![Extent::Static(embedding), Extent::Static(streams)],
+        )
+    };
+    NgramStageLeaves {
+        key: weight(
+            program,
+            "key",
+            alloc::vec![Extent::Static(in_width), Extent::Static(channels)],
+        ),
+        value: weight(
+            program,
+            "value",
+            alloc::vec![Extent::Static(in_width), Extent::Static(embedding)],
+        ),
+        norm_key: norm(program, "norm_key"),
+        norm_query: norm(program, "norm_query"),
+        norm_conv: norm(program, "norm_conv"),
+        conv_weight: weight(
+            program,
+            "conv1d",
+            alloc::vec![Extent::Static(channels), Extent::Static(stage.conv_kernel)],
+        ),
+        conv_history: input_leaf(
+            program,
+            geometry.dtype,
+            alloc::vec![
+                Extent::Static((stage.conv_kernel - 1) * stage.dilation),
+                Extent::Static(channels)
+            ],
+            &alloc::format!("ple_cache.{layer}.conv_history"),
+        ),
+    }
+}
+
+/// The hashed rows gathered from the per-layer table: `[tokens, heads, width]`,
+/// the head axis kept so the projections contract `heads * width` directly.
+fn ngram_stage_gather(program: &mut Vec<Op>, rows: NodeId, width: u32, dtype: DType) -> NodeId {
+    let table = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Symbolic(0), Extent::Static(width)],
+        "per_layer_token_embd.weight",
+    );
+    gather_computed(
+        program,
+        table,
+        rows,
+        map::projection(3, &[0, 1]),
+        IndexPattern {
+            iter_rank: 3,
+            axes: alloc::vec![
+                AxisIndex::default(),
+                AxisIndex {
+                    terms: core::iter::once(AxisTerm::projection(2)).collect(),
+                    offset: 0,
+                    len: None,
+                },
+            ],
+        },
+        0,
+        dtype,
+    )
+}
+
+/// `emb @ ple_key`, `[tokens, streams * embedding]`, contracted over the
+/// gathered `heads * width` axes.
+fn ngram_stage_key(
+    program: &mut Vec<Op>,
+    emb: NodeId,
+    weight: NodeId,
+    width: u32,
+    embedding: u32,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let product = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[
+            (emb, "thw->thwse"),
+            (
+                weight,
+                alloc::format!("{width}*h+w,{embedding}*s+e@{embedding}->thwse").as_str(),
+            ),
+        ],
+    )?;
+    reduce(
+        program,
+        dtype,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        "thwse->thwse",
+        "tse->thwse",
+    )
+}
+
+/// `emb @ ple_value`, `[tokens, embedding]`: the value is one row per token,
+/// broadcast over the streams by the gate.
+fn ngram_stage_value(
+    program: &mut Vec<Op>,
+    emb: NodeId,
+    weight: NodeId,
+    width: u32,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let product = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[
+            (emb, "thw->thwe"),
+            (weight, alloc::format!("{width}*h+w,e->thwe").as_str()),
+        ],
+    )?;
+    reduce(
+        program,
+        dtype,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        "thwe->thwe",
+        "te->thwe",
+    )
+}
+
+/// `sgn(s)`, exact at zero: two selects on `Greater`.
+fn ngram_stage_sign(program: &mut Vec<Op>, s: NodeId, dtype: DType) -> Result<NodeId, TensorError> {
+    let zero = scalar_constant_as(program, 0.0, dtype);
+    let one = scalar_constant_as(program, 1.0, dtype);
+    let minus_one = scalar_constant_as(program, -1.0, dtype);
+    let positive = elementwise(
+        program,
+        dtype,
+        ScalarOp::Greater,
+        &[(s, "ts->ts"), (zero, "->ts")],
+    )?;
+    let negative = elementwise(
+        program,
+        dtype,
+        ScalarOp::Greater,
+        &[(zero, "->ts"), (s, "ts->ts")],
+    )?;
+    let below = elementwise(
+        program,
+        dtype,
+        ScalarOp::Select,
+        &[(negative, "ts->ts"), (minus_one, "->ts"), (zero, "->ts")],
+    )?;
+    elementwise(
+        program,
+        dtype,
+        ScalarOp::Select,
+        &[(positive, "ts->ts"), (one, "->ts"), (below, "ts->ts")],
+    )
+}
+
+/// `sigmoid(sgn(s) * sqrt(max(|s|, 1e-6)))` with
+/// `s = key . query / sqrt(embedding)`: the per-stream gate, `sgn(0) = 0`.
+fn ngram_stage_gate(
+    program: &mut Vec<Op>,
+    key: NodeId,
+    query: NodeId,
+    inv_sqrt_embedding: NodeId,
+    one: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let product = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(key, "tse->tse"), (query, "tse->tse")],
+    )?;
+    let summed = reduce(
+        program,
+        dtype,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        "tse->tse",
+        "ts->tse",
+    )?;
+    let s = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(summed, "ts->ts"), (inv_sqrt_embedding, "->ts")],
+    )?;
+    let negated = elementwise(program, dtype, ScalarOp::Negate, &[(s, "ts->ts")])?;
+    let magnitude = elementwise(
+        program,
+        dtype,
+        ScalarOp::Maximum,
+        &[(s, "ts->ts"), (negated, "ts->ts")],
+    )?;
+    let floor = scalar_constant_as(program, 1e-6, dtype);
+    let clamped = elementwise(
+        program,
+        dtype,
+        ScalarOp::Maximum,
+        &[(magnitude, "ts->ts"), (floor, "->ts")],
+    )?;
+    let root = elementwise(program, dtype, ScalarOp::SquareRoot, &[(clamped, "ts->ts")])?;
+    let sign = ngram_stage_sign(program, s, dtype)?;
+    let signed = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(sign, "ts->ts"), (root, "ts->ts")],
+    )?;
+    sigmoid(program, signed, one, "ts->ts")
+}
+
+/// The gated value, normalized over `embedding` per stream: the oracle's
+/// `grouped_norm(value * gate, ple_norm_conv)`.
+fn ngram_stage_gated(
+    program: &mut Vec<Op>,
+    value: NodeId,
+    gate: NodeId,
+    norm_conv: NodeId,
+    geometry: &HyperConnectionGeometry,
+) -> Result<NodeId, TensorError> {
+    let gated = elementwise(
+        program,
+        geometry.dtype,
+        ScalarOp::Multiply,
+        &[(value, "te->tse"), (gate, "ts->tse")],
+    )?;
+    hyper_connection_norm(
+        program,
+        gated,
+        geometry.inv_dim,
+        geometry.eps,
+        norm_conv,
+        geometry.dtype,
+    )
+}
+
+/// The dilated depthwise convolution over the normalized rows, its `silu`,
+/// back on the stream residual's `[tokens, streams, embedding]`: the shared
+/// causal conv reads the two trailing axes as the flat
+/// `streams * embedding` channel, so no second conv is needed.
+fn ngram_stage_conv(
+    program: &mut Vec<Op>,
+    normalized: NodeId,
+    leaves: &NgramStageLeaves,
+    stage: &NgramStage,
+    geometry: &HyperConnectionGeometry,
+    one: NodeId,
+) -> Result<NodeId, TensorError> {
+    let conv = causal_conv1d_with_history(
+        program,
+        normalized,
+        leaves.conv_weight,
+        stage.conv_kernel,
+        stage.dilation,
+        Some(leaves.conv_history),
+        &[geometry.streams, geometry.embedding],
+    )?;
+    silu(program, conv, one, "tse->tse")
+}
+
+/// `hidden + gated + silu(conv)`.
+fn ngram_stage_sum(
+    program: &mut Vec<Op>,
+    hidden: NodeId,
+    gated: NodeId,
+    conv: NodeId,
+    dtype: DType,
+) -> Result<NodeId, TensorError> {
+    let with_gated = elementwise(
+        program,
+        dtype,
+        ScalarOp::Add,
+        &[(hidden, "tse->tse"), (gated, "tse->tse")],
+    )?;
+    elementwise(
+        program,
+        dtype,
+        ScalarOp::Add,
+        &[(with_gated, "tse->tse"), (conv, "tse->tse")],
+    )
+}
+
+/// One stage layer on the stream residual, returning the new residual and the
+/// normalized gated rows the decode loop appends to the conv history.
+fn ngram_stage_layer(
+    program: &mut Vec<Op>,
+    hidden: NodeId,
+    emb: NodeId,
+    stage: &NgramStage,
+    leaves: &NgramStageLeaves,
+    geometry: &HyperConnectionGeometry,
+    constants: &NgramStageConstants,
+) -> Result<(NodeId, NodeId), TensorError> {
+    let width = stage.width as u32;
+    let dtype = geometry.dtype;
+    let key = ngram_stage_key(program, emb, leaves.key, width, geometry.embedding, dtype)?;
+    let key = hyper_connection_norm(
+        program,
+        key,
+        geometry.inv_dim,
+        geometry.eps,
+        leaves.norm_key,
+        dtype,
+    )?;
+    let query = hyper_connection_norm(
+        program,
+        hidden,
+        geometry.inv_dim,
+        geometry.eps,
+        leaves.norm_query,
+        dtype,
+    )?;
+    let gate = ngram_stage_gate(
+        program,
+        key,
+        query,
+        constants.inv_sqrt_embedding,
+        constants.one,
+        dtype,
+    )?;
+    let value = ngram_stage_value(program, emb, leaves.value, width, dtype)?;
+    let normalized = ngram_stage_gated(program, value, gate, leaves.norm_conv, geometry)?;
+    let conv = ngram_stage_conv(program, normalized, leaves, stage, geometry, constants.one)?;
+    let gated = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(value, "te->tse"), (gate, "ts->tse")],
+    )?;
+    Ok((
+        ngram_stage_sum(program, hidden, gated, conv, dtype)?,
+        normalized,
+    ))
+}
+
 /// The final mixer: it is the output norm, so it carries no inject rows and
 /// follows no separate `output_norm`.
 fn hyper_connection_head(
@@ -1364,6 +1740,11 @@ pub(super) fn hybrid_routed_forward(
         BUILDER,
         "hyper-connection streams of zero (1/streams is the mix scale)",
     )?;
+    refuse_when(
+        descriptor.ngram_stage.is_some() && descriptor.hyper_connection.is_none(),
+        BUILDER,
+        "a hashed per-layer stage without the hyper-connection streams it mixes",
+    )?;
     let attention = hybrid_attention(descriptor, BUILDER)?;
     let embedding = descriptor.embedding;
     let attn_head_dim = attention.head_dim;
@@ -1415,6 +1796,43 @@ pub(super) fn hybrid_routed_forward(
             two: scalar_constant_as(&mut program, 2.0, descriptor.activation_dtype()),
             dtype: descriptor.activation_dtype(),
         });
+
+    let ngram_emb = descriptor.ngram_stage.as_ref().map(|stage| {
+        let rows = input_leaf(
+            &mut program,
+            TOKEN_IDS,
+            alloc::vec![x_extent, Extent::Static(stage.heads as u32)],
+            "ple_rows",
+        );
+        ngram_stage_gather(
+            &mut program,
+            rows,
+            stage.width as u32,
+            descriptor.activation_dtype(),
+        )
+    });
+    let ngram_constants = match descriptor.ngram_stage.as_ref() {
+        Some(_) => {
+            let embedding_scale = scalar_constant(&mut program, descriptor.embedding as _);
+            let embedding_root = elementwise(
+                &mut program,
+                descriptor.activation_dtype(),
+                ScalarOp::SquareRoot,
+                &[(embedding_scale, "->")],
+            )?;
+            let inv_sqrt_embedding = elementwise(
+                &mut program,
+                descriptor.activation_dtype(),
+                ScalarOp::Reciprocal,
+                &[(embedding_root, "->")],
+            )?;
+            Some(NgramStageConstants {
+                inv_sqrt_embedding,
+                one,
+            })
+        }
+        None => None,
+    };
 
     let inv_sqrt_attn_head_dim = scalar_constant(&mut program, attention.score_scale.multiplier());
     let inv_attn_head_dim = count_constant(&mut program, attn_head_dim);
@@ -1490,6 +1908,20 @@ pub(super) fn hybrid_routed_forward(
             &alloc::format!("blk.{layer}.ffn_gate_inp.weight"),
         );
 
+        let mut stage_conv_input = None;
+        if let (Some(stage), Some(emb), Some(geometry), Some(constants)) = (
+            descriptor.ngram_stage.as_ref(),
+            ngram_emb,
+            hyper.as_ref(),
+            ngram_constants.as_ref(),
+        ) && stage.layers.contains(&layer)
+        {
+            let leaves = ngram_stage_leaves(&mut program, layer, stage, geometry);
+            let (staged, conv_input) =
+                ngram_stage_layer(&mut program, x, emb, stage, &leaves, geometry, constants)?;
+            x = staged;
+            stage_conv_input = Some(conv_input);
+        }
         let (mixer_input, attn_inject) = match &hyper {
             Some(geometry) => {
                 let (mixed, inject) =
@@ -1909,6 +2341,7 @@ pub(super) fn hybrid_routed_forward(
                     qkv_mixed: taps.qkv_mixed,
                     state_out: taps.state_out,
                     per_position_state_out: taps.per_position_state_out.clone(),
+                    stage_conv_input,
                 });
                 let ssm_out_result = taps.ssm_out_result;
                 (mixer_out, Some(taps), None, ssm_out_result)

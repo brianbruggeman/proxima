@@ -4382,6 +4382,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 qkv_mixed,
                                 state_out,
                                 per_position_state_out,
+                                ..
                             } => {
                                 roots.push(*qkv_mixed);
                                 if speculative_step {
