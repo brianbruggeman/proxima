@@ -137,6 +137,7 @@ mod rotary;
 mod scatter;
 mod seeded;
 mod seeded_multinomial;
+mod seeded_normal;
 mod seeded_uniform;
 mod sequence;
 mod stft;
@@ -1457,6 +1458,8 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Bernoulli",
     "RandomUniformLike",
     "RandomUniform",
+    "RandomNormalLike",
+    "RandomNormal",
     "Multinomial",
     "LayerNormalization",
     "Gelu",
@@ -1722,6 +1725,8 @@ fn lower_node(
             seeded_uniform::lower_random_uniform_like(program, values, fold, node)
         }
         "RandomUniform" => seeded_uniform::lower_random_uniform(program, values, fold, node),
+        "RandomNormalLike" => seeded_normal::lower_random_normal_like(program, values, fold, node),
+        "RandomNormal" => seeded_normal::lower_random_normal(program, values, fold, node),
         "Multinomial" => seeded_multinomial::lower_multinomial(program, values, fold, node),
         "LayerNormalization" => extra::lower_layer_normalization(program, values, node),
         "Gelu" => extra::lower_gelu(program, values, node),

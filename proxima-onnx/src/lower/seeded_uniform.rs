@@ -6,7 +6,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_tensor::NodeId;
@@ -50,7 +50,7 @@ pub(super) fn lower_random_uniform(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let shape = shape_attribute(node)?;
+    let shape = shape_attribute(node, "RandomUniform")?;
     let leaf = uniform_leaf(program, fold, node, &shape)?;
     let wire = attr_int(node, "dtype").unwrap_or(ONNX_FLOAT_TYPE);
     require_wire_dtype(program, node, wire_id(node, wire)?, leaf)?;
@@ -58,21 +58,17 @@ pub(super) fn lower_random_uniform(
     Ok(())
 }
 
-fn shape_attribute(node: &NodeProto<'_>) -> Result<Vec<u64>, LowerError> {
+pub(super) fn shape_attribute(node: &NodeProto<'_>, op: &str) -> Result<Vec<u64>, LowerError> {
     let dims = attr_ints(node, "shape")
-        .ok_or_else(|| extra::reject(node, "RandomUniform has no shape attribute".to_string()))?;
+        .ok_or_else(|| extra::reject(node, format!("{op} has no shape attribute")))?;
     if dims.is_empty() {
-        let reason = "RandomUniform shape cannot be empty, as the reference raises ValueError";
-        return Err(extra::reject(node, reason.to_string()));
+        let reason = format!("{op} shape cannot be empty, as the reference raises ValueError");
+        return Err(extra::reject(node, reason));
     }
     dims.iter()
         .map(|&dim| {
-            u64::try_from(dim).map_err(|_| {
-                extra::reject(
-                    node,
-                    format!("RandomUniform shape dimension {dim} is negative"),
-                )
-            })
+            u64::try_from(dim)
+                .map_err(|_| extra::reject(node, format!("{op} shape dimension {dim} is negative")))
         })
         .collect()
 }
