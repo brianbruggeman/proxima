@@ -76,14 +76,14 @@ pub mod validate;
 pub mod writer;
 
 pub use decode::{
-    ModelField, decode_model_field, decode_model_proto, decode_optional, decode_sequence,
-    decode_tensor,
+    ModelField, decode_map, decode_model_field, decode_model_proto, decode_optional,
+    decode_sequence, decode_tensor,
 };
 pub use error::OnnxError;
 pub use lift::{LiftError, LiftInput, lift_graph, lift_model};
 pub use lower::{LowerError, Lowered, decode_numeric_tensor, lower_graph};
 pub use messages::{
-    AttributeProto, Dimension, DimensionValue, GraphProto, ModelProto, NodeProto,
+    AttributeProto, Dimension, DimensionValue, GraphProto, MapProto, ModelProto, NodeProto,
     OperatorSetIdProto, OptionalProto, SequenceProto, TensorProto, TensorShapeProto, TypeProto,
     TypeProtoMap, TypeProtoTensor, TypeValue, ValueInfoProto,
 };

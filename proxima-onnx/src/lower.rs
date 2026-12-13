@@ -63,6 +63,7 @@ use crate::messages::{
 use crate::sized::ONNX_ELEMENT_NAMES;
 use crate::types::DataType;
 
+pub use map_input::{MapKeys, MapValues};
 pub use string_tensor::{NamedStrings, StringTensor, decode_string_tensor};
 
 mod affine_grid;
@@ -105,6 +106,7 @@ mod image_decoder;
 mod integer_fold;
 mod linear_attention;
 mod loss;
+mod map_input;
 mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
@@ -269,6 +271,8 @@ pub enum InputStructure {
     Optional(Option<Box<InputStructure>>),
     /// A string tensor: dims and elements, both lower-time.
     Strings(StringTensor),
+    /// A map: its keys are lower-time, its values a live input named `<input>.values`.
+    Map { keys: MapKeys, values: MapValues },
 }
 
 /// [`InputStructure`] by graph input name.
@@ -312,6 +316,9 @@ struct FoldState {
     /// A string tensor by name: its dims and elements, lower-time only. It has
     /// no IR node and no element type in the numeric format table.
     strings: NamedStrings,
+    /// A map input's lower-time keys by name; its values are the leaf (or fold string tensor)
+    /// named `<name>.values`.
+    maps: BTreeMap<String, MapKeys>,
     /// Names of optionals known to hold no value at lower time. A present
     /// optional is its payload bound under its own name.
     absent: BTreeSet<String>,
@@ -601,6 +608,13 @@ fn bind_graph_inputs(
         if values.contains_key(input.name) || pinned_inputs.contains(input.name) {
             continue;
         }
+        if map_input::is_map_type(input) {
+            let bound = (&mut *program, &mut *values);
+            graph_inputs.extend(map_input::bind_map_input(
+                graph, input, structures, bound, fold,
+            )?);
+            continue;
+        }
         if string_tensor::is_string_type(input.r#type.as_ref()) {
             bind_string_graph_input(input, structures, fold)?;
             continue;
@@ -608,7 +622,7 @@ fn bind_graph_inputs(
         if is_structured_type(input) {
             let structure = pinned_structure(input, structures)?;
             let dtype = live_leaf_dtype(graph, input, structured_leaf_dtype(input)?)?;
-            let leaves = bind_structured_input(input, structure, dtype, program, values, fold);
+            let leaves = bind_structured_input(input, structure, dtype, program, values, fold)?;
             graph_inputs.extend(leaves);
             continue;
         }
@@ -654,7 +668,7 @@ fn pinned_structure<'a>(
         .ok_or_else(|| LowerError::UnsupportedShape {
             name: input.name.to_string(),
             op_type: "graph_input".to_string(),
-            reason: "sequence or optional input has no pinned structure for this data set"
+            reason: "sequence, optional or map input has no pinned structure for this data set"
                 .to_string(),
         })
 }
@@ -688,8 +702,8 @@ fn bind_structured_input(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
-) -> Vec<String> {
-    match structure {
+) -> Result<Vec<String>, LowerError> {
+    Ok(match structure {
         InputStructure::Tensor(shape) => {
             bind_input_leaf(program, values, input.name, dtype, shape.clone());
             alloc::vec![input.name.to_string()]
@@ -711,13 +725,20 @@ fn bind_structured_input(
             Vec::new()
         }
         InputStructure::Optional(Some(payload)) => {
-            bind_structured_input(input, payload, dtype, program, values, fold)
+            bind_structured_input(input, payload, dtype, program, values, fold)?
         }
         InputStructure::Strings(strings) => {
             string_tensor::bind_string_input(fold, input.name, strings);
             Vec::new()
         }
-    }
+        InputStructure::Map { .. } => {
+            return Err(LowerError::UnsupportedShape {
+                name: input.name.to_string(),
+                op_type: "graph_input".to_string(),
+                reason: "a map pinned under a sequence or optional input".to_string(),
+            });
+        }
+    })
 }
 
 /// Rebinds `to` to whatever sequence or absent-optional `from` names; true

@@ -21,7 +21,7 @@ use proxima_protocols::protobuf_wire::{Field, Fields, ParseError as WireError, d
 
 use crate::error::OnnxError;
 use crate::messages::{
-    AttributeProto, Dimension, DimensionValue, GraphProto, ModelProto, NodeProto,
+    AttributeProto, Dimension, DimensionValue, GraphProto, MapProto, ModelProto, NodeProto,
     OperatorSetIdProto, OptionalProto, SequenceProto, SparseTensorProto, TensorProto,
     TensorShapeProto, TypeProto, TypeProtoMap, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
@@ -459,9 +459,32 @@ pub fn decode_sequence(buf: &[u8]) -> Result<SequenceProto<'_>, OnnxError> {
             5 => out
                 .sequence_values
                 .push(decode_sequence(expect_bytes(field)?)?),
+            6 => out.map_values.push(decode_map(expect_bytes(field)?)?),
             7 => out
                 .optional_values
                 .push(decode_optional(expect_bytes(field)?)?),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Decodes a bare `MapProto` (`onnx-data.proto3:83`), the form of a map-typed
+/// node-test `.pb` and the element of `SequenceProto.map_values`.
+///
+/// # Errors
+///
+/// Any [`OnnxError`] for malformed wire content.
+pub fn decode_map(buf: &[u8]) -> Result<MapProto<'_>, OnnxError> {
+    let mut out = MapProto::default();
+    each_field(buf, |field| {
+        match field.field_number() {
+            1 => out.name = expect_str(field)?,
+            2 => out.key_type = expect_i32(field)?,
+            3 => push_i64_packed(field, &mut out.keys)?,
+            4 => out.string_keys.push(expect_bytes(field)?),
+            5 => out.values = decode_sequence(expect_bytes(field)?)?,
             _ => {}
         }
         Ok(())

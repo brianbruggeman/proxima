@@ -95,14 +95,28 @@ pub struct ValueInfoProto<'a> {
 /// `SequenceProto` (`onnx-data.proto`): the value of a sequence-typed test
 /// input or output. `elem_type` is the `SequenceProto.DataType` of its
 /// elements; the element list is the one field that matches it
-/// (`tensor_values` 3, `sequence_values` 5, `optional_values` 7).
+/// (`tensor_values` 3, `sequence_values` 5, `map_values` 6, `optional_values` 7).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SequenceProto<'a> {
     pub name: &'a str,
     pub elem_type: i32,
     pub tensor_values: Vec<TensorProto<'a>>,
     pub sequence_values: Vec<SequenceProto<'a>>,
+    pub map_values: Vec<MapProto<'a>>,
     pub optional_values: Vec<OptionalProto<'a>>,
+}
+
+/// `MapProto` (`onnx-data.proto3:101-124`): the value of a map-typed test
+/// input or output. Integer keys are `keys` (field 3), string keys are
+/// `string_keys` (field 4), and `values` (field 5) is a `SequenceProto` of
+/// the same length as the keys.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MapProto<'a> {
+    pub name: &'a str,
+    pub key_type: i32,
+    pub keys: Vec<i64>,
+    pub string_keys: Vec<&'a [u8]>,
+    pub values: SequenceProto<'a>,
 }
 
 /// `OptionalProto` (`onnx-data.proto`): the value of an optional-typed test

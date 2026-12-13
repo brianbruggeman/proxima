@@ -37,12 +37,15 @@ use proxima_onnx::lower::{
 use proxima_onnx::messages::DimensionValue;
 use proxima_onnx::{
     GraphProto, LowerError, Lowered, OnnxError, OptionalProto, TensorProto, TypeValue,
-    ValueInfoProto, decode_numeric_tensor, decode_optional, decode_sequence, decode_tensor,
-    parse_complete,
+    ValueInfoProto, decode_map, decode_numeric_tensor, decode_optional, decode_sequence,
+    decode_tensor, parse_complete,
 };
 use proxima_tensor::Op;
 use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named_exact};
 use proxima_tensor::op::ConstantLiteral;
+
+#[path = "map_feed.rs"]
+mod map_feed;
 
 const FLOAT_DATA_TYPE: i32 = 1;
 const STRING_DATA_TYPE: i32 = 8;
@@ -184,8 +187,10 @@ fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<LoweredStrings>, Outcome
             .r#type
             .as_ref()
             .and_then(|declared| declared.value.as_ref());
-        matches!(value, Some(TypeValue::Sequence(_) | TypeValue::Optional(_)))
-            || is_string_declared(value)
+        matches!(
+            value,
+            Some(TypeValue::Sequence(_) | TypeValue::Optional(_) | TypeValue::Map(_))
+        ) || is_string_declared(value)
     });
     if structured || !lower_time_inputs(graph).is_empty() || has_symbolic_dim(graph) {
         return Ok(None);
@@ -339,6 +344,7 @@ fn group_value<'a>(
     match declared {
         Some(TypeValue::Sequence(_)) => Ok(Some(decode_sequence(bytes)?.tensor_values)),
         Some(TypeValue::Optional(_)) => Ok(group_optional(decode_optional(bytes)?)),
+        Some(TypeValue::Map(_)) => Ok(Some(decode_map(bytes)?.values.tensor_values)),
         _ => Ok(Some(vec![decode_tensor(bytes)?])),
     }
 }
@@ -483,7 +489,7 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
         live: Vec::new(),
         payloads: Vec::new(),
     };
-    for (info, group) in declared.iter().zip(&groups) {
+    for ((info, group), bytes) in declared.iter().zip(&groups).zip(files) {
         if let Some(tensor) = group.iter().flatten().next() {
             pin_symbolic_dims(info, tensor, &mut split.extents);
         }
@@ -491,6 +497,10 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
             .r#type
             .as_ref()
             .and_then(|declared_type| declared_type.value.as_ref());
+        if let Some(TypeValue::Map(_)) = value {
+            split_map(&mut split, info.name, value, bytes)?;
+            continue;
+        }
         if is_string_declared(value) {
             let strings = string_input(group).map_err(|source| error(Stage::Decode, source))?;
             split
@@ -525,6 +535,23 @@ fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs
         }
     }
     Ok(split)
+}
+
+// a map input pins its keys and feeds its values as one live `<input>.values` leaf
+fn split_map(
+    split: &mut SplitInputs,
+    name: &str,
+    declared: Option<&TypeValue<'_>>,
+    bytes: &[u8],
+) -> Result<(), Outcome> {
+    let feed =
+        map_feed::map_feed(declared, bytes).map_err(|source| error(Stage::Decode, source))?;
+    split.structures.insert(name.to_string(), feed.structure);
+    if !feed.words.is_empty() {
+        split.live.push(feed.words);
+        split.payloads.push(feed.payload);
+    }
+    Ok(())
 }
 
 fn string_input(group: &Option<Vec<TensorProto<'_>>>) -> Result<StringTensor, String> {
