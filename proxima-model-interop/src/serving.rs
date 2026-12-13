@@ -1640,6 +1640,29 @@ pub fn resolve_context_length(
     }
 }
 
+/// The context length to serve for `requested`: `resolved`, except that
+/// [`ContextLength::Native`] is clamped to `selection_bound` when the
+/// checkpoint states one. An explicit [`ContextLength::Within`] or
+/// [`ContextLength::Extrapolate`] is returned unchanged, so
+/// [`admit_selection_bound`] still refuses it past the bound -- an operator
+/// who names a length gets that length or an error, never a silent shrink.
+// `std`-gated like its only caller, `generate::decode::LoadedModel`; `test`
+// keeps it reachable in a bare test build (`crate::memory_fit`'s precedent).
+#[cfg(any(feature = "std", test))]
+pub(crate) fn clamp_native_to_selection_bound(
+    requested: ContextLength,
+    resolved: u32,
+    selection_bound: Option<usize>,
+) -> u32 {
+    let Some(bound) = selection_bound else {
+        return resolved;
+    };
+    if !matches!(requested, ContextLength::Native) {
+        return resolved;
+    }
+    resolved.min(u32::try_from(bound).unwrap_or(u32::MAX))
+}
+
 /// Refuses a `context_length` past the checkpoint's key-selection bound
 /// (`RecurrentRoutedIntervalHparams::selection_bound`, `top_k + kpool - 1`):
 /// past it the pooled top-k indexer drops cells plain causal attention keeps,
@@ -1647,6 +1670,11 @@ pub fn resolve_context_length(
 /// would silently diverge from the checkpoint's own attention. At or within
 /// the bound the indexer's selection is exactly causal and the load runs the
 /// ordinary dense path.
+///
+/// [`clamp_native_to_selection_bound`] runs first and clamps an unset
+/// ([`ContextLength::Native`]) request to the bound, so this refusal only
+/// fires for an explicit [`ContextLength::Within`] or
+/// [`ContextLength::Extrapolate`] past it.
 ///
 /// # Errors
 ///
@@ -2796,6 +2824,12 @@ mod tests {
         }
     }
 
+    /// The checkpoint's key-selection bound (`top_k + kpool - 1`) and the
+    /// trained context it states, far apart so a clamp that kept the wrong
+    /// one is visible in the assertion.
+    const SELECTION_BOUND: u32 = 2_051;
+    const TRAINED_CONTEXT_LIMIT: u32 = 1_048_576;
+
     /// The admission outcome at `bound` and one token past it.
     fn outcomes_at_and_past(bound: u32) -> Vec<Result<(), InteropError>> {
         [bound, bound + 1]
@@ -2809,7 +2843,7 @@ mod tests {
     /// numbers so an operator can size the prompt without opening the header.
     #[test]
     fn a_context_length_past_the_selection_bound_is_refused() {
-        let bound = 2051_u32;
+        let bound = SELECTION_BOUND;
         let outcomes = outcomes_at_and_past(bound);
 
         assert!(
@@ -2827,6 +2861,74 @@ mod tests {
             .to_string();
         assert!(message.contains("2051"), "{message}");
         assert!(message.contains("2052"), "{message}");
+    }
+
+    /// With no explicit `-c`, the request is the checkpoint's own limit; a
+    /// header stating a selection bound below its trained context must serve
+    /// at the bound instead of being refused for asking its own default.
+    #[test]
+    fn an_unset_context_length_resolves_to_the_selection_bound() {
+        let bound = Some(SELECTION_BOUND as usize);
+        let resolved = resolve_context_length(
+            ContextLength::Native,
+            TRAINED_CONTEXT_LIMIT,
+            RopeScaling::None,
+        )
+        .expect("an unset request resolves to the limit");
+
+        assert_eq!(resolved, TRAINED_CONTEXT_LIMIT);
+
+        let clamped = clamp_native_to_selection_bound(ContextLength::Native, resolved, bound);
+
+        assert_eq!(clamped, SELECTION_BOUND, "Native serves at the bound");
+        assert!(
+            admit_selection_bound(clamped, bound).is_ok(),
+            "the clamped length is admitted"
+        );
+    }
+
+    /// An operator who names a length is not clamped: past the bound the load
+    /// is refused with the existing message, and a length within it is
+    /// unchanged.
+    #[test]
+    fn an_explicit_context_length_past_the_selection_bound_is_still_refused() {
+        let bound = Some(SELECTION_BOUND as usize);
+        let past = ContextLength::Within(4_096);
+        let resolved = resolve_context_length(past, TRAINED_CONTEXT_LIMIT, RopeScaling::None)
+            .expect("an explicit length within the limit resolves");
+
+        let unclamped = clamp_native_to_selection_bound(past, resolved, bound);
+
+        assert_eq!(unclamped, 4_096, "an explicit length is not clamped");
+        assert!(
+            admit_selection_bound(unclamped, bound).is_err(),
+            "an explicit length past the bound is still refused"
+        );
+
+        let within = ContextLength::Within(2_048);
+        let resolved = resolve_context_length(within, TRAINED_CONTEXT_LIMIT, RopeScaling::None)
+            .expect("an explicit length within the limit resolves");
+        let unchanged = clamp_native_to_selection_bound(within, resolved, bound);
+
+        assert_eq!(unchanged, 2_048);
+        assert!(admit_selection_bound(unchanged, bound).is_ok());
+    }
+
+    /// A header with no pooled indexer states no bound, so the default stays
+    /// the trained limit.
+    #[test]
+    fn an_unset_context_length_without_a_selection_bound_keeps_the_trained_limit() {
+        let resolved = resolve_context_length(
+            ContextLength::Native,
+            TRAINED_CONTEXT_LIMIT,
+            RopeScaling::None,
+        )
+        .expect("an unset request resolves to the limit");
+
+        assert_eq!(
+            clamp_native_to_selection_bound(ContextLength::Native, resolved, None),
+            TRAINED_CONTEXT_LIMIT
+        );
     }
 
     #[test]

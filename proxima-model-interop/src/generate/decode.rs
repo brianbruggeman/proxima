@@ -20,7 +20,7 @@ use super::*;
 use crate::host_rows;
 use crate::kv_cache_format;
 use crate::memory_reclaim::monotonic_now;
-use crate::serving::admit_selection_bound;
+use crate::serving::{admit_selection_bound, clamp_native_to_selection_bound};
 use proxima_tensor::partition::Hoisted;
 use proxima_tensor::{DeviceMemory, Executes};
 
@@ -2054,18 +2054,20 @@ impl<'file> LoadedModel<'file> {
     /// memory fit is the only bound -- except the key-selection bound below.
     ///
     /// A header with a pooled top-k indexer states
-    /// [`crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams::selection_bound`],
-    /// and a resolved length past it is refused
-    /// ([`crate::serving::admit_selection_bound`]): past the bound the
-    /// indexer is no longer exactly causal, and proxima has no selection
-    /// stage yet.
+    /// [`crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams::selection_bound`].
+    /// An unset ([`ContextLength::Native`]) request is clamped to it
+    /// ([`crate::serving::clamp_native_to_selection_bound`]), so the default
+    /// serves at the smaller of the RoPE limit and the bound; an explicit
+    /// length past it is refused ([`crate::serving::admit_selection_bound`]):
+    /// past the bound the indexer is no longer exactly causal, and proxima has
+    /// no selection stage yet.
     ///
     /// # Errors
     ///
     /// [`InteropError::ContextExceedsTrained`] when an explicit length is
     /// above the limit and `context_length` is `ContextLength::Within`;
-    /// [`InteropError::UnsupportedServingConfig`] past the key-selection
-    /// bound.
+    /// [`InteropError::UnsupportedServingConfig`] when an explicit length is
+    /// past the key-selection bound.
     pub(super) fn serving_context_length(
         &self,
         serving_config: &ServingConfig,
@@ -2079,6 +2081,8 @@ impl<'file> LoadedModel<'file> {
             .recurrent_routed_interval_hparams
             .as_ref()
             .and_then(|hparams| hparams.selection_bound);
+        let context_length =
+            clamp_native_to_selection_bound(serving_config.context_length, context_length, bound);
         admit_selection_bound(context_length, bound)?;
         Ok(context_length)
     }
