@@ -68,8 +68,7 @@ fn router_plan_source(layout: Option<DenseMmaInputLayout>) -> (String, Option<Fl
         &blocks,
         &[output],
         (serving, layout),
-        &[],
-        (true, false),
+        (&[], (true, false)),
         crate::backend::Submission::default(),
     )
     .expect("the router plans");

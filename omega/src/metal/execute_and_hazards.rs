@@ -24,29 +24,27 @@ pub fn plan(
         blocks,
         outputs,
         (numeric_policy, None),
-        &[],
-        (true, false),
+        (&[], (true, false)),
         crate::backend::Submission::default(),
     )
 }
 
-/// `options` is `(fuse_cached_attention, wavefront_schedule)`; the second is
+/// `placement_and_options` is the placed input nodes with `(fuse_cached_attention, wavefront_schedule)`; the second is
 /// the plan-time level schedule (`wavefront_schedule.rs`), off keeps program order.
 ///
 /// `numeric` is the caller's policy plus the configured dense MMA layout; `None` is
 /// unconfigured (no grant, plan layout left to the emitter), `Some` goes through
 /// [`DenseMmaInputLayout::apply_to`] and [`DenseMmaInputLayout::plan_layout`].
-#[allow(clippy::too_many_arguments)] // one context per argument, as `lower_front`; a bundle would only relocate them
 pub(super) fn plan_with_placed_inputs(
     program: &[Op],
     symbols: &[u64],
     blocks: &[QuantizedBlock<'_>],
     outputs: &[NodeId],
     numeric: (NumericPolicy, Option<DenseMmaInputLayout>),
-    placed_input_nodes: &[NodeId],
-    options: (bool, bool),
+    placement_and_options: (&[NodeId], (bool, bool)),
     submission: crate::backend::Submission,
 ) -> Result<Plan, MetalError> {
+    let (placed_input_nodes, options) = placement_and_options;
     let front = crate::backend::lower_front(
         crate::backend::GpuDriver::Metal,
         None,

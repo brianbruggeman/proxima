@@ -302,8 +302,7 @@ mod real_fixture_tests {
             &blocks[..block_count],
             requested.unwrap_or(&outputs),
             (NumericPolicy::default(), None),
-            placed,
-            (true, wavefront),
+            (placed, (true, wavefront)),
             crate::backend::Submission::default(),
         )
     }
@@ -403,8 +402,7 @@ mod real_fixture_tests {
                 &blocks,
                 &outputs,
                 (NumericPolicy::default(), None),
-                &[],
-                (true, wavefront),
+                (&[], (true, wavefront)),
                 crate::backend::Submission::default(),
             )
             .expect("the real fixture plans")

@@ -333,8 +333,7 @@ fn a_packed_projection_reaches_emit_with_the_block_of_its_coalesced_axes() {
             &blocks,
             &[root],
             (NumericPolicy::default(), None),
-            &[],
-            (true, false),
+            (&[], (true, false)),
             crate::backend::Submission::default(),
         ) {
             Ok(plan) => plan,

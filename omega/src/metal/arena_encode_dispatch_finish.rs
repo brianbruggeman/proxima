@@ -5625,8 +5625,7 @@ pub(super) mod arena_tests {
             &blocks,
             &outputs,
             (NumericPolicy::default(), None),
-            &[],
-            (true, false),
+            (&[], (true, false)),
             crate::backend::Submission {
                 dispatch_type: DispatchType::Serial,
                 ..crate::backend::Submission::default()
@@ -5690,8 +5689,7 @@ pub(super) mod arena_tests {
                 &blocks,
                 &outputs,
                 (NumericPolicy::default(), None),
-                &[],
-                (true, false),
+                (&[], (true, false)),
                 crate::backend::Submission {
                     dispatch_type,
                     ..crate::backend::Submission::default()

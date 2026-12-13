@@ -2302,8 +2302,7 @@ pub fn plan_named(
         &blocks,
         outputs,
         (numeric_policy, None),
-        &[],
-        (true, false),
+        (&[], (true, false)),
         crate::backend::Submission::default(),
     )
 }
@@ -2394,8 +2393,7 @@ pub fn plan_named_with_placed_inputs_laid_out(
         &blocks,
         outputs,
         numeric,
-        placed_input_nodes,
-        options,
+        (placed_input_nodes, options),
         submission,
     )
 }
