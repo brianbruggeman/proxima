@@ -148,6 +148,7 @@ mod tensor_scatter;
 mod tfidf;
 mod topk;
 mod tree_ensemble;
+mod tree_ensemble_unroll;
 mod unique;
 mod unpool;
 

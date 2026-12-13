@@ -34,6 +34,11 @@ impl BodyStep {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn op_type(&self) -> &'static str {
+        self.op_type
+    }
+
     pub(super) fn int(mut self, name: &'static str, value: i64) -> Self {
         self.attributes.push(AttributeProto {
             name,

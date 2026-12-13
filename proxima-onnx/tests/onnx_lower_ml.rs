@@ -151,18 +151,16 @@ fn tree_ensemble_routes_set_membership_nodes_to_four_targets() {
 }
 
 #[test]
-fn tree_ensemble_with_min_aggregation_is_refused_by_name() {
+fn tree_ensemble_with_an_unknown_aggregate_is_refused_by_name() {
     let mut graph = node_model!("test_ai_onnx_ml_tree_ensemble_single_tree");
     for attribute in &mut graph.node[0].attribute {
         if attribute.name == "aggregate_function" {
-            attribute.i = 2;
+            attribute.i = 7;
         }
     }
-    let error = lower_graph(&graph).expect_err("MIN aggregation is not lowered");
+    let error = lower_graph(&graph).expect_err("an unknown aggregate is not lowered");
     assert!(
-        error
-            .to_string()
-            .contains("aggregate_function 2 (MIN or MAX)"),
+        error.to_string().contains("aggregate_function 7"),
         "refusal names the aggregate: {error}"
     );
 }
