@@ -29,6 +29,7 @@ use proxima_numeric::{NumericFormat, PackedRows};
     any(test, all(feature = "metal", target_os = "macos"))
 ))]
 use proxima_telemetry::metric::Counter;
+use proxima_tensor::bind::shapes_at;
 
 const KV_CACHE_INPUT_PREFIX: &str = "kv_cache.";
 
@@ -2287,7 +2288,11 @@ impl<Value: Copy + Default> SsmLayerCache<Value> {
         }
     }
 
-    pub(super) fn advance_conv_history(&mut self, qkv_mixed_new: &[Value], conv_history_len: usize) {
+    pub(super) fn advance_conv_history(
+        &mut self,
+        qkv_mixed_new: &[Value],
+        conv_history_len: usize,
+    ) {
         self.conv_history.advance(qkv_mixed_new, conv_history_len);
     }
 
@@ -2661,7 +2666,13 @@ pub(super) fn stage_history_leaf(
 ) -> Result<Option<String>, InteropError> {
     let leaf = alloc::format!("ple_cache.{layer}.conv_history");
     let declares = program_input_names.contains(leaf.as_str());
-    let carries = matches!(roots, LayerCacheRoots::Ssm { stage_conv_input: Some(_), .. });
+    let carries = matches!(
+        roots,
+        LayerCacheRoots::Ssm {
+            stage_conv_input: Some(_),
+            ..
+        }
+    );
     if declares != carries {
         return Err(InteropError::StageHistoryLeafMismatch {
             layer,
@@ -4324,16 +4335,19 @@ impl BackendRuntime {
             }
         } else {
             let grant = proxima_tensor::Executes::CPU;
-            proxima_tensor::cpu::probe_kv_padding_for(
-                program,
-                symbols,
-                &outputs(),
-                omega::bind_plan::binding_policy(self.numeric_policy, &grant),
-                &grant,
-                is_kv_input,
-            )
-            .map(|pads| self.kv_padding.resolves(pads))
-            .map_err(Into::into)
+            shapes_at(program, symbols, None)
+                .and_then(|shapes| {
+                    proxima_tensor::cpu::probe_kv_padding_for(
+                        program,
+                        &shapes,
+                        &outputs(),
+                        omega::bind_plan::binding_policy(self.numeric_policy, &grant),
+                        &grant,
+                        is_kv_input,
+                    )
+                })
+                .map(|pads| self.kv_padding.resolves(pads))
+                .map_err(Into::into)
         };
         match probed {
             Ok(pads) => {
@@ -4541,7 +4555,8 @@ impl BackendRuntime {
                     }
                 }
                 #[cfg(all(feature = "metal", target_os = "macos"))]
-                let submission = submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                let submission =
+                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
                 #[cfg(not(all(feature = "metal", target_os = "macos")))]
                 let submission = omega::backend::Submission::default();
                 #[cfg(all(
@@ -4984,13 +4999,25 @@ impl BackendRuntime {
             inputs.push((*node, buffer.clone(), 0usize));
         }
         let mut written = Vec::new();
+        let mut shapes: Option<proxima_tensor::shape::Shapes> = None;
         for (node, name) in handoff_out {
             if named.iter().any(|(host_name, _)| host_name == name) {
                 return Err(InteropError::HandoffNameIsHostSourced {
                     name: (*name).into(),
                 });
             }
-            let buffer = self.handoff_buffer(program_key, program, symbols, *node, name)?;
+            let buffer = match self.held_handoff(program_key, name) {
+                Some(held) => held,
+                None => {
+                    let stage_shapes = match shapes.take() {
+                        Some(known) => known,
+                        None => shapes_at(program, symbols, None)?,
+                    };
+                    let buffer = self.handoff_buffer(program_key, &stage_shapes, *node, name)?;
+                    shapes = Some(stage_shapes);
+                    buffer
+                }
+            };
             written.push((*node, buffer, 0usize));
         }
         let input_refs: Vec<(NodeId, &PlacedBuffer, usize)> = inputs
@@ -5017,9 +5044,24 @@ impl BackendRuntime {
         )
     }
 
-    /// The session-owned buffer `name`'s producer writes `node` into. Allocated once per producing
-    /// program (`program_key` is structural, so a rebuilt identical program finds it) and rewritten
-    /// in place by every later run, so a consumer plan holding it sees one stable buffer.
+    /// The session-owned buffer `name`'s producer wrote `node` into, when it was already
+    /// allocated for `program_key`. Allocated once per producing program (`program_key` is
+    /// structural, so a rebuilt identical program finds it) and rewritten in place by every
+    /// later run, so a consumer plan holding it sees one stable buffer.
+    #[cfg(all(
+        feature = "std",
+        feature = "proxima-autograd",
+        feature = "metal-output-placement",
+        target_os = "macos"
+    ))]
+    fn held_handoff(&self, program_key: usize, name: &str) -> Option<PlacedBuffer> {
+        self.handoffs
+            .get(name)
+            .filter(|(owner, _)| *owner == program_key)
+            .map(|(_, buffer)| buffer.clone())
+    }
+
+    /// Allocates and keeps `name`'s buffer for `node`, sized from the caller's `shapes`.
     #[cfg(all(
         feature = "std",
         feature = "proxima-autograd",
@@ -5029,17 +5071,10 @@ impl BackendRuntime {
     fn handoff_buffer(
         &mut self,
         program_key: usize,
-        program: &[Op],
-        symbols: &[u64],
+        shapes: &proxima_tensor::shape::Shapes,
         node: NodeId,
         name: &str,
     ) -> Result<PlacedBuffer, InteropError> {
-        if let Some((owner, buffer)) = self.handoffs.get(name)
-            && *owner == program_key
-        {
-            return Ok(buffer.clone());
-        }
-        let shapes = proxima_tensor::infer(program, symbols)?;
         let elements: u64 = shapes.of(node).iter().product();
         let rows = Evaluated::from_parts(node, Vec::new(), None);
         let buffer = allocate_placed_buffer(row_bytes(elements as usize, rows.root()))?;
@@ -5092,7 +5127,8 @@ impl BackendRuntime {
             shape,
             || {
                 #[cfg(all(feature = "metal", target_os = "macos"))]
-                let submission = submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                let submission =
+                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
                 #[cfg(not(all(feature = "metal", target_os = "macos")))]
                 let submission = omega::backend::Submission::default();
                 #[cfg(all(
@@ -5844,8 +5880,11 @@ impl BackendRuntime {
         let output_placements = placed.output;
         let placed_input_nodes: Vec<NodeId> =
             input_placements.iter().map(|(node, _, _)| *node).collect();
-        let submission =
-            submission_for(numerics.dispatch_type, numerics.command_buffer_chunks, symbols);
+        let submission = submission_for(
+            numerics.dispatch_type,
+            numerics.command_buffer_chunks,
+            symbols,
+        );
         #[cfg(feature = "metal-attn-variants")]
         let submission = with_attention_variant(submission, numerics.attention_variant, symbols);
         let mut plan = if let Some(config) = numerics.omega_runtime {
@@ -6832,8 +6871,10 @@ impl BackendRuntime {
         if self.kv_pad.contains_key(&key) {
             return;
         }
-        match proxima_tensor::cpu::probe_kv_padding(program, symbols, &outputs(), |name| {
-            name.starts_with(KV_CACHE_INPUT_PREFIX)
+        match shapes_at(program, symbols, None).and_then(|shapes| {
+            proxima_tensor::cpu::probe_kv_padding(program, &shapes, &outputs(), |name| {
+                name.starts_with(KV_CACHE_INPUT_PREFIX)
+            })
         }) {
             Ok(pads) => {
                 self.kv_pad.insert(key, pads);

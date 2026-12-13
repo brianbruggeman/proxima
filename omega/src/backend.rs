@@ -2480,7 +2480,7 @@ pub fn probe_pads_kv(
             let facts = device_facts(driver, None)?;
             Ok(proxima_tensor::cpu::probe_kv_padding_for(
                 program,
-                symbols,
+                &proxima_tensor::bind::shapes_at(program, symbols, None)?,
                 outputs,
                 crate::bind_plan::binding_policy(numeric_policy, &facts),
                 &facts,
@@ -3475,10 +3475,12 @@ mod tests {
         let symbols = [1, 6];
         let policy = proxima_numeric::NumericPolicy::bit_exact();
         let is_kv_input = |name: &str| name.starts_with("kv_cache.");
+        let shapes =
+            proxima_tensor::bind::shapes_at(&program, &symbols, None).expect("the fixture infers");
 
         let cpu = proxima_tensor::cpu::probe_kv_padding_for(
             &program,
-            &symbols,
+            &shapes,
             &outputs,
             policy,
             &proxima_tensor::Executes::CPU,

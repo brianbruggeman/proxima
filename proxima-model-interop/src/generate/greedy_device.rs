@@ -23,6 +23,7 @@
 use super::*;
 use proxima_numeric::DType;
 use proxima_tensor::op::{ScalarOp, append};
+use proxima_tensor::shape::Shapes;
 use proxima_tensor::spec::{elementwise, scalar_constant};
 
 /// `program` plus the greedy-pick ops over `logits_root`, with the `(token,
@@ -34,9 +35,13 @@ pub(super) fn with_greedy_argmax(
     program: &[Op],
     logits_root: NodeId,
     vocab: u32,
-    symbols: &[u64],
+    shapes: &Shapes,
     suppressed_ids: &[u32],
 ) -> Option<(Vec<Op>, NodeId, NodeId)> {
+    let logits = shapes.extents().get(logits_root.0 as usize)?;
+    if logits.len() != 2 || logits[1] != u64::from(vocab) {
+        return None;
+    }
     let mut augmented = program.to_vec();
     let candidates = if suppressed_ids.is_empty() {
         logits_root
@@ -45,7 +50,6 @@ pub(super) fn with_greedy_argmax(
     };
     let (token, finite) =
         proxima_tensor::spec::greedy_argmax(&mut augmented, candidates, vocab).ok()?;
-    proxima_tensor::shape::infer(&augmented, symbols).ok()?;
     Some((augmented, token, finite))
 }
 
@@ -121,8 +125,8 @@ pub(super) fn device_token(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use proxima_tensor::{cpu::QuantizedBlock, spec::input_leaf};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{cpu::QuantizedBlock, spec::input_leaf};
     use proxima_tokenizer::{SamplingConfig, sample_next_token};
 
     const VOCAB: usize = 262_144;
@@ -155,19 +159,18 @@ mod tests {
     }
 
     fn pick_on_device_suppressing(row: &[f32], suppressed_ids: &[u32]) -> Option<u32> {
-        let mut program = Vec::new();
-        let logits = input_leaf(
-            &mut program,
-            DType::FLOAT32,
-            alloc::vec![
-                proxima_tensor::Extent::Symbolic(0),
-                proxima_tensor::Extent::Static(VOCAB as u32)
-            ],
-            "logits",
-        );
-        let (augmented, token, finite) =
-            with_greedy_argmax(&program, logits, VOCAB as u32, &[1], suppressed_ids)
-                .expect("argmax fits [1, vocab]");
+        let (program, logits) = logits_program(alloc::vec![
+            proxima_tensor::Extent::Symbolic(0),
+            proxima_tensor::Extent::Static(VOCAB as u32)
+        ]);
+        let (augmented, token, finite) = with_greedy_argmax(
+            &program,
+            logits,
+            VOCAB as u32,
+            &fixture_shapes(&program, &[1]),
+            suppressed_ids,
+        )
+        .expect("argmax fits [1, vocab]");
         let named = [("logits", QuantizedBlock::Float32(row))];
         let plan = omega::plan_named(
             &augmented,
@@ -184,6 +187,16 @@ mod tests {
 
     fn pick_on_host(row: &[f32]) -> Option<u32> {
         sample_next_token(row, &[], greedy_config(), &mut fastrand::Rng::with_seed(1))
+    }
+
+    fn fixture_shapes(program: &[Op], symbols: &[u64]) -> Shapes {
+        proxima_tensor::bind::shapes_at(program, symbols, None).expect("the fixture infers")
+    }
+
+    fn logits_program(extents: Vec<proxima_tensor::Extent>) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let logits = input_leaf(&mut program, DType::FLOAT32, extents, "logits");
+        (program, logits)
     }
 
     #[test]
@@ -221,7 +234,10 @@ mod tests {
 
         let device = pick_on_device_suppressing(&row, &suppressed_ids);
 
-        assert_eq!(device, pick_on_host(&masked_for_host(&row, &suppressed_ids)));
+        assert_eq!(
+            device,
+            pick_on_host(&masked_for_host(&row, &suppressed_ids))
+        );
         assert!(device.is_some_and(|picked| !suppressed_ids.contains(&picked)));
     }
 
@@ -241,13 +257,75 @@ mod tests {
         proxima_tensor::spec::greedy_argmax(&mut direct, logits, VOCAB as u32)
             .expect("argmax fits [1, vocab]");
 
-        let (augmented, _, _) = with_greedy_argmax(&program, logits, VOCAB as u32, &[1], &[])
-            .expect("argmax fits [1, vocab]");
-        let (masked, _, _) = with_greedy_argmax(&program, logits, VOCAB as u32, &[1], &[0])
-            .expect("masked argmax fits [1, vocab]");
+        let (augmented, _, _) = with_greedy_argmax(
+            &program,
+            logits,
+            VOCAB as u32,
+            &fixture_shapes(&program, &[1]),
+            &[],
+        )
+        .expect("argmax fits [1, vocab]");
+        let (masked, _, _) = with_greedy_argmax(
+            &program,
+            logits,
+            VOCAB as u32,
+            &fixture_shapes(&program, &[1]),
+            &[0],
+        )
+        .expect("masked argmax fits [1, vocab]");
 
         assert_eq!(augmented.len(), direct.len());
         assert!(masked.len() > direct.len());
+    }
+
+    /// `(accepted by the extent check, accepted by the infer it replaced)` for one logits root.
+    fn greedy_case(extents: &[proxima_tensor::Extent], suppressed_ids: &[u32]) -> (bool, bool) {
+        let (program, logits) = logits_program(extents.to_vec());
+        let shapes = fixture_shapes(&program, &[1]);
+        let accepted =
+            with_greedy_argmax(&program, logits, VOCAB as u32, &shapes, suppressed_ids).is_some();
+
+        let mut direct = program.clone();
+        let candidates = if suppressed_ids.is_empty() {
+            logits
+        } else {
+            suppress_ids(&mut direct, logits, VOCAB as u32, suppressed_ids)
+                .expect("the mask builds")
+        };
+        let built =
+            proxima_tensor::spec::greedy_argmax(&mut direct, candidates, VOCAB as u32).is_ok();
+        let old = built && proxima_tensor::shape::infer(&direct, &[1]).is_ok();
+        (accepted, old)
+    }
+
+    #[test]
+    fn the_extent_check_agrees_with_the_infer_it_replaced_except_where_the_host_refuses() {
+        let vocab = VOCAB as u32;
+        let two_axes = |second: u32| {
+            alloc::vec![
+                proxima_tensor::Extent::Symbolic(0),
+                proxima_tensor::Extent::Static(second)
+            ]
+        };
+        let cases = [
+            (two_axes(vocab), Vec::new()),
+            (two_axes(vocab - 1), Vec::new()),
+            (alloc::vec![proxima_tensor::Extent::Symbolic(0)], Vec::new()),
+            (two_axes(vocab + 1), alloc::vec![0]),
+        ];
+        for (extents, suppressed_ids) in cases {
+            let (accepted, old) = greedy_case(&extents, &suppressed_ids);
+            assert_eq!(
+                accepted, old,
+                "extents {extents:?}, suppressed {suppressed_ids:?}"
+            );
+        }
+
+        // [rows, vocab + 1] passed the infer; the host refuses logits.len() != vocab_size
+        // (decode.rs:6226), so the extent check refuses it on purpose.
+        let (accepted, old) = greedy_case(&two_axes(vocab + 1), &[]);
+        assert!(!accepted);
+        assert!(old, "the infer it replaced accepted the wider row");
     }
 
     /// a resident repeat request binds `new_count` and the kv bound at values the first request never did; the extended
@@ -266,13 +344,33 @@ mod tests {
         );
         let mut cases_run = 0;
 
-        let (first, first_token, first_finite) =
-            with_greedy_argmax(&program, logits, VOCAB as u32, &[1], &[]).expect("fits at one row");
+        let (first, first_token, first_finite) = with_greedy_argmax(
+            &program,
+            logits,
+            VOCAB as u32,
+            &fixture_shapes(&program, &[1]),
+            &[],
+        )
+        .expect("fits at one row");
         for symbols in [[7u64], [4_070], [4_071]] {
-            let (other, token, finite) = with_greedy_argmax(&program, logits, VOCAB as u32, &symbols, &[])
-                .expect("fits at another symbol value");
-            assert_eq!(program_hash(&other), program_hash(&first), "symbols {symbols:?} built another program");
-            assert_eq!((token, finite), (first_token, first_finite), "symbols {symbols:?} moved the result nodes");
+            let (other, token, finite) = with_greedy_argmax(
+                &program,
+                logits,
+                VOCAB as u32,
+                &fixture_shapes(&program, &symbols),
+                &[],
+            )
+            .expect("fits at another symbol value");
+            assert_eq!(
+                program_hash(&other),
+                program_hash(&first),
+                "symbols {symbols:?} built another program"
+            );
+            assert_eq!(
+                (token, finite),
+                (first_token, first_finite),
+                "symbols {symbols:?} moved the result nodes"
+            );
             cases_run += 1;
         }
         assert_eq!(cases_run, 3);

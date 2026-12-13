@@ -15,9 +15,11 @@
 //! direct rows the source hash, the source roots and the two cache formats). A miss rebuilds
 //! and replaces; an entry is never reused under a different key.
 
-use super::*;
 use super::device_kv::{DirectKvRows, with_direct_kv_rows};
 use super::greedy_device::with_greedy_argmax;
+use super::*;
+use proxima_tensor::bind::shapes_at;
+use proxima_tensor::shape::Shapes;
 
 /// Greedy programs kept: the decode program and the prefill-cut program are the two a
 /// request's greedy step alternates between, so one entry each is all a request can reuse.
@@ -82,12 +84,16 @@ impl GreedyProgram {
     }
 
     /// `None` when the program does not accept the argmax ops.
-    fn build(key: GreedyKey, program: &[Op], symbols: &[u64]) -> Result<Option<Self>, InteropError> {
+    fn build(
+        key: GreedyKey,
+        program: &[Op],
+        shapes: &Shapes,
+    ) -> Result<Option<Self>, InteropError> {
         let Some((extended, token, finite)) = with_greedy_argmax(
             program,
             key.logits_root,
             key.vocab,
-            symbols,
+            shapes,
             &key.suppressed_ids,
         ) else {
             return Ok(None);
@@ -143,12 +149,9 @@ impl DirectKvPrograms {
             .get(&source_hash)
             .is_some_and(|held| held.source_roots == source_roots);
         if !fresh {
-            let built = with_direct_kv_rows(
-                source,
-                source_roots,
-                (&self.formats.0, &self.formats.1),
-            )?
-            .map(|rows| (program_hash(&rows.program), rows));
+            let built =
+                with_direct_kv_rows(source, source_roots, (&self.formats.0, &self.formats.1))?
+                    .map(|rows| (program_hash(&rows.program), rows));
             #[cfg(test)]
             {
                 self.builds += 1;
@@ -190,13 +193,17 @@ pub(super) struct ProgramCache {
 
 impl ProgramCache {
     pub(super) fn is_empty(&self) -> bool {
-        self.greedy.is_empty() && self.direct_kv.as_ref().is_none_or(|held| held.entries.is_empty())
+        self.greedy.is_empty()
+            && self
+                .direct_kv
+                .as_ref()
+                .is_none_or(|held| held.entries.is_empty())
     }
 
     /// The greedy program for `key`: a held one when its key is equal, else built from
     /// `program`. `None` when the program declines the argmax ops. `symbols` are the step's
-    /// bound values: a build checks the extended program against them, a hit does not read
-    /// them, because the appended ops are shaped by `[rows, vocab]` with `rows` symbolic.
+    /// bound values: a miss enters the shape stage once (`shapes_at`), a hit reads nothing,
+    /// because the appended ops are shaped by `[rows, vocab]` with `rows` symbolic.
     pub(super) fn greedy_for(
         &mut self,
         key: GreedyKey,
@@ -210,7 +217,8 @@ impl ProgramCache {
         {
             self.greedy_builds += 1;
         }
-        GreedyProgram::build(key, program, symbols)
+        let shapes = shapes_at(program, symbols, None)?;
+        GreedyProgram::build(key, program, &shapes)
     }
 
     /// Keeps `program` for the next request, replacing an entry with its key and evicting the
@@ -225,7 +233,10 @@ impl ProgramCache {
 
     /// The held direct rows when they were built for `formats`; otherwise an empty set, which
     /// replaces them.
-    pub(super) fn take_direct_kv(&mut self, formats: (NumericFormat, NumericFormat)) -> DirectKvPrograms {
+    pub(super) fn take_direct_kv(
+        &mut self,
+        formats: (NumericFormat, NumericFormat),
+    ) -> DirectKvPrograms {
         match self.direct_kv.take() {
             Some(held) if held.formats == formats => held,
             #[cfg(test)]

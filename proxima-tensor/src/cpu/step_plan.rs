@@ -404,24 +404,24 @@ fn bind_class(
     )
 }
 
-/// Whether `program` bound at `symbols` reads every K/V cache input `is_kv_input`
+/// Whether `program`, at `shapes`, reads every K/V cache input `is_kv_input`
 /// accepts only through a fused cached attention, which bounds its own live rows
 /// at run time: the condition under which a caller may bind the cached range
 /// padded to a capacity bucket so the plan survives every step of a call.
-/// Binds without executing; the answer is the one a [`CpuStepPlan`] would give.
+/// Neither binds nor executes; the answer is the one a [`CpuStepPlan`] would give.
 ///
 /// # Errors
-/// Shape inference or binding failures at `symbols`.
+/// The effective-output rewrite's failure.
 #[cfg(feature = "cached-attention-streaming")]
 pub fn probe_kv_padding(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &shape::Shapes,
     outputs: &[NodeId],
     is_kv_input: impl Fn(&str) -> bool,
 ) -> Result<bool, TensorError> {
     probe_kv_padding_for(
         program,
-        symbols,
+        shapes,
         outputs,
         NumericPolicy::bit_exact(),
         &bind::Executes::CPU,
@@ -429,26 +429,25 @@ pub fn probe_kv_padding(
     )
 }
 
-/// [`probe_kv_padding`] against the forms one driver actually executes. The program is
-/// inferred and its fused readers are matched against `executes`; nothing is bound or
-/// emitted, so a caller can ask before building a backend plan.
+/// [`probe_kv_padding`] against the forms one driver actually executes. The program's
+/// shapes are the caller's and its fused readers are matched against `executes`; nothing is
+/// bound or emitted, so a caller can ask before building a backend plan.
 ///
 /// # Errors
-/// Shape inference or the effective-output rewrite fails at `symbols`.
+/// The effective-output rewrite's failure.
 #[cfg(feature = "cached-attention-streaming")]
 pub fn probe_kv_padding_for(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &shape::Shapes,
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
     executes: &bind::Executes,
     is_kv_input: impl Fn(&str) -> bool,
 ) -> Result<bool, TensorError> {
-    let shapes = shape::infer(program, symbols)?;
     let (_, effective_outputs) = effective_step_outputs(program, outputs)?;
     Ok(bind::kv_read_only_by_fused_attention_for_target(
         program,
-        &shapes,
+        shapes,
         &effective_outputs,
         numeric_policy,
         executes,
@@ -464,7 +463,7 @@ pub fn probe_kv_padding_for(
 )]
 pub fn probe_kv_padding(
     _program: &[Op],
-    _symbols: &[u64],
+    _shapes: &shape::Shapes,
     _outputs: &[NodeId],
     _is_kv_input: impl Fn(&str) -> bool,
 ) -> Result<bool, TensorError> {
@@ -479,7 +478,7 @@ pub fn probe_kv_padding(
 )]
 pub fn probe_kv_padding_for(
     _program: &[Op],
-    _symbols: &[u64],
+    _shapes: &shape::Shapes,
     _outputs: &[NodeId],
     _numeric_policy: NumericPolicy,
     _executes: &bind::Executes,
