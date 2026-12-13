@@ -119,6 +119,8 @@ mod ml_linear;
 mod ml_normalizer;
 mod ml_scaler;
 mod ml_svm;
+mod ml_svm_classifier;
+mod ml_svm_classifier_label;
 mod ml_svm_kernel;
 mod ml_vectorizer;
 mod ml_zip_map;
@@ -1593,6 +1595,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "TreeEnsembleRegressor",
     "TreeEnsembleClassifier",
     "SVMRegressor",
+    "SVMClassifier",
     "NonZero",
     "ImageDecoder",
     "StringConcat",
@@ -1879,6 +1882,7 @@ fn lower_node(
             tree_ensemble_classifier::lower_tree_ensemble_classifier(program, values, fold, node)
         }
         "SVMRegressor" => ml_svm::lower_svm_regressor(program, values, fold, node),
+        "SVMClassifier" => ml_svm_classifier::lower_svm_classifier(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
         "StringConcat" => string_tensor::refuse_unfolded(node),

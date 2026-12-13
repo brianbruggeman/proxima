@@ -17,6 +17,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
@@ -31,25 +32,27 @@ use crate::messages::NodeProto;
 
 const FAMILY: &str = "svm";
 
-fn refuse_non_fractional(
+/// Refuses an input that is not fractional; answers whether X is wider than the constants.
+pub(super) fn refuse_non_fractional(
     program: &[Op],
     values: &BTreeMap<String, Value>,
     fold: &FoldState,
     node: &NodeProto<'_>,
-) -> Result<(), LowerError> {
+) -> Result<bool, LowerError> {
     let input = node.input.first().copied().unwrap_or("");
     let dtype = declared_dtype(program, values, fold, (node, input))?;
     if dtype.is_float() {
-        return Ok(());
+        return Ok(dtype.size_bytes() > size_of::<ConstantLiteral>());
     }
     let name = dtype.numeric_format().name().unwrap_or("an unnamed format");
     let reason = format!(
-        "SVMRegressor input X is {name}; the reference truncates its result to the element type of X, so only floating-point inputs lower"
+        "{} input X is {name}; the reference truncates its result to the element type of X, so only floating-point inputs lower",
+        node.op_type
     );
     Err(reject(node, reason))
 }
 
-fn feature_count(node: &NodeProto<'_>, shape: &[u64]) -> Result<usize, LowerError> {
+pub(super) fn feature_count(node: &NodeProto<'_>, shape: &[u64]) -> Result<usize, LowerError> {
     match shape {
         [_, columns] if *columns > 0 => Ok(*columns as usize),
         _ => Err(reject(
@@ -59,7 +62,7 @@ fn feature_count(node: &NodeProto<'_>, shape: &[u64]) -> Result<usize, LowerErro
     }
 }
 
-fn expect_length(
+pub(super) fn expect_length(
     node: &NodeProto<'_>,
     (name, found): (&str, usize),
     wanted: usize,
@@ -105,7 +108,7 @@ fn body_steps(
     Ok(steps)
 }
 
-fn first_rho(node: &NodeProto<'_>) -> Result<ConstantLiteral, LowerError> {
+pub(super) fn first_rho(node: &NodeProto<'_>) -> Result<ConstantLiteral, LowerError> {
     let empty = || {
         reject(
             node,
@@ -115,7 +118,7 @@ fn first_rho(node: &NodeProto<'_>) -> Result<ConstantLiteral, LowerError> {
     floats_of(node, "rho").first().copied().ok_or_else(empty)
 }
 
-fn read_kernel(node: &NodeProto<'_>, supports: usize) -> Result<Kernel, LowerError> {
+pub(super) fn read_kernel(node: &NodeProto<'_>, supports: usize) -> Result<Kernel, LowerError> {
     if supports == 0 {
         return Kernel::read(node, (b"LINEAR", &[]));
     }
