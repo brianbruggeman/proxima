@@ -123,6 +123,9 @@ pub struct NgramStage {
     pub heads: usize,
     /// `<family>.embedding_length_per_layer_input`, one row's width.
     pub width: usize,
+    /// `per_layer_token_embd.weight`'s ggml dim 1, the hashed table's row
+    /// count, which every head's offset plus vocab lies within.
+    pub table_rows: usize,
     /// `<family>.ple.conv_kernel`, the depthwise convolution kernel.
     pub conv_kernel: u32,
     /// `<family>.ple.ngram_size`, the convolution dilation.

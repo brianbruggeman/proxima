@@ -13,7 +13,8 @@ use crate::lowering::step_input_names;
 use crate::memory_fit::{MemoryBudget, WeightClassBytes};
 use crate::profiles::{BindingProfile, binding_profile, family_profile};
 use crate::test_support::{
-    hyper_connection_gguf_path, parsed_gguf_header, parsed_header, parsed_header_with_extra_tensors,
+    hyper_connection_gguf_path, parsed_gguf_header, parsed_header,
+    parsed_header_with_shaped_tensors,
 };
 use proxima_tensor::spec::{FamilyProfile, HyperConnection, NgramStage};
 
@@ -120,19 +121,24 @@ fn projection_tensors(fused_layers: &[u32], split_layers: &[u32]) -> Vec<(String
         .collect()
 }
 
-/// [`parsed_header_with_extra_tensors`] over `metadata`, `projections` and
-/// `extra`, all as tensor-directory rows.
+/// [`parsed_header_with_shaped_tensors`] over `metadata`, `projections` and
+/// `extra`, all as tensor-directory rows; a projection row is one-dimensional.
 fn parsed_routed_header(
     metadata: Vec<(&'static str, Value)>,
     projections: &[(String, u64)],
-    extra: &[(&str, u64)],
+    extra: &[(&str, &[u64])],
 ) -> ParsedGguf {
-    let mut tensors: Vec<(&str, u64)> = projections
+    let projection_dims: Vec<[u64; 1]> = projections
         .iter()
-        .map(|(name, length)| (name.as_str(), *length))
+        .map(|(_, length)| [*length])
+        .collect();
+    let mut tensors: Vec<(&str, &[u64])> = projections
+        .iter()
+        .zip(&projection_dims)
+        .map(|((name, _), dims)| (name.as_str(), dims.as_slice()))
         .collect();
     tensors.extend_from_slice(extra);
-    parsed_header_with_extra_tensors(metadata, 8, 16, &tensors)
+    parsed_header_with_shaped_tensors(metadata, 8, 16, &tensors)
 }
 
 /// The recurrence header; `reorder` is the `ssm.v_head_reordered` key the
@@ -155,7 +161,7 @@ fn routed_recurrent_header_with_draft(nextn: Option<u32>) -> ParsedGguf {
     parsed_routed_header(
         metadata,
         &projection_tensors(&[], &[0, 1, 2]),
-        &[("blk.3.attn_q.weight", 16)],
+        &[("blk.3.attn_q.weight", &[16])],
     )
 }
 
@@ -404,14 +410,14 @@ fn ngram_stage_metadata(
     ]
 }
 
-/// The recurrence header plus the stage declaration and one
-/// `per_layer_token_embd` row of `table_width`.
+/// The recurrence header plus the stage declaration and a
+/// `per_layer_token_embd` table of `table_dims` (ggml order).
 fn routed_recurrent_header_with_ngram_stage(
     layers: &[i32],
     ngram_size: u32,
     heads_per_ngram: u32,
     width: u32,
-    table_width: u64,
+    table_dims: &[u64],
 ) -> ParsedGguf {
     let mut metadata = routed_recurrent_metadata();
     metadata.extend(ngram_stage_metadata(
@@ -423,13 +429,18 @@ fn routed_recurrent_header_with_ngram_stage(
     parsed_routed_header(
         metadata,
         &projection_tensors(&[], &[0, 1, 2, 3]),
-        &[("per_layer_token_embd.weight", table_width)],
+        &[("per_layer_token_embd.weight", table_dims)],
     )
 }
 
+/// The largest row the stage metadata's producer constants can emit: head 15
+/// has offset 15 and vocab 1000.
+const NGRAM_TABLE_BOUND: u64 = 1015;
+
 #[test]
 fn ngram_stage_keys_read_as_layers_heads_width_kernel_and_dilation() {
-    let parsed = routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, 128);
+    let parsed =
+        routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, &[128, NGRAM_TABLE_BOUND]);
 
     assert_eq!(
         routed_hparams(&parsed).ngram_stage,
@@ -437,9 +448,45 @@ fn ngram_stage_keys_read_as_layers_heads_width_kernel_and_dilation() {
             layers: vec![1],
             heads: 16,
             width: 128,
+            table_rows: NGRAM_TABLE_BOUND as usize,
             conv_kernel: 4,
             dilation: 3,
         })
+    );
+}
+
+#[test]
+fn a_table_shorter_than_the_head_bound_is_refused() {
+    let parsed =
+        routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, &[128, NGRAM_TABLE_BOUND - 1]);
+
+    let error = routed_hparams_err(&parsed);
+
+    assert!(
+        matches!(error, crate::error::InteropError::UnsupportedServingConfig(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("per_layer_token_embd.weight"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_header_without_the_table_tensor_is_refused() {
+    let mut metadata = routed_recurrent_metadata();
+    metadata.extend(ngram_stage_metadata(&[1], 3, 8, 128));
+    let parsed = parsed_routed_header(metadata, &projection_tensors(&[], &[0, 1, 2, 3]), &[]);
+
+    let error = routed_hparams_err(&parsed);
+
+    assert!(
+        matches!(error, crate::error::InteropError::UnknownTensor { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("per_layer_token_embd.weight"),
+        "{error}"
     );
 }
 
@@ -452,7 +499,8 @@ fn no_ngram_size_key_reads_no_stage() {
 
 #[test]
 fn a_stage_layer_at_the_block_count_is_refused_naming_the_key() {
-    let parsed = routed_recurrent_header_with_ngram_stage(&[4], 3, 8, 128, 128);
+    let parsed =
+        routed_recurrent_header_with_ngram_stage(&[4], 3, 8, 128, &[128, NGRAM_TABLE_BOUND]);
 
     let message = routed_hparams_err(&parsed).to_string();
 
@@ -468,8 +516,8 @@ fn a_stage_on_an_attention_layer_is_refused_naming_the_layer() {
         metadata,
         &projection_tensors(&[], &[0, 1, 2]),
         &[
-            ("blk.3.attn_q.weight", 16),
-            ("per_layer_token_embd.weight", 128),
+            ("blk.3.attn_q.weight", &[16]),
+            ("per_layer_token_embd.weight", &[128, NGRAM_TABLE_BOUND]),
         ],
     );
 
@@ -481,7 +529,8 @@ fn a_stage_on_an_attention_layer_is_refused_naming_the_layer() {
 
 #[test]
 fn a_stage_width_that_disagrees_with_the_table_is_refused() {
-    let parsed = routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, 64);
+    let parsed =
+        routed_recurrent_header_with_ngram_stage(&[1], 3, 8, 128, &[64, NGRAM_TABLE_BOUND]);
 
     let message = routed_hparams_err(&parsed).to_string();
 
@@ -510,6 +559,7 @@ fn a_hashed_stage_header_prints_its_keys_and_tensor_dims() {
             layers: vec![1],
             heads: 16,
             width: 128,
+            table_rows: 160_003_584,
             conv_kernel: 4,
             dilation: 3,
         })
@@ -677,11 +727,11 @@ fn a_hyper_connection_header_reads_streams_and_builds_them() {
 
 /// Every block of the routed recurrence header reads as a GDN layer: it
 /// carries no attention tensors, so each block carries the dt bias.
-const GDN_DT_BIAS_TENSORS: [(&str, u64); 4] = [
-    ("blk.0.ssm_dt.bias", 2),
-    ("blk.1.ssm_dt.bias", 2),
-    ("blk.2.ssm_dt.bias", 2),
-    ("blk.3.ssm_dt.bias", 2),
+const GDN_DT_BIAS_TENSORS: [(&str, &[u64]); 4] = [
+    ("blk.0.ssm_dt.bias", &[2]),
+    ("blk.1.ssm_dt.bias", &[2]),
+    ("blk.2.ssm_dt.bias", &[2]),
+    ("blk.3.ssm_dt.bias", &[2]),
 ];
 
 #[test]

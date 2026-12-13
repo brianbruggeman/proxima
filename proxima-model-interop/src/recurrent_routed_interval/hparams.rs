@@ -409,13 +409,17 @@ fn validate_ngram_layers(
 }
 
 /// `per_layer_token_embd.weight`'s ggml dim 0 is one per-layer row's width,
-/// and the gather picks `heads` rows per position: the table row and the
-/// per-layer width key must agree.
-fn cross_check_ngram_table(parsed: &ParsedGguf, width: u32, key: &str) -> Result<(), InteropError> {
+/// and dim 1 the hashed table's row count: the gather picks `heads` rows per
+/// position, so the width key must agree and every row the producer can emit
+/// must be a table row.
+fn cross_check_ngram_table(
+    parsed: &ParsedGguf,
+    width: u32,
+    row_bound: u64,
+    key: &str,
+) -> Result<u64, InteropError> {
     const NAME: &str = "per_layer_token_embd.weight";
-    let Ok(tensor) = find_tensor(parsed, NAME) else {
-        return Ok(());
-    };
+    let tensor = find_tensor(parsed, NAME)?;
     let row = tensor.dims.first().copied().unwrap_or_default();
     if row != u64::from(width) {
         return Err(InteropError::UnsupportedServingConfig(format!(
@@ -423,7 +427,19 @@ fn cross_check_ngram_table(parsed: &ParsedGguf, width: u32, key: &str) -> Result
             tensor.dims
         )));
     }
-    Ok(())
+    ngram_table_rows(NAME, &tensor.dims, row_bound)
+}
+
+/// The hashed table's row count (`per_layer_token_embd.weight`'s ggml dim 1),
+/// refused when it cannot hold every row the producer can emit.
+fn ngram_table_rows(name: &str, dims: &[u64], row_bound: u64) -> Result<u64, InteropError> {
+    let table_rows = dims.get(1).copied().unwrap_or_default();
+    if table_rows < row_bound {
+        return Err(InteropError::UnsupportedServingConfig(format!(
+            "{name} has {table_rows} rows; the row producer emits rows below {row_bound}"
+        )));
+    }
+    Ok(table_rows)
 }
 
 /// The stage's declared layers, row width and convolution kernel.
@@ -446,12 +462,14 @@ fn ngram_stage_value(
     hashed: &HashedNgramRows,
     layers: Vec<u32>,
     width: u32,
+    table_rows: u64,
     conv_kernel: u32,
 ) -> NgramStage {
     NgramStage {
         layers,
         heads: (hashed.ngram_size as usize - 1) * hashed.heads_per_ngram as usize,
         width: width as usize,
+        table_rows: table_rows as usize,
         conv_kernel,
         dilation: hashed.ngram_size,
     }
@@ -471,12 +489,10 @@ fn ngram_stage(
     let (layers, width, conv_kernel) = ngram_stage_shape(parsed, family)?;
     let layers_key = ple_key(family, "layers");
     validate_ngram_layers(&layers, block_count, layer_kinds, &layers_key)?;
-    cross_check_ngram_table(
-        parsed,
-        width,
-        &format!("{family}.embedding_length_per_layer_input"),
-    )?;
-    Ok(Some(ngram_stage_value(&hashed, layers, width, conv_kernel)))
+    let table_key = format!("{family}.embedding_length_per_layer_input");
+    let table_rows = cross_check_ngram_table(parsed, width, hashed.row_bound(), &table_key)?;
+    let stage = ngram_stage_value(&hashed, layers, width, table_rows, conv_kernel);
+    Ok(Some(stage))
 }
 
 pub fn from_metadata(parsed: &ParsedGguf) -> Result<RecurrentRoutedIntervalHparams, InteropError> {

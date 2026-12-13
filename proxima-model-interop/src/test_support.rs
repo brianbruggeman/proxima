@@ -225,30 +225,29 @@ pub(crate) fn parsed_header_with_extra_tensors(
     vocab: u32,
     extra: &[(&str, u64)],
 ) -> ParsedGguf {
-    let mut tensors = Vec::with_capacity(extra.len() + 1);
-    let elements = u64::from(embedding) * u64::from(vocab);
-    let table: Vec<u8> = (0..elements * 4)
-        .map(|offset| (offset % 251) as u8)
+    let dims: Vec<Vec<u64>> = extra.iter().map(|(_, length)| vec![*length]).collect();
+    let shaped: Vec<(&str, &[u64])> = extra
+        .iter()
+        .zip(&dims)
+        .map(|((name, _), dims)| (*name, dims.as_slice()))
         .collect();
-    let leaked: &'static [u8] = Vec::leak(table);
-    tensors.push(TensorPayload {
-        name: String::from("token_embd.weight"),
-        dims: [u64::from(embedding), u64::from(vocab)]
-            .into_iter()
-            .collect::<ArrayVec<u64, 4>>(),
-        ggml_type: GgmlType::F32,
-        data: leaked,
-    });
-    for &(name, length) in extra {
-        let row: Vec<u8> = (0..length * 4).map(|offset| (offset % 251) as u8).collect();
-        let row: &'static [u8] = Vec::leak(row);
-        tensors.push(TensorPayload {
-            name: name.to_string(),
-            dims: [length].into_iter().collect::<ArrayVec<u64, 4>>(),
-            ggml_type: GgmlType::F32,
-            data: row,
-        });
-    }
+    parsed_header_with_shaped_tensors(metadata, embedding, vocab, &shaped)
+}
+
+/// [`parsed_header_with_extra_tensors`] where each extra tensor keeps its own
+/// dims, in ggml order (dim 0 first).
+pub(crate) fn parsed_header_with_shaped_tensors(
+    metadata: Vec<(&str, MetadataValue)>,
+    embedding: u32,
+    vocab: u32,
+    extra: &[(&str, &[u64])],
+) -> ParsedGguf {
+    let mut tensors = Vec::with_capacity(extra.len() + 1);
+    tensors.push(tensor_payload(
+        "token_embd.weight",
+        &[u64::from(embedding), u64::from(vocab)],
+    ));
+    tensors.extend(extra.iter().map(|(name, dims)| tensor_payload(name, dims)));
     encode_and_parse(
         GgufModel {
             version: 3,
@@ -260,6 +259,22 @@ pub(crate) fn parsed_header_with_extra_tensors(
         },
         "a header plus its probed tensor rows",
     )
+}
+
+/// One tensor-directory row of `dims`; the bytes are leaked because the parsed
+/// view borrows them, and this is a test fixture, not a hot path.
+fn tensor_payload(name: &str, dims: &[u64]) -> TensorPayload<'static> {
+    let elements = dims.iter().product::<u64>();
+    let bytes: Vec<u8> = (0..elements * 4)
+        .map(|offset| (offset % 251) as u8)
+        .collect();
+    let leaked: &'static [u8] = Vec::leak(bytes);
+    TensorPayload {
+        name: name.to_string(),
+        dims: dims.iter().copied().collect::<ArrayVec<u64, 4>>(),
+        ggml_type: GgmlType::F32,
+        data: leaked,
+    }
 }
 
 /// The flint capture's own header, as every reader of a sliding-pattern

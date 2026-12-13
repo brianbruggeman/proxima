@@ -23428,9 +23428,38 @@ mod ngram_stage_descriptor {
             layers: alloc::vec![0],
             heads: 16,
             width: 128,
+            table_rows: 64,
             conv_kernel: 4,
             dilation: 3,
         }
+    }
+
+    #[test]
+    fn the_hashed_table_leaf_is_sized_by_its_rows_not_the_tokens() {
+        let mut descriptor =
+            hybrid_routed_descriptor::descriptor(&[LayerKind::Gdn, LayerKind::Attention]);
+        descriptor.hyper_connection = Some(HyperConnection { streams: 2, rank: 3 });
+        descriptor.ngram_stage = Some(stage());
+        let table_shape = |descriptor: &ModelDescriptor| {
+            let lowered = build_forward(descriptor).expect("lowers");
+            lowered.program.iter().find_map(|op| match op {
+                Op::Input {
+                    name: Some(name),
+                    shape,
+                    ..
+                } if name == "per_layer_token_embd.weight" => Some(shape.clone()),
+                _ => None,
+            })
+        };
+
+        let token_count = table_shape(&descriptor);
+        let pinned = table_shape(&ModelDescriptor {
+            prefill_width: Some(5),
+            ..descriptor
+        });
+        let expected = Some(alloc::vec![Extent::Static(64), Extent::Static(128)]);
+
+        assert_eq!((token_count, pinned), (expected.clone(), expected));
     }
 
     /// One descriptor per engine family, each lowering before the stage is set.

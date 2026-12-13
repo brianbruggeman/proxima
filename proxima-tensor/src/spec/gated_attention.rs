@@ -1044,10 +1044,12 @@ pub(super) mod hyper_connection_tests {
         let rank = connection.rank;
         let embedding = descriptor.embedding as usize;
         let (heads, width, conv_kernel, dilation) = (2usize, 4usize, 4u32, 3u32);
+        let table_rows = 11usize;
         descriptor.ngram_stage = Some(NgramStage {
             layers: alloc::vec![1],
             heads,
             width,
+            table_rows,
             conv_kernel,
             dilation,
         });
@@ -1086,7 +1088,7 @@ pub(super) mod hyper_connection_tests {
                 "cached_len" => data = alloc::vec![0.0; 1],
                 "ple_rows" => {
                     data = (0..tokens * heads)
-                        .map(|index| (index % tokens) as _)
+                        .map(|index| ((index * 5 + 3) % table_rows) as _)
                         .collect();
                 }
                 "ple_cache.1.conv_history" => data = alloc::vec![0.0; data.len()],

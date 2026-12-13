@@ -1327,11 +1327,17 @@ fn ngram_stage_leaves(
 
 /// The hashed rows gathered from the per-layer table: `[tokens, heads, width]`,
 /// the head axis kept so the projections contract `heads * width` directly.
-fn ngram_stage_gather(program: &mut Vec<Op>, rows: NodeId, width: u32, dtype: DType) -> NodeId {
+fn ngram_stage_gather(
+    program: &mut Vec<Op>,
+    rows: NodeId,
+    table_rows: u32,
+    width: u32,
+    dtype: DType,
+) -> NodeId {
     let table = input_leaf(
         program,
         dtype,
-        alloc::vec![Extent::Symbolic(0), Extent::Static(width)],
+        alloc::vec![Extent::Static(table_rows), Extent::Static(width)],
         "per_layer_token_embd.weight",
     );
     gather_computed(
@@ -1807,6 +1813,7 @@ pub(super) fn hybrid_routed_forward(
         ngram_stage_gather(
             &mut program,
             rows,
+            stage.table_rows as u32,
             stage.width as u32,
             descriptor.activation_dtype(),
         )

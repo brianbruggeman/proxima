@@ -97,6 +97,18 @@ impl HashedNgramRows {
         head_count(self.ngram_size, self.heads_per_ngram)
     }
 
+    /// The exclusive bound of every row this producer can emit: the largest
+    /// head's offset plus its vocab.
+    #[must_use]
+    pub(crate) fn row_bound(&self) -> u64 {
+        self.head_offsets
+            .iter()
+            .zip(&self.head_vocab_sizes)
+            .map(|(offset, vocab)| offset + vocab)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Clears and fills `out` with `positions.len() * heads()` row indices,
     /// position-major, from the committed `history` (every position's token,
     /// oldest first). Predecessors before the sequence start, and every
