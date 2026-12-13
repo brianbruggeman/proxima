@@ -456,49 +456,34 @@ pub fn fused_rope_pair(
     Ok((rotated_same, rotated_partner))
 }
 
-/// `Interleaved` carries no pair count, so it is the cos table's last extent; a pair axis that
-/// depends on any symbol is refused rather than read under an arbitrary binding.
-fn rope_pair_count(
-    program: &[Op],
-    cos_new: NodeId,
-    pairing: RopePairing,
-) -> Result<u32, TensorError> {
-    if let RopePairing::SplitHalf { pairs } = pairing {
-        return Ok(pairs);
-    }
-    let refused = TensorError::NotLowerable {
-        node: cos_new,
-        reason: "rope rows need the cos table's pair axis to be a static extent",
-    };
-    let symbolic_pair_axis = crate::shape::symbol_dependency_output_masks(program)
-        .get(cos_new.0 as usize)
-        .and_then(|axes| axes.last().copied())
-        .is_none_or(|mask| mask != 0);
-    if symbolic_pair_axis {
-        return Err(refused);
-    }
-    crate::shape::infer(program, &[1; u64::BITS as usize])?
-        .of(cos_new)
-        .last()
-        .and_then(|&extent| u32::try_from(extent).ok())
-        .ok_or(refused)
-}
-
 /// [`fused_rope_pair`]'s two halves as ONE `[s, head, 2, P]` node (`p = 0` is its
 /// first output, `p = 1` its second), so a K cache row is written contiguously
 /// instead of as two planes; `half_select` is a `[2]` leaf holding `[1, 0]`, which
 /// both picks each half's source channels through [`ScalarOp::Select`] and gives
-/// the `p` axis the extent the reverted one-op form lacked.
+/// the `p` axis the extent the reverted one-op form lacked. `cos_sin` is the rotation
+/// table; `pairs` is the pair count `P` the caller rotates; a [`RopePairing::SplitHalf`]
+/// carrying a different count is refused here, and the program's own `infer` refuses a
+/// table whose pair axis disagrees.
 pub fn fused_rope_rows(
     program: &mut Vec<Op>,
     source: NodeId,
     head_letter: char,
-    cos_new: NodeId,
-    sin_new: NodeId,
+    cos_sin: (NodeId, NodeId),
     pairing: RopePairing,
+    pairs: u32,
     half_select: NodeId,
 ) -> Result<NodeId, TensorError> {
-    let pairs = rope_pair_count(program, cos_new, pairing)?;
+    if let RopePairing::SplitHalf { pairs: carried } = pairing
+        && carried != pairs
+    {
+        return Err(TensorError::ExtentMismatch {
+            node: source,
+            dim: 0,
+            left: u64::from(carried),
+            right: u64::from(pairs),
+        });
+    }
+    let (cos_new, sin_new) = cos_sin;
     let (first_offset, second_offset) = pairing.offsets_sized(pairs);
     let out_axes = alloc::format!("s{head_letter}pi");
     let out_identity = alloc::format!("{out_axes}->{out_axes}");

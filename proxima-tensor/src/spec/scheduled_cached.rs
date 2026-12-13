@@ -54,6 +54,7 @@ fn rope_key_rows(
     cos: NodeId,
     sin: NodeId,
     rope_pairing: RopePairing,
+    pairs: u32,
 ) -> Result<NodeId, TensorError> {
     let halves = op::append(
         program,
@@ -69,7 +70,15 @@ fn rope_key_rows(
         ScalarOp::Equal,
         &[(halves, "p->p"), (zero, "->p")],
     )?;
-    fused_rope_rows(program, k_new, 'u', cos, sin, rope_pairing, half_select)
+    fused_rope_rows(
+        program,
+        k_new,
+        'u',
+        (cos, sin),
+        rope_pairing,
+        pairs,
+        half_select,
+    )
 }
 
 /// [`append_attention_mixer`]'s single-range-cached counterpart: the same
@@ -586,7 +595,7 @@ pub fn append_two_range_cached_attention(
                     unrotated_head_pair(program, k_new, 'u', rope_pairing, pairs)?
                 }
                 (KeyCacheLayout::Rows, Some((cos, sin))) => {
-                    let rows = rope_key_rows(program, k_new, cos, sin, rope_pairing)?;
+                    let rows = rope_key_rows(program, k_new, cos, sin, rope_pairing, pairs)?;
                     (rows, rows)
                 }
                 (KeyCacheLayout::Rows, None) => {

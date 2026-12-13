@@ -320,7 +320,8 @@ async fn fused_rope_rows_gradient_matches_finite_differences(#[case] pairing: Ro
     let cos = input(&mut program, "cos", &[s, pairs]);
     let sin = input(&mut program, "sin", &[s, pairs]);
     let half = input(&mut program, "half", &[2]);
-    let rows = fused_rope_rows(&mut program, x, 'h', cos, sin, pairing, half).expect("rows build");
+    let rows = fused_rope_rows(&mut program, x, 'h', (cos, sin), pairing, pairs, half)
+        .expect("rows build");
     let loss = weighted_loss_named(&mut program, rows, "shpi", "w", &[s, h, 2, pairs]);
     let bound = [
         ("x", Lcg::values(21, (s * h * width) as usize)),

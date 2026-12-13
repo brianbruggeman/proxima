@@ -44,7 +44,7 @@ fn rows_fixture(pairing: RopePairing) -> RowsFixture {
     let half = leaf(&mut program, "half", &[2]);
     let pair =
         fused_rope_pair(&mut program, source, 'h', cos, sin, pairing).expect("rope pair builds");
-    let rows = fused_rope_rows(&mut program, source, 'h', cos, sin, pairing, half)
+    let rows = fused_rope_rows(&mut program, source, 'h', (cos, sin), pairing, PAIRS, half)
         .expect("rope rows builds with every axis sized");
     let mut lcg = Lcg(0x6210_0001);
     let activations = (0..SEQUENCE * HEADS * HEAD_DIM)
@@ -133,7 +133,7 @@ fn symbolic_leaf(program: &mut Vec<Op>, name: &str, shape: Vec<Extent>) -> NodeI
 }
 
 #[proxima::test]
-async fn interleaved_rows_resolve_the_pair_count_from_a_symbolic_sequence_cos_table() {
+async fn interleaved_rows_take_the_callers_pair_count_over_a_symbolic_sequence_cos_table() {
     let mut program = Vec::new();
     let sequence = Extent::Symbolic(0);
     let source = symbolic_leaf(
@@ -149,35 +149,66 @@ async fn interleaved_rows_resolve_the_pair_count_from_a_symbolic_sequence_cos_ta
         &mut program,
         source,
         'h',
-        cos,
-        sin,
+        (cos, sin),
         RopePairing::Interleaved,
+        PAIRS,
         half,
     )
-    .expect("a symbolic sequence axis does not hide the static pair axis");
+    .expect("the caller passes the pair count, so a symbolic sequence axis hides nothing");
 
     let shapes = crate::shape::infer(&program, &[SEQUENCE.into()]).expect("shapes infer");
     assert_eq!(shapes.of(rows), &[3, 2, 2, 4]);
 }
 
 #[proxima::test]
-async fn interleaved_rows_refuse_a_cos_table_whose_pair_axis_is_symbolic() {
+async fn split_half_rows_refuse_a_pair_count_that_disagrees_with_the_pairing() {
     let mut program = Vec::new();
     let source = leaf(&mut program, "x", &[SEQUENCE, HEADS, HEAD_DIM]);
-    let trig = vec![Extent::Static(SEQUENCE), Extent::Symbolic(1)];
-    let cos = symbolic_leaf(&mut program, "cos", trig.clone());
-    let sin = symbolic_leaf(&mut program, "sin", trig);
-    let half = leaf(&mut program, "half", &[2]);
+    let cos = leaf(&mut program, "cos", &[SEQUENCE, PAIRS]);
+    let sin = leaf(&mut program, "sin", &[SEQUENCE, PAIRS]);
+    let selector = leaf(&mut program, "selector", &[2]);
 
-    let refused = fused_rope_rows(
+    let built = fused_rope_rows(
         &mut program,
         source,
         'h',
-        cos,
-        sin,
+        (cos, sin),
+        RopePairing::SplitHalf { pairs: PAIRS },
+        PAIRS + 1,
+        selector,
+    );
+
+    assert!(
+        matches!(
+            built,
+            Err(TensorError::ExtentMismatch { left, right, .. })
+                if left == u64::from(PAIRS) && right == u64::from(PAIRS + 1)
+        ),
+        "a pairing and a pair count that disagree must be refused: {built:?}"
+    );
+}
+
+#[proxima::test]
+async fn rows_refuse_a_cos_table_whose_pair_extent_disagrees_with_the_stated_pairs() {
+    let mut program = Vec::new();
+    let source = leaf(&mut program, "x", &[SEQUENCE, HEADS, HEAD_DIM]);
+    let cos = leaf(&mut program, "cos", &[SEQUENCE, PAIRS + 1]);
+    let sin = leaf(&mut program, "sin", &[SEQUENCE, PAIRS + 1]);
+    let half = leaf(&mut program, "half", &[2]);
+
+    let built = fused_rope_rows(
+        &mut program,
+        source,
+        'h',
+        (cos, sin),
         RopePairing::Interleaved,
+        PAIRS,
         half,
     );
 
-    assert!(matches!(refused, Err(TensorError::NotLowerable { .. })));
+    let outcome = built.and_then(|_| crate::shape::infer(&program, &[]));
+    assert!(
+        matches!(outcome, Err(TensorError::ExtentMismatch { .. })),
+        "mismatched pair axis must be refused: {outcome:?}"
+    );
 }
