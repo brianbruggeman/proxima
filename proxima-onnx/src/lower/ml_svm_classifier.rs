@@ -11,7 +11,8 @@
 //!   steps, `LOGISTIC`, `SOFTMAX` and `SOFTMAX_ZERO` are the vectorized bodies of
 //!   [`super::ml_classifier_post`], and one pairwise score becomes `[-s, s]`.
 //!
-//! `prob_a`/`prob_b` need the `multiclass_probability` iteration and are refused by name.
+//! `prob_a`/`prob_b` replace the pair scores by the Platt probabilities of
+//! [`super::ml_svm_platt`], coupled by the unrolled iteration of [`super::ml_svm_coupling`].
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -28,6 +29,7 @@ use super::ml_linear::floats_of;
 use super::ml_svm::{expect_length, feature_count, first_rho, read_kernel, refuse_non_fractional};
 use super::ml_svm_classifier_label::{label_steps, post_steps};
 use super::ml_svm_kernel::{Kernel, like_steps, shared_steps, support_steps};
+use super::ml_svm_platt::{probability_steps, refuse_probabilities};
 use super::string_tensor::refuse;
 use super::{FoldState, LowerError, Value, attr_ints, lookup};
 use crate::messages::NodeProto;
@@ -40,10 +42,11 @@ pub(super) struct Plan<'node> {
     starts: Vec<usize>,
     pub(super) supports: usize,
     features: usize,
-    classes: usize,
+    pub(super) classes: usize,
     pub(super) post: Post,
     pub(super) positive: bool,
     pub(super) single_rho: bool,
+    pub(super) proba: bool,
 }
 
 impl<'node> Plan<'node> {
@@ -52,30 +55,36 @@ impl<'node> Plan<'node> {
         refuse_inexact_labels(node, ("classlabels_ints", labels))?;
         let counts = counts_of(node)?;
         let weights = floats_of(node, "coefficients");
+        let supports: usize = counts.iter().sum();
         let plan = Self {
             labels,
             starts: starts_of(&counts),
-            supports: counts.iter().sum(),
+            supports,
             counts,
             features,
             classes: labels.len().max(1),
             post: post_of(node)?,
             positive: weights.iter().all(|weight| *weight >= 0.0),
             single_rho: floats_of(node, "rho").len() == 1,
+            proba: supports > 0 && !floats_of(node, "prob_a").is_empty(),
         };
         plan.validate(node)?;
         Ok(plan)
     }
 
-    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+    pub(super) fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
         let classes = self.classes;
         (0..classes).flat_map(move |first| (first + 1..classes).map(move |second| (first, second)))
     }
 
+    pub(super) fn pair_count(&self) -> usize {
+        self.classes * (self.classes - 1) / 2
+    }
+
     pub(super) fn score_count(&self) -> usize {
-        match self.supports {
-            0 => self.classes,
-            _ => self.classes * (self.classes - 1) / 2,
+        match (self.supports, self.proba) {
+            (0, _) | (_, true) => self.classes,
+            _ => self.pair_count(),
         }
     }
 
@@ -124,10 +133,10 @@ impl<'node> Plan<'node> {
             return Err(refuse(node, reason));
         }
         let rho = floats_of(node, "rho").len();
-        if rho < self.score_count() {
+        if rho < self.pair_count() {
             let reason = format!(
                 "rho has {rho} entries for {} class pairs",
-                self.score_count()
+                self.pair_count()
             );
             return Err(refuse(node, reason));
         }
@@ -155,19 +164,6 @@ fn counts_of(node: &NodeProto<'_>) -> Result<Vec<usize>, LowerError> {
     named.iter().map(convert).collect()
 }
 
-fn refuse_probabilities(node: &NodeProto<'_>, plan: &Plan<'_>) -> Result<(), LowerError> {
-    let held = floats_of(node, "prob_a")
-        .len()
-        .max(floats_of(node, "prob_b").len());
-    if held == 0 || plan.supports == 0 {
-        return Ok(());
-    }
-    let reason = format!(
-        "prob_a/prob_b with {held} entries need the multiclass_probability iteration of op_svm_classifier.py:20-54, which does not lower"
-    );
-    Err(refuse(node, reason))
-}
-
 pub(super) fn lower_svm_classifier(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -188,7 +184,7 @@ pub(super) fn local(node: &NodeProto<'_>, text: &str) -> String {
     scope_name(node, FAMILY, text)
 }
 
-fn input_of<'a>(node: &'a NodeProto<'_>) -> &'a str {
+pub(super) fn input_of<'a>(node: &'a NodeProto<'_>) -> &'a str {
     node.input.first().copied().unwrap_or("")
 }
 
@@ -200,7 +196,7 @@ fn body_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Result<Vec<BodyStep>, Lo
     steps.extend(like_steps(node, ("Half", 0.5), input));
     steps.extend(match plan.supports {
         0 => per_class_steps(node, plan)?,
-        _ => pairwise_steps(&kernel, node, plan),
+        _ => pairwise_steps(&kernel, node, plan)?,
     });
     steps.extend(post_steps(node, plan)?);
     steps.extend(label_steps(node, plan));
@@ -245,7 +241,11 @@ fn weight_steps(node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
     ]
 }
 
-fn pairwise_steps(kernel: &Kernel, node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec<BodyStep> {
+fn pairwise_steps(
+    kernel: &Kernel,
+    node: &NodeProto<'_>,
+    plan: &Plan<'_>,
+) -> Result<Vec<BodyStep>, LowerError> {
     let vectors = floats_of(node, "support_vectors");
     let mut steps = Vec::new();
     for (index, vector) in vectors.chunks(plan.features).enumerate() {
@@ -259,8 +259,11 @@ fn pairwise_steps(kernel: &Kernel, node: &NodeProto<'_>, plan: &Plan<'_>) -> Vec
         scores.push(local(node, &format!("Score{pair}")));
     }
     steps.extend(vote_steps(node, plan, &scores));
-    steps.push(join(&scores, &local(node, "Raw")));
-    steps
+    match plan.proba {
+        true => steps.extend(probability_steps(node, plan)?),
+        false => steps.push(join(&scores, &local(node, "Raw"))),
+    }
+    Ok(steps)
 }
 
 fn join(names: &[String], output: &str) -> BodyStep {
@@ -323,7 +326,7 @@ fn weighted_steps(
     (steps, total)
 }
 
-fn chain_steps(
+pub(super) fn chain_steps(
     node: &NodeProto<'_>,
     steps: &mut Vec<BodyStep>,
     (tag, terms): (&str, &[String]),

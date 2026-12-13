@@ -92,7 +92,7 @@ fn pair_label_steps(
     plan: &Plan<'_>,
     (source, output): (&str, &str),
 ) -> Vec<BodyStep> {
-    if !plan.positive {
+    if !plan.positive || plan.proba {
         return pick_steps(node, plan.labels, (source, output));
     }
     let name = |text: &str| local(node, text);

@@ -356,18 +356,6 @@ fn an_integer_input_is_refused_naming_its_type() {
 }
 
 #[test]
-fn platt_probabilities_are_refused_naming_the_iteration() {
-    let mut attribute = two_class(-0.5);
-    attribute.push(floats("prob_a", &[1.0]));
-    attribute.push(floats("prob_b", &[0.0]));
-    let message = Case::new(attribute, 2).refusal();
-    assert_names(
-        &message,
-        &["prob_a/prob_b", "multiclass_probability iteration"],
-    );
-}
-
-#[test]
 fn string_labels_are_refused_naming_the_attribute() {
     let mut attribute = two_class(-0.5);
     attribute.retain(|held| held.name != "classlabels_ints");
