@@ -119,6 +119,7 @@ mod ml_linear;
 mod ml_normalizer;
 mod ml_scaler;
 mod ml_vectorizer;
+mod ml_zip_map;
 mod movement;
 mod non_max_suppression;
 mod non_zero;
@@ -447,8 +448,26 @@ pub fn lower_graph_with_strings(
     graph: &GraphProto<'_>,
     pins: &BTreeMap<&str, u64>,
     decoded: &NamedTensors,
-    (pinned_values, structures): (&NamedTensors, &NamedStructures),
+    structured: (&NamedTensors, &NamedStructures),
 ) -> Result<(Lowered, NamedStrings), LowerError> {
+    lower_graph_with_maps(graph, pins, decoded, structured)
+        .map(|(lowered, strings, _)| (lowered, strings))
+}
+
+/// The lower-time keys of every map by name: a map graph input under its own name, and each map a
+/// `ZipMap` sequence holds under `<output>[i]`, the same index its values carry in
+/// [`Lowered::graph_outputs`].
+pub type NamedMapKeys = BTreeMap<String, MapKeys>;
+
+/// [`lower_graph_with_strings`], plus the keys of every map by name. A map has no IR node, so a
+/// `ZipMap` output's values are the `<output>[i]` graph outputs and its keys are read from the
+/// returned [`NamedMapKeys`], as a string output is read from [`NamedStrings`].
+pub fn lower_graph_with_maps(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    decoded: &NamedTensors,
+    (pinned_values, structures): (&NamedTensors, &NamedStructures),
+) -> Result<(Lowered, NamedStrings, NamedMapKeys), LowerError> {
     let (mut program, mut values) = (Vec::new(), BTreeMap::new());
     let mut fold = FoldState::default();
     let inputs = (graph, pins, decoded, (pinned_values, structures));
@@ -465,7 +484,7 @@ pub fn lower_graph_with_strings(
         graph_output_shapes,
         matmul_names,
     };
-    Ok((lowered, fold.strings))
+    Ok((lowered, fold.strings, fold.maps))
 }
 
 /// The graph's pinned values, initializers and live inputs, in that order;
@@ -1556,6 +1575,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "FeatureVectorizer",
     "DictVectorizer",
     "CastMap",
+    "ZipMap",
     "TreeEnsemble",
     "NonZero",
     "ImageDecoder",
@@ -1828,6 +1848,7 @@ fn lower_node(
         "FeatureVectorizer" => ml_vectorizer::lower_feature_vectorizer(program, values, fold, node),
         "DictVectorizer" => ml_dict_vectorizer::lower_dict_vectorizer(program, values, fold, node),
         "CastMap" => ml_cast_map::lower_cast_map(program, values, fold, node),
+        "ZipMap" => ml_zip_map::lower_zip_map(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
