@@ -110,10 +110,13 @@ fn run(case: &Case) -> (Vec<u32>, Vec<u64>) {
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let id = lowered.graph_outputs[0].1;
-    let evaluated = evaluate_named(&lowered.program, &[], &named, &[id])
+    let output_node = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output_node])
         .expect("the lowered program evaluates on the cpu backend");
-    let data = evaluated.get(id).expect("the pooled output is present").0;
+    let data = evaluated
+        .get(output_node)
+        .expect("the pooled output is present")
+        .0;
     let words = data.iter().map(|value| value.to_bits()).collect();
     (words, lowered.graph_output_shapes[0].1.clone())
 }
