@@ -89,9 +89,13 @@ fn refuse_wide_values(
     Err(refuse(node, reason.to_string()))
 }
 
-fn gather_steps(node: &NodeProto<'_>, leaf: &str, positions: &[usize]) -> Vec<BodyStep> {
-    let name = |local: &str| scope_name(node, "dict_vectorizer", local);
-    let output = node.output.first().copied().unwrap_or("");
+// shared with CastMap's sparse form: an index equal to the leaf length picks the appended zero slot
+pub(super) fn padded_gather_steps(
+    node: &NodeProto<'_>,
+    (family, output): (&str, &str),
+    (leaf, positions): (&str, &[usize]),
+) -> Vec<BodyStep> {
+    let name = |local: &str| scope_name(node, family, local);
     let indices: Vec<i64> = positions.iter().map(|&position| position as i64).collect();
     alloc::vec![
         BodyStep::floats_constant(&name("Zero"), &[0.0]),
@@ -117,10 +121,7 @@ pub(super) fn lower_dict_vectorizer(
         return fold_string_values(fold, node, (&leaf, &positions));
     }
     refuse_wide_values(fold, node, &leaf)?;
-    lower_body(
-        program,
-        values,
-        fold,
-        &gather_steps(node, &leaf, &positions),
-    )
+    let output = node.output.first().copied().unwrap_or("");
+    let steps = padded_gather_steps(node, ("dict_vectorizer", output), (&leaf, &positions));
+    lower_body(program, values, fold, &steps)
 }

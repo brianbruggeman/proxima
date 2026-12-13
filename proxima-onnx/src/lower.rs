@@ -110,6 +110,7 @@ mod map_input;
 mod matmul_integer;
 mod mel_weight_matrix;
 mod ml;
+mod ml_cast_map;
 mod ml_classifier;
 mod ml_classifier_post;
 mod ml_dict_vectorizer;
@@ -1554,6 +1555,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Imputer",
     "FeatureVectorizer",
     "DictVectorizer",
+    "CastMap",
     "TreeEnsemble",
     "NonZero",
     "ImageDecoder",
@@ -1825,6 +1827,7 @@ fn lower_node(
         "Imputer" => ml_imputer::lower_imputer(program, values, fold, node),
         "FeatureVectorizer" => ml_vectorizer::lower_feature_vectorizer(program, values, fold, node),
         "DictVectorizer" => ml_dict_vectorizer::lower_dict_vectorizer(program, values, fold, node),
+        "CastMap" => ml_cast_map::lower_cast_map(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
