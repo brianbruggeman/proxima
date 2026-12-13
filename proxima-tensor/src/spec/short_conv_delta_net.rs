@@ -81,6 +81,49 @@ pub(super) fn causal_conv1d_with_history(
     history: Option<NodeId>,
     channel_extents: &[u32],
 ) -> Result<NodeId, TensorError> {
+    check_conv_config(l_cache, dilation, channel_extents)?;
+    let spaces = conv_spaces(channel_extents);
+
+    let positions = window_positions(program, l_cache, dilation)?;
+    let windowed = gathered_x_window(program, x, &positions, &spaces, channel_extents);
+    let missing_tap = history_missing_tap(program, history, weight, &positions, &spaces, l_cache)?;
+    let missing_map = missing_tap_map(history.is_some() && l_cache > 1, &spaces);
+    mask_and_sum(
+        program,
+        windowed,
+        weight,
+        missing_tap,
+        &missing_map,
+        &positions,
+        &spaces,
+    )
+}
+
+/// The iteration-space strings and channel addressing shared by the
+/// convolution's gathers.
+struct ConvSpaces {
+    iter_rank: u16,
+    space: String,
+    identity: String,
+    out_space: String,
+    valid_space: String,
+    weight_map: String,
+    channel_axis: AxisIndex,
+}
+
+/// The window addresses and masks the convolution's gathers read.
+struct WindowPositions {
+    clamped_position: NodeId,
+    sequence_plus_tap: NodeId,
+    is_valid: NodeId,
+    zero: NodeId,
+}
+
+fn check_conv_config(
+    l_cache: u32,
+    dilation: u32,
+    channel_extents: &[u32],
+) -> Result<(), TensorError> {
     if l_cache == 0 {
         return Err(TensorError::InvalidConvConfig { l_cache });
     }
@@ -92,16 +135,39 @@ pub(super) fn causal_conv1d_with_history(
             axes: channel_extents.len(),
         });
     }
+    Ok(())
+}
+
+fn conv_spaces(channel_extents: &[u32]) -> ConvSpaces {
     let letters = &CHANNEL_AXIS_LETTERS[..channel_extents.len()];
     let iter_rank = 2 + channel_extents.len() as u16;
     let space = alloc::format!("sl{letters}");
     let identity = alloc::format!("{space}->{space}");
     let out_space = alloc::format!("s{letters}->{space}");
     let valid_space = alloc::format!("sl->{space}");
+    let strides = row_major_strides(channel_extents);
+    let weight_map = alloc::format!("{},l->{space}", channel_expression(letters, &strides));
+    let channel_axis = affine_channel_axis(&strides, channel_extents);
+    ConvSpaces {
+        iter_rank,
+        space,
+        identity,
+        out_space,
+        valid_space,
+        weight_map,
+        channel_axis,
+    }
+}
+
+fn row_major_strides(channel_extents: &[u32]) -> Vec<i32> {
     let mut strides = alloc::vec![1i32; channel_extents.len()];
     for position in (0..channel_extents.len().saturating_sub(1)).rev() {
         strides[position] = strides[position + 1] * channel_extents[position + 1] as i32;
     }
+    strides
+}
+
+fn channel_expression(letters: &str, strides: &[i32]) -> String {
     let mut channel_expression = alloc::string::String::new();
     for (letter, stride) in letters.chars().zip(strides.iter()) {
         if !channel_expression.is_empty() {
@@ -112,11 +178,14 @@ pub(super) fn causal_conv1d_with_history(
         }
         channel_expression.push(letter);
     }
-    let weight_map = alloc::format!("{channel_expression},l->{space}");
+    channel_expression
+}
+
+fn affine_channel_axis(strides: &[i32], channel_extents: &[u32]) -> AxisIndex {
     // one affine axis sums x's trailing channel axes; its declared length
     // sizes the innermost, and the split sizes the outer one from the flat
     // operand's width. the single-axis case is a plain projection.
-    let channel_axis = AxisIndex {
+    AxisIndex {
         terms: strides
             .iter()
             .enumerate()
@@ -125,38 +194,105 @@ pub(super) fn causal_conv1d_with_history(
         offset: 0,
         len: (channel_extents.len() > 1)
             .then(|| Extent::Static(channel_extents.last().copied().unwrap_or(1))),
-    };
+    }
+}
 
-    let sequence_index = op::append(
+fn window_positions(
+    program: &mut Vec<Op>,
+    l_cache: u32,
+    dilation: u32,
+) -> Result<WindowPositions, TensorError> {
+    let (sequence_index, dilated_tap) = sequence_and_tap_iotas(program, l_cache, dilation)?;
+    let (sequence_plus_tap, raw_position) =
+        raw_window_position(program, sequence_index, dilated_tap, l_cache, dilation)?;
+    let (clamped_position, zero) = clamped_window_position(program, raw_position, l_cache)?;
+    let is_valid = valid_window_mask(program, raw_position)?;
+    Ok(WindowPositions {
+        clamped_position,
+        sequence_plus_tap,
+        is_valid,
+        zero,
+    })
+}
+
+fn iota(program: &mut Vec<Op>, extent: Extent) -> NodeId {
+    op::append(
         program,
         Op::Iota {
             dtype: DType::FLOAT32,
-            extent: Extent::Symbolic(0),
+            extent,
         },
-    );
-    let tap_index = op::append(
-        program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Static(l_cache),
-        },
-    );
+    )
+}
+
+fn sequence_and_tap_iotas(
+    program: &mut Vec<Op>,
+    l_cache: u32,
+    dilation: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    let sequence_index = iota(program, Extent::Symbolic(0));
+    let tap_index = iota(program, Extent::Static(l_cache));
     let dilated_tap = dilated_tap_index(program, tap_index, dilation)?;
-    let window_offset = scalar_constant(program, -(((l_cache - 1) * dilation) as f32));
+    Ok((sequence_index, dilated_tap))
+}
 
-    let sequence_plus_tap = elementwise(
+fn raw_window_position(
+    program: &mut Vec<Op>,
+    sequence_index: NodeId,
+    dilated_tap: NodeId,
+    l_cache: u32,
+    dilation: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    let window_offset = scalar_constant(program, -(((l_cache - 1) * dilation) as f32));
+    let sequence_plus_tap = sequence_plus_tap(program, sequence_index, dilated_tap)?;
+    let raw_position = offset_position(program, sequence_plus_tap, window_offset)?;
+    Ok((sequence_plus_tap, raw_position))
+}
+
+fn sequence_plus_tap(
+    program: &mut Vec<Op>,
+    sequence_index: NodeId,
+    dilated_tap: NodeId,
+) -> Result<NodeId, TensorError> {
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Add,
         &[(sequence_index, "s->sl"), (dilated_tap, "l->sl")],
-    )?;
-    let raw_position = elementwise(
+    )
+}
+
+fn offset_position(
+    program: &mut Vec<Op>,
+    sequence_plus_tap: NodeId,
+    window_offset: NodeId,
+) -> Result<NodeId, TensorError> {
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Add,
         &[(sequence_plus_tap, "sl->sl"), (window_offset, "->sl")],
-    )?;
+    )
+}
 
+fn clamped_window_position(
+    program: &mut Vec<Op>,
+    raw_position: NodeId,
+    l_cache: u32,
+) -> Result<(NodeId, NodeId), TensorError> {
+    let candidate_axis = iota(program, Extent::Static(2));
+    let zero = scalar_constant(program, 0.0);
+    let zero_wide = zero_wide_constant(program, l_cache);
+    let is_raw_slot = raw_slot_selector(program, candidate_axis, zero_wide)?;
+    let candidate = raw_or_zero_candidate(program, is_raw_slot, raw_position, zero)?;
+    let clamped_position = maximum_over_candidates(program, candidate)?;
+    Ok((clamped_position, zero))
+}
+
+fn maximum_over_candidates(
+    program: &mut Vec<Op>,
+    candidate: NodeId,
+) -> Result<NodeId, TensorError> {
     // `clamped_position` must be an `Op::Reduce`, not a plain `Elementwise`,
     // even though the fold itself is trivial (`max` over a synthetic 2-wide
     // axis holding `[raw_position, 0]`): `bind::BoundOpBuilder::push`'s
@@ -173,15 +309,19 @@ pub(super) fn causal_conv1d_with_history(
     // index in this crate (`route` in [`gathered_expert_product`]) is already
     // a `Reduce`, never a bare `Elementwise` -- this mirrors that, rather
     // than being a new exception.
-    let candidate_axis = op::append(
+    reduce(
         program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Static(2),
-        },
-    );
-    let zero = scalar_constant(program, 0.0);
-    // `zero_wide`, not the rank-0 `zero` above, is `is_raw_slot`'s second
+        DType::INT32,
+        ScalarOp::Maximum,
+        ReduceInit::NegativeInfinity,
+        candidate,
+        "slc->slc",
+        "sl->slc",
+    )
+}
+
+fn zero_wide_constant(program: &mut Vec<Op>, l_cache: u32) -> NodeId {
+    // `zero_wide`, not the rank-0 `zero` in `clamped_window_position`, is `is_raw_slot`'s second
     // operand: a rank-0 operand contributes no extent to any axis, so
     // `candidate_axis` alone (which only addresses `c`) would leave `s` and
     // `l` unconstrained on this node and `shape::infer` rejects that
@@ -190,21 +330,36 @@ pub(super) fn causal_conv1d_with_history(
     // always has a same-call sibling operand of the full iteration rank for
     // exactly this reason; `zero_wide`'s declared `[Symbolic(0), l_cache]`
     // shape is that sibling here, still comparing against literal `0.0`.
-    let zero_wide = op::append(
+    op::append(
         program,
         Op::Constant {
             dtype: DType::FLOAT32,
             shape: alloc::vec![Extent::Symbolic(0), Extent::Static(l_cache)],
             value: 0.0,
         },
-    );
-    let is_raw_slot = elementwise(
+    )
+}
+
+fn raw_slot_selector(
+    program: &mut Vec<Op>,
+    candidate_axis: NodeId,
+    zero_wide: NodeId,
+) -> Result<NodeId, TensorError> {
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Equal,
         &[(candidate_axis, "c->slc"), (zero_wide, "sl->slc")],
-    )?;
-    let candidate = elementwise(
+    )
+}
+
+fn raw_or_zero_candidate(
+    program: &mut Vec<Op>,
+    is_raw_slot: NodeId,
+    raw_position: NodeId,
+    zero: NodeId,
+) -> Result<NodeId, TensorError> {
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Select,
@@ -213,107 +368,211 @@ pub(super) fn causal_conv1d_with_history(
             (raw_position, "sl->slc"),
             (zero, "->slc"),
         ],
-    )?;
-    let clamped_position = reduce(
-        program,
-        DType::INT32,
-        ScalarOp::Maximum,
-        ReduceInit::NegativeInfinity,
-        candidate,
-        "slc->slc",
-        "sl->slc",
-    )?;
+    )
+}
 
+fn valid_window_mask(program: &mut Vec<Op>, raw_position: NodeId) -> Result<NodeId, TensorError> {
     let negative_one = scalar_constant(program, -1.0);
-    let is_valid = elementwise(
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Greater,
         &[(raw_position, "sl->sl"), (negative_one, "->sl")],
-    )?;
+    )
+}
 
-    let gathered_map = IndexMap::Computed {
-        indices: clamped_position,
-        index_map: map::projection(iter_rank, &[0, 1]),
-        base: IndexPattern {
-            iter_rank,
-            axes: core::iter::once(AxisIndex::default())
-                .chain((0..channel_extents.len()).map(|position| AxisIndex {
-                    terms: core::iter::once(AxisTerm::projection(2 + position as u16)).collect(),
-                    offset: 0,
-                    len: None,
-                }))
-                .collect(),
-        },
-        gathered_dim: 0,
-    };
-    let windowed = op::append(
+fn gathered_x_window(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    positions: &WindowPositions,
+    spaces: &ConvSpaces,
+    channel_extents: &[u32],
+) -> NodeId {
+    let gathered_map = gathered_window_map(positions.clamped_position, spaces, channel_extents);
+    op::append(
         program,
         Op::Elementwise {
             dtype: DType::FLOAT32,
             body: ScalarOp::Identity,
-            operands: alloc::vec![(x, gathered_map.clone())],
+            operands: alloc::vec![(x, gathered_map)],
             name: None,
         },
-    );
+    )
+}
 
-    let missing_tap = if let Some(history) = history.filter(|_| l_cache > 1) {
-        // negative positions address the persisted oldest-to-newest window;
-        // the other taps gather row zero so both select operands stay in bounds.
-        let history_position = elementwise(
-            program,
-            DType::FLOAT32,
-            ScalarOp::Select,
-            &[
-                (is_valid, "sl->sl"),
-                (zero, "->sl"),
-                (sequence_plus_tap, "sl->sl"),
-            ],
-        )?;
-        let history_position = reduce(
-            program,
-            DType::INT32,
-            ScalarOp::Add,
-            ReduceInit::Zero,
-            history_position,
-            "sl->sl",
-            "sl->sl",
-        )?;
-        let history_map = IndexMap::Computed {
-            indices: history_position,
-            index_map: map::projection(iter_rank, &[0, 1]),
-            base: IndexPattern {
-                iter_rank,
-                axes: alloc::vec![AxisIndex::default(), channel_axis.clone()],
-            },
-            gathered_dim: 0,
-        };
-        let history_window = op::append(
-            program,
-            Op::Elementwise {
-                dtype: DType::FLOAT32,
-                body: ScalarOp::Identity,
-                operands: alloc::vec![(history, history_map)],
-                name: None,
-            },
-        );
-        elementwise(
-            program,
-            DType::FLOAT32,
-            ScalarOp::Multiply,
-            &[
-                (history_window, identity.as_str()),
-                (weight, weight_map.as_str()),
-            ],
-        )?
+fn gathered_window_map(
+    clamped_position: NodeId,
+    spaces: &ConvSpaces,
+    channel_extents: &[u32],
+) -> IndexMap {
+    IndexMap::Computed {
+        indices: clamped_position,
+        index_map: map::projection(spaces.iter_rank, &[0, 1]),
+        base: IndexPattern {
+            iter_rank: spaces.iter_rank,
+            axes: gathered_window_axes(channel_extents),
+        },
+        gathered_dim: 0,
+    }
+}
+
+fn gathered_window_axes(channel_extents: &[u32]) -> Vec<AxisIndex> {
+    core::iter::once(AxisIndex::default())
+        .chain((0..channel_extents.len()).map(|position| AxisIndex {
+            terms: core::iter::once(AxisTerm::projection(2 + position as u16)).collect(),
+            offset: 0,
+            len: None,
+        }))
+        .collect()
+}
+
+fn history_tap(
+    program: &mut Vec<Op>,
+    history: NodeId,
+    weight: NodeId,
+    positions: &WindowPositions,
+    spaces: &ConvSpaces,
+) -> Result<NodeId, TensorError> {
+    let selected = history_tap_select(program, positions)?;
+    let index = history_gather_position(program, selected)?;
+    let window = history_window(program, history, index, spaces);
+    elementwise(
+        program,
+        DType::FLOAT32,
+        ScalarOp::Multiply,
+        &[
+            (window, spaces.identity.as_str()),
+            (weight, spaces.weight_map.as_str()),
+        ],
+    )
+}
+
+fn history_tap_select(
+    program: &mut Vec<Op>,
+    positions: &WindowPositions,
+) -> Result<NodeId, TensorError> {
+    // negative positions address the persisted oldest-to-newest window;
+    // the other taps gather row zero so both select operands stay in bounds.
+    elementwise(
+        program,
+        DType::FLOAT32,
+        ScalarOp::Select,
+        &[
+            (positions.is_valid, "sl->sl"),
+            (positions.zero, "->sl"),
+            (positions.sequence_plus_tap, "sl->sl"),
+        ],
+    )
+}
+
+fn history_gather_position(program: &mut Vec<Op>, selected: NodeId) -> Result<NodeId, TensorError> {
+    reduce(
+        program,
+        DType::INT32,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        selected,
+        "sl->sl",
+        "sl->sl",
+    )
+}
+
+fn history_window(
+    program: &mut Vec<Op>,
+    history: NodeId,
+    index: NodeId,
+    spaces: &ConvSpaces,
+) -> NodeId {
+    let history_map = history_window_map(index, spaces);
+    op::append(
+        program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Identity,
+            operands: alloc::vec![(history, history_map)],
+            name: None,
+        },
+    )
+}
+
+fn history_window_map(index: NodeId, spaces: &ConvSpaces) -> IndexMap {
+    IndexMap::Computed {
+        indices: index,
+        index_map: map::projection(spaces.iter_rank, &[0, 1]),
+        base: IndexPattern {
+            iter_rank: spaces.iter_rank,
+            axes: alloc::vec![AxisIndex::default(), spaces.channel_axis.clone()],
+        },
+        gathered_dim: 0,
+    }
+}
+
+fn missing_tap_map(has_history_tap: bool, spaces: &ConvSpaces) -> String {
+    if has_history_tap {
+        spaces.identity.clone()
     } else {
-        scalar_constant(program, 0.0)
+        alloc::format!("->{}", spaces.space)
+    }
+}
+
+fn history_missing_tap(
+    program: &mut Vec<Op>,
+    history: Option<NodeId>,
+    weight: NodeId,
+    positions: &WindowPositions,
+    spaces: &ConvSpaces,
+    l_cache: u32,
+) -> Result<NodeId, TensorError> {
+    let Some(history) = history.filter(|_| l_cache > 1) else {
+        let zero = scalar_constant(program, 0.0);
+        return Ok(zero);
     };
-    let missing_map = if history.is_some() && l_cache > 1 {
-        identity.clone()
-    } else {
-        alloc::format!("->{space}")
-    };
+    history_tap(program, history, weight, positions, spaces)
+}
+
+fn mask_and_sum(
+    program: &mut Vec<Op>,
+    windowed: NodeId,
+    weight: NodeId,
+    missing_tap: NodeId,
+    missing_map: &str,
+    positions: &WindowPositions,
+    spaces: &ConvSpaces,
+) -> Result<NodeId, TensorError> {
+    let product = tap_product(program, windowed, weight, spaces)?;
+    let masked = masked_tap(
+        program,
+        product,
+        missing_tap,
+        missing_map,
+        positions,
+        spaces,
+    )?;
+    sum_over_taps(program, masked, spaces)
+}
+
+fn sum_over_taps(
+    program: &mut Vec<Op>,
+    masked: NodeId,
+    spaces: &ConvSpaces,
+) -> Result<NodeId, TensorError> {
+    reduce(
+        program,
+        DType::FLOAT32,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        masked,
+        spaces.identity.as_str(),
+        spaces.out_space.as_str(),
+    )
+}
+
+fn tap_product(
+    program: &mut Vec<Op>,
+    windowed: NodeId,
+    weight: NodeId,
+    spaces: &ConvSpaces,
+) -> Result<NodeId, TensorError> {
     // `weight`'s own declared shape is `[channels, l_cache]` (channel axis
     // first/outer, `l` axis last/fastest) -- `...,l->...`, not `l,...->...` --
     // matching `row_major_strides`'s (`bind.rs`) own last-axis-fastest
@@ -323,30 +582,34 @@ pub(super) fn causal_conv1d_with_history(
     // ..)`), so `l_cache` -- not `embedding` -- is genuinely contiguous per
     // channel on disk. Every caller of this function must declare `weight`'s
     // `Op::Input` shape the same way.
-    let tap_product = elementwise(
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Multiply,
-        &[(windowed, identity.as_str()), (weight, weight_map.as_str())],
-    )?;
-    let masked_tap = elementwise(
+        &[
+            (windowed, spaces.identity.as_str()),
+            (weight, spaces.weight_map.as_str()),
+        ],
+    )
+}
+
+fn masked_tap(
+    program: &mut Vec<Op>,
+    product: NodeId,
+    missing_tap: NodeId,
+    missing_map: &str,
+    positions: &WindowPositions,
+    spaces: &ConvSpaces,
+) -> Result<NodeId, TensorError> {
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Select,
         &[
-            (is_valid, valid_space.as_str()),
-            (tap_product, identity.as_str()),
-            (missing_tap, missing_map.as_str()),
+            (positions.is_valid, spaces.valid_space.as_str()),
+            (product, spaces.identity.as_str()),
+            (missing_tap, missing_map),
         ],
-    )?;
-    reduce(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        masked_tap,
-        identity.as_str(),
-        out_space.as_str(),
     )
 }
 
@@ -1223,7 +1486,10 @@ pub(super) fn l2norm_with_eps_map(
         program,
         DType::FLOAT32,
         ScalarOp::Divide,
-        &[(eps, eps_identity.as_str()), (width_f32, eps_scalar.as_str())],
+        &[
+            (eps, eps_identity.as_str()),
+            (width_f32, eps_scalar.as_str()),
+        ],
     )?;
     let mean_square_eps = elementwise(
         program,
