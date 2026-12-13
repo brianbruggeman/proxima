@@ -237,3 +237,52 @@ fn an_interpreter_given_no_program_refuses_a_bitcast_by_name() {
         "{refused:?}"
     );
 }
+
+// the bits a layout holds for 1.0 and for -2.5 (or 2.5 when `negative` is false)
+fn one_and_two_and_a_half(layout: &FloatLayout, negative: bool) -> [u64; 2] {
+    let bias = (1_u64 << (layout.exponent_bits - 1)) - 1;
+    let sign = u64::from(negative) << (layout.width() - 1);
+    let one = bias << layout.mantissa_bits;
+    let two_and_a_half =
+        sign | ((bias + 1) << layout.mantissa_bits) | (1 << (layout.mantissa_bits - 2));
+    [one, two_and_a_half]
+}
+
+#[test]
+fn a_wide_float_input_fed_as_words_is_bitcast_exactly_to_its_integer_bits() {
+    let mut checked = 0;
+    for (real, _) in NAMED_LAYOUTS.iter().filter(|(layout, _)| {
+        layout.is_float()
+            && layout.width() <= BITS_HELD
+            && usize::from(layout.width()) > WORD.bits()
+    }) {
+        for (whole, _) in NAMED_LAYOUTS
+            .iter()
+            .filter(|(layout, _)| layout.is_integer() && layout.width() == real.width())
+        {
+            let (real_row, whole_row) = (DType::Layout(*real), DType::Layout(*whole));
+            if !(row_holds(real_row) && row_holds(whole_row)) {
+                continue;
+            }
+            let (program, node) = bitcast_program(real_row, whole_row).expect("equal widths bind");
+            let named = [("x", QuantizedBlock::from(&[1.0, -2.5][..]))];
+            let mut pools: BufferPools = (Vec::new(), Vec::new());
+
+            let evaluated = evaluate_quantized_named_with_scratch(
+                &program,
+                &[],
+                &named,
+                &[node],
+                &mut pools,
+                &mut None,
+            )
+            .expect("a word feed of a wide leaf reaches the bitcast");
+
+            let held = bits(evaluated.get_typed(node).expect("the node is held").0);
+            assert_eq!(held, one_and_two_and_a_half(real, true), "{real:?}");
+            assert_ne!(held, one_and_two_and_a_half(real, false), "{real:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no wide layout was checked: N={checked}");
+}

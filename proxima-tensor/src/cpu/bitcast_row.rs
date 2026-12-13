@@ -117,11 +117,12 @@ where
         ComputeElement::Word => words
             .map(|held| ConstantLiteral::wrap(held.to_vec()))
             .ok_or_else(missing),
-        row if row.is_wide() => wide
-            .get(index)
-            .and_then(Option::as_deref)
-            .map(|held| E::wrap(held.to_vec()))
-            .ok_or_else(missing),
+        row if row.is_wide() => match wide.get(index).and_then(Option::as_deref) {
+            Some(held) => Ok(E::wrap(held.to_vec())),
+            None => words
+                .map(|held| E::wrap(held.iter().map(|&word| E::from_literal(word)).collect()))
+                .ok_or_else(missing),
+        },
         ComputeElement::Exact(row) => {
             if let Some(held) = exact.get(index).and_then(Option::as_ref) {
                 return Ok(held.clone());
