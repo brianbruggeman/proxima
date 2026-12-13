@@ -70,7 +70,7 @@ pub(super) enum Aggregate {
 }
 
 impl Aggregate {
-    fn from_code(code: i64) -> Option<Self> {
+    pub(super) fn from_code(code: i64) -> Option<Self> {
         match code {
             0 => Some(Self::Average),
             1 => Some(Self::Sum),
@@ -111,6 +111,8 @@ pub(super) struct Forest {
     pub(super) aggregate: Aggregate,
     pub(super) divide_after_sum: bool,
     pub(super) seeds: Vec<ConstantLiteral>,
+    pub(super) bases: Vec<ConstantLiteral>,
+    pub(super) nan_follows_flag: bool,
     pub(super) tracks_true: Vec<i64>,
     pub(super) members: BTreeMap<usize, Vec<ConstantLiteral>>,
 }
@@ -177,6 +179,8 @@ impl Forest {
             aggregate,
             divide_after_sum: false,
             seeds: alloc::vec![aggregate.neutral(); targets],
+            bases: Vec::new(),
+            nan_follows_flag: false,
             tracks_true: attr_ints_or(node, "nodes_missing_value_tracks_true", &[]),
             members: BTreeMap::new(),
         };

@@ -148,6 +148,8 @@ mod tensor_scatter;
 mod tfidf;
 mod topk;
 mod tree_ensemble;
+mod tree_ensemble_legacy;
+mod tree_ensemble_regressor;
 mod tree_ensemble_unroll;
 mod unique;
 mod unpool;
@@ -1585,6 +1587,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "CastMap",
     "ZipMap",
     "TreeEnsemble",
+    "TreeEnsembleRegressor",
     "NonZero",
     "ImageDecoder",
     "StringConcat",
@@ -1864,6 +1867,9 @@ fn lower_node(
         "CastMap" => ml_cast_map::lower_cast_map(program, values, fold, node),
         "ZipMap" => ml_zip_map::lower_zip_map(program, values, fold, node),
         "TreeEnsemble" => tree_ensemble::lower_tree_ensemble(program, values, fold, node),
+        "TreeEnsembleRegressor" => {
+            tree_ensemble_regressor::lower_tree_ensemble_regressor(program, values, fold, node)
+        }
         "NonZero" => non_zero::lower_non_zero(program, values, fold, node),
         "ImageDecoder" => image_decoder::lower_image_decoder(program, values, fold, node),
         "StringConcat" => string_tensor::refuse_unfolded(node),

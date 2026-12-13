@@ -10,6 +10,11 @@
 //!   (`op_tree_ensemble.py:256`) to after the sum;
 //! - `seeds` holds the literal each target's fold starts from, so a `-0.0`
 //!   leaf sums to `+0.0` as the reference's zero-initialised result does;
+//! - `bases` holds the literal added to each target after the fold and the
+//!   divide (`op_tree_ensemble_regressor.py:103-105`), none when empty;
+//! - `nan_follows_flag` sends a NaN feature by the node's flag for every mode,
+//!   as `op_tree_ensemble_helper.py:64-65` does, so an unflagged `NEQ` node
+//!   takes the false branch where IEEE would take the true one;
 //! - `leaves` holds a list of `(target, weight)` per leaf;
 //! - `tracks_true` makes a NaN feature take the true branch,
 //!   `x[feature] <relation> value or isnan(x[feature])`
@@ -105,6 +110,8 @@ impl<'forest> Unroll<'forest> {
         };
         let condition = if forest.tracks_true(id) {
             self.tracking(&column, &relation)
+        } else if forest.nan_follows_flag && matches!(mode, Mode::NotEqual) {
+            self.untracked(&column, &relation)
         } else {
             relation
         };
@@ -119,6 +126,21 @@ impl<'forest> Unroll<'forest> {
         self.steps
             .push(BodyStep::new("Or", &[&missing, relation], &[&either]));
         either
+    }
+
+    fn untracked(&mut self, column: &str, relation: &str) -> String {
+        let (missing, present, both) = (
+            self.name("Missing"),
+            self.name("Present"),
+            self.name("Held"),
+        );
+        self.steps
+            .push(BodyStep::new("IsNaN", &[column], &[&missing]));
+        self.steps
+            .push(BodyStep::new("Not", &[&missing], &[&present]));
+        self.steps
+            .push(BodyStep::new("And", &[&present, relation], &[&both]));
+        both
     }
 
     fn relation(&mut self, mode: Mode, column: &str, literal: &str) -> String {
@@ -239,7 +261,18 @@ impl<'forest> Unroll<'forest> {
         if forest.aggregate == Aggregate::Average && forest.divide_after_sum {
             total = self.divide_by_trees(&total);
         }
-        Ok(total)
+        Ok(self.add_base(total, target))
+    }
+
+    fn add_base(&mut self, total: String, target: usize) -> String {
+        let Some(base) = self.forest.bases.get(target).copied() else {
+            return total;
+        };
+        let literal = self.literal(base);
+        let shifted = self.name("Base");
+        self.steps
+            .push(BodyStep::new("Add", &[&total, &literal], &[&shifted]));
+        shifted
     }
 
     fn divide_by_trees(&mut self, total: &str) -> String {
@@ -291,6 +324,8 @@ mod tests {
             aggregate,
             divide_after_sum,
             seeds: alloc::vec![0.5, 0.25],
+            bases: Vec::new(),
+            nan_follows_flag: false,
             tracks_true: alloc::vec![1],
             members: BTreeMap::new(),
         }
