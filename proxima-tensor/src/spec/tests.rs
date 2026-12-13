@@ -11501,6 +11501,131 @@ fn fused_projection_values<T: Copy>(
     (qkv_gate, beta_alpha)
 }
 
+/// The seeded mixer leaves of one small mixer.
+struct GdnMixerLeafValues<T> {
+    x: Vec<T>,
+    eps: Vec<T>,
+    head_eps: Vec<T>,
+    attn_norm_weight: Vec<T>,
+    conv_weight: Vec<T>,
+    conv_history: Vec<T>,
+    dt_bias: Vec<T>,
+    ssm_a: Vec<T>,
+    norm_weight: Vec<T>,
+    ssm_out: Vec<T>,
+    state: Vec<T>,
+}
+
+impl<T> GdnMixerLeafValues<T> {
+    fn seeded(
+        sample: &impl Fn(u64, usize) -> Vec<T>,
+        small: &impl Fn(u64, usize) -> Vec<T>,
+    ) -> Self {
+        Self {
+            x: sample(1, (GDN_POSITIONS * GDN_EMBEDDING) as usize),
+            eps: small(2, GDN_POSITIONS as usize),
+            head_eps: small(3, GDN_HEADS as usize),
+            attn_norm_weight: sample(4, GDN_EMBEDDING as usize),
+            conv_weight: sample(5, (GDN_QKV_DIM * GDN_CACHE) as usize),
+            conv_history: sample(6, ((GDN_CACHE - 1) * GDN_QKV_DIM) as usize),
+            dt_bias: sample(7, GDN_HEADS as usize),
+            ssm_a: sample(8, GDN_HEADS as usize),
+            norm_weight: sample(9, GDN_HEAD_V_DIM as usize),
+            ssm_out: sample(10, (GDN_VALUE_DIM * GDN_EMBEDDING) as usize),
+            state: sample(11, GDN_STATE_ELEMENTS),
+        }
+    }
+}
+
+/// The seeded projection matrices of one small mixer.
+struct GdnProjectionValues<T> {
+    wqkv: Vec<T>,
+    gate: Vec<T>,
+    beta: Vec<T>,
+    alpha: Vec<T>,
+}
+
+impl<T> GdnProjectionValues<T> {
+    fn seeded(sample: &impl Fn(u64, usize) -> Vec<T>) -> Self {
+        Self {
+            wqkv: sample(12, (GDN_EMBEDDING * GDN_QKV_DIM) as usize),
+            gate: sample(13, (GDN_EMBEDDING * GDN_VALUE_DIM) as usize),
+            beta: sample(14, (GDN_EMBEDDING * GDN_HEADS) as usize),
+            alpha: sample(15, (GDN_EMBEDDING * GDN_HEADS) as usize),
+        }
+    }
+
+    fn projections(&self, beta_then_alpha: bool, beta_perturbed: bool) -> (Vec<T>, Vec<T>)
+    where
+        T: Copy + From<i8> + core::ops::AddAssign,
+    {
+        let (qkv_gate, mut beta_alpha) = fused_projection_values(
+            &self.wqkv,
+            &self.gate,
+            &self.beta,
+            &self.alpha,
+            beta_then_alpha,
+        );
+        if beta_perturbed {
+            beta_alpha[0] += T::from(1);
+        }
+        (qkv_gate, beta_alpha)
+    }
+}
+
+/// The shared leaves as named entries.
+fn named_gdn_mixer_leaves<T>(values: &GdnMixerLeafValues<T>) -> Vec<(&'static str, &[T])> {
+    alloc::vec![
+        ("x", values.x.as_slice()),
+        ("eps", values.eps.as_slice()),
+        ("head_eps", values.head_eps.as_slice()),
+        ("attn_norm_weight", values.attn_norm_weight.as_slice()),
+        ("conv_weight", values.conv_weight.as_slice()),
+        ("conv_history_in", values.conv_history.as_slice()),
+        ("ssm_dt_bias", values.dt_bias.as_slice()),
+        ("ssm_a", values.ssm_a.as_slice()),
+        ("ssm_norm_weight", values.norm_weight.as_slice()),
+        ("ssm_out", values.ssm_out.as_slice()),
+        ("state_in", values.state.as_slice()),
+    ]
+}
+
+/// The projection entries: the fused pair, or the four Split leaves.
+fn named_gdn_projections<'v, T>(
+    values: &'v GdnProjectionValues<T>,
+    qkv_gate: &'v [T],
+    beta_alpha: &'v [T],
+    fused: bool,
+) -> Vec<(&'static str, &'v [T])> {
+    match fused {
+        true => alloc::vec![("qkv_gate", qkv_gate), ("beta_alpha", beta_alpha)],
+        false => alloc::vec![
+            ("wqkv", values.wqkv.as_slice()),
+            ("gate", values.gate.as_slice()),
+            ("beta", values.beta.as_slice()),
+            ("alpha", values.alpha.as_slice()),
+        ],
+    }
+}
+
+/// The named leaves of one small mixer, Split or Fused.
+fn named_gdn_leaves<'v, T>(
+    leaves: &'v GdnMixerLeafValues<T>,
+    projections: &'v GdnProjectionValues<T>,
+    qkv_gate: &'v [T],
+    beta_alpha: &'v [T],
+    fused: bool,
+) -> Vec<(&'static str, &'v [T])> {
+    let mut named = named_gdn_mixer_leaves(leaves);
+    named.extend(named_gdn_projections(
+        projections,
+        qkv_gate,
+        beta_alpha,
+        fused,
+    ));
+    named
+}
+
 /// Evaluates one small mixer, Split or Fused, and returns its mixer and state
 /// words.
 fn small_gdn_mixer_words(
@@ -11515,54 +11640,10 @@ fn small_gdn_mixer_words(
             .map(|value| value.abs() * 1e-3)
             .collect()
     };
-    let x = random_vec(1, (GDN_POSITIONS * GDN_EMBEDDING) as usize);
-    let eps = positive(2, GDN_POSITIONS as usize);
-    let head_eps = positive(3, GDN_HEADS as usize);
-    let attn_norm_weight = random_vec(4, GDN_EMBEDDING as usize);
-    let conv_weight = random_vec(5, (GDN_QKV_DIM * GDN_CACHE) as usize);
-    let conv_history = random_vec(6, ((GDN_CACHE - 1) * GDN_QKV_DIM) as usize);
-    let dt_bias = random_vec(7, GDN_HEADS as usize);
-    let ssm_a = random_vec(8, GDN_HEADS as usize);
-    let norm_weight = random_vec(9, GDN_HEAD_V_DIM as usize);
-    let ssm_out = random_vec(10, (GDN_VALUE_DIM * GDN_EMBEDDING) as usize);
-    let state = random_vec(
-        11,
-        (GDN_HEAD_K_DIM * GDN_HEAD_V_DIM * GDN_KV_HEADS * GDN_GROUP) as usize,
-    );
-    let wqkv = random_vec(12, (GDN_EMBEDDING * GDN_QKV_DIM) as usize);
-    let gate = random_vec(13, (GDN_EMBEDDING * GDN_VALUE_DIM) as usize);
-    let beta = random_vec(14, (GDN_EMBEDDING * GDN_HEADS) as usize);
-    let alpha = random_vec(15, (GDN_EMBEDDING * GDN_HEADS) as usize);
-    let (qkv_gate, mut beta_alpha) =
-        fused_projection_values(&wqkv, &gate, &beta, &alpha, beta_then_alpha);
-    if beta_perturbed {
-        beta_alpha[0] += 1.0;
-    }
-    let mut named = alloc::vec![
-        ("x", x.as_slice()),
-        ("eps", eps.as_slice()),
-        ("head_eps", head_eps.as_slice()),
-        ("attn_norm_weight", attn_norm_weight.as_slice()),
-        ("conv_weight", conv_weight.as_slice()),
-        ("conv_history_in", conv_history.as_slice()),
-        ("ssm_dt_bias", dt_bias.as_slice()),
-        ("ssm_a", ssm_a.as_slice()),
-        ("ssm_norm_weight", norm_weight.as_slice()),
-        ("ssm_out", ssm_out.as_slice()),
-        ("state_in", state.as_slice()),
-    ];
-    match fused {
-        true => {
-            named.push(("qkv_gate", qkv_gate.as_slice()));
-            named.push(("beta_alpha", beta_alpha.as_slice()));
-        }
-        false => {
-            named.push(("wqkv", wqkv.as_slice()));
-            named.push(("gate", gate.as_slice()));
-            named.push(("beta", beta.as_slice()));
-            named.push(("alpha", alpha.as_slice()));
-        }
-    }
+    let leaves = GdnMixerLeafValues::seeded(&random_vec, &positive);
+    let projections = GdnProjectionValues::seeded(&random_vec);
+    let (qkv_gate, beta_alpha) = projections.projections(beta_then_alpha, beta_perturbed);
+    let named = named_gdn_leaves(&leaves, &projections, &qkv_gate, &beta_alpha, fused);
     evaluate_gdn_outputs(&program, &named, outputs)
 }
 
