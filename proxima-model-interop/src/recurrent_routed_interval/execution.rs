@@ -14,6 +14,7 @@ use proxima_tensor::cpu::{Evaluated, QuantizedBlock};
 use proxima_tensor::error::TensorError;
 use proxima_tensor::op::{NodeId, Op};
 use proxima_tensor::partition::{partition_at, partition_between, partition_between_with_mapping};
+use proxima_tensor::shape::Shapes;
 
 use crate::residency::{ExpertAddress, ServeDecision};
 
@@ -94,7 +95,7 @@ impl LayerProgramBoundary {
     /// accidentally treating a router-only result as the completed layer.
     pub fn split(
         program: &[Op],
-        symbols: &[u64],
+        shapes: &Shapes,
         router_output: NodeId,
         gather_output: NodeId,
     ) -> Result<Self, TensorError> {
@@ -102,7 +103,7 @@ impl LayerProgramBoundary {
             return Err(TensorError::UnknownOutput(gather_output));
         }
         let (router_program, cut_inputs, gather_program) =
-            partition_at(program, symbols, router_output)?;
+            partition_at(program, shapes, router_output)?;
         let gather_output = NodeId(
             cut_inputs
                 .len()
@@ -182,11 +183,11 @@ impl LayerProgramBoundary {
 /// same cut semantics.
 pub fn split_layer_program(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     router_output: NodeId,
     gather_output: NodeId,
 ) -> Result<LayerProgramBoundary, TensorError> {
-    LayerProgramBoundary::split(program, symbols, router_output, gather_output)
+    LayerProgramBoundary::split(program, shapes, router_output, gather_output)
 }
 
 /// Builds one sequential layer segment from the previous layer boundary to
@@ -195,11 +196,11 @@ pub fn split_layer_program(
 /// without duplicating suffix programs.
 pub fn split_layer_segment(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     previous_output: Option<NodeId>,
     current_output: NodeId,
 ) -> Result<ProgramSegment, TensorError> {
-    partition_between(program, symbols, previous_output, current_output)
+    partition_between(program, shapes, previous_output, current_output)
 }
 
 /// A sequential segment plus the original-to-dense ids produced by its
@@ -209,11 +210,11 @@ pub type MappedLayerSegment = (Vec<Op>, Vec<(NodeId, String)>, BTreeMap<NodeId, 
 /// [`split_layer_segment`] with the node mapping required by execution.
 pub fn split_mapped_layer_segment(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     previous_output: Option<NodeId>,
     current_output: NodeId,
 ) -> Result<MappedLayerSegment, TensorError> {
-    partition_between_with_mapping(program, symbols, previous_output, current_output)
+    partition_between_with_mapping(program, shapes, previous_output, current_output)
 }
 
 /// Uses [`partition_between_with_mapping`] to retain the final gather and
@@ -221,7 +222,7 @@ pub fn split_mapped_layer_segment(
 #[cfg(feature = "moe-linked-suffix")]
 pub(crate) fn split_gather_and_suffix_segment(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     router_output: NodeId,
     layer_output: NodeId,
     logits_output: NodeId,
@@ -233,7 +234,7 @@ pub(crate) fn split_gather_and_suffix_segment(
         return Err(TensorError::UnknownOutput(logits_output));
     }
     let segment =
-        partition_between_with_mapping(program, symbols, Some(router_output), logits_output)?;
+        partition_between_with_mapping(program, shapes, Some(router_output), logits_output)?;
     if !segment.2.contains_key(&layer_output) {
         return Err(TensorError::UnknownOutput(layer_output));
     }
@@ -248,7 +249,7 @@ pub(crate) fn split_gather_and_suffix_segment(
 /// scheduler.
 pub(crate) fn split_gather_and_next_router_segment(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     current_router: NodeId,
     current_block_output: NodeId,
     next_router: NodeId,
@@ -261,7 +262,7 @@ pub(crate) fn split_gather_and_next_router_segment(
     }
     let segment = proxima_tensor::partition::partition_between_with_mapping_ancestor_closed(
         program,
-        symbols,
+        shapes,
         Some(current_router),
         next_router,
     )?;
@@ -278,7 +279,7 @@ pub(crate) fn split_gather_and_next_router_segment(
 #[cfg(feature = "gpu")]
 pub(crate) fn split_two_layer_window_segment(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     previous_layer_output: Option<NodeId>,
     first_router: NodeId,
     second_router: NodeId,
@@ -288,7 +289,7 @@ pub(crate) fn split_two_layer_window_segment(
         return Err(TensorError::UnknownOutput(second_layer_output));
     }
     let segment =
-        split_mapped_layer_segment(program, symbols, previous_layer_output, second_layer_output)?;
+        split_mapped_layer_segment(program, shapes, previous_layer_output, second_layer_output)?;
     if !segment.2.contains_key(&first_router) || !segment.2.contains_key(&second_router) {
         return Err(TensorError::UnknownOutput(second_router));
     }
@@ -298,14 +299,13 @@ pub(crate) fn split_two_layer_window_segment(
 /// Builds executable router and gather segments with their dense node maps.
 pub fn split_mapped_router_and_gather_segments(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     previous_layer_output: Option<NodeId>,
     router_output: NodeId,
     layer_output: NodeId,
 ) -> Result<(MappedLayerSegment, MappedLayerSegment), TensorError> {
-    let router =
-        split_mapped_layer_segment(program, symbols, previous_layer_output, router_output)?;
-    let gather = split_mapped_layer_segment(program, symbols, Some(router_output), layer_output)?;
+    let router = split_mapped_layer_segment(program, shapes, previous_layer_output, router_output)?;
+    let gather = split_mapped_layer_segment(program, shapes, Some(router_output), layer_output)?;
     Ok((router, gather))
 }
 
@@ -315,13 +315,13 @@ pub fn split_mapped_router_and_gather_segments(
 /// residency transition between them without retaining the complete suffix.
 pub fn split_router_and_gather_segments(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     previous_layer_output: Option<NodeId>,
     router_output: NodeId,
     layer_output: NodeId,
 ) -> Result<(ProgramSegment, ProgramSegment), TensorError> {
-    let router = split_layer_segment(program, symbols, previous_layer_output, router_output)?;
-    let gather = split_layer_segment(program, symbols, Some(router_output), layer_output)?;
+    let router = split_layer_segment(program, shapes, previous_layer_output, router_output)?;
+    let gather = split_layer_segment(program, shapes, Some(router_output), layer_output)?;
     Ok((router, gather))
 }
 
@@ -473,6 +473,7 @@ mod tests {
     use proxima_numeric::DType;
     use proxima_tensor::map::{self, IndexMap};
     use proxima_tensor::op::{Extent, NodeId, Op, ScalarOp, append};
+    use proxima_tensor::shape::{self, Shapes};
 
     #[cfg(feature = "moe-linked-suffix")]
     use super::{MappedLayerSegment, split_gather_and_suffix_segment};
@@ -483,6 +484,10 @@ mod tests {
     };
     use crate::residency::{ExpertAddress, ServeDecision, ServePrecision};
     use core::cell::Cell;
+
+    fn shapes_of(program: &[Op]) -> Shapes {
+        shape::infer(program, &[]).expect("the test program infers")
+    }
     #[cfg(feature = "moe-linked-suffix")]
     use proxima_tensor::error::TensorError;
 
@@ -511,19 +516,29 @@ mod tests {
             binary("gather_one", ScalarOp::Multiply, NodeId(4), NodeId(5)),
             binary("logits", ScalarOp::Add, NodeId(6), NodeId(0)),
         ];
-        let first_router = split_mapped_layer_segment(&program, &[], None, NodeId(1))
-            .expect("first router retains the activation prefix");
-        let first_gather = split_mapped_layer_segment(&program, &[], Some(NodeId(1)), NodeId(3))
-            .expect("first gather starts after its residency boundary");
-        let second_router = split_mapped_layer_segment(&program, &[], Some(NodeId(3)), NodeId(4))
-            .expect("second router consumes the first gather and original activation");
-        let second_gather = split_mapped_layer_segment(&program, &[], Some(NodeId(4)), NodeId(6))
-            .expect("second gather starts after its residency boundary");
-        let suffix = split_mapped_layer_segment(&program, &[], Some(NodeId(6)), NodeId(7))
-            .expect("suffix consumes the final gather and original activation");
-        let linked =
-            split_gather_and_suffix_segment(&program, &[], NodeId(4), NodeId(6), NodeId(7))
-                .expect("final gather and suffix share one partition");
+        let first_router =
+            split_mapped_layer_segment(&program, &shapes_of(&program), None, NodeId(1))
+                .expect("first router retains the activation prefix");
+        let first_gather =
+            split_mapped_layer_segment(&program, &shapes_of(&program), Some(NodeId(1)), NodeId(3))
+                .expect("first gather starts after its residency boundary");
+        let second_router =
+            split_mapped_layer_segment(&program, &shapes_of(&program), Some(NodeId(3)), NodeId(4))
+                .expect("second router consumes the first gather and original activation");
+        let second_gather =
+            split_mapped_layer_segment(&program, &shapes_of(&program), Some(NodeId(4)), NodeId(6))
+                .expect("second gather starts after its residency boundary");
+        let suffix =
+            split_mapped_layer_segment(&program, &shapes_of(&program), Some(NodeId(6)), NodeId(7))
+                .expect("suffix consumes the final gather and original activation");
+        let linked = split_gather_and_suffix_segment(
+            &program,
+            &shapes_of(&program),
+            NodeId(4),
+            NodeId(6),
+            NodeId(7),
+        )
+        .expect("final gather and suffix share one partition");
         assert!(second_gather.1.iter().all(|cut| linked.1.contains(cut)));
         assert!(linked.1.contains(&(NodeId(0), String::from("activation"))));
         assert!(matches!(
@@ -609,15 +624,33 @@ mod tests {
     #[test]
     fn linked_final_gather_rejects_reversed_boundaries_before_partitioning() {
         assert!(matches!(
-            split_gather_and_suffix_segment(&[], &[], NodeId(4), NodeId(3), NodeId(7)),
+            split_gather_and_suffix_segment(
+                &[],
+                &Shapes::default(),
+                NodeId(4),
+                NodeId(3),
+                NodeId(7)
+            ),
             Err(TensorError::UnknownOutput(NodeId(3)))
         ));
         assert!(matches!(
-            split_gather_and_suffix_segment(&[], &[], NodeId(4), NodeId(6), NodeId(6)),
+            split_gather_and_suffix_segment(
+                &[],
+                &Shapes::default(),
+                NodeId(4),
+                NodeId(6),
+                NodeId(6)
+            ),
             Err(TensorError::UnknownOutput(NodeId(6)))
         ));
         assert!(matches!(
-            split_gather_and_suffix_segment(&[], &[], NodeId(4), NodeId(6), NodeId(7)),
+            split_gather_and_suffix_segment(
+                &[],
+                &Shapes::default(),
+                NodeId(4),
+                NodeId(6),
+                NodeId(7)
+            ),
             Err(TensorError::UnknownOutput(NodeId(7)))
         ));
     }
@@ -711,17 +744,18 @@ mod tests {
                 name: Some("gather".into()),
             },
         );
-        let boundary = split_layer_program(&program, &[], router, gather)
+        let boundary = split_layer_program(&program, &shapes_of(&program), router, gather)
             .expect("router/gather boundary is representable");
         assert_eq!(boundary.cut_inputs().len(), 1);
         assert_eq!(boundary.cut_input_name(router), Some("router"));
         assert_eq!(boundary.cut_input_name(gather), None);
-        let (segment, segment_cuts) = split_layer_segment(&program, &[], Some(activation), gather)
-            .expect("the sequential segment is representable");
+        let (segment, segment_cuts) =
+            split_layer_segment(&program, &shapes_of(&program), Some(activation), gather)
+                .expect("the sequential segment is representable");
         assert_eq!(segment.len(), 4);
         assert_eq!(segment_cuts, vec![(activation, String::from("activation"))]);
         let ((router_segment, router_cuts), (gather_segment, gather_cuts)) =
-            split_router_and_gather_segments(&program, &[], None, router, gather)
+            split_router_and_gather_segments(&program, &shapes_of(&program), None, router, gather)
                 .expect("router and gather segments are representable");
         assert!(!router_segment.is_empty());
         assert!(!gather_segment.is_empty());
@@ -820,11 +854,16 @@ mod tests {
             },
         );
 
-        let prefix = split_mapped_layer_segment(&program, &[], None, router)
+        let prefix = split_mapped_layer_segment(&program, &shapes_of(&program), None, router)
             .expect("the graph prefix reaches the first router");
-        let (first_router, _) =
-            split_mapped_router_and_gather_segments(&program, &[], None, router, gather)
-                .expect("the first routed layer has executable segments");
+        let (first_router, _) = split_mapped_router_and_gather_segments(
+            &program,
+            &shapes_of(&program),
+            None,
+            router,
+            gather,
+        )
+        .expect("the first routed layer has executable segments");
 
         assert_eq!(
             first_router, prefix,
@@ -883,9 +922,14 @@ mod tests {
             },
         );
 
-        let fused =
-            split_gather_and_next_router_segment(&program, &[], router, block_output, next_router)
-                .expect("the boundary segment contains gather and next router");
+        let fused = split_gather_and_next_router_segment(
+            &program,
+            &shapes_of(&program),
+            router,
+            block_output,
+            next_router,
+        )
+        .expect("the boundary segment contains gather and next router");
         assert!(fused.2.contains_key(&block_output));
         assert!(fused.2.contains_key(&next_router));
         assert!(

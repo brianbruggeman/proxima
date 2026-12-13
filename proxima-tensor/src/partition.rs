@@ -6,10 +6,11 @@
 //!
 //! No new type: [`partition_at`] is a pure function over the same
 //! `Vec<Op>` / [`NodeId`] vocabulary every other pass in this crate uses.
-//! `symbols` is required (not just `program`) because a cut node's shape can
+//! `shapes` is required (not just `program`) because a cut node's shape can
 //! carry a symbolic extent (sequence length, batch size), and the wire
-//! payload crossing the cut must be concrete — the same reason
-//! [`shape::infer`] itself takes `symbols`.
+//! payload crossing the cut must be concrete. The caller infers the program
+//! once at its symbols ([`crate::shape::infer`]) and every partition call
+//! reads that one table.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -20,7 +21,15 @@ use alloc::vec::Vec;
 use crate::error::TensorError;
 use crate::map::IndexMap;
 use crate::op::{Extent, NodeId, Op, Reduce, ScalarOp};
-use crate::shape;
+use crate::shape::Shapes;
+
+fn require_covered(shapes: &Shapes, needed: usize) -> Result<(), TensorError> {
+    let covered = shapes.extents().len();
+    if covered < needed {
+        return Err(TensorError::ShapesShort { needed, covered });
+    }
+    Ok(())
+}
 
 /// Every `NodeId` an op at or after `boundary` reaches backwards across it,
 /// in original numbering.
@@ -168,7 +177,7 @@ type SegmentCutsMapping = (Vec<Op>, Vec<(NodeId, String)>, BTreeMap<NodeId, Node
 /// Every producer-side node a consumer op reaches across `boundary` becomes
 /// a leading, named `Op::Input` in the returned consumer program — its
 /// `Op::name()` if it has one, else a synthesized `"__cut_{id}"`, both
-/// concrete-shaped via `symbols` (see this module's doc). The second
+/// concrete-shaped via `shapes` (see this module's doc). The second
 /// element of the return is exactly the `(NodeId, name)` pairs needed to
 /// bind the two halves back together: evaluate the producer with these
 /// `NodeId`s as `outputs`, pair each result with its `name`, and feed that
@@ -179,16 +188,16 @@ type SegmentCutsMapping = (Vec<Op>, Vec<(NodeId, String)>, BTreeMap<NodeId, Node
 /// program's last index yields an empty consumer.
 pub fn partition_at(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     boundary: NodeId,
 ) -> Result<Partitioned, TensorError> {
     let boundary_index = boundary.0 as usize;
     if boundary_index >= program.len() {
         return Err(TensorError::UnknownOutput(boundary));
     }
+    require_covered(shapes, boundary_index + 1)?;
 
     let producer = program[..=boundary_index].to_vec();
-    let shapes = shape::infer(&producer, symbols)?;
 
     let mut crossing: BTreeMap<NodeId, ()> = BTreeMap::new();
     for op in &program[boundary_index + 1..] {
@@ -237,12 +246,12 @@ pub fn partition_at(
 /// between sequential layer segments without relying on positional ids.
 pub fn partition_between(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     start_exclusive: Option<NodeId>,
     end_inclusive: NodeId,
 ) -> Result<SegmentAndCuts, TensorError> {
     let (segment, cuts, _) =
-        partition_between_with_output(program, symbols, start_exclusive, end_inclusive)?;
+        partition_between_with_output(program, shapes, start_exclusive, end_inclusive)?;
     Ok((segment, cuts))
 }
 
@@ -252,12 +261,12 @@ pub fn partition_between(
 /// assigned.
 pub fn partition_between_with_output(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     start_exclusive: Option<NodeId>,
     end_inclusive: NodeId,
 ) -> Result<SegmentCutsEnd, TensorError> {
     let (segment, cuts, mapping) =
-        partition_between_with_mapping(program, symbols, start_exclusive, end_inclusive)?;
+        partition_between_with_mapping(program, shapes, start_exclusive, end_inclusive)?;
     let mapped_end = mapping
         .get(&end_inclusive)
         .copied()
@@ -270,7 +279,7 @@ pub fn partition_between_with_output(
 /// the same segment without relying on the source operation order.
 pub fn partition_between_with_mapping(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     start_exclusive: Option<NodeId>,
     end_inclusive: NodeId,
 ) -> Result<SegmentCutsMapping, TensorError> {
@@ -283,7 +292,7 @@ pub fn partition_between_with_mapping(
         return Err(TensorError::UnknownOutput(end_inclusive));
     }
     let first = if start == usize::MAX { 0 } else { start + 1 };
-    let shapes = shape::infer(&program[..=end], symbols)?;
+    require_covered(shapes, end + 1)?;
     let mut crossing = BTreeMap::new();
     for op in &program[first..=end] {
         let references = match op {
@@ -390,7 +399,7 @@ pub fn partition_between_with_mapping(
 /// alone must not force those inputs into the executable program.
 pub fn partition_between_with_mapping_ancestor_closed(
     program: &[Op],
-    symbols: &[u64],
+    shapes: &Shapes,
     start_exclusive: Option<NodeId>,
     end_inclusive: NodeId,
 ) -> Result<SegmentCutsMapping, TensorError> {
@@ -403,7 +412,7 @@ pub fn partition_between_with_mapping_ancestor_closed(
         return Err(TensorError::UnknownOutput(end_inclusive));
     }
     let first = if start == usize::MAX { 0 } else { start + 1 };
-    let shapes = shape::infer(&program[..=end], symbols)?;
+    require_covered(shapes, end + 1)?;
     let mut reachable = BTreeSet::new();
     let mut visit = vec![end_inclusive];
     let mut crossing = BTreeMap::new();
@@ -748,9 +757,28 @@ mod tests {
     }
 
     #[test]
+    fn every_partition_refuses_shapes_that_stop_before_the_nodes_it_reads() {
+        let program = linear_chain();
+        let covered = 2;
+        let short = crate::shape::infer(&program[..covered], &[]).expect("the prefix infers");
+        let expected = TensorError::ShapesShort { needed: 3, covered };
+
+        let at = partition_at(&program, &short, NodeId(2)).map(|_| ());
+        let between = partition_between(&program, &short, Some(NodeId(0)), NodeId(2)).map(|_| ());
+        let closed =
+            partition_between_with_mapping_ancestor_closed(&program, &short, None, NodeId(2))
+                .map(|_| ());
+
+        assert_eq!(at, Err(expected.clone()));
+        assert_eq!(between, Err(expected.clone()));
+        assert_eq!(closed, Err(expected));
+    }
+
+    #[test]
     fn partition_between_materializes_external_cut_inputs() {
         let program = linear_chain();
-        let (segment, cuts) = partition_between(&program, &[], Some(NodeId(0)), NodeId(2))
+        let shapes = crate::shape::infer(&program, &[]).expect("the chain infers");
+        let (segment, cuts) = partition_between(&program, &shapes, Some(NodeId(0)), NodeId(2))
             .expect("the segment has an explicit external cut");
         assert_eq!(cuts.len(), 1);
         let evaluated = cpu::evaluate_named(
@@ -805,8 +833,9 @@ mod tests {
             },
         );
 
+        let shapes = crate::shape::infer(&program, &[]).expect("the program infers");
         let (segment, cuts, mapping) =
-            partition_between_with_mapping_ancestor_closed(&program, &[], None, output)
+            partition_between_with_mapping_ancestor_closed(&program, &shapes, None, output)
                 .expect("ancestor-closed partition succeeds");
         assert_eq!(cuts.len(), 0);
         assert!(
@@ -832,8 +861,9 @@ mod tests {
             cpu::evaluate(&program, &symbols, &blocks, &[]).expect("whole program evaluates");
 
         let boundary = NodeId(2);
+        let shapes = crate::shape::infer(&program, &symbols).expect("the chain infers");
         let (producer, cut_inputs, consumer) =
-            partition_at(&program, &symbols, boundary).expect("partition succeeds");
+            partition_at(&program, &shapes, boundary).expect("partition succeeds");
         assert_eq!(cut_inputs.len(), 1, "one value (the sum) crosses this cut");
 
         let producer_outputs: Vec<NodeId> = cut_inputs.iter().map(|(node, _)| *node).collect();

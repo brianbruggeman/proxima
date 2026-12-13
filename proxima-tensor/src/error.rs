@@ -99,6 +99,11 @@ pub enum TensorError {
     #[error("output {0} does not name a node in the program")]
     UnknownOutput(NodeId),
 
+    #[error(
+        "the shapes cover {covered} nodes but the partition reads {needed}; infer the whole program"
+    )]
+    ShapesShort { needed: usize, covered: usize },
+
     #[error("node {node} reads a {found:?} slot where {expected:?} is required")]
     FormatMismatch {
         node: NodeId,

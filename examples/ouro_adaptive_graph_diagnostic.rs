@@ -612,9 +612,10 @@ mod diagnostic {
             }
             let prefix_length = case.prefix_ids.len() as u64;
             let symbols = [prefix_length, prefix_length, 0];
+            let built_shapes = shape::infer(&built.program, &symbols).map_err(io::Error::other)?;
             let (segment, cuts, mapping) = partition_between_with_mapping_ancestor_closed(
                 &built.program,
-                &symbols,
+                &built_shapes,
                 Some(terminal),
                 strength,
             )
@@ -641,10 +642,12 @@ mod diagnostic {
                     "zero-cap graph changed the terminal-logit root identity",
                 ));
             }
+            let zero_cap_shapes =
+                shape::infer(&zero_cap_built.program, &symbols).map_err(io::Error::other)?;
             let (zero_cap_segment, zero_cap_cuts, zero_cap_mapping) =
                 partition_between_with_mapping_ancestor_closed(
                     &zero_cap_built.program,
-                    &symbols,
+                    &zero_cap_shapes,
                     Some(zero_cap_terminal_original),
                     zero_cap_strength_original,
                 )

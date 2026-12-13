@@ -90,7 +90,7 @@ Each fused form's parameters sit on the variant, so a backend admits a form by d
 
 `bind` builds them from a program and its inferred shapes (`proxima-tensor/src/bind/gdn_moe_fusion_apply.rs:20`; `bind_unfused` at `:7` skips fusion).
 
-The shape stage runs once, in the caller: the MIL census and `differentiate` take the `Shapes` their caller inferred at that stage, the rope rows take the pair count the caller read off them, and none of the three infers the program again.
+The shape stage runs once, in the caller: the MIL census and `differentiate` take the `Shapes` their caller inferred at that stage, the rope rows take the pair count the caller read off them, and the five partitions take the `Shapes` their caller inferred and refuse a short table with `TensorError::ShapesShort`, so none of them infers the program again.
 
 An extent may be 0: the tensor infers, evaluates and binds with no element read or written, a reduce over a 0 axis writes its seed, and `BoundOp::launches` (`proxima-tensor/src/bind/types_layout_boundop.rs:1279`) is the one predicate every executor reads to decide whether to dispatch anything.
 

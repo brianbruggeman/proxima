@@ -1,4 +1,6 @@
 use super::*;
+use proxima_tensor::bind::shapes_at;
+use proxima_tensor::shape::Shapes;
 
 /// The descriptor [`LoadedModel::load_from_safetensors`] lowers a dense
 /// decoder's single safetensors file with: the family profile over the
@@ -244,7 +246,7 @@ impl<'file> LoadedModel<'file> {
     /// activation handoff. No cut is built for another architecture.
     pub fn moe_layer_boundaries(
         &self,
-        symbols: &[u64],
+        shapes: &Shapes,
     ) -> Result<Vec<crate::recurrent_routed_interval::execution::LayerProgramBoundary>, InteropError>
     {
         if self.moe_layer_diagnostics.is_empty() || !self.has_experts {
@@ -258,7 +260,7 @@ impl<'file> LoadedModel<'file> {
             .map(|diagnostic| {
                 crate::recurrent_routed_interval::execution::split_layer_program(
                     &self.program,
-                    symbols,
+                    shapes,
                     diagnostic.router_logits,
                     diagnostic.routed_output,
                 )
@@ -273,7 +275,7 @@ impl<'file> LoadedModel<'file> {
     /// continue without retaining a full-program suffix.
     pub fn moe_layer_segments(
         &self,
-        symbols: &[u64],
+        shapes: &Shapes,
     ) -> Result<
         Vec<(
             crate::recurrent_routed_interval::execution::ProgramSegment,
@@ -293,7 +295,7 @@ impl<'file> LoadedModel<'file> {
             let pair =
                 crate::recurrent_routed_interval::execution::split_router_and_gather_segments(
                     &self.program,
-                    symbols,
+                    shapes,
                     previous_output,
                     diagnostic.router_logits,
                     diagnostic.block_output,
@@ -311,7 +313,7 @@ impl<'file> LoadedModel<'file> {
     pub fn moe_layer_segment(
         &self,
         layer: usize,
-        symbols: &[u64],
+        shapes: &Shapes,
         previous_layer_output: Option<NodeId>,
     ) -> Result<
         (
@@ -328,7 +330,7 @@ impl<'file> LoadedModel<'file> {
         })?;
         crate::recurrent_routed_interval::execution::split_router_and_gather_segments(
             &self.program,
-            symbols,
+            shapes,
             previous_layer_output,
             diagnostic.router_logits,
             diagnostic.block_output,
@@ -350,9 +352,10 @@ impl<'file> LoadedModel<'file> {
                 architecture: String::from(self.family()),
                 reason: String::from("the bound graph has no routed layer boundary"),
             })?;
+        let shapes = shapes_at(&self.program, symbols, None).map_err(InteropError::from)?;
         let suffix = crate::recurrent_routed_interval::execution::split_mapped_layer_segment(
             &self.program,
-            symbols,
+            &shapes,
             Some(last_layer_output),
             self.logits_root,
         )
@@ -364,14 +367,14 @@ impl<'file> LoadedModel<'file> {
         for diagnostic in &self.moe_layer_diagnostics {
             let router = crate::recurrent_routed_interval::execution::split_mapped_layer_segment(
                 &self.program,
-                symbols,
+                &shapes,
                 previous_output,
                 diagnostic.router_logits,
             )
             .map_err(InteropError::from)?;
             let gather = crate::recurrent_routed_interval::execution::split_mapped_layer_segment(
                 &self.program,
-                symbols,
+                &shapes,
                 Some(diagnostic.router_logits),
                 diagnostic.block_output,
             )
@@ -382,7 +385,7 @@ impl<'file> LoadedModel<'file> {
                 .map(|next| {
                     crate::recurrent_routed_interval::execution::split_gather_and_next_router_segment(
                         &self.program,
-                        symbols,
+                        &shapes,
                         diagnostic.router_logits,
                         diagnostic.block_output,
                         next.router_logits,
@@ -394,7 +397,7 @@ impl<'file> LoadedModel<'file> {
             let gather = if diagnostic.block_output == last_layer_output {
                 crate::recurrent_routed_interval::execution::split_gather_and_suffix_segment(
                     &self.program,
-                    symbols,
+                    &shapes,
                     diagnostic.router_logits,
                     diagnostic.block_output,
                     self.logits_root,
@@ -469,7 +472,7 @@ impl<'file> LoadedModel<'file> {
                     .map(|next| {
                         crate::recurrent_routed_interval::execution::split_two_layer_window_segment(
                             &self.program,
-                            symbols,
+                            &shapes,
                             (layer > 0).then(|| self.moe_layer_diagnostics[layer - 1].block_output),
                             self.moe_layer_diagnostics[layer].router_logits,
                             next.router_logits,
@@ -540,12 +543,6 @@ impl<'file> LoadedModel<'file> {
 
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let router_cut_placements = if persistent_cuts {
-            let shapes = proxima_tensor::shape::infer(&self.program, symbols).map_err(|error| {
-                InteropError::PreGatherExecutionUnsupported {
-                    architecture: String::from(self.family()),
-                    reason: alloc::format!("full graph shape inference failed: {error}"),
-                }
-            })?;
             let mut boundary_nodes = BTreeSet::new();
             for (layer, segments) in layers.iter().enumerate() {
                 let diagnostic = &self.moe_layer_diagnostics[layer];
