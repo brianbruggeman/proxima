@@ -21,9 +21,11 @@ use super::{string_normalizer, string_split};
 use crate::messages::{NodeProto, TensorProto, TypeProto, TypeValue};
 use crate::types::DataType;
 
+mod category_mapper;
 mod label_encoder;
 mod regex_full_match;
 
+pub(super) use category_mapper::lower_category_mapper_numeric;
 pub(super) use label_encoder::refuse_over_numeric;
 
 /// A string tensor's dims and its elements in row-major order.
@@ -239,6 +241,9 @@ pub(super) fn fold_over_strings(
         }
         "LabelEncoder" => {
             label_encoder::fold_label_encoder(program, values, fold, node).map(|()| true)
+        }
+        "CategoryMapper" => {
+            category_mapper::fold_category_mapper(program, values, fold, node).map(|()| true)
         }
         _ => Ok(false),
     }

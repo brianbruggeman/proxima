@@ -25,7 +25,7 @@ use proxima_tensor::op::ConstantLiteral;
 use super::super::{
     FoldState, LowerError, Value, attr_float, attr_int, attr_str, decode_numeric_tensor, find_attr,
 };
-use super::{bind_numeric_output, decode_string_tensor, operand, refuse};
+use super::{StringTensor, bind_numeric_output, decode_string_tensor, operand, refuse};
 use crate::messages::{AttributeProto, NodeProto, TensorProto};
 use crate::types::DataType;
 
@@ -35,7 +35,7 @@ const SCHEMA_DEFAULT_STRING: &str = "_Unused";
 const SCHEMA_DEFAULT_INTEGER: i64 = -1;
 const KEY_ATTRIBUTES: [&str; 4] = ["keys_floats", "keys_int64s", "keys_strings", "keys_tensor"];
 
-enum Mapping {
+pub(super) enum Mapping {
     Numbers {
         element_id: i32,
         hits: BTreeMap<String, ConstantLiteral>,
@@ -61,7 +61,7 @@ fn tensor_of<'node>(node: &'node NodeProto<'_>, name: &str) -> Option<&'node Ten
     find_attr(node, name).and_then(|attribute| attribute.t.as_ref())
 }
 
-fn utf8(node: &NodeProto<'_>, bytes: &[u8]) -> Result<String, LowerError> {
+pub(super) fn utf8(node: &NodeProto<'_>, bytes: &[u8]) -> Result<String, LowerError> {
     core::str::from_utf8(bytes)
         .map(String::from)
         .map_err(|_| refuse(node, String::from("LabelEncoder string is not utf-8")))
@@ -121,7 +121,7 @@ fn numbers(
     }
 }
 
-fn integer_mapping(
+pub(super) fn integer_mapping(
     node: &NodeProto<'_>,
     keys: Vec<String>,
     ints: &[i64],
@@ -140,7 +140,7 @@ fn integer_mapping(
     ))
 }
 
-fn string_mapping(
+pub(super) fn string_mapping(
     node: &NodeProto<'_>,
     keys: Vec<String>,
     items: Vec<String>,
@@ -238,8 +238,20 @@ pub(super) fn fold_label_encoder(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let (dims, elements) = operand(fold, node, 0)?.clone();
-    match mapping_of(node, keys_of(node)?)? {
+    let input = operand(fold, node, 0)?.clone();
+    let mapping = mapping_of(node, keys_of(node)?)?;
+    apply_mapping(program, values, fold, node, (input, mapping));
+    Ok(())
+}
+
+pub(super) fn apply_mapping(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    ((dims, elements), mapping): (StringTensor, Mapping),
+) {
+    match mapping {
         Mapping::Numbers {
             element_id,
             hits,
@@ -261,7 +273,6 @@ pub(super) fn fold_label_encoder(
             }
         }
     }
-    Ok(())
 }
 
 /// The refusal for a `LabelEncoder` whose input is not a lower-time string tensor, naming the keys
