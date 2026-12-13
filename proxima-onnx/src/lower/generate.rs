@@ -295,7 +295,7 @@ fn extents_of(
         .collect()
 }
 
-fn constant_of(
+pub(super) fn constant_of(
     program: &mut Vec<Op>,
     dtype: DType,
     dims: &[u64],

@@ -99,6 +99,7 @@ mod extra;
 mod flex_attention;
 mod function;
 mod generate;
+mod gradient;
 mod grid_sample;
 mod image_decoder;
 mod integer_fold;
@@ -790,7 +791,7 @@ fn lower_nodes(
     fold: &mut FoldState,
 ) -> Result<Vec<(NodeId, String)>, LowerError> {
     let mut matmul_names = Vec::new();
-    for node in &graph.node {
+    for (position, node) in graph.node.iter().enumerate() {
         let is_graph_output = node
             .output
             .first()
@@ -798,7 +799,7 @@ fn lower_nodes(
         if node.op_type == "Range" && !is_graph_output && integer_fold::fold_range(fold, node) {
             continue;
         }
-        lower_node(program, values, fold, node)?;
+        lower_in_scope(program, values, fold, &graph.node[..position], node)?;
         if node.op_type == "MatMul"
             && let Some(output_name) = node.output.first()
             && let Some(value) = values.get(*output_name)
@@ -1569,6 +1570,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "SplitToSequence",
     "DFT",
     "STFT",
+    "Gradient",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1846,6 +1848,7 @@ fn lower_node(
         "SplitToSequence" => sequence::lower_split_to_sequence(program, values, fold, node),
         "DFT" => dft::lower_dft(program, values, fold, node),
         "STFT" => stft::lower_stft(program, values, fold, node),
+        "Gradient" => gradient::refuse_unscoped(node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
@@ -5076,10 +5079,25 @@ fn lower_subgraph_nodes(
     fold: &mut FoldState,
     subgraph: &GraphProto<'_>,
 ) -> Result<(), LowerError> {
-    for node in &subgraph.node {
-        lower_node(program, values, fold, node)?;
+    for (position, node) in subgraph.node.iter().enumerate() {
+        lower_in_scope(program, values, fold, &subgraph.node[..position], node)?;
     }
     Ok(())
+}
+
+/// [`lower_node`] for a node whose graph's earlier nodes are `scope`; only
+/// `Gradient`, which names tensors of that graph, reads it.
+fn lower_in_scope(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    scope: &[NodeProto<'_>],
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    if node.op_type == "Gradient" {
+        return gradient::lower_gradient(program, values, fold, scope, node);
+    }
+    lower_node(program, values, fold, node)
 }
 
 /// The step an unrolled body takes before each iteration: forgets every name
@@ -11019,7 +11037,7 @@ mod tests {
         let node = NodeProto {
             input: vec!["x"],
             output: vec!["y"],
-            op_type: "Gradient",
+            op_type: "SVMRegressor",
             name: "deform",
             ..NodeProto::default()
         };
@@ -11034,7 +11052,7 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error = lower_graph(&graph).expect_err("Gradient has no lowering");
+        let error = lower_graph(&graph).expect_err("SVMRegressor has no lowering");
         assert!(
             matches!(error, LowerError::UnsupportedOp { .. }),
             "expected UnsupportedOp, got {error:?}"

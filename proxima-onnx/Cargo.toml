@@ -79,6 +79,7 @@ proxima-tensor = { workspace = true, default-features = false, features = ["allo
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 unicode-normalization = { version = "0.1.25", default-features = false }
 regex-automata = { version = "0.4.16", default-features = false, features = ["meta", "unicode"] }
+proxima-autograd = { version = "0.1.0", path = "../proxima-autograd", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

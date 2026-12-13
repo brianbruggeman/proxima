@@ -4937,6 +4937,7 @@ dependencies = [
  "criterion",
  "hdrhistogram",
  "miniz_oxide",
+ "proxima-autograd",
  "proxima-build",
  "proxima-core",
  "proxima-gguf",
