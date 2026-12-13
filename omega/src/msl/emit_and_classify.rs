@@ -139,6 +139,26 @@ pub(super) fn render_cached_softmax_weights(
     Ok(source)
 }
 
+/// Metal's caller of [`render::top_fraction_select`]: the module preamble and the threadgroup
+/// width `lower` wrote onto the op from [`executes_for`]; an op `lower` never scheduled is refused.
+pub(super) fn render_top_fraction_select(
+    resolved: &BoundOp,
+    entry: &str,
+) -> Result<String, EmitError> {
+    let width = resolved
+        .reduce_width
+        .map(u64::from)
+        .ok_or(EmitError::MslLayoutRefused {
+            refusal: render::Refusal::NoSpelling("selection width"),
+        })?;
+    let mut source = String::new();
+    preamble(&mut source);
+    let kernel = render::top_fraction_select(&Msl, resolved, entry, width)
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+    source.push_str(&kernel);
+    Ok(source)
+}
+
 /// The op after [`lower`] under `numeric_policy` and Metal's [`executes_for`] the caller's
 /// `knobs`: the public emit entries take ops that may not have been lowered, so the reduce
 /// schedule the renderers read is written here once.

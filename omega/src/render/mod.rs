@@ -21,6 +21,7 @@ mod layout;
 mod leaf;
 mod reduce;
 mod refusal;
+mod selection;
 mod softmax_weights;
 
 #[cfg(all(
@@ -58,6 +59,7 @@ pub use reduce::{
     reduce_epilogue_value, reduce_epilogue_write, reduce_serial, scan,
 };
 pub use refusal::Refusal;
+pub use selection::top_fraction_select;
 pub use softmax_weights::cached_softmax_weights;
 #[cfg(all(test, any(feature = "cuda", feature = "wgpu-backend")))]
 pub(crate) use softmax_weights::sample_op as softmax_weights_sample_op;

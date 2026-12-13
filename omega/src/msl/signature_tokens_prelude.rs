@@ -275,7 +275,12 @@ pub(super) fn grid_threads_with_schedule(
             resolved.node,
             [*expert_count, resolved.extents.iter().product()],
         )?,
-        BoundOpKind::TopFractionSelect { .. } => SELECTION_THREADGROUP_WIDTH,
+        BoundOpKind::TopFractionSelect { .. } => resolved
+            .reduce_width
+            .map(u64::from)
+            .ok_or(EmitError::MslLayoutRefused {
+                refusal: render::Refusal::NoSpelling("selection width"),
+            })?,
         // One threadgroup per attention row, `width` lanes cooperating --
         // `render_cached_softmax_weights`'s own doc; `tiled_gemm_
         // threadgroup_width`'s sibling arm sets `width` as the threadgroup

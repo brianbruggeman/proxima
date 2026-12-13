@@ -504,6 +504,46 @@ impl Dialect for Msl {
     fn discard(&self, name: &str) -> Option<String> {
         Some(format!("(void){name};"))
     }
+
+    fn subgroup_position(&self, ty: &str, name: &str) -> Option<String> {
+        Some(format!("{ty} {name} [[simdgroup_index_in_threadgroup]]"))
+    }
+
+    fn lane_position(&self, ty: &str, name: &str) -> Option<String> {
+        Some(format!("{ty} {name} [[thread_index_in_simdgroup]]"))
+    }
+
+    fn atomic_type(&self, bytes: u8) -> Option<String> {
+        (bytes == 4).then(|| String::from("atomic_uint"))
+    }
+
+    fn atomic_load(&self, target: &str) -> Option<String> {
+        Some(format!("atomic_load_explicit(&{target}, memory_order_relaxed)"))
+    }
+
+    fn atomic_store(&self, target: &str, value: &str) -> Option<String> {
+        Some(format!(
+            "atomic_store_explicit(&{target}, {value}, memory_order_relaxed);"
+        ))
+    }
+
+    fn atomic_add(&self, target: &str, value: &str) -> Option<String> {
+        Some(format!(
+            "atomic_fetch_add_explicit(&{target}, {value}, memory_order_relaxed);"
+        ))
+    }
+
+    fn lane_prefix(&self, op: ScalarOp, value: &str) -> Option<String> {
+        matches!(op, ScalarOp::Add).then(|| format!("simd_prefix_exclusive_sum({value})"))
+    }
+
+    fn constant_expression(&self, ty: &str, name: &str, value: &str) -> Option<String> {
+        Some(format!("constexpr {ty} {name} = {value};"))
+    }
+
+    fn constant(&self, ty: &str, name: &str, value: &str) -> Option<String> {
+        Some(format!("const {ty} {name} = {value};"))
+    }
 }
 
 /// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without an integer

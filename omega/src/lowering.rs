@@ -347,6 +347,7 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
             *cached_key_rows,
         ),
         BoundOpKind::MoeTopK { .. } => return block_launch::moe_block_width(op, executes),
+        BoundOpKind::TopFractionSelect { .. } => return executes.selection_width,
         BoundOpKind::CachedAttention { .. } => {
             return block_launch::attention_block_width(op, executes);
         }

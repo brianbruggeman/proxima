@@ -37,6 +37,9 @@ pub enum Refusal {
     /// The shared block-quantize render was asked to render an op that is not a block quantize.
     #[error("the op is not a block quantize")]
     NotABlockQuantize,
+    /// The shared top-fraction-select render was asked to render another op.
+    #[error("the op is not a top fraction select")]
+    NotATopFractionSelect,
     /// The shared cached-softmax-weights render was asked to render another op.
     #[error("the op is not a cached softmax weights")]
     NotACachedSoftmaxWeights,

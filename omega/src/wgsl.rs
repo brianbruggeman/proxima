@@ -260,10 +260,13 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
             });
         }
         BoundOpKind::TopFractionSelect { .. } => {
-            return Err(EmitError::UnsupportedOpKind {
+            let refused = || EmitError::UnsupportedOpKind {
                 node: resolved.node,
                 kind: "top_fraction_select",
-            });
+            };
+            let width = resolved.reduce_width.map(u64::from).ok_or_else(refused)?;
+            render::top_fraction_select(&dialect, resolved, &entry, width)
+                .map_err(|_| refused())?
         }
         BoundOpKind::RoundBatchedReduce { .. } => {
             return Err(EmitError::UnsupportedOpKind {

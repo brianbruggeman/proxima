@@ -9680,8 +9680,14 @@ fn rank_select_entry_and_grid_follow_rows_and_keep_flag() {
         entry_name(&unioned, policy),
         "omega_top_fraction_select_r12_k1"
     );
+    let knobs = EmitKnobs::default();
+    assert!(
+        grid_threads(&plain, &[], policy, &knobs).is_err(),
+        "an op lower never scheduled has no selection width"
+    );
+    let scheduled = lowered(&plain, policy, &knobs);
     assert_eq!(
-        grid_threads(&plain, &[], policy, &EmitKnobs::default()).expect("grid resolves"),
+        grid_threads(&scheduled, &[], policy, &knobs).expect("grid resolves"),
         1024
     );
 }
@@ -9719,6 +9725,26 @@ fn rank_select_render_declares_four_passes() {
             .contains("device const float* keep_rows [[buffer(2)]]")
     );
     assert!(unioned.source.contains("device float* out [[buffer(3)]]"));
+}
+
+const TOP_FRACTION_GOLDEN_CASES: [(u64, bool); 3] = [(12, false), (12, true), (5000, true)];
+
+fn top_fraction_golden_path(rows: u64, has_keep_rows: bool) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/top_fraction_select")
+        .join(format!("r{rows}_k{}.msl", u8::from(has_keep_rows)))
+}
+
+#[test]
+fn rank_select_kernel_text_matches_the_recorded_golden() {
+    let policy = NumericPolicy::default();
+    for (rows, has_keep_rows) in TOP_FRACTION_GOLDEN_CASES {
+        let kernel = emit(&top_fraction_select_op(rows, has_keep_rows), policy)
+            .expect("selection kernel emits");
+        let path = top_fraction_golden_path(rows, has_keep_rows);
+        let golden = std::fs::read_to_string(&path).expect("golden is recorded");
+        assert_eq!(kernel.source, golden, "{}", path.display());
+    }
 }
 
 #[cfg(feature = "metal-grouped-gemm")]

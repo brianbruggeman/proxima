@@ -1000,6 +1000,10 @@ pub struct Executes {
     /// waves, so `lower` states that width on the op. A backend that sizes the block by
     /// `expert_count` itself leaves it `false` and its op carries no width it does not run.
     pub moe_block_rounds_to_wave: bool,
+    /// Threads per block a backend launches a top-fraction selection with, e.g. `Some(1024)`;
+    /// `None` when the backend does not run the kind. `lower` writes it onto the op's
+    /// `reduce_width`, the way a `MoeTopK` states its block.
+    pub selection_width: Option<u32>,
 }
 
 const _: () = assert!(HARDWARE_COUNT > 0 && HARDWARE_COUNT <= u32::BITS as usize);
@@ -1093,6 +1097,7 @@ impl Executes {
         attention_min_chunk_keys: None,
         moe_block_rounds_to_wave: false,
         attention_schedule: AttentionSchedule::NEUTRAL,
+        selection_width: None,
     };
 
     /// The unfused algebra only.
@@ -1145,6 +1150,7 @@ impl Executes {
         attention_min_chunk_keys: None,
         moe_block_rounds_to_wave: false,
         attention_schedule: AttentionSchedule::NEUTRAL,
+        selection_width: None,
     };
 
     #[must_use]
@@ -1198,6 +1204,7 @@ impl Executes {
             attention_min_chunk_keys: self.attention_min_chunk_keys,
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
+            selection_width: self.selection_width,
         }
     }
 
@@ -1252,6 +1259,7 @@ impl Executes {
             attention_min_chunk_keys: self.attention_min_chunk_keys,
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
+            selection_width: self.selection_width,
         }
     }
 
@@ -1307,6 +1315,7 @@ impl Executes {
             attention_min_chunk_keys: self.attention_min_chunk_keys,
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
+            selection_width: self.selection_width,
         }
     }
 
@@ -1363,6 +1372,7 @@ impl Executes {
             attention_min_chunk_keys: self.attention_min_chunk_keys,
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
+            selection_width: self.selection_width,
         }
     }
 
@@ -1418,6 +1428,7 @@ impl Executes {
             attention_min_chunk_keys: self.attention_min_chunk_keys,
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
+            selection_width: self.selection_width,
         }
     }
 
@@ -1812,6 +1823,16 @@ impl Executes {
         }
     }
 
+    /// Sets the threads per block a top-fraction selection launches with; `None` when the
+    /// backend does not run the kind.
+    #[must_use]
+    pub const fn with_selection_width(self, width: Option<u32>) -> Self {
+        Self {
+            selection_width: width,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -1907,6 +1928,7 @@ impl Executes {
             attention_min_chunk_keys: self.attention_min_chunk_keys,
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule,
+            selection_width: self.selection_width,
         }
     }
 
@@ -2106,6 +2128,10 @@ impl Executes {
             moe_block_rounds_to_wave: self.moe_block_rounds_to_wave
                 && other.moe_block_rounds_to_wave,
             attention_schedule: self.attention_schedule.intersect(other.attention_schedule),
+            selection_width: match (self.selection_width, other.selection_width) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
         }
     }
 

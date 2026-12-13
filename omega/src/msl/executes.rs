@@ -8,6 +8,7 @@ use proxima_tensor::{
 
 use super::EmitKnobs;
 use super::PACKED_ROWS_PER_GROUP;
+use super::SELECTION_THREADGROUP_WIDTH;
 use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
@@ -154,6 +155,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_attention(METAL_ATTENTION)
         .with_attention_schedule(knobs.attention_schedule)
         .with_wave_width(u32::try_from(crate::sized::SIMD_WIDTH).ok())
+        .with_selection_width(u32::try_from(SELECTION_THREADGROUP_WIDTH).ok())
         .with_stage_budget_bytes(Some(
             crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64,
         ))

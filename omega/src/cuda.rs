@@ -448,8 +448,16 @@ pub(crate) fn emit_on_target(
         BoundOpKind::CachedSoftmaxWeights { .. } => {
             render_cached_softmax_weights(target, resolved, &entry, grant)?
         }
+        BoundOpKind::TopFractionSelect { .. } => {
+            let refused = || EmitError::CudaUnsupportedOpKind {
+                node: resolved.node,
+                kind: form_refusal.unwrap_or(UNGRANTED_FORM_KIND),
+            };
+            let width = resolved.reduce_width.map(u64::from).ok_or_else(refused)?;
+            render::top_fraction_select(&Cuda { target }, resolved, &entry, width)
+                .map_err(|_| refused())?
+        }
         BoundOpKind::GatedDeltaNet { .. }
-        | BoundOpKind::TopFractionSelect { .. }
         | BoundOpKind::RoundBatchedReduce { .. }
         | BoundOpKind::ElementwiseTwin { .. } => {
             return Err(EmitError::CudaUnsupportedOpKind {

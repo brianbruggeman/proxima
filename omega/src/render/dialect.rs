@@ -577,4 +577,40 @@ pub trait Dialect {
     fn discard(&self, _name: &str) -> Option<String> {
         None
     }
+    /// The kernel parameter that declares `name` of type `ty` as the wave's index in its
+    /// workgroup, or `None` when the dialect has no such builtin.
+    fn subgroup_position(&self, _ty: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// The kernel parameter that declares `name` of type `ty` as the thread's lane in its wave,
+    /// or `None` when the dialect has no such builtin.
+    fn lane_position(&self, _ty: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// The type of a `bytes`-wide unsigned integer that is updated atomically, or `None` when the
+    /// dialect has none.
+    fn atomic_type(&self, _bytes: u8) -> Option<String> {
+        None
+    }
+    /// The expression reading the atomic `target` with no ordering beyond the barriers around it.
+    fn atomic_load(&self, _target: &str) -> Option<String> {
+        None
+    }
+    /// The statement writing `value` to the atomic `target`, with its terminator.
+    fn atomic_store(&self, _target: &str, _value: &str) -> Option<String> {
+        None
+    }
+    /// The statement adding `value` to the atomic `target`, with its terminator.
+    fn atomic_add(&self, _target: &str, _value: &str) -> Option<String> {
+        None
+    }
+    /// `value` summed (under `op`) across the lanes of the wave below this one, as one expression
+    /// each lane holds, or `None` when the dialect spells no such builtin for `op`.
+    fn lane_prefix(&self, _op: ScalarOp, _value: &str) -> Option<String> {
+        None
+    }
+    /// A compile-time constant `name` of type `ty` set to `value`, with its terminator.
+    fn constant_expression(&self, _ty: &str, _name: &str, _value: &str) -> Option<String> {
+        None
+    }
 }

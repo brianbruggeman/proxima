@@ -127,7 +127,6 @@ mod cached_attention_decode_split;
 mod cached_attention_flash_tiled;
 #[cfg(feature = "metal-attn-split-rows")]
 mod cached_attention_row_tiled;
-mod selection_render;
 #[macro_use]
 mod elementwise_reduce_core;
 #[macro_use]
@@ -256,7 +255,6 @@ pub use layout_render::device_row_store_dtype;
 use packed_row_blocked_ggml::*;
 use scaled_float_render::*;
 pub use scaled_float_render::{q4_0_unpack_msl, q5_0_unpack_msl, q5_1_unpack_msl, q8_0_unpack_msl};
-use selection_render::render_top_fraction_select;
 use tiled_gemm_cooperative_scan::*;
 #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 pub(crate) use wide_grid::fit_flat_width;
