@@ -21,11 +21,11 @@ use super::string_tensor::refuse;
 use super::{FoldState, LowerError, Value, attr_int, find_attr, lookup};
 use crate::messages::NodeProto;
 
-fn floats_of<'node>(node: &'node NodeProto<'_>, name: &str) -> &'node [ConstantLiteral] {
+pub(super) fn floats_of<'node>(node: &'node NodeProto<'_>, name: &str) -> &'node [ConstantLiteral] {
     find_attr(node, name).map_or(&[], |attribute| attribute.floats.as_slice())
 }
 
-fn refuse_post_transform(node: &NodeProto<'_>) -> Result<(), LowerError> {
+pub(super) fn refuse_post_transform(node: &NodeProto<'_>) -> Result<(), LowerError> {
     let named = find_attr(node, "post_transform").map_or(&b"NONE"[..], |attribute| attribute.s);
     if named.is_empty() || named == b"NONE" {
         return Ok(());
