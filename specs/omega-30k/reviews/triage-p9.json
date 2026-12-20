@@ -1,0 +1,22 @@
+{
+  "pass": 9,
+  "kind": "confirm",
+  "unnecessary": 0,
+  "insufficient": 0,
+  "result": {
+    "unnecessary": [],
+    "insufficient": [],
+    "notes": [
+      "The tripwire passed. git rev-parse --show-toplevel printed /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 and the branch was card/proximaomega-88. I ran the first two commands from the session cwd, which was already that worktree, without the cd prefix. Every later command was also read-only.",
+      "Check 1 passed. cat TASKS.md acceptance.sh cards/*.card.md | shasum -a 256 printed 5dee188a6e8b5d26215defa9fadd8e20b5b49148b57b0b55482866f9f9c6af6b, which matches the previous pass.",
+      "Check 2 passed. sh specs/omega-30k/acceptance.sh printed 'O1 open 310656 want <= 31500', 'O2 open n=0 added-minus-deleted=0', 'O3 open mac=[none] versailles=[none]', 'O4 open A=3388 B=2451 cfg-macro=97 C=2 proxima_cfg=43 surface-items=200 pub-use=17 pub-mod=34 pub-decls=1124 surface-diff-lines=none', 'O5 open compare=[none] tip-keys=[no O5-tip.tsv]', 'O6 open gate-rows=20 gate-ok=0 ...' and an extra line 'R14 open nextest-dead=4 alloc-files=3 c17-cell=0 unresolved-repo-cites=53'. Then EXIT=1. That is 6 of 6 O lines, all open, and a nonzero exit.",
+      "The script builds nothing. acceptance.sh:1-100 calls only git ls-files, git grep, git diff --numstat, git cat-file, grep, awk, wc and sed. 'cargo' appears only as the report label cargo-check-finished at :88. It would hand off to O5-compare.sh at :63 and check-rewrites.awk at :82, but neither ran: O5-base.tsv, O5-tip.tsv and rewrite-table.tsv are not in specs/omega-30k/, and grep found no cargo, rustc, make or build in either helper.",
+      "Check 3 passed. All 40 cards open with '---' on line 1 and close it between lines 37 and 53. Each of the 24 required keys (slotid, crumb, id, kind, title, stage, status, goal, epic, criteria, requires, worktree, artifacts, ac, acceptance_command, expected_count, area_expert, postmortem_expert, 'existing ir', 'shared lowering', size, risk, unknown, why_right) is a top-level key in every card's frontmatter. No card repeats a key, and every empty key is followed by a '  -' list. For example, card 89 has them at PROXIMAOMEGA-89.card.md:2-40.",
+      "Check 4 passed. The frontmatter id values run PROXIMAOMEGA-89 to PROXIMAOMEGA-128: 40 files for the 40 ids 89..128, with no gap and no duplicate. Every file name and crumb (ragd.tickets.proximaomega.<n>) agrees with its id.",
+      "PROXIMAOMEGA-88 (observation only, not counted under R15): acceptance.sh:87 expects 14 proxima-omega rows in scripts/feature-target-gate.sh, but the tip has 20. The card that changes the gate rows should settle this in its own Intake."
+    ],
+    "coverage": [],
+    "cards_read": 40,
+    "record_sha": "5dee188a6e8b5d26215defa9fadd8e20b5b49148b57b0b55482866f9f9c6af6b"
+  }
+}
