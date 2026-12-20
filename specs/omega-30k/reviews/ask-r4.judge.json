@@ -1,0 +1,66 @@
+{
+  "verdict": "NO",
+  "checked_cites": 108,
+  "findings": [
+    {
+      "section": "6 (O4) and 4 (leaf selection, line 205)",
+      "defect": "The spec's own tip design cannot reach O4 = 0. Two things keep matching the O4 pattern at the tip. First, section 4 keeps `emit_mlx_presence` in build.rs, and `omega/build.rs` sits inside the `'omega/*.rs'` pathspec. Second, the tip keeps the `std`, `instrument` and `train` tiers outside `leaf/`. The O4 pattern's `cfg\\((...|feature|...|proxima_)` alternative counts every `cfg(feature = ...)` and every `cfg(proxima_...)`.",
+      "evidence": "`git grep -nE \"$PAT\" -- omega/build.rs` hits `omega/build.rs:25` and `omega/build.rs:42`. The :42 line is `println!(\"cargo:rustc-check-cfg=cfg(proxima_mlx)\")`, and SPEC.md:205 keeps that function. `omega/src/lib.rs:52,60,62,116` are `#[cfg(feature = \"std\")]` and `:120,:131` are `#[cfg(feature = \"instrument\")]`. SPEC.md:211 keeps `omega/src/train.rs` at the top level. SPEC.md:255 builds with `--features std,...,instrument,train`. SPEC.md:199 says Counters is std tier. Re-running the base gives 4,010 lines in 309 files, which matches the spec.",
+      "fix": "Narrow the O4 cfg alternative to backend features and the leaf `proxima_*` cfgs, or exclude `omega/build.rs` and list the tier cfgs that are allowed. Then state the exact expected tip count for that pattern."
+    },
+    {
+      "section": "4 (public surface, line 188) vs 3 and paths-base.txt",
+      "defect": "The tip surface (44 types, about 50 fns, items <= 110) is not derived from the capability table. Kept items that consumers use are missing from the list, and several counts are wrong.",
+      "evidence": "Missing types: `CudaDeviceSnapshot`, which is the Out of `snapshot()` (SPEC.md:177; consumers read `graph_launches`, `graph_uploads` and `identity` per paths-base C13). `AttentionDispatchManifest` (consumers read 6 fields). `StepReply`, `DeviceKey`, `Binding` (a field type of `Rendered`), `msl::Codec`, `Grid2DForm`, `TiledGemmRejection`, `Target` (fields `language` and `word`) and `DispatchTimedOutcome`. AttentionVariant has 8 axis enums, not 7 (`omega/src/msl/signature_tokens_prelude.rs:1444-1460`; paths-base lists Decomposition, KvReuse, MmaPrecision, Prefetch, QueryParallelism, SimdgroupCount, SimdTopology and TileHeight). paths-base C24 has 27 `CapturedDispatch` methods that consumers call, not 8. For example `CapturedDispatch::time_gpu_sequence_split_ns` (proxima-model-interop/examples/dispatch_floor.rs:236), `floor_pipeline_resources` (:1029), `node_and_slot_keyed_barriers` (:988) and `time_gpu_chunk_sequences_ns` (examples/step_encode_bound.rs:186). Methods of kept types are not counted either, such as `PlanLease::generation`, `PlanRegistry::{new,register,retire}`, `OwnerConfig::layered`, `MathMode::for_numeric_policy` and `RuntimeConfig::{from_env,from_file,into_builder}`.",
+      "fix": "Generate the tip surface from the paths-base rows, one line per kept item with its row, and recount items, re-exports and modules from that list."
+    },
+    {
+      "section": "2 (scan claim, line 65) and 3 (completeness)",
+      "defect": "Line 65 claims s3 and s4 'cannot under-report a name that appears in a consumer'. A miss is easy to show. Enum variants and functions used as paths without parentheses are never scanned. s3 sees only `impl` at column 0 and `pub fn` at a 4-space indent (scan.sh:77,83), and s4 sees only `pub struct ... {` at column 0 (scan.sh:101). At least one item that consumers use is in no row.",
+      "evidence": "`GpuDriver::allocated_device_bytes` (`omega/src/backend.rs:289`) is used at `proxima-model-interop/examples/decode_gbps_baseline.rs:189` as `.and_then(GpuDriver::allocated_device_bytes)`. It is not in paths-base.txt, and C1's GpuDriver replacement list (SPEC.md:77) does not name it. Variants of imported omega types are also missing from paths-base: `Engine::Cpu` (examples/ouro_loopcd_lab/engine.rs:62, examples/loopcd_lab.rs:244), `StepOutcome::NeedResident` (cuda_async.rs:347), `PlanRegistryError::ServiceClosed` (cuda_async.rs:232), `KvPaddingPolicy::{Auto,Exact,Padded,from_sized}` (from_sized is at config.rs:562), `SelectionMode::{Configured,MinimumMeasuredWallTime}`, `DeviceOwnerError::{Closed,Driver,Registry,Stopped}`, `MetalError::{NoDevice,RouteCompactionMismatch,Tensor}` and `DispatchType::as_mtl`. These come from `git grep -hoE '(Engine|GpuDriver|...)::[A-Za-z_]+' -- proxima-model-interop examples tools` compared with paths-base using `comm -23`. scan.sh does reproduce exactly: a scratch run was byte-identical to paths-base.txt with UNMAPPED=0, and s1 227, s2 80, s3 97 and s4 180 all match.",
+      "fix": "Add a scan of `Type::Ident` over the type list that covers variants and function paths without parentheses. Allow indented impls. Remove the 'cannot under-report' sentence. Give `allocated_device_bytes` a row, C17 or `memory()`."
+    },
+    {
+      "section": "4 (device owner, lines 170 and 182)",
+      "defect": "The spec says 'one CreditGate over the seven verb bodies' and cites `CreditGateError::Closed(input)` at `:86`. That error comes from `CreditGate`'s `Pipe` impl. The impl wraps one inner pipe with `In = CreditInput<Inner::In>`. Seven verbs with seven different In types cannot share one gate through `Pipe::call` without a union input, and the union input is the `Command` enum the spec deletes.",
+      "evidence": "proxima-primitives/src/pipe/credit_gate.rs:72-79 is `impl<Inner> Pipe for CreditGate<Inner>` with `type In = CreditInput<Inner::In>`. A shared gate would go through `pub async fn acquire(&self, credits) -> Result<CreditLease, CreditAcquireError>` (:67), which yields `CreditAcquireError::Closed` and not `CreditGateError::Closed(input)`.",
+      "fix": "Have each verb body call `gate.acquire(1)` (:67) on the one gate, cite `CreditAcquireError::Closed` as the drain signal, and update the reply mapping."
+    },
+    {
+      "section": "4 (device owner, OwnerState and consumer rewrites)",
+      "defect": "The verb bodies the spec moves into omega's `Device` call consumer code and hold consumer state, and omega cannot depend on proxima-model-interop. The spec says `register()`'s body is `register_on_owner`, a proxima-model-interop function. The real owner state also holds more than `{ registry, opened }`. Where those bodies live, and how many lines they add to omega or to O2, is never stated.",
+      "evidence": "In `proxima-model-interop/src/cuda_async.rs`: :194 holds `driver: Option<omega::CudaDriver>`. :529 is `plans.register(OwnedRegistration { plan, blocks })`, so the registry holds `OwnedRegistration` and not `Plan`. :511 is `RegisteredPlan::Cuda(device)`, :482-483 plans HIP, and :876-887 calls `register_on_owner(...)` with a `#[cfg(test)]` fake. SPEC.md:170 gives `OwnerState { registry: PlanRegistry<Plan>, opened: bool }`.",
+      "fix": "Name the crate that owns each verb body. If omega owns them, count the moved lines in section 5 and O2 and make the registry slot type generic. If the consumer owns them, show how it plugs them into `Device` without a type that a pipe already expresses."
+    },
+    {
+      "section": "3 (C6) and 4 (Refit)",
+      "defect": "The CUDA refit has no place in `Refit::Symbols(&[u64])` for the numeric policy it takes today, and the spec does not say where the policy rides.",
+      "evidence": "`omega/src/backend.rs:2335-2338` is `refit_cuda_symbols(plan: &mut Plan, symbols: &[u64], numeric_policy: NumericPolicy)`. The consumer at `proxima-model-interop/src/generate/residency_caches.rs:6322` passes `numeric_policy`. SPEC.md:82 gives `Refit::{Symbols(&[u64]), Template(&[u64]), EncodedOutputs(..)}`.",
+      "fix": "Have `Symbols` carry the `NumericPolicy`, or cite the `Plan` field that stores it."
+    },
+    {
+      "section": "4 (consumer call site, lines 158-162)",
+      "defect": "The worked end-to-end rewrite does not type-check against the code it rewrites.",
+      "evidence": "`numeric_failure(format: &NumericFormat, error: NumericError)` is at `proxima-model-interop/src/generate/device_kv.rs:54`, but the rewritten call passes it the new `Error`. The enclosing `fn store_f32(&self, ...) -> Result<(), InteropError>` (device_kv.rs:425-430) is synchronous, so `.await` cannot appear in it.",
+      "fix": "Show how `Error` maps into `numeric_failure` (or what replaces it), and show where the sync/async boundary sits (`block_on` or an async `store_f32`). Do this as written code, which Risk 1 already depends on."
+    },
+    {
+      "section": "4 (Metal-only public types above the leaf)",
+      "defect": "Three kept public types have Metal-only internals: `CapturedDispatch`, `MetalStageTotals` and `Placed` (wrapping `PlacedBuffer`). They are kept as public data types or Plan methods outside `leaf/`. The spec does not say how a cuda-only build compiles or exports them without a `cfg(feature = \"metal\")` above the leaf, which O4 forbids.",
+      "evidence": "`omega/src/metal/execute_and_hazards.rs:1189` is `pub type PlacedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>`. `CapturedDispatch::time_gpu_ns(&self, batch) -> Result<f64, MetalError>` is at `metal/arena_encode_dispatch_finish.rs:3038`. SPEC.md:100 says CapturedDispatch 'stays a data type'. SPEC.md:211 puts no `capture` module outside `leaf/`.",
+      "fix": "Say where each type lives. Either make it backend-neutral, or export it from `leaf/` in a way that satisfies O4 with the cfg forms listed in O4."
+    },
+    {
+      "section": "6 (O2 and O6)",
+      "defect": "Three acceptance problems. First, the O2 command excludes `specs/omega-30k` and counts only commits with the trailer. That departs from the card's O2 (`git diff --numstat 86351f7bc HEAD -- . ':!omega'`), and the spec does not mark it as an amendment. Second, the feature renames break an existing gate row, and the gate-script edit and its O2 cost are not listed. Third, the O3 grep is tied to a 4-space indent.",
+      "evidence": "PROXIMAOMEGA-88.card.md:28 gives the card's O2 command. SPEC.md:248 is the trailer loop with `':!specs/omega-30k'`. SPEC.md:254 renames `wgpu-backend` to `wgpu` and `cuda-driver` to `cuda`. `scripts/feature-target-gate.sh:99` is the row `\"proxima-omega:cuda,wgpu-backend\"`, which the O6 gate runs.",
+      "fix": "Amend the card's O2 explicitly, or use the card's command. Add the feature-target-gate.sh row edits to the Cargo child card and to the O2 accounting. Make the O3 count independent of formatting, for example `CAPABILITIES.len()` printed by the cell test."
+    },
+    {
+      "section": "4 (Request) and 5 (sum check)",
+      "defect": "Two smaller gaps. `Submission`'s fourth field `attention_variant` is per plan and consumers read it, but it is missing from the `Request` field list and moves to per-config `Config.attention` without saying so. The section 5 kept-column sum check lists 16 terms for 15 rows (an extra `+ 0`).",
+      "evidence": "`omega/src/backend.rs:434-438` holds the `attention_variant` field, under a metal/macos cfg. paths-base C1 has `Submission.attention_variant`. SPEC.md:166 lists only `dispatch_type, command_buffer_chunks, decode_shaped`. SPEC.md:236 has the 16-term sum. Arithmetic re-checked: base 310,656, kept 26,120, cut 284,536, headroom 5,380.",
+      "fix": "Put `attention_variant` on `Request`, or state that per-plan variant selection becomes a `Config` per plan, and cite the consumer that sweeps variants (kv_scoreboard). Drop the extra term from the sum check."
+    }
+  ]
+}

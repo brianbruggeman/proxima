@@ -1,0 +1,54 @@
+{
+  "verdict": "NO",
+  "checked_cites": 92,
+  "findings": [
+    {
+      "section": "2 (consumer surface, NOT-OMEGA) and scan.sh (score c; r5 #10(1))",
+      "defect": "The NOT-OMEGA rule drops 7 lines that are omega's own items. SPEC.md:48 says every `Command::*` line is a consumer-local enum or std's Command, but 7 of the 20 are variants of omega's `device_owner::Command<Block>`, which the consumer imports and matches. Those 7 lines map to no capability, and surface-tip.txt has no Command item. Codec is also inconsistent: its 43 variant lines are NOT-OMEGA, yet surface-tip.txt:50 keeps `Codec` as a C11 tip type.",
+      "evidence": "I ran `bash specs/omega-30k/scan.sh <scratchpad>/paths-judge.txt`. It printed UNMAPPED=0 and 729 data lines, which match the committed paths-base.txt line for line (diff count 0). Row counts match SPEC.md:48. scan.sh:124 has `NOT-OMEGA ^(Command|Codec)::`. omega/src/device_owner.rs:465-491 defines `pub enum Command<Block> { Register, Step, Retire, Snapshot, ReleaseNames, ReleaseRanges, Shutdown }`. proxima-model-interop/src/cuda_async.rs:16-17 imports `omega::device_owner::{Command, ...}`, and :203-215 and :864-914 match all 7 variants. proxima-model-interop/src/cuda_async/prime_progress_tests.rs:16,77 also uses them. paths-base.txt:269 maps the import `device_owner::Command` to C14, but s5 `Command::{Register,Step,Retire,Snapshot,ReleaseNames,ReleaseRanges,Shutdown}` are NOT-OMEGA. Only 13 Command lines are consumer-local (tools/proxima-cli/src/main.rs:46 `enum Command`, plus `Command::new`). `omega::Codec` is a consumer path: lib.rs:217-218 re-exports it, and it is used at proxima-model-interop/src/serving_settings.rs:1938 and proxima-model-interop/examples/norm_variant_ab.rs:83.",
+      "fix": "Narrow the rule to the 13 consumer-local names (Apply, Call, Daemon, Describe, Explain, Load, Model, Pipeline, Replay, Serve, Tensor, Verify, new). Map the 7 variants to C14, which gives NOT-OMEGA 65 and C14 75. Either add the owner Command protocol to surface-tip.txt, or state that it moves to the consumer and count those lines under O2. For Codec, either keep `omega::Codec` as one of the 3 re-exports or have consumers rewrite to `proxima_numeric::codec::Codec`, and make scan.sh and surface-tip.txt agree."
+    },
+    {
+      "section": "6 O4 (score b; D1, r5 #1)",
+      "defect": "The O4 exit rule fails a passing tip. SPEC.md:174 says every command prints 0 at the tip and must exit 0 under pipefail, and SPEC.md:153 says the same. git grep exits 1 when it finds nothing, and pattern B's `grep -vE` exits 1 when it prints nothing. With pipefail, the clean tip state is therefore red.",
+      "evidence": "Under `set -o pipefail`, `git grep -nE 'zzqqnomatch_xyz' -- 'omega/*.rs' | wc -l` printed 0 with exit=1. The pattern B pipeline on a tier-only match also printed 0 with exit=1. The base outputs reproduce exactly: O1 `310656`, O2 `0 0`, O4 A `3388`, B `2239`, C `2` (omega/examples/q8_0_flat_gate.rs:255, omega/tests/format_matrix.rs:45), and `cfg(proxima_*)` `43`. omega/build.rs matches pattern A at :25, :42 and :245.",
+      "fix": "State the rule as: exit status 0 or 1 means the count is valid, and 2 or more is red. In acceptance.sh, capture git grep's status (for example `git grep -c ...; status=$?; [ $status -le 1 ]`) and treat an empty `grep -v` the same way. Replace the 'must exit 0' wording at SPEC.md:153 and :174."
+    },
+    {
+      "section": "6 O6 and 8 D8 (r5 #8)",
+      "defect": "The expected tip scan result cannot happen. SPEC.md:200 expects `UNMAPPED=0 and 729 mapped lines at the tip`. scan.sh removes duplicate entries in every scan, and the SPEC rewrites many distinct base entries into a few Device verbs, so a tip scan cannot produce 729 lines. The NOT-OMEGA and s2 lines (77) are not capability lines either.",
+      "evidence": "scan.sh:15, :59, :93, :114 and :119 all `sort -u`. C1 has 65 base entries (plan_named, plan_named_exact, plan_named_submitted, plan_named_with_config, ...), which SPEC.md:56 rewrites into `device.plan()` then `device.run()`. s5 only finds `Command::*` because `device_owner::Command` is imported (scan.sh:62, :117-119), so those lines disappear if the import goes.",
+      "fix": "Apply the 729 count to a committed base-to-tip rewrite table: one row per base line, each naming its tip item from surface-tip.txt and its row. Give the tip scan its own expected output: UNMAPPED=0 under tip rules, with every tip entry naming a surface-tip.txt item."
+    },
+    {
+      "section": "6 O5, O4, O6 (score b)",
+      "defect": "Not every acceptance command is in a fenced block, although the writer reported that every one is. The O5 scoreboard run and its sha check are inline prose. The `cfg(proxima_*)` count and the gate-row count are inline backticks.",
+      "evidence": "SPEC.md:188 has `scripts/guard-run.sh 1800 -- <kv_scoreboard> --out ... --backend <metal|cuda> --commit <sha>` and `shasum -a 256` inside the paragraph. SPEC.md:186 has `git grep -nE 'cfg\\((not\\()?proxima_' -- 'omega/*.rs' | wc -l` inline, and SPEC.md:200 has `grep -n '\"proxima-omega:' scripts/feature-target-gate.sh` inline. Both counts reproduce, as 43 and 20 rows at :96-111, :127, :148-150.",
+      "fix": "Put the O5 command for each host (Mac and versailles) in a fenced sh block, with the binary paths filled in and the sha check included. Fence the two count commands, each with its base output beside it."
+    },
+    {
+      "section": "4 Request (score d; R11, D4)",
+      "defect": "Request does not keep every per-plan setting the consumer passes today: `has_output_placements` is missing. The scan cannot see it, because s4 only records `.field` reads, not struct-literal writes. Separately, the HIP-versus-CUDA choice is a backend selector on the shared Request, while SPEC.md:114 and :116 say the Device fixes the leaf. The SPEC does not say that only the leaf reads this field.",
+      "evidence": "omega/src/metal/configured.rs:38 is `pub has_output_placements: bool`, and :70 reads it to choose the placed path. The consumer sets it per plan at proxima-model-interop/src/generate/residency_caches.rs:5899, the line just before the :5900 `fuse_cached_attention` that SPEC.md:114 cites. The Request list at SPEC.md:114 and surface-tip.txt:5 do not include it. scan.sh:96-114 (s4) matches only `.field`. The HIP choice today is `selects_hip(runtime)` calling `omega::backend::hip::shared::plan` at proxima-model-interop/src/cuda_async.rs:481-486.",
+      "fix": "Add `has_output_placements` to Request with its cite, or derive it from the output placements in RunIn. Add a scan for struct-literal fields of omega types and re-run it. State that the HIP/CUDA field is a dialect selector read only inside `omega/src/leaf/cuda`, so nothing above the leaf branches on it."
+    },
+    {
+      "section": "4 built-from table and public surface (scores d, e)",
+      "defect": "`RunIn` appears in the `run` and `timing` signatures but has no built-from row and no surface-tip.txt line, so the tip count of 183 leaves it out. D4 relies on `FanIn` without citing it.",
+      "evidence": "`RunIn` appears only at SPEC.md:96-97, and grep finds no RunIn line in surface-tip.txt. Its source, `execute_plan_named_with_resident_names(plan, named, resident_names, expert_sources)` at omega/src/backend.rs:2090-2095, is cited only in C8 (SPEC.md:63). `FanIn` is defined at proxima-primitives/src/pipe/fan_in.rs:171 with `const N: usize` sources, and SPEC.md:227 does not cite it. The O7 counts reproduce: 1124 items, 1164 with ffi, 17 re-exports, `omega/src/lib.rs:34` modules, and surface-tip F 8, K 6, M 110, T 55, items 179, with 41 `Device::` lines. The arithmetic also checks: the section 2 classes sum to 310,656 and each class re-measures; the section 5 kept column sums to 26,120 and the cut column to 284,536, leaving 5,380 headroom.",
+      "fix": "Add a RunIn row to the built-from table citing backend.rs:2090-2095, and add RunIn to surface-tip.txt (count 184, still within the 200 bound). Cite fan_in.rs:171 in D4 and say how a fixed-N FanIn yields the minimum-measured-wall-time candidate and fills CandidateMeasurement."
+    },
+    {
+      "section": "8 D10 and the cites (score a; r5 #10 items 6, 8, 9, 10)",
+      "defect": "D10 says the r5 #10 cites are fixed, but four of its sub-items are neither fixed nor carried as named open behaviours.",
+      "evidence": "(8) surface-tip.txt:11 still says '13 statics and 16 readers of C17', while SPEC.md:72 says 17. (6) surface-tip.txt:167 still tags `build_optimizer_step` 'free fn, consumer-called', while SPEC.md:118 says it has no consumer outside omega/. (9) SPEC.md:48 cites `proxima-model-interop/examples/decode_performance_lab.rs:414`, a file that does not exist; `git ls-files` gives `examples/decode_performance_lab.rs`, where :414 is `Command::new(command)`. (10) The SPEC.md:124 layout names 12 modules (config, capability, plan, lower, identity, error, render, leaf, ffi, device, sized, train), against the 'modules <= 8' bound at SPEC.md:118 and :209, without saying which are `pub mod`. The 3 allowed re-exports are never named, although surface-tip.txt:50 keeps `Codec`, which proxima_numeric defines (omega/src/lowering.rs:10). Also, SPEC.md:3 is headed 'revision 7' while this review was asked for revision 6.",
+      "fix": "Correct surface-tip.txt:11 and :167 and the SPEC.md:48 path. List by name the pub modules (8 or fewer) and the re-exports (3 or fewer). Move anything still unresolved into D10 as a named behaviour with S10."
+    },
+    {
+      "section": "4 variants as config and 6 O4 pattern B (score d; D2, D5)",
+      "defect": "O4 pattern B must count 0 at the tip, but three non-tier features have no stated fate: `alloc-count`, `test-support` and `mlx-gdn`. D2's list of renamed gate rows also leaves out row :102.",
+      "evidence": "SPEC.md:120 and D5 (SPEC.md:228) name only the 18 `metal-*` features and the 7 variant features. `feature = \"test-support\"` gates omega/src/msl/cached_attention_render.rs:3, :901, :967, :1051, :1065, :1106, omega/src/msl/emit_and_classify.rs:2696 and omega/src/msl/mod.rs:220, :263, :283. `alloc-count` gates omega/src/msl/tests.rs:9346 and the zero-allocation tests omega/tests/{attn_single_row_alloc_count,named_placement_alloc_count,plan_pipeline_alloc_count}.rs. `mlx-gdn` passes through at proxima-model-interop/Cargo.toml:154. In total 14 such cfg lines are in omega/*.rs, and gate row scripts/feature-target-gate.sh:102 is `instrument,alloc-count,metal-attn-variants`.",
+      "fix": "Give each feature a fate. `alloc-count` folds into the instrument tier, or into a cell assertion that keeps the zero-allocation checks. `test-support` becomes `cfg(test)` or a capability.rs item. `mlx-gdn` becomes the mlx leaf feature. List the tip form of row :102 in D2."
+    }
+  ]
+}
