@@ -21,6 +21,7 @@ bumpalo = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 chacha20 = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
+crc32fast = { version = "1.5.0", default-features = false, optional = true }
 futures = { workspace = true, optional = true, features = ["std"] }
 hashbrown = { version = "0.17.1", optional = true }
 heapless = { workspace = true, optional = true }
@@ -28,6 +29,7 @@ hkdf = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 httparse = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
+miniz_oxide = { version = "0.9.1", default-features = false, optional = true }
 proxima-codec = { workspace = true, features = ["alloc"], optional = true }
 proxima-core = { workspace = true, features = ["alloc"], optional = true }
 proxima-macros = { workspace = true, optional = true }
@@ -361,6 +363,14 @@ quic-mock-tls = ["quic-alloc"]
 # real-world TLS providers (rustls, ring) that hide raw AEAD bytes
 # behind trait objects.
 quic-tls-rustls = ["quic-alloc", "quic-std", "dep:rustls", "dep:webpki-roots"]
+
+gzip = [
+    "link-alloc",
+    "dep:proxima-primitives",
+    "dep:miniz_oxide",
+    "dep:crc32fast",
+    "dep:thiserror",
+]
 
 [dev-dependencies]
 amq-protocol = { workspace = true }

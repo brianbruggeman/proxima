@@ -272,6 +272,16 @@ pub const INVENTORY: &[ProtocolEntry] = &[
         last_result: "",
     },
     ProtocolEntry {
+        module: "gzip",
+        protocol: "gzip (RFC 1952)",
+        kind: "protocol",
+        feature: "gzip",
+        transport: "",
+        bench: "",
+        status: "codec",
+        last_result: "",
+    },
+    ProtocolEntry {
         module: "codec_pipe",
         protocol: "codec to Pipe adapter",
         kind: "support",

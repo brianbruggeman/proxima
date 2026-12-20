@@ -43,6 +43,8 @@ pub mod csv;
 pub mod dns;
 #[cfg(feature = "grpc_framing")]
 pub mod grpc_framing;
+#[cfg(feature = "gzip")]
+pub mod gzip;
 #[cfg(feature = "hpack")]
 pub mod hpack;
 #[cfg(feature = "http1_codec")]
