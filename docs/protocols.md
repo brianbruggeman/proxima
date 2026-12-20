@@ -42,5 +42,7 @@ added without a row.
 | virtio | `virtio` | `virtio` | tools/proxima-vm |  | codec |  |
 | process protocol | `process` | `process` | proxima-process |  | codec |  |
 | PROXY protocol | `proxy_protocol` | `proxy_protocol` | proxima-listen |  | codec |  |
+| CSV (RFC 4180) | `csv` | `csv` |  |  | codec |  |
+| gzip (RFC 1952) | `gzip` | `gzip` |  |  | codec |  |
 | codec to Pipe adapter | `codec_pipe` | `codec-pipe` |  |  | support |  |
 | QUIC/TCP time | `time` | `quic, tcp` |  |  | support |  |

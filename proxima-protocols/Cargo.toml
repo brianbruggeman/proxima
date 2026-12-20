@@ -417,6 +417,10 @@ required-features = ["dns-codec-trait"]
 name = "dns_tcp_no_alloc_walkthrough"
 required-features = ["dns-codec-trait"]
 
+[[example]]
+name = "gzip_csv_records"
+required-features = ["csv", "gzip"]
+
 [[bench]]
 name = "bench_nvme_codec"
 harness = false

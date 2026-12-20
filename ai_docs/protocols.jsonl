@@ -22,5 +22,7 @@
 {"protocol":"virtio","module":"virtio","kind":"protocol","feature":"virtio","transport":"tools/proxima-vm","bench":"","status":"codec","last_result":""}
 {"protocol":"process protocol","module":"process","kind":"protocol","feature":"process","transport":"proxima-process","bench":"","status":"codec","last_result":""}
 {"protocol":"PROXY protocol","module":"proxy_protocol","kind":"protocol","feature":"proxy_protocol","transport":"proxima-listen","bench":"","status":"codec","last_result":""}
+{"protocol":"CSV (RFC 4180)","module":"csv","kind":"protocol","feature":"csv","transport":"","bench":"","status":"codec","last_result":""}
+{"protocol":"gzip (RFC 1952)","module":"gzip","kind":"protocol","feature":"gzip","transport":"","bench":"","status":"codec","last_result":""}
 {"protocol":"codec to Pipe adapter","module":"codec_pipe","kind":"support","feature":"codec-pipe","transport":"","bench":"","status":"support","last_result":""}
 {"protocol":"QUIC/TCP time","module":"time","kind":"support","feature":"quic, tcp","transport":"","bench":"","status":"support","last_result":""}
