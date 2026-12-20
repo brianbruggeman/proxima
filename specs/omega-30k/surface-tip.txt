@@ -1,0 +1,202 @@
+# PROXIMAOMEGA-88 tip public surface, one line per kept item. columns: item|kind (T type, M method, F free fn, K const)|row|built from (base file:line)
+# count: awk -F"|" '!/^#/{k[$2]++; n++} END{for(x in k) print x, k[x]; print "items", n}' specs/omega-30k/surface-tip.txt
+Device|T|C1|backend::Plan backend.rs:778, GpuDriver :234, MetalContext metal/metal_context.rs:40
+Config|T|C15|RuntimeConfig config.rs:23 absorbing OwnerConfig knobs, EmitKnobs msl/emit_knobs.rs:56, kernel_cache_config.rs
+Request|T|C1|PlanInputs backend.rs:474, PlacedPlanOptions metal/configured.rs:34 (incl. has_output_placements :38), Submission backend.rs:425 (dispatch_type, command_buffer_chunks, decode_shaped, attention_variant); dense_mma_input_layout, wavefront_schedule, numeric_policy, exact, activation_storage, config override, fuse_cached_attention, dialect selector (HIP or CUDA, read only inside leaf/cuda)
+Lowered|T|C1|bind_plan.rs:498
+RunIn|T|C1|execute_plan_named_with_resident_names(plan, named, resident_names, expert_sources) backend.rs:2090-2095, input/output placements with byte offsets, overlap callback, capture_step
+Rendered|T|C11|msl::Kernel, CudaKernel cuda.rs:149, WgslKernel wgsl.rs:127
+Launch|T|C11|GridSpec, CudaGridSpec
+Plan|T|C1|backend::Plan backend.rs:778, metal::Plan, CudaPlan, WgpuPlan, CpuPlan, HipPlan
+Placed|T|C4|PlacedBuffer metal/execute_and_hazards.rs:1189
+Counters|T|C17|the 13 statics and 17 readers of C17
+Error|T|C19|BackendError backend.rs:649, EmitError, MetalError, WgpuError, CudaDriverError, BlockContractError, DeviceOwnerError device_owner.rs:329, PlanRegistryError
+Carry|T|C5|carry_cuda_rows backend.rs:3270 family
+Map|T|C9|register_checkpoint_mapping, register_expert_mapping backend.rs:2525, mark_resident :2177
+Refit|T|C6|refit_symbols backend.rs:2306, prime_row_template, set_encoded_outputs
+CapturedDispatch|T|C24|metal/arena_encode_dispatch_finish.rs:2082
+ResidencyGuard|T|C14|MetalContextGuard metal/metal_context.rs:203
+PlanLease|T|C14|device_owner.rs data type, unchanged
+PlanRegistry|T|C14|device_owner.rs data type, unchanged
+RegisterRequest|T|C14|device_owner.rs data type, unchanged
+Frame|T|C14|device_owner.rs data type, unchanged
+StepReply|T|C14|device_owner.rs data type, unchanged
+StepOutcome|T|C14|device_owner.rs data type, unchanged
+ResidentRef|T|C14|device_owner.rs data type, unchanged
+DeviceKey|T|C14|device_owner.rs data type, unchanged
+MathMode|T|C15|unchanged value type
+SelectionMode|T|C10|unchanged value type
+KvPaddingPolicy|T|C7|unchanged value type
+DenseMmaInputLayout|T|C7|unchanged value type
+OwnerConfig|T|C14|unchanged value type
+DispatchType|T|C3|unchanged value type
+TrainConfig|T|C20|unchanged value type
+AttentionVariant|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionDecomposition|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionKvReuse|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionMmaPrecision|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionPrefetch|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionQueryParallelism|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionSimdgroupCount|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionSimdTopology|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionTileHeight|T|C10|msl/signature_tokens_prelude.rs:1444-1460
+AttentionDispatchManifest|T|C10|report data, unchanged
+DispatchTimedOutcome|T|C16|report data, unchanged
+Snapshot|T|C13|report data, unchanged
+OpGpuTiming|T|C16|report data, unchanged
+StageTotals|T|C16|report data, unchanged
+SystemMemoryFacts|T|C16|report data, unchanged
+CandidateMeasurement|T|C2|report data, unchanged
+Binding|T|C11|emit data, unchanged (Target absorbs EmitDevice)
+Grid2DForm|T|C12|emit data, unchanged (Target absorbs EmitDevice)
+TiledGemmRejection|T|C12|emit data, unchanged (Target absorbs EmitDevice)
+Target|T|C13|emit data, unchanged (Target absorbs EmitDevice)
+TrainSchedule|T|C20|train.rs
+TrainingProgram|T|C20|train.rs
+TrainingStep|T|C20|train.rs
+Device::open|M|C1|section 4 verb
+Device::facts|M|C1|section 4 verb
+Device::lower|M|C1|section 4 verb
+Device::render|M|C1|section 4 verb
+Device::plan|M|C1|section 4 verb
+Device::run|M|C1|section 4 verb
+Device::timing|M|C1|section 4 verb
+Device::alloc|M|C1|section 4 verb
+Device::read|M|C1|section 4 verb
+Device::write|M|C1|section 4 verb
+Device::zero|M|C1|section 4 verb
+Device::copy|M|C1|section 4 verb
+Device::refit|M|C1|section 4 verb
+Device::carry|M|C1|section 4 verb
+Device::map|M|C1|section 4 verb
+Device::pads_kv|M|C1|section 4 verb
+Device::counters|M|C1|section 4 verb
+Device::memory|M|C1|section 4 verb
+Device::snapshot|M|C1|section 4 verb
+Device::release_names|M|C9|release by names or byte ranges, preserving both Command variants
+Device::warm|M|C1|section 4 verb
+Device::activate|M|C1|section 4 verb
+Plan::arena_peak_bytes|M|C23|metal/device_buffers_arena_plan.rs
+Plan::arena_slot_bytes|M|C23|metal/device_buffers_arena_plan.rs
+Plan::arena_slot_count|M|C23|metal/device_buffers_arena_plan.rs
+Plan::arena_transient_buffer_id|M|C23|metal/device_buffers_arena_plan.rs
+Plan::bound_symbols|M|C23|metal/device_buffers_arena_plan.rs
+Plan::dispatch_type|M|C23|metal/device_buffers_arena_plan.rs
+Plan::kernel_grids|M|C23|metal/device_buffers_arena_plan.rs
+Plan::math_mode|M|C23|metal/device_buffers_arena_plan.rs
+Plan::numeric_policy|M|C23|metal/device_buffers_arena_plan.rs
+Plan::arena_allocated_bytes|M|C17|metal/device_buffers_arena_plan.rs
+Plan::kernel_keys|M|C17|metal/device_buffers_arena_plan.rs
+Plan::shape_footprint|M|C17|metal/device_buffers_arena_plan.rs
+Plan::command_buffer_chunks|M|C3|metal/device_buffers_arena_plan.rs
+Plan::set_encoder_split_at|M|C3|metal/device_buffers_arena_plan.rs
+Plan::set_math_mode|M|C3|metal/device_buffers_arena_plan.rs
+Plan::pads_kv_safely|M|C7|Plan accessor
+Plan::report|M|C2|Plan accessor
+Plan::executes|M|C1|Plan accessor
+Plan::row_template_verdict|M|C6|Plan accessor
+Plan::rejoin_transient|M|C17|Plan accessor
+CapturedDispatch::bound_buffer_bytes|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::bound_buffer_bytes_at|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::bound_buffer_bytes_full|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::buffer_binding_count|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::describe_buffers|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::dynamic_threadgroup_bytes|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::floor_pipeline_resources|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::node_and_slot_keyed_barriers|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::node_keyed_barriers|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::pipeline_identity|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::pipeline_resources|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::poison_bound_buffer|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::prepass_only|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::recorded_barriers|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::replay_output_elements|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::threadgroup_count|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::time_gpu_chunk_sequences_ns|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::time_gpu_noop_sequence_ns|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::time_gpu_ns|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::time_gpu_sequence_barriered_ns|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::time_gpu_sequence_ns|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::time_gpu_sequence_split_ns|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::with_kernel_variant|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::with_narrowed_buffers|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::with_pipeline_of|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::with_threadgroup_launch|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+CapturedDispatch::without_prepass|M|C24|metal/arena_encode_dispatch_finish.rs:2622 impl
+Config::facts|M|C15|RuntimeConfig::facts
+Config::builder|M|C15|RuntimeConfig::builder
+Config::from_env|M|C15|RuntimeConfig::from_env
+Config::from_file|M|C15|RuntimeConfig::from_file
+Config::into_builder|M|C15|RuntimeConfig::into_builder
+OwnerConfig::layered|M|C14|owner_config.rs
+MathMode::for_numeric_policy|M|C15|metal/pipeline_buffers_upload.rs
+DenseMmaInputLayout::apply_to|M|C7|config.rs:167
+DenseMmaInputLayout::explicit|M|C7|config.rs:167
+KvPaddingPolicy::resolves|M|C7|config.rs:553
+KvPaddingPolicy::from_sized|M|C7|config.rs:562
+PlanLease::generation|M|C14|device_owner.rs:32
+PlanRegistry::new|M|C14|device_owner.rs:80
+PlanRegistry::register|M|C14|device_owner.rs:80
+PlanRegistry::retire|M|C14|device_owner.rs:80
+Frame::clear|M|C14|device_owner.rs:306
+ResidencyGuard::clear|M|C14|metal/metal_context.rs:203
+cpu_step_binder|F|C1|free fn, consumer-called
+cpu_step_plan|F|C1|free fn, consumer-called
+Device::discard_checkpoint_mmap_range|M|C9|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::checkpoint_mmap_resident_pages|M|C9|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::page_size|M|C9|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::weight_family|M|C9|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::time_empty_command_buffer_gpu_ns|M|C16|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::flush_gpu_caches|M|C16|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::take_captured_dispatches|M|C16|leaf verb, Refused where the leaf is not compiled (was a free fn)
+cached_attention_key_codec_for|F|C11|free fn, consumer-called
+device_row_store_dtype|F|C11|free fn, consumer-called
+cached_attention_kv_codecs_for|F|C12|free fn, consumer-called
+cached_attention_row_tiled_reads|F|C12|free fn, consumer-called
+Device::diagnose_tiled_gemm_block|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::block_unpack_msl|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::readable_block_layout|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::readable_scalar_cache|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::layout_load_msl|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::layout_store_msl|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::inspect_attention_variant|M|C10|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::pack_uniforms_for|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::pipeline_for|M|C12|leaf verb, Refused where the leaf is not compiled (was a free fn)
+Device::probe_bound_graph|M|C13|leaf verb, Refused where the leaf is not compiled (was a free fn)
+build_optimizer_step|F|C20|free fn, no consumer outside omega/ (driven by tests/training_step_parity.rs)
+sized::DENSE_TILED_MIN_TOKENS|K|C15|sized.rs
+sized::KV_WINDOW_COMPACTION_GRANULE_ROWS|K|C15|sized.rs
+sized::LOAD_TIME_FIT_ARENA_ALLOWANCE_BYTES|K|C15|sized.rs
+sized::LOAD_TIME_FIT_ARENA_BYTES_PER_PREFILL_ROW|K|C15|sized.rs
+sized::LOAD_TIME_FIT_OS_HEADROOM_BYTES|K|C15|sized.rs
+sized::TILED_GEMM_MIN_TOKENS|K|C15|sized.rs
+Device::alloc_over|M|C4|unsafe constructor over caller memory, allocate_placed_buffer_over metal/execute_and_hazards.rs:1229, body in leaf/
+Plan::refit_counters|M|C6|cuda_refit_counters backend.rs:2353, per plan, typed as [u64; 5]
+Plan::kernel_identities|M|C17|cuda_kernel_identities backend.rs:2408, per plan, Option<Vec<String>>
+execute_registered_plan|F|C14|device_owner.rs:211, kept as is (synchronous FnOnce over &mut Plan)
+PlanRegistry::begin_job|M|C14|device_owner.rs:126
+PlanRegistry::resolve_job_mut|M|C14|device_owner.rs:148
+PlanRegistryError|T|C19|device_owner.rs, kept: Stale, ServiceClosed, OwnerStopped are matched by consumers (residency_caches.rs:6990, cuda_async.rs:232-233)
+Config::targets|M|C13|the targets a cell or Device::open may open
+Command|T|C14|device_owner::Command<Block> device_owner.rs:465-491, 7 variants, matched by consumers (cuda_async.rs:203-215,864-914)
+DeviceHandle|T|C14|device_owner.rs:783
+DeviceHandle::key|M|C14|device_owner.rs:804
+DeviceHandle::new|M|C14|device_owner.rs:799
+DeviceHandle::register|M|C14|device_owner.rs:820
+DeviceHandle::release_names|M|C14|device_owner.rs:863
+DeviceHandle::retire|M|C14|device_owner.rs:850
+DeviceHandle::shutdown|M|C14|device_owner.rs:873
+DeviceHandle::snapshot|M|C14|device_owner.rs:859
+DeviceHandle::step|M|C14|device_owner.rs:832
+Completion|T|C14|device_owner.rs:372
+Completion::new|M|C14|device_owner.rs:380
+Completion::wait|M|C14|device_owner.rs:399
+run_owner|F|C14|device_owner.rs:275
+OwnerFlow|T|C14|device_owner.rs:263
+PlanJobLease|T|C14|device_owner.rs:76
+CompletionSender|T|C14|device_owner.rs:429
+CompletionSender::complete|M|C14|device_owner.rs:436
+Capability|T|C1-C24|planned capability.rs, S1 table and iterator
+Outcome|T|C1-C24|planned capability.rs, S1 table and iterator
+CAPABILITIES|K|C1-C24|planned capability.rs, S1 table and iterator
+cells|F|C1-C24|planned capability.rs, S1 table and iterator
