@@ -262,6 +262,16 @@ pub const INVENTORY: &[ProtocolEntry] = &[
         last_result: "",
     },
     ProtocolEntry {
+        module: "csv",
+        protocol: "CSV (RFC 4180)",
+        kind: "protocol",
+        feature: "csv",
+        transport: "",
+        bench: "",
+        status: "codec",
+        last_result: "",
+    },
+    ProtocolEntry {
         module: "codec_pipe",
         protocol: "codec to Pipe adapter",
         kind: "support",

@@ -250,6 +250,9 @@ http1_codec-frame-pipe = [
 # `websocket_frame-frame-pipe`, ...).
 codec-pipe = ["link-alloc", "dep:proxima-primitives", "proxima-primitives/alloc", "dep:proxima-codec", "dep:bytes"]
 
+csv = ["link-alloc", "dep:proxima-codec", "dep:thiserror"]
+csv-frame-pipe = ["csv", "codec-pipe"]
+
 # Sans-IO HTTP/2 codec — extracted from proxima-h2-codec. The BASE
 # feature is the tier-3 floor (bare no_std + no alloc, the per-stream
 # RFC 7540 §5 state machine); `http2_codec-alloc` widens it. See the

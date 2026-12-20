@@ -37,6 +37,8 @@ pub mod amqp;
 /// while `OwnFrame`/`Incomplete` stay per-codec.
 #[cfg(feature = "codec-pipe")]
 pub mod codec_pipe;
+#[cfg(feature = "csv")]
+pub mod csv;
 #[cfg(feature = "dns")]
 pub mod dns;
 #[cfg(feature = "grpc_framing")]
