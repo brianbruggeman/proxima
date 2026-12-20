@@ -1,0 +1,53 @@
+---
+slotid: pending
+crumb: ragd.tickets.proximaomega.95
+id: PROXIMAOMEGA-95
+kind: task
+title: device verbs for alloc, read, write, carry, refit, map, counters and timing replace the free functions
+goal: PROXIMAOMEGA-88 O4 (one api; backend free functions reached only through Device)
+criteria: O4, O3
+requires: PROXIMAOMEGA-92
+artifacts:
+  - the 3 release_resident_ranges consumer lines (proxima-model-interop/src/generate/mod.rs:118, generate/load_model.rs:1230, cuda_async.rs:905 inside the Command::ReleaseRanges arm at :903, re-pointed if card 96 changes the variant) rewritten onto release_names
+  - Device verbs alloc, alloc_over, read, write, zero, copy, carry, map, release_names (one verb, names or byte ranges, surface-tip.txt:76), refit, timing, counters (C3-C9, C16, C17, C23)
+  - omega/src/op_timing.rs 74, backend/stage_totals.rs 134, resident_identity.rs 334, gpu_runtime.rs 441 deleted; metal/mod.rs 581 stays until the Metal pipeline card
+  - generate/device_kv.rs:425-430 store_f32 type-checks with block_on(device.write(buffer).call(..)) (D11)
+  - allocate_placed_buffer_over stays an unsafe constructor device.alloc_over() (arch_data_baseline.rs:2349); cuda_refit_counters [u64; 5] and cuda_kernel_identities Option<Vec<String>> stay per plan and typed (D3b)
+  - one private Handle enum in leaf/; CapturedDispatch, StageTotals, Placed compile cuda-only (D12); stubs Refused in leaf/mod.rs (D6)
+ac:
+  - (a) capability lines as S1 unchanged on Mac and Versailles.
+  - (b) for Carry, Map, Refit, Counters both call sites are written before the type is kept (D6).
+  - (c) O5: Mac 24 re-measured (timing, counters, placed io are hot).
+  - (d) C17 counters: the Counters type exposes the allocation counters (allocated_device_bytes, plan_arena_allocated_bytes, current_allocated_size; SPEC.md:72) that cell c17_alloc_counts of card 110 reads; the worker greps each name in omega/src and prints at least 1 hit per name.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
+acceptance_command: OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?
+expected_count: the command prints EXIT=0; specs/omega-30k/cells-mac.txt (written by cells() when OMEGA_CELLS_OUT is set) holds exactly the line `capabilities=24  cells host=mac cpu=5 metal=20 cuda=0 wgpu=8 coreml=1 mlx=1 hip-listed=0 nodevice=0 passed=35 failed=0` (grep -cxF prints 1); specs/omega-30k/val-mac.log holds the line `SUMMARY  passed=1 failed=0` (two spaces, cargo val --output plain)
+existing ir: omega/src/backend/stage_totals.rs, omega/src/op_timing.rs, resident_identity.rs, gpu_runtime.rs
+shared lowering: none; verbs sit on the Device from the api card
+unknown: understood
+why_right: risk medium; the verbs are hot (timing, counters, placed io) so O5 Mac 24 gates the commit
+epic: PROXIMAOMEGA-88
+worktree: /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 (shared epic worktree)
+stage: todo
+status: open
+area_expert: omega-ir-expert
+postmortem_expert: postmortem
+size: small
+risk: med
+bound_minutes: 20
+worker_tier: sonnet
+base: the sha of the previous card landed on main; its omega/ line count is written here before dispatch
+---
+Slice S7 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPEC.md rev 8 (git blob 7d2fec9d1152ff10452119fc75faa87a979a92b8, the on-disk text TASKS.md was cut from). Trailer on every commit: Epic: PROXIMAOMEGA-88.
+
+## Lines
+- removed: 983 (measured at base 86351f7bc unless TASKS marks it derived)
+- added: 600 (estimate; the slice's own count replaces it)
+- consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 147 (144 omega::metal:: lines, derived, plus 3 release_resident_ranges lines)
+- omega/ lines after this slice: 292,505 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,156
+
+## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
+
+**S7 device verbs.** Free functions C3-C9, C16, C17, C23 onto `Device` verbs (`alloc`, `alloc_over`, `read`, `write`, `zero`, `copy`, `carry`, `map`, `release_names` for names or ranges, `refit`, `timing`, `counters`). Owns: D6 (stubs `Refused` in `leaf/mod.rs`; for `Carry`, `Map`, `Refit`, `Counters` both call sites are written before the type is kept; capture is per run, S4), D11 (`store_f32` at `generate/device_kv.rs:425-430` type-checks with `block_on(device.write(buffer).call(..))`), D12 (`CapturedDispatch`, `StageTotals`, `Placed` compile cuda-only, one private `Handle` enum in `leaf/`), D3b (`allocate_placed_buffer_over` stays an unsafe constructor `device.alloc_over()`, body in `leaf/`, `arch_data_baseline.rs:2349`; `cuda_refit_counters` `[u64; 5]` and `cuda_kernel_identities` `Option<Vec<String>>` stay per plan and typed, not folded into `Counters`). Rewrites the 384 `omega::metal::` lines (171 in 52 files of tests/examples/benches, 213 in consumers) that name what S7 moves: 144 (derived; S11-S13 take 80 each). Deleted 983: `omega/src/op_timing.rs` 74 (src root, not under metal/), `backend/stage_totals.rs` 134, `resident_identity.rs` 334, `gpu_runtime.rs` 441 (`metal/mod.rs` 581 is NOT here, it goes in S13). Added 600. Rows: C3-C9, C16, C17, C23, C24. Validate: capability lines. Perf hot path (timing, counters, placed read/write); section 4.
