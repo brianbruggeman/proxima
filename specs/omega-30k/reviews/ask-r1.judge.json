@@ -1,0 +1,114 @@
+{
+  "verdict": "NO",
+  "checked_cites": 92,
+  "findings": [
+    {
+      "section": "3 capability table (score b)",
+      "defect": "Consumers use many items that no row covers: no row's 'items today' names them, and the section 4 api has no method for them. Missing groups: (1) CUDA carried state: carry_cuda_rows, carry_cuda_state, drain_cuda_appended_rows, drain_cuda_carried, park_cuda_carried, accept_cuda_rows, cuda_carried_host_bytes. (2) plan refit: refit_symbols, refit_cuda_symbols, refit_cpu_symbols. (3) expert sources: execute_plan_named_with_expert_sources, execute_plan_named_with_placements_and_expert_sources, clear_expert_source_cache, register/unregister_expert_mapping. (4) submitted and exact planning: plan_named_exact_submitted, plan_named_submitted, plan_named_with_placed_inputs(_laid_out), execute_plan_named_with_placements_overlapping, PlanInputs, PlacedPlanOptions. (5) set_math_mode, mark_resident, mark_plan_time_constants_resident, release_resident_ranges. (6) KV padding: plan_pads_kv, probe_pads_kv, config::KvPaddingPolicy, SelectionMode, DenseMmaInputLayout. (7) memory and cache counters: metal::current_allocated_size (16 uses), RESIDENT/NOCOPY_BUFFER_UPLOADS, PIPELINE_MISSES, pipeline_disk_cache_counts, resident_cache_len(s), plan_arena_allocated_bytes, cuda_kernel_identities. (8) Metal context: MetalContext and MetalContextGuard. (9) emit diagnostics: msl::layout_render::{readable_block_layout, readable_scalar_cache, block_unpack_msl, layout_load_msl, layout_store_msl}, msl::diagnose_tiled_gemm_block, TiledGemmRejection, Grid2DForm, cached_attention_kv_codecs_for. (10) HIP planner: backend::hip::shared::{plan, hip_wave_of}, hip::runtime::HipPlan. (11) gpu_runtime::CudarcRuntime and CudaDeviceSnapshot.",
+      "evidence": "I ran git grep -E '(^|[^A-Za-z0-9_])(omega|proxima_omega)::' over proxima-model-interop, examples and tools, with comment lines dropped. It returned 240 distinct paths; scratchpad/paths.txt holds the list. `\\b` returns 0 files in git grep, which confirms the SPEC's regex note. Use sites: proxima-model-interop/src/generate/cuda_resident_plans.rs:19,114-119 (carry_*); generate/mod.rs:112-114,118,126-127,168-170; residency_caches.rs:4552 (refit_symbols), 4591, 4594 (set_math_mode), 4616 (plan_pads_kv); generate/decode.rs:2398; expert_sidecar.rs:791; load_model.rs:562 (current_allocated_size); cuda_async.rs:15 (SelectionMode), 482-483 (hip_wave_of, hip::shared::plan); serving_context.rs:13 (MetalContextGuard); diffusion/dit.rs:1028 (diagnose_tiled_gemm_block); kv_cache_format.rs:336-337 (layout_render); examples/cuda_activation_census.rs:114 (CudarcRuntime). In SPEC.md, grep -c gives 0 for carry, pads_kv, KvPadding, SelectionMode, MetalContext, current_allocated_size, layout_render, set_math_mode, plan_named_exact, placed_inputs, hip_wave_of and CudarcRuntime.",
+      "fix": "Re-derive rows from the full consumer path list. Map every path to exactly one row, or to a stated removal plus the consumer rewrite that replaces it. Add rows (or named Plan/Config members) for carried state, refit, expert sources, KV padding, counters, Metal context and the HIP planner. Recount N."
+    },
+    {
+      "section": "4 one api: plan signature (scores c, d)",
+      "defect": "The `plan` signature drops two parts of the item it is built from. It has no `symbols: &[u64]` parameter, yet plan_named_with_config takes one and the lowered cache keys on symbols. It also returns `Plan` alone, so the `Vec<CandidateMeasurement>` autotune report disappears with no row and no replacement.",
+      "evidence": "omega/src/backend.rs:860-866 is `plan_named_with_config(config, program, symbols: &[u64], named, outputs) -> Result<(Plan, Vec<CandidateMeasurement>), BackendError>`. CandidateMeasurement is the struct at backend.rs:794-810 (cold_plan_ns, execution_ns, kernel_identities, rejection). omega/src/lowered_cache.rs:28 is `symbols: Vec<u64>`. The SPEC's `plan` signature is at SPEC.md:101.",
+      "fix": "Add `symbols` to `plan`, or state where symbol binding goes (for example a Plan refit method), and give the candidate report a home. A Plan method is one option; a timing-capture row is another."
+    },
+    {
+      "section": "4 one api: Plan::buffer and Plan::run (scores c, d)",
+      "defect": "`buffer(&mut self, Name) -> Placed` ties placed buffers to one plan, and `run` takes no placements. Today placed buffers are allocated without a plan, and the device KV reuses them across many plans. C3 as written therefore cannot express persistent KV across plans.",
+      "evidence": "omega/src/metal/execute_and_hazards.rs:1202 is `pub fn allocate_placed_buffer(byte_len: usize)` with no plan argument. omega/src/metal/placements_execute_named.rs:554 and :2424 take placements per execution. proxima-model-interop/src/generate/device_kv.rs:60 and :431 allocate and write the buffers outside any plan. The SPEC side is SPEC.md:102.",
+      "fix": "Keep placement allocation independent of a plan, as a free fn or a Config/Facts-scoped allocator, and give `run` a placements argument. Show the device_kv call site written both ways."
+    },
+    {
+      "section": "4 one api: Leaf (score c)",
+      "defect": "`Leaf` is a new trait. The SPEC defends it in prose instead of answering the pipe question by writing the pipe. The repo's own plan already treats each of its parts as a pipe form: facts is a source, render a transform and launch a sink. The defense paragraph is the pattern AGENTS.md names as the finding.",
+      "evidence": "AGENTS.md:62-67 says answer the question by writing the pipe, and AGENTS.md:75-77 says a paragraph defending a type's existence is the finding. specs/proxnum-775-backend-last/TASKS.md:95 reads 'infer, bind and lower are transform pipes; ... cache is an and_then around lower and render; driver.run is a sink'. The defense is SPEC.md:103 ('Dialect stops short ... Leaf adds launch and facts').",
+      "fix": "Write render as a transform pipe and launch as a sink pipe, then show which, if any, capability fails to express. Keep a trait only for what the pipe cannot express."
+    },
+    {
+      "section": "4 one api: unlisted types (score c)",
+      "defect": "The section claims six public items, but its signatures need at least eight more types. None is cited and none exists in omega: Rendered, Io, Placed, Probe, Name, Mapping (in Config::checkpoint(Mapping)), Refused, Capability. `Lowered` is ambiguous: omega has a tuple alias and proxima-tensor has a struct.",
+      "evidence": "I ran git grep -nE '(struct|enum|type|trait) +(Rendered|Lowered|Io|Probe|Placed|Evaluated|Mapping|Refused|Capability|Leaf|Facts|Name)([^A-Za-z0-9_]|$)' over omega, proxima-tensor/src and proxima-model-interop/src. In omega the only hit was omega/src/bind_plan.rs:499 (`pub type Lowered = (Bound, Shapes, Vec<NodeId>, LeafFormats)`); proxima-tensor/src/lowered.rs:14 has `pub struct Lowered`. Evaluated exists at proxima-tensor/src/cpu/arena.rs:22. The signatures are at SPEC.md:82,102,103,106.",
+      "fix": "List every type the six signatures name. Cite the existing item each one is built from, or run each new one through the two AGENTS.md questions. Say which `Lowered` is meant."
+    },
+    {
+      "section": "4 one api: leaf selection and dispatch (score c)",
+      "defect": "The SPEC never says how one `Plan` holds leaf state across Metal, CUDA, wgpu, CoreML and MLX. An enum is the GpuDriver/Plan match again, which is a backend branch above the leaf. `Box<dyn Leaf>` breaks the box-free rule. 'the one construction site picks the leaf by facts' is a backend branch outside omega/src/leaf. The cell signature `device: &dyn Leaf` cannot call `launch(&mut self, ...)`.",
+      "evidence": "SPEC.md:82 gives the cell signature `fn cell(row: &Capability, device: &dyn Leaf)`. SPEC.md:103 declares `fn launch(&mut self, ...)`. SPEC.md:108 says 'the one construction site picks the leaf by facts'. omega/src/backend.rs:778-789 is today's 5-variant Plan enum. The box-free rule is AGENTS.md:121-124.",
+      "fix": "State the concrete mechanism, for example Plan<L: Leaf> monomorphized per compiled leaf with the picker inside omega/src/leaf. Make the cell take `&mut`. Count the picker under O4."
+    },
+    {
+      "section": "4 one api: kernel cache (score f)",
+      "defect": "The SPEC says LoweredKey 'gains the facts digest', but LoweredKey already keys on the full Executes. The cited range also stops short of the struct.",
+      "evidence": "omega/src/lowered_cache.rs:36 is `pub(crate) facts: Executes,` inside `struct LoweredKey` (:26-37). Its doc at :24 already reads '... the placed nodes and the facts'. The SPEC's claim is at SPEC.md:106.",
+      "fix": "Restate C13 against the real key. The work is folding the Metal kernel_identity, CUDA CacheKey and wgpu per-plan caches behind `through`, not adding facts."
+    },
+    {
+      "section": "4 one api: stale cites (score f)",
+      "defect": "Several section 4 cites point at the wrong line.",
+      "evidence": "backend.rs:448 is '/// # Errors'; `enum Driver` is at backend.rs:485. GpuDriver::Hip is at backend.rs:241-244, not 243-246. backend/cuda/dialect.rs:145 and backend/wgpu/dialect.rs:136 are blank; the impls are at :176 and :182. msl/emit_knobs.rs:49 is a derive attribute; `pub struct EmitKnobs` is at :56. emit_knobs.rs:25-34 holds a cfg(test) import and attributes; ReductionLiteral is at :35, packed_rows :59, packed_k_split :65. identity.rs:634 is `use alloc::string::ToString;`; kernel_identity is at :666. backend.rs:1868 is a call to plan_cpu_named; the definitions are at :1906 and :1934. 'render::reduce' (SPEC.md:121) is a module, not a function. These cites hold: primitives.rs:91-102, :32-37, :101, :104-113, :114, :142, :165; ext.rs:7 and :45; backend.rs:150, :234, :561, :778-789, :860, :1314, :1953, :2060; bind_plan.rs:172; lowering.rs:203; lowered_cache.rs:71; render/dialect.rs:41; msl/dialect.rs:26; elementwise.rs:27; leaf_formats.rs:65; ffi/mod.rs:1-2; executes.rs:854.",
+      "fix": "Re-open each cite at 86351f7bc and correct the line numbers."
+    },
+    {
+      "section": "4 and 5: counts copied from a stale doc (score f)",
+      "defect": "The SPEC justifies cuts with TASKS.md figures that the cited test file contradicts at base. The file has 16 kernel-body files, not 18. Infer and bind sites are already at 1, so 'infer 18 sites and bind 5 sites to 1 each' is not a remaining cut.",
+      "evidence": "omega/tests/backend_last_counts.rs:4-7 reads BACKEND_DECISIONS = 3, KERNEL_BODY_FILES = 16, INFER_SITES = 1, BIND_SITES = 1. The 18/5 figures come from specs/proxnum-775-backend-last/TASKS.md:31,36-37. SPEC.md:103 says '18 Metal kernel-body files, backend_last_counts.rs:4-7' and SPEC.md:118 says 'infer 18 sites and bind 5 sites to 1 each'.",
+      "fix": "Quote the live constants. Drop the infer/bind collapse from the shared-row justification and re-justify the 21,698-line shared cut."
+    },
+    {
+      "section": "5 deletions: CoreML proto (scores d, f)",
+      "defect": "Deleting the 9,450 lines of .proto removes the independent oracle that decodes MIL writer output. The replacement claim, 'the proto is read from the proxima_mil crate', has nothing behind it: proxima-mil has no .proto, and proxima_mil is the writer under test. Moving the proto there would also break O2 (no relocation).",
+      "evidence": "omega/tests/mil_support/mod.rs:1-2 reads '`protoc` as the independent decoder ... it shares no code with the writer under test', and :9 points at tests/fixtures/coreml-lane/proto/coreml. git ls-files | grep '\\.proto$' | grep -v '^omega/' returns nothing. The claim is at SPEC.md:126.",
+      "fix": "Keep the proto fixture, or name another independent decoder, and add its lines back to the kept budget."
+    },
+    {
+      "section": "5 deletions: examples and other counts (scores d, f)",
+      "defect": "The SPEC says the ladder and A/B examples' measurements are kv_scoreboard rows, but kv_scoreboard has no such rows. Other stated counts disagree with the tree. The golden class is not reproducible from the SPEC's own rule, even though line 4 says every count is git/wc/grep. The kept column is an estimate, not a sizing.",
+      "evidence": "grep -ci 'roofline|ladder' and grep -ci 'partial_fusion|attn_partial' on proxima-model-interop/examples/kv_scoreboard.rs both return 0. omega/Cargo.toml [features] at lines 15-459 has 39 keys, not 41 (18 metal-* is correct). omega/examples has 56 tracked files (49 .rs), not 53. omega/tests has 187 .rs files, not 175. `_golden/` dirs plus top-level `*_tests.rs` in omega/src total 10,692 lines, not 13,051. card_asm has 31 hits in cuda.rs but 37 across omega. The arithmetic is correct: base 310,656, kept 29,220, cut 281,436, which I recomputed.",
+      "fix": "Give each deleted ladder or probe a named scoreboard row, or keep it. Print the exact command for each class count. Label the kept figures as estimates and size them in the Size stage before Cut."
+    },
+    {
+      "section": "6 acceptance: O2 (score e)",
+      "defect": "Two problems. First, the diff runs from base to HEAD across the whole tree. Child cards land to main and the branch moves with it, so the count includes everyone's churn outside omega, not only the epic's. Second, the epic's own records under specs/omega-30k/ (SPEC, card, acceptance.sh, O5 base rows, parity ledger) count as added lines that are neither budgeted nor excluded.",
+      "evidence": "The card's worktree line (PROXIMAOMEGA-88.card.md:13) says every child card lands to main before the next starts. SPEC.md:145 gives the command `git diff --numstat 86351f7bc HEAD -- . ':!omega'`. SPEC.md:151 and :157 add files under specs/omega-30k/.",
+      "fix": "Sum numstat over the epic's own commits only, for example commits carrying the card trailer, and exclude or separately budget specs/omega-30k/."
+    },
+    {
+      "section": "6 acceptance: O3 (score e)",
+      "defect": "The expected count is wrong, and absent backends can pass with no work done. `grep -c 'Capability {'` also matches `pub struct Capability {` in the same file, giving 16. Rows whose backend is absent 'pass on the host's backends', so a default Mac run passes C8 (CUDA only), C14 and C15 having run nothing. That is N==0 counted as success. The command also gives no features, even though C12, C14 and C15 need train, coreml-lane and mlx-gdn, which are not in the defaults. It also gives no --profile gate and no timeout.",
+      "evidence": "omega/Cargo.toml:21 is `default = [\"std\", \"metal\", \"cpu\"]`; train, coreml-lane and mlx-gdn are separate features (feature list lines 9, 439, 444). The vacuous-pass rule is at SPEC.md:82, and the grep is at SPEC.md:146.",
+      "fix": "Have SUMMARY print cells run per backend. Make a row red when it ran on zero backends. Give one exact command per host with its feature set (Mac and versailles) and the expected cell count per host. Grep `^    Capability {` or count the table entries."
+    },
+    {
+      "section": "6 acceptance: O4 (score e)",
+      "defect": "The regex catches only `cfg(feature = ...)` written directly. It misses `all(feature = \"metal\", ...)`, `any(...)`, `cfg!(...)`, `cfg_attr`, `target_os` gates and the crate-private `Driver::`/`Engine::` matches that section 4 also forbids. So a tip can keep half of today's backend gates and still read 0. The base figure quoted (679) is the exact `feature = \"metal\"` count, not the prefix count, and is not what the O4 command itself returns at base.",
+      "evidence": "At base, git grep -nE 'feature = \"(metal|cuda|wgpu|hip)' -- omega gives 2,178 lines, and git grep -nE 'cfg\\(feature = \"(metal|cuda|wgpu|hip)' -- omega gives 1,085. The O4 command as written returns 1,278 at base. git grep -n 'feature = \"metal' -- omega gives 1,774 lines and 'feature = \"metal\"' gives 679. metal-attn-variants has 234 hits (208 in src), not 228. omega/src/backend.rs:436-440 is a multi-line `#[cfg(all(feature = \"metal\", ...` that the regex misses. The O4 row is SPEC.md:147.",
+      "fix": "Grep `feature = \"(metal|cuda|wgpu|hip|coreml|mlx)` anywhere, plus `target_os`, `GpuDriver::`, `Driver::`, `Engine::` and `match engine`, outside omega/src/leaf and omega/src/ffi. State the base count that exact command returns."
+    },
+    {
+      "section": "6 acceptance: O5 (score e)",
+      "defect": "O5 is not a runnable command. It gives no invocation, features, model list or expected row count. The base rows do not exist yet, HIP rows have no host, and 'compared to the rows recorded' names no comparison tool.",
+      "evidence": "SPEC.md:148 names only the file proxima-model-interop/examples/kv_scoreboard.rs. SPEC.md:151 says the base rows will be measured later. C7 lists HIP (SPEC.md:70), but only versailles CUDA is named as a host.",
+      "fix": "Give the exact kv_scoreboard command line per host. Record the base rows under specs/omega-30k/ and state their count. Name the comparator and the host for every backend in the table, or drop HIP rows that no host can run."
+    },
+    {
+      "section": "6 acceptance: O6 (scores e, f)",
+      "defect": "O6 claims feature-target-gate covers proxima-cli, candle-arm, torch-arm, proxima-vm and the root examples. The gate matrix has no row for any of them, and candle-arm and torch-arm are not workspace members.",
+      "evidence": "grep -cE 'proxima-cli|candle-arm|torch-arm|proxima-vm|\"proxima:' scripts/feature-target-gate.sh returns 0. The matrix (scripts/feature-target-gate.sh:70-150) lists proxima-model-interop, proxima-omega, proxima-tensor and others. Cargo.toml:76 excludes tools/torch-arm and tools/candle-arm. Their omega imports are tools/candle-arm/benches/candle_jobs.rs:22 and tools/torch-arm/benches/torch_jobs.rs:53. The claim is at SPEC.md:149.",
+      "fix": "Add explicit build/test commands for each consumer the gate skips (proxima-cli, proxima-vm, the root `proxima` crate examples, and manifest-path builds for candle-arm and torch-arm), each with an expected row count."
+    },
+    {
+      "section": "3 capability table: consumer cites (score f)",
+      "defect": "Three cite problems. C15 says its consumers were not grepped, but a direct consumer exists. C11's consumer cite has an ambiguous path and lists MetalStageTotals, a timing struct, as an error. C13's 'consumer' cites are omega-internal files.",
+      "evidence": "proxima-model-interop/src/generate/mod.rs:65 is `use omega::mlx;`; I found it with git grep '(^|[^A-Za-z0-9_])omega::(mlx|train|coreml)', and train and coreml had no hits. SPEC.md:74 cites 'error.rs:547,595', but omega/src/error.rs has 501 lines; the cite resolves to doc comments in proxima-model-interop/src/error.rs. C13 at SPEC.md:76 cites omega/src/cuda_driver.rs:1294 and omega/src/identity.rs:634, both omega-internal; consumer-facing cache items (pipeline_disk_cache_counts, PIPELINE_MISSES, cuda_kernel_identities) go unnamed. The C2/C3/C4 consumer cites (decode.rs:3088, device_kv.rs:60, load_model.rs:1000) are doc comments, not uses.",
+      "fix": "Give a full path and a code use, not a comment, for each consumer cite. Name generate/mod.rs:65 for C15 and the counter users for C13. Move MetalStageTotals to C10."
+    },
+    {
+      "section": "2 denominator (score a passes; card disagreement)",
+      "defect": "The SPEC's denominator matches the measurement, but the card's O1 still states 314,537 / 264,029 .rs, so the governing card and the SPEC disagree. Nearby commits do not explain the 3,881-line gap.",
+      "evidence": "git ls-files omega | xargs cat | wc -l returns 310,656 at HEAD 86351f7bc; the -z/-0 form agrees, and .rs files total 260,074. The figure is 310,654 at HEAD~1, 310,633 at HEAD~3 and 310,626 at HEAD~10. The card's figure is at PROXIMAOMEGA-88.card.md:27.",
+      "fix": "Amend the card's O1 to 310,656 at 86351f7bc, or record where 314,537 came from."
+    }
+  ]
+}

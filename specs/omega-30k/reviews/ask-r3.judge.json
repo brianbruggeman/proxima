@@ -1,0 +1,66 @@
+{
+  "verdict": "NO",
+  "checked_cites": 130,
+  "findings": [
+    {
+      "section": "4 (Lower impl header, C18)",
+      "defect": "The Lower header is written against an API that does not exist. There is no LoweredCache struct and no bind_then_lower function. `through` is a pub(crate) free function with a different signature, return type and error type. The writer said he did not open it.",
+      "evidence": "omega/src/lowered_cache.rs:71-75 reads `pub(crate) fn through<'program>(key: Option<LoweredKey>, program: &'program [Op], lower: impl FnOnce() -> Result<(Cow<'program,[Op]>, Lowered), BlockContractError>) -> Result<(Cow<..>, Lowered), BlockContractError>`. `git grep -nE 'struct LoweredCache|fn bind_then_lower' -- omega proxima-tensor` returns 0 hits. SPEC.md:130,136 calls `self.cache.through(&self.device.facts(), request.key(), || ...)` and returns `Lowered`.",
+      "fix": "Rewrite the header against the real `through(key, program, lower)`. Map `(Cow<[Op]>, Lowered)` and BlockContractError into Out and Error, and name the item that builds the LoweredKey (facts already sit inside the key at lowered_cache.rs:36)."
+    },
+    {
+      "section": "4 (run, write and owner pipes)",
+      "defect": "Three problems with the run and owner pipes. (1) The run pipe's In drops today's inputs: the host QuantizedBlock named blocks and the per-step resident_names and expert_sources. C8 moves experts to the plan-time Request, but they are per-step today. (2) Pipe::call takes &self, but run mutates `&'a mut Plan` and the owner mutates PlanRegistry through `&mut self`. The spec never names how a mutable borrow is reached through &self. (3) CreditGate::new returns a Result, which `Device::owner` is written as if it does not.",
+      "evidence": "backend.rs:2060-2063 and 2090-2095: `execute_plan_named(plan: &mut Plan, _named: &[(&str, QuantizedBlock)])` and `_with_resident_names(.., resident_names, expert_sources)`. backend.rs:2076-2079 passes expert_sources per call. proxima-primitives/src/pipe/primitives.rs:101 is `fn call(&self, ..)`. device_owner.rs:98 is `register(&mut self, ..)`. credit_gate.rs:40 is `pub fn new(..) -> Result<Self, CreditCapacityError>`. SPEC.md:111 gives run's In as `&'a [(&'a str, &'a Placed)]`.",
+      "fix": "Write the Run header in full with the real per-step inputs (named blocks, resident names, expert sources), and keep experts per-run, not on Request. State the mechanism that gives mutable access (for example `&mut Plan` carried inside In) and check it against the AGENTS.md lock discipline. Handle the CreditGate::new error."
+    },
+    {
+      "section": "4 (device owner, C14, ruling R2)",
+      "defect": "The rewrite covers 3 of the 7 owner verbs. Command has seven variants; the spec lists four and gives pipes for only register, step and retire. Snapshot, ReleaseNames, ReleaseRanges and Shutdown, plus run_owner's drain-and-reject on shutdown, have no spoken form, and consumers use them. OwnerCall and OwnerReply are new types (zero hits in the tree), which contradicts 'not a new type' and brings back the union enum R1 removed. `owner.step()` cannot be called on the opaque `impl Pipe` that Device::owner returns. The ':1021 region' cite points at `.register(request)`, not at the Command match.",
+      "evidence": "omega/src/device_owner.rs:465-493 has the variants Register, Step, Retire, Snapshot, ReleaseNames, ReleaseRanges, Shutdown. device_owner.rs:281-287 is the OwnerFlow::Drain reject loop. proxima-model-interop/src/cuda_async.rs calls `.snapshot()` at :972, `.release_names(names)` at :1048 and `.shutdown()` at :1111, matches all seven variants at :863-914, and has the reject handler at :202-215. `git grep -nE 'OwnerCall|OwnerReply' -- omega proxima-primitives` returns 0. cuda_async.rs:1021 is `.register(request)`.",
+      "fix": "Give every Command variant a pipe and a consumer rewrite. Specify the drain and reject semantics under CreditGate (the gate closes, then queued calls are rejected). Make Device::owner return the three or more named pipes instead of a single OwnerCall/OwnerReply pipe, or show that OwnerCall is an existing type. Correct the match cite to :863-914."
+    },
+    {
+      "section": "3 (capability table completeness, criteria b and d)",
+      "defect": "Consumers use items that no row speaks, so the cut as planned removes capabilities. '0 unmapped' only means a regex matched: scan-rows.pl ends with a catch-all C1 rule (`Plan|plan|...|execute`). It does not show that the row's spoken form covers the item.",
+      "evidence": "(1) CapturedDispatch replay and variant A/B: `.with_kernel_variant` at proxima-model-interop/examples/norm_variant_ab.rs:485, `.with_threadgroup_launch` :498, `.with_narrowed_buffers` :520, `.replay_output_elements` :549, `.poison_bound_buffer` :558, and tests/granite_attention_variant_prefill.rs:326. C16 is spoken only as timing(), memory() and Config.timed, and CapturedDispatch is not in the tip surface at SPEC.md:159. (2) `Plan::set_encoded_outputs` (generate/decode.rs:4649, residency_caches.rs:5917) and `Plan::prime_row_template` (resident_plans.rs:455) are mapped to C12 'diagnose' but are run-time mutations. (3) `plan.kernel_grids()` (residency_caches.rs:6232), `arena_slot_bytes` and `arena_transient_buffer_id` (resident_plans.rs:389): the tip `Plan { lowered, rendered, report, state }` has no accessor for them. (4) `MetalContext::transient_handles` (serving_context.rs:445) and `CudarcRuntime::cuda_grant` (examples/cuda_activation_census.rs:114) have no spoken form. (5) C22's only consumer is an unused `use omega::mlx;` (generate/mod.rs:65); `grep -rn 'mlx\\b' proxima-model-interop/src/generate/` finds only the import and its cfg line.",
+      "fix": "Give each paths-base line a spoken form in its row, or add a row (for example dispatch replay). Add the needed Plan accessors and the CapturedDispatch surface to the tip surface count. Replace the catch-all regex mapping with an explicit per-entry mapping that is reviewed against the spoken column."
+    },
+    {
+      "section": "2 and 3 (scans; C2 cite)",
+      "defect": "C2 is said to have no consumer line and to be read at generate/mod.rs:112-114. Those lines import other functions; the real consumer is the ouro_loopcd_lab engine. Scan s3 indexes only `pub fn` methods, so reads of public fields on omega structs are missing from paths-base. The s1 command printed in SPEC section 2 also omits the comment filter, and as printed it yields 275, not 227.",
+      "evidence": "generate/mod.rs:112-114 imports `Engine, Plan, clear_expert_source_cache, ..., plan_named_exact_submitted, plan_named_submitted`. examples/ouro_loopcd_lab/engine.rs:67 calls `backend::plan_named_with_config(` and :85-108 reads 14 CandidateMeasurement fields, including `measurement.engine.name()` and `measurement.driver.map(GpuDriver::name)`. scan-methods.pl matches only `^    pub (?:const )?(?:async )?fn`. The SPEC line 58 command without `grep -vE '^\\s*//'` gives 275; with the filter from the paths-base.txt header it gives 227.",
+      "fix": "Add a fourth scan over public fields of the imported omega types. Correct the C2 consumer cite to engine.rs:67,85-108 and drop 'C2 has no consumer line'. Print the exact s1 command, including the comment filter."
+    },
+    {
+      "section": "3 C3 and 4 (DispatchTimedOutcome inside Evaluated)",
+      "defect": "The spec puts the dispatch timings inside Evaluated, a proxima-tensor struct. That needs a proxima-tensor edit carrying omega-specific data, which contradicts section 5 ('proxima-tensor receives no moved code', O2). The cited location for the alias is the consumer, not the definition.",
+      "evidence": "omega/src/metal/dispatch_timed_and_classify.rs:775-780: `pub type DispatchTimedOutcome = (Evaluated, Vec<OpGpuTiming>, &'static str, Option<(u64,u64)>)`. proxima-tensor/src/cpu/arena.rs:22-27 has `pub(super)` fields root, results, peak_live_buffers, placed. SPEC.md:71 cites residency_caches.rs:6045, a consumer return type. SPEC.md:209 says no relocation.",
+      "fix": "Give timed runs an omega-side Out, either `(Evaluated, Timing)` or the timing() verb's own Out, and cite the alias at dispatch_timed_and_classify.rs:775."
+    },
+    {
+      "section": "4 (Lowered alias; custom cfgs) and 6 O4",
+      "defect": "`Lowered`, cited as an existing item to build from, exists only under a build.rs custom cfg. O4 does not count custom cfgs such as proxima_lower_front and proxima_mlx. So the claim at SPEC.md:176 ('no cfg appears outside leaf and ffi') is not measured, and build.rs 'emits leaf cfgs' that O4 cannot see. O4 also has no model-branch pattern, although the goal and judge criterion (c) forbid model branches above the leaf.",
+      "evidence": "omega/src/bind_plan.rs:498-499 is `#[cfg(proxima_lower_front)] pub type Lowered`. omega/build.rs:25,34,56 emit `cargo:rustc-cfg=proxima_lower_front` and `proxima_mlx`. `git grep -nE 'cfg\\((not\\()?proxima_' -- 'omega/src/*.rs' | wc -l` = 41. `git grep -ciE 'gemma|granite|qwen|llama' -- 'omega/src/*.rs'` = 579 lines in 58 files, not classified by the spec. The O4 base of 3,187 lines in 304 files reproduces exactly.",
+      "fix": "Extend the O4 pattern to `cfg\\(` (any cfg) outside leaf/ and ffi/, and say how Lowered stops being cfg-gated. Add a model-branch pattern to O4, or classify the 579 lines (doc vs branch) with a command and state the expected count."
+    },
+    {
+      "section": "6 O5",
+      "defect": "O5 is loosened from the card, and the spec contradicts itself. The card requires every tip row to be <= its base row; the spec accepts 'within the 5% rule', while Risk 1 says a slower row blocks the commit. The count of 48 includes F16 rows that fail parity and are never timed, and long cells that may be 'not attempted', so the number of timed rows and the comparator for an untimed row are not exact. The command template passes `--model <path>`, but the harness usage is `name=path`.",
+      "evidence": "specs/omega-30k/PROXIMAOMEGA-88.card.md:31 ('<= its base row'). SPEC.md:221 ('within the 5% rule'). SPEC.md:228 ('A slower row blocks the commit'). SPEC.md:224 (F16 recorded as a parity failure, not timed). proxima-model-interop/examples/kv_scoreboard.rs:81-83 (`--model granite=<models-dir>/sha256-...`).",
+      "fix": "Use the card's `tip <= base` per row, or get the owner to amend O5, and make Risk 1 agree. State the exact counts of timed rows and parity-failure rows per host and model, and the rule for comparing a row that is untimed at base or at tip. Write `--model <name>=<path>`."
+    },
+    {
+      "section": "6 O3",
+      "defect": "Two expected SUMMARY values are asserted without evidence. Versailles `nodevice=8` assumes wgpu finds no adapter on an NVIDIA host, and the writer could not read that host. 'HIP's three cells compile' is not covered by any command, because neither O3 feature list enables HIP.",
+      "evidence": "SPEC.md:219: versailles `--features std,cpu,cuda,wgpu,train ... nodevice=8 passed=21`; Mac `--features std,cpu,metal,wgpu,coreml,mlx,instrument,train`. At base HIP is gated under cuda-driver (omega/src/backend.rs:241-244), and the tip feature mapping does not say whether `cuda` builds HIP.",
+      "fix": "Measure the wgpu adapter on versailles before fixing the expected values, or state both outcomes with their counts. Add an explicit compile-only command for the HIP cells (feature named) with its expected `Finished` count."
+    },
+    {
+      "section": "4 (table of built-from items) minor cites",
+      "defect": "Two cites do not point where the spec says. `Driver (:448)` is not a type: backend.rs:448 is a doc-comment line, and no Driver type exists in omega/src. `config::KvPaddingPolicy (config.rs:39)` points at a field, not at the type.",
+      "evidence": "`git grep -nE '(enum|struct|type) Driver\\b' -- omega/src` returns 0. backend.rs:448 is `/// [`BackendError::AttentionVariantRequiresMetal`] when a variant ...`. omega/src/config.rs:39 is `pub kv_padding: KvPaddingPolicy,`.",
+      "fix": "Drop Driver from the Device row or cite the real item. Cite KvPaddingPolicy's definition line."
+    }
+  ]
+}

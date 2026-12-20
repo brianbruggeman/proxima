@@ -1,0 +1,90 @@
+{
+  "verdict": "NO",
+  "checked_cites": 140,
+  "findings": [
+    {
+      "section": "2/3 consumer list and capability table (score b)",
+      "defect": "The 227-path list only captures `omega::a::b` paths. The `grep -oE` stops at `{`, so every item imported through a brace is invisible to it, and so is every method called on an omega type. 'Section 3 maps all 227 to a row' and 'Nothing disappears' therefore treat an incomplete search as the full consumer surface.",
+      "evidence": "I reproduced 227 paths in 113 files. A brace-import scan over the same pathspec finds 35 `use omega::...::{...}` statements; in the 227 list those collapse to `omega::backend::`, `omega::config::`, `omega::metal::` and `omega::device_owner::`. Example: proxima-model-interop/src/cuda_async.rs:16-21 imports 16 device_owner items (Command, Completion, DeviceHandle, DeviceKey, DeviceOwnerError, Frame, OwnerFlow, PlanLease, PlanRegistry, PlanRegistryError, RegisterRequest, ResidentRef, StepOutcome, StepReply, execute_registered_plan, run_owner). Method calls that the path list cannot see: cuda_async.rs:336 `.step(&job.lease, frame_for(..), &completion)`, :529 `plans.register(..)`, :885-889 `plans.retire(&lease)`, :947 `run_owner(..)`, :1059 `commands.retire(lease)`.",
+      "fix": "Rebuild the consumer list from brace imports and method calls as well as paths, commit it as paths-base.txt with its command, and map every entry to a row."
+    },
+    {
+      "section": "3 C14 / 4 api (scores b, c)",
+      "defect": "The device-owner capability has no expression in the one api. It is a single-owner device actor with a command queue, a plan registry with generation leases and stale detection, step frames and completions. C14 says it is spoken as 'Device::open holds the context; Config.owner'. `Io` has no register, retire or step variant, and `Done` has no lease.",
+      "evidence": "omega/src/device_owner.rs (1,083 lines): PlanRegistry :80 with register :98, begin_job :126, complete_job :161, retire :179; run_owner :275; Command :465; DeviceHandle :783 with register :820 and step :832. The consumer drives it at cuda_async.rs:336, 529, 885-889, 947 and 1021. SPEC.md:81 is the C14 row; SPEC.md:123 is the Io/Done definition.",
+      "fix": "Give C14 a spoken form: either Io::Register/Retire/Step with a lease generation in Done, or the owner expressed as a pipe (a queue feeding the Device sink). Say whether PlanLease and stale detection survive."
+    },
+    {
+      "section": "3 rows (score b)",
+      "defect": "Several consumer-used items from the 227 list are named in no row. A mechanical check of every path leaf against section 3 text shows them absent.",
+      "evidence": "omega::backend::is_cpu_plan (proxima-model-interop/src/generate/residency_caches.rs:4522); omega::cached_attention_row_tiled_reads (kv_cache_format.rs:95); omega::metal::DispatchTimedOutcome (residency_caches.rs:6045); omega::cuda::executes, omega::cuda::target::Target, EmitDevice and emit_cuda_reusing (tests/gemma4_cuda_emit_reuse.rs:11-14); omega::msl::executes (diffusion/dit.rs:1001) and omega::metal::executes (tests/whisper.rs:1233); AttentionDispatchManifest (examples/norm_variant_ab.rs brace import); GpuDriver::{for_target, from_config, renders_fused_cached_attention}, which the C1 spoken form does not cover.",
+      "fix": "Name each one in a row, give it its spoken form, and include the mapping file the SPEC claims exists."
+    },
+    {
+      "section": "4 Rendered (scores c, d)",
+      "defect": "'Three kernel structs carry the same four fields under three names' is false. The proposed `Rendered{source, grid, bindings, name}` drops CUDA kernel state, and that is a capability loss. Render's output is also a single `Rendered`, while Plan holds `Vec<Rendered>` and a program renders to many kernels.",
+      "evidence": "omega/src/cuda.rs:149-170: CudaKernel has source, entry, bindings, grid, extra_outputs, prologue: Vec<CudaKernel>, route_compaction_words and reduce_path. omega/src/wgsl.rs:127-140: WgslKernel has threads and workgroup_size, not a GridSpec. msl/kernel_types_identity.rs:202-207: Kernel uses `entry`, not `name`. Inside the SPEC, SPEC.md:104 (`Out = Rendered`) and :121 (`-> Result<Rendered, Error>`) conflict with :122 (`rendered: Vec<Rendered>`).",
+      "fix": "Carry prologue, extra outputs, route compaction and the reduce path in Rendered, or name where they go. Make Render's Out a per-program sequence, or define Render per op and say who iterates."
+    },
+    {
+      "section": "4 Io::Write/Read and the call-site example (scores c, d, f)",
+      "defect": "`Io::Write(&Placed, &[u8])` drops the byte offset and the format codec that today's writes and reads take. That loses the codec-encoded write, or pushes the encoding out to consumers, which is a relocation (O2). The SPEC.md:128 example misquotes today's call and never binds `buf` out of `Done`.",
+      "evidence": "omega/src/metal/execute_and_hazards.rs:1442-1446: `write_placed_buffer(buffer, byte_offset, codec: &FormatCodec, values: &[f32])`. :1476-1480: read_placed_buffer takes byte_offset, codec and element_count. :1302-1305: try_write_placed_buffer_f32 takes byte_offset. Consumer: proxima-model-interop/src/generate/device_kv.rs:431 `omega::write_placed_buffer(buffer, byte_offset, &self.key_codec, values)`. device_kv.rs:60, which the SPEC cites as a call, is a doc comment.",
+      "fix": "Give Write and Read an offset and a codec (or the bound format), and rewrite the example against the real device_kv.rs:431 call, including how the Placed comes out of Done."
+    },
+    {
+      "section": "4 Request (scores c, d)",
+      "defect": "Request keeps only `dispatch` and `placed`. The rest of Submission and PlacedPlanOptions is mapped nowhere, so command-buffer chunking, the decode shape, output placement and the cached-attention fusion switch have no home.",
+      "evidence": "omega/src/backend.rs:425-433: Submission has dispatch_type, command_buffer_chunks and decode_shaped. omega/src/metal/configured.rs:34-43: PlacedPlanOptions has placed_input_nodes, has_output_placements, fuse_cached_attention and submission. SPEC.md:118 says 'Submission (:425) is dispatch'.",
+      "fix": "Add the four fields to Request or to Config, each with its source line."
+    },
+    {
+      "section": "4 Io/Done typing and Pipe impl (score c)",
+      "defect": "The signatures as written are not expressible against `Pipe`, and the reply type is not tied to the request. `type In = Io<'_>` and `In = &Request` need a lifetime that `Pipe` does not carry. One 7-variant `Done` answers 12 `Io` variants, so every call site has to match on it and handle impossible variants, against the AGENTS.md rule 'Encode invariants in the type system'. 'Launch is a sink' contradicts sink = `In -> ()`, since Launch returns Done.",
+      "evidence": "proxima-primitives/src/pipe/primitives.rs:91-102: `type In; type Out; fn call(&self, input: Self::In)`, with no lifetime or GAT. Same file, line 36: sink is `In -> ()`. SPEC.md:103-107 and :123. AGENTS.md Source rules: 'Encode invariants in the type system'.",
+      "fix": "Write the impl header (for example `impl<'a> Pipe for &'a Device { type In = Io<'a>; .. }`), and type each reply: either one pipe per request kind, or a request type with an associated reply. Show one real consumer call site end to end."
+    },
+    {
+      "section": "4 item count and train (scores c, f)",
+      "defect": "'Eleven' public items is wrong and 'a handful' does not hold. Also, `Request.train: bool` cannot carry the train api.",
+      "evidence": "The SPEC.md:114-126 table already has 12 items (Io and Done are separate). SPEC.md:128 adds seven value types, and Handle, PlanState, Target, Shape and Outcome are further names. Config fields expose AttentionVariant and its axis enums (consumers import 9 of them in serving_settings.rs and norm_variant_ab.rs), plus MathMode, SelectionMode, KvPaddingPolicy, DenseMmaInputLayout, EmitKnobs, OwnerConfig and DispatchType. Train items kept by the SPEC.md:136 layout: TrainSchedule (omega/src/train.rs:104), TrainConfig (:168), TrainingProgram (:364), TrainingStep (:420), build_optimizer_step (:519). 'About 1,144 pub items' has no command, and its parts 255+186+65+51+32+521 sum to 1,110; my grep gives 1,302.",
+      "fix": "List the whole public surface with a reproducible count. Give C20 a real spoken form (TrainConfig in Request or Config). Print the pub-item command."
+    },
+    {
+      "section": "4 C2 CandidateMeasurement (score c)",
+      "defect": "`Plan::report() -> &[CandidateMeasurement]` keeps a struct whose fields are the branch types the api deletes and O4 forbids.",
+      "evidence": "omega/src/backend.rs:795-796: `pub engine: Engine, pub driver: Option<GpuDriver>`. SPEC.md:122 keeps 'CandidateMeasurement (backend.rs:794-810) keeps its home as report'.",
+      "fix": "State what replaces engine and driver in the report (for example a Backend tag or the Executes facts) and update C2."
+    },
+    {
+      "section": "3 C17 / 4 Counters (score f)",
+      "defect": "'Counters is one struct replacing the 17 counters of C17' is contradicted by the consumer list.",
+      "evidence": "Consumers use at least 28 counter items. From the 227 list: BLOCK_COPIED_BYTES, BLOCK_NOCOPY_BOUND_BYTES, BLOCK_OFFSET_BOUND_BYTES, COPYING_BUFFER_UPLOADS, current_allocated_size, MAPPING_OFFSET_UPLOADS, mapping_buffer_allocated_bytes, MISALIGNED_MAPPING_OFFSET_COPIES, NOCOPY_BUFFER_REUSES/UPLOADS, nocopy_cache_len(gths), OUTPUT_BUFFER_ALLOCATIONS, PIPELINE_MISSES, pipeline_disk_cache_counts, RESIDENT_BUFFER_REUSES/UPLOADS, resident_cache_bytes/len/lengths, uniform_cache_len, plan_arena_allocated_bytes, cuda_kernel_identities, cuda_resident_buffer_count, pipeline_key_audit_counts. From brace imports: PLAN_HANDOFF_REUSES (generate/resident_plans_real_model_tests.rs), block_copied_bytes_total and mapping_offset_uploads_total (generate/serving_context.rs).",
+      "fix": "Enumerate the counters with a command and size the Counters struct from that list."
+    },
+    {
+      "section": "6 O4 (score e)",
+      "defect": "O4 as written cannot reach 0, and it misses the new api's own branch points. The pathspec `omega` counts omega/Cargo.toml's target-gated dependency table, which the Metal deps need, and 5 comment lines in omega-runtime.toml. The regex does not catch `Device::`, `Backend::`, `Target::` or `feature = \"cpu\"` above the leaf.",
+      "evidence": "I ran the exact command: 2,775 lines in 282 files, matching the SPEC. Non-.rs hits: omega/Cargo.toml:86, 363, 502 (`[target.'cfg(target_os = \"macos\")'.dependencies]`, objc2) and 535; omega/omega-runtime.toml:131, 161, 204, 497 and 506. The SPEC itself introduces `Device` (SPEC.md:121), `Backend` (:128) and `Config.target: Target` (:116).",
+      "fix": "Restrict O4 to `*.rs` outside leaf/ and ffi/ (or explicitly exclude Cargo.toml and the runtime toml), and add `Device::|Backend::|Target::|feature = \"cpu`."
+    },
+    {
+      "section": "6 O3 (score e)",
+      "defect": "The Mac O3 expectation (`coreml=1 passed=33 nodevice=0`) cannot be met on the named host. C21's cell decodes through protoc (Risk 3), and protoc does not start on this Mac; no prerequisite card repairs it. The SUMMARY format differs between sections 3 and 6, so an exact-string check cannot satisfy both. The O3 commands use base feature names that SPEC.md:157 says are replaced.",
+      "evidence": "`protoc --version` fails with: dyld: Library not loaded: /opt/homebrew/opt/abseil/lib/libabsl_die_if_null.2508.0.0.dylib. Risk 3: SPEC.md:184 'C21's cell decoding through the pruned set'. Section 3 format (SPEC.md:64): `... mlx=F nodevice=G passed=P failed=0`. O3 (SPEC.md:173): `... mlx=1 passed=33 failed=0 nodevice=0`, with no `cuda=` field on Mac. Feature names coreml-lane, mlx-gdn, wgpu-backend and cuda-driver: omega/Cargo.toml:453, 23, 349, 222.",
+      "fix": "Add a protoc-repair prerequisite (or a C21 cell that does not need protoc), fix one SUMMARY format and use it in both places, and pin the tip feature names O3 will use."
+    },
+    {
+      "section": "6 O5 (score e)",
+      "defect": "O5 cannot be run as written and does not follow AGENTS.md 'Long runs'. The model, the llama-server binary, the prox binary and the long prompt file are placeholders. Only one unnamed model is planned, while card O5 covers every {numeric, backend, model} row. There is no scripts/guard-run.sh wrapper and no I4 parity row before the F16, BF16 and Q4K timings.",
+      "evidence": "SPEC.md:175: `--model <gguf> --llama <llama-server> --prox new=<binary> --long-prompt-file <file>`. Card PROXIMAOMEGA-88.card.md:31: 'every {numeric, backend, model} scoreboard row'. Worktree AGENTS.md 'Long runs': 'Every GPU/model run goes through scripts/guard-run.sh' and 'A performance row requires a parity row first: run the short I4 cell ... f16 KV currently diverges at token 1'. The kv_scoreboard flag cites (kv_scoreboard.rs:1748-1772, 1835, 1868, 2601) do verify.",
+      "fix": "Name each model by path and sha, plus the llama binary and the prompt file. Wrap each run in guard-run.sh with a timeout, add the I4 parity precondition per kv, and state the row count per model."
+    },
+    {
+      "section": "4/5/3 citations and counts (score f)",
+      "defect": "Several cites are wrong and several counts have no command behind them.",
+      "evidence": "pipe/ext.rs:7 should be :6 ('One trait, not four'). lib.rs:40-45 is doc comments and crate attributes; the CudaKernel, CudaGridSpec and emit_cuda* re-exports are at lib.rs:159-163 and WgslKernel at :236. C3's generate/decode.rs:3088 is a comment, not a use. 'About 14 execute_* wrappers (backend.rs:2060-3230)': backend.rs has 7 `pub fn execute_` (2060, 2076, 2090, 3135, 3165, 3197, 3225). 'About 90 free functions' has no command. The TASKS.md:95 quote leaves out its closing 'Not yet proven by code.'",
+      "fix": "Correct the line cites, print the command for each count or drop the count, and quote TASKS.md:95 in full."
+    }
+  ]
+}
