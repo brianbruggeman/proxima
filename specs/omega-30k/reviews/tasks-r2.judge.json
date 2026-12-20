@@ -1,0 +1,66 @@
+{
+  "verdict": "NO",
+  "checked_cites": 34,
+  "findings": [
+    {
+      "section": "S10 CPU leaf, score (d) order",
+      "defect": "S10 depends only on S1, but it deletes `leaf_golden_cases_tests.rs` and `reduce_golden_cases_tests.rs`. The CUDA golden tests import both files, and those tests are deleted only in S18. Any cuda test build therefore fails to compile from S10 until S18.",
+      "evidence": "omega/src/cuda/leaf_golden_tests.rs:6 `use crate::leaf_golden_cases_tests::assert_leaf_goldens;`. omega/src/cuda/reduce_golden_tests.rs:15 `use crate::reduce_golden_cases_tests::{`. Both modules are declared `#[cfg(test)]` at omega/src/cuda.rs:4204-4207 and omega/src/lib.rs:138-141. TASKS:66 has S10 delete them. TASKS:83 has S18 delete the cuda test-named lines (1,820, measured: cuda/ 1,671 + backend/cuda/dialect_tests.rs 149). Gate row `:98 @nodefault:std,cuda` compiles test targets with `cuda` on.",
+      "fix": "Move the two golden-case files (345 lines) from S10 to S18, so S10 deletes 2,333 and S18 deletes 19,332, and update the `after` column. Alternatively, make S10 depend on S18."
+    },
+    {
+      "section": "S14 retire msl tests, score (d) order",
+      "defect": "S14 deletes `msl/attn_golden_tests.rs`. It is a `pub mod`, and an omega example imports it. The example is deleted only in S24, and S14's rew is 0, so the examples fail to compile from S14 until S24.",
+      "evidence": "omega/src/msl/mod.rs:266 `pub mod attn_golden_tests;`. omega/examples/record_attn_goldens.rs:15 `use omega::msl::attn_golden_tests::{softmax_weights_golden_cases, softmax_weights_rendered};`. TASKS:74 (S14, rew 0) and TASKS:91 (S24 deletes all 56 examples, 25,220 lines, measured).",
+      "fix": "Have S14 delete `omega/examples/record_attn_goldens.rs`, with its ledger row, and remove its lines from S24's 25,220 so that no line is counted twice. Alternatively, have S14 rewrite the example and set rew > 0."
+    },
+    {
+      "section": "S22 retained tests / S12, S13, S15, S18, S20 folds, scores (c), (d)",
+      "defect": "S22 keeps `omega/tests/backend_last_counts.rs`, but no slice owns updating it. The test reads fixed source paths, which fold slices delete or move, and it panics when a path is missing. It also asserts exact counts, such as 16 kernel-body files and 3 backend decisions, and those counts change with each fold. It turns red at the first fold slice that touches one of these paths or counts, and nothing in any slice's validation runs it.",
+      "evidence": "backend_last_counts.rs:128-131 `read_to_string(..).unwrap_or_else(|error| panic!(..))`. :14 `MSL_EMIT = \"omega/src/msl/emit_and_classify.rs\"`. :70-76 list msl/dialect.rs, backend/cuda/dialect.rs, backend/wgpu/dialect.rs, metal/dispatch_timed_and_classify.rs and metal/pipeline_buffers_upload.rs. :4-5 `BACKEND_DECISIONS = 3`, `KERNEL_BODY_FILES = 16`, asserted with assert_eq at :397-405. TASKS:89 lists it as retained. Every slice validates only `--test capability`.",
+      "fix": "Have S22 delete backend_last_counts.rs (464 lines), with its ledger row, and adjust the 1,700 retained. Alternatively, name the slice that updates each constant and path when its file moves, and add `--test backend_last_counts` to those slices' validation."
+    },
+    {
+      "section": "S8 owner (surface bound) and S7 verb list, scores (c), (f)",
+      "defect": "S8 reaches exactly 200 by folding `Device::release_ranges` and calls it consumer-free. Its check greps the tip name, but consumers call the base name, so the check proves nothing. C9 also names `device.release_ranges()` as a capability. S7 still lists `release_ranges` among the verbs it builds, and S8 then removes it. The three consumer lines are counted in no slice's rew.",
+      "evidence": "proxima-model-interop/src/generate/mod.rs:118 `use omega::backend::release_resident_ranges;`. generate/load_model.rs:1230. cuda_async.rs:905 `driver.release_resident_ranges(&ranges)`. paths-base.txt:76 and :352 map them to C9. SPEC.md:64 (C9 tip column has `device.release_ranges()`). TASKS:62 check `git grep -nw release_ranges -- proxima-model-interop examples tools`. TASKS:60 S7 verb list.",
+      "fix": "Keep the range form inside the fold, for example a `release_names` call that takes names or byte ranges, as the working-tree surface-tip.txt:76 now says. Replace the check with a grep of the base names (`release_resident_ranges`) and give S8 rew 3. Remove `release_ranges` from S7's verb list."
+    },
+    {
+      "section": "Section 1 rew column and compatibility rule, scores (a), (e)",
+      "defect": "The rew column says it counts lines naming `omega::<mod>::`, but that pattern does not reproduce its numbers. The writer's figures match `omega::<mod>([^a-z_]|$)`, and that pattern also counts strings and doc comments. Both patterns also miss the call sites that each fold actually breaks: uses through root re-exports, and other modules S3, S7, S8, S9 and S17 delete.",
+      "evidence": "Measured `omega::<mod>::` in tests/examples/benches plus consumers: backend 83+141=224 (TASKS says 384), metal 164+200=364 (384), msl 73+24=97 (104), cuda 12+3=15 (16). `omega::backend([^a-z_]|$)` gives 234+150, which includes lines such as omega/tests/backend_parity.rs:40 `.expect(\"omega::backend plans ...\")`. Uncounted breakage: `RuntimeConfig` 47+65 lines and `OwnerConfig` 16 (S3 rew 74; omega::owner_config:: at cuda_async.rs:21,1128, tests/omega_async_cuda_device.rs:9). `GpuDriver` 149+39 and `execute_plan_named` 269+42 (S4). `omega::gpu_runtime::CudarcRuntime` at proxima-model-interop/examples/cuda_activation_census.rs:20 (S7 deletes gpu_runtime.rs). `omega::cuda_driver::probe_bound_graph` at omega/examples/packed_matvec_timing.rs:49 and cuda_activation_census.rs:19 (S17 rew 0). `omega::bind_plan::` 6 lines (S9 rew 0).",
+      "fix": "Define rew as the lines that name a deleted or moved item: its module path or its type and function names, both re-exported and imported. Re-measure each slice with that one command, print the command in section 1, and use the new rew in size."
+    },
+    {
+      "section": "Section 1 size column, score (e)",
+      "defect": "The size column does not follow the rule stated at TASKS:5, where size = added + rewritten. 'Large' also has no upper bound, so 'a slice that would exceed large is already split' can never apply, and score (e) cannot fail. The rule also leaves out code moved into `leaf/<hw>`, which is the bulk of each fold.",
+      "evidence": "Applying TASKS:5 to the table's own columns: S1 900 (small, labelled medium), S3 374 (small, labelled medium), S4 1,284 (medium, labelled large), S5 450 (small, labelled large), S6 150 (xsmall, labelled large), S7 744 (small, labelled medium), S11 280 (xsmall, labelled large, but it moves 1,400 lines and deletes 14,814), S12-S13 180, S15-S16 252, S17-S18 150-166, S20 150, S26 0 (all labelled large), S24 1,560 (medium, labelled large).",
+      "fix": "Define size on lines touched (deleted + moved + added + rew). Give one card a cap, recompute the column, and split every slice above the cap. Candidates are S4 and S11, and S18, which has 18,987 deleted lines plus 1,500 moved."
+    },
+    {
+      "section": "S1 scan tally, score (f)",
+      "defect": "The tally command cannot print the `729` it promises. awk's `print n` writes `729` with no trailing space, and the grep pattern requires `729 ` followed by a space.",
+      "evidence": "Ran `awk -F'\\t' '!/^#/{c[$3]++; n++} END{for(k in c) print k, c[k]; print n}' specs/omega-30k/paths-base.txt | grep -E '^(C11|NOT-OMEGA|729) '`. Output was only `NOT-OMEGA 67` and `C11 29` (exit 0). With the grep removed, the total line reads `729`.",
+      "fix": "Print `print \"total\", n` and grep `^(C11|NOT-OMEGA|total) `, expecting `total 729`."
+    },
+    {
+      "section": "S1 / S8 checks vs the working tree, score (f)",
+      "defect": "While this review ran, the spec support files changed in the worktree. At the first `git status` surface-tip.txt, paths-base.txt and scan.sh showed `A ` only; they now show `AM`, and O5-compare.sh and check-rewrites.awk appeared (mtimes 15:35-15:36; TASKS.md 15:30). The S1 Codec rule, the S1 four capability items and all of S8's 17 items plus its release fold are therefore already applied. S8's 'exactly 200' check passes before S8 does anything. S1's stated base counts of 30 and 66 now read 29 and 67.",
+      "evidence": "`git diff -- specs/omega-30k/surface-tip.txt` adds lines 182-202 and folds :76-77. `awk -F'|' '!/^#/{n++} END{print n+0}' specs/omega-30k/surface-tip.txt` prints 200 now. paths-base.txt:195 is already `msl::Codec NOT-OMEGA`. scan.sh:126 already has the `(msl::)?Codec` rule.",
+      "fix": "Pin the base of every spec support file to a named commit: either commit these edits in this stage and restate the S1 and S8 bases from that commit, or revert them so that S1 and S8 own the edits. Then have each check compare against the pinned sha (`git show <sha>:specs/omega-30k/surface-tip.txt`), not the live file."
+    },
+    {
+      "section": "S20 coremlcompiler check, score (f)",
+      "defect": "The S20 check runs `xcrun coremlcompiler compile target/coreml-cell/c21.mlpackage` from the worktree root. cargo runs integration tests with the package root (omega/) as cwd, so a cell that writes the relative path `target/coreml-cell` writes under omega/target. Today the coreml edge stages its package under a sha256 name in a temp staging dir, so no fixed c21 path exists unless S20 creates one.",
+      "evidence": "omega/src/coreml/compile.rs:150 `staging.join(format!(\"{sha256}.mlpackage\"))`, and :123 caches `<sha256>.mlmodelc`. TASKS:87. The writer reports that the path is invented.",
+      "fix": "S20 states that the cell writes the package to an absolute path, `concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../target/coreml-cell/c21.mlpackage\")`, built by the coreml render leaf (not from the .pbtxt). The check names that same path and expects `0`."
+    },
+    {
+      "section": "S18, S13, S7, S27 validation and paths, score (f)",
+      "defect": "Four small defects. (1) S18's emptiness regex also matches the kept `.cu` file, and no slice moves that file, so the check prints 1 instead of 0. (2) S13 gives the base metal file count as 91; the real count is 28. (3) S7 deletes `metal/op_timing.rs`, but the file is at the src root. (4) S27's `--list | grep -c 'proxima-omega:'` expects 14 'derived, recount by S27', which is not an exact count. Its 2,485 deletion split into 1,467 + 819 + 199 is an estimate but is not marked derived.",
+      "evidence": "`git ls-files omega/src | grep -E '^omega/src/(cuda\\.rs|cuda/|cuda_[a-z_]+/?)'` matches omega/src/cuda_cached_attention_tiled_paired_128.cu, which cuda.rs:4784 reads with include_str!. TASKS:44 says `.cu 156 ... kept`. `git ls-files omega/src/metal | wc -l` prints 28. `git ls-files omega | grep op_timing` prints omega/src/op_timing.rs (74 lines). TASKS:95.",
+      "fix": "(1) S18 moves the .cu file to `leaf/cuda/` together with its include_str! user. (2) Restate S13's base as 28. (3) Name `omega/src/op_timing.rs` in S7. (4) Give S27 an exact expected row count, recounted before the slice starts, and mark the 1,467 / 819 / 199 split as derived."
+    }
+  ]
+}

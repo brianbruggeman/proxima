@@ -1,0 +1,72 @@
+{
+  "verdict": "NO",
+  "checked_cites": 59,
+  "findings": [
+    {
+      "section": "cards 89, 94, 95, 98, 99, 100, 103, 105, 107, 110, 115 (capability commands) and acceptance.sh:29-35 (O3)",
+      "defect": "Every capability check runs `cargo val ... --test capability -- --nocapture` and expects the test's printed `capabilities=24  cells host=...` line (and, for cards 94 and 103, the `identity` lines). cargo val accepts only three test arguments after `--`, and it does not show a passing test's stdout. So these commands either exit with invalid arguments or print no capability line. The O3 logs that card 115 writes (O3-mac.txt and O3-versailles.txt) can never contain the line that acceptance.sh:29-30 greps, so O3 can never print ok. Card 89 also cannot record identities-base.txt this way. Separately, card 94 ac (b) and card 103's acceptance_command pipe cargo val into grep. The owner's pipefail-guard hook blocks that pattern.",
+      "evidence": "`~/.cargo/bin/cargo-val --help` (run this session) lists only `--ignored`, `--include-ignored` and `--test-threads` under 'Test arguments after `--`'. Its plain output is 'one line per test at completion', with test output shown only after a FAIL. memory feedback-cargo-val.md:17: 'There is no `--nocapture`, `-- --nocapture` exits \"invalid arguments\", and a passing test's output is never shown.' Cards with this command: 89:24, 95:23, 98:20, 99:20, 100:20, 105:20, 107:19, 110:19, 103:21, 94:15, 115:21-22. This session, the PreToolUse hook ~/.claude/hooks/pipefail-guard blocked a command containing `cargo val` piped into grep: 'piping a build/test command into a filter masks its exit code'.",
+      "fix": "In card 89, make cells() write its capabilities line, its `identity <cell> <hash>` lines and an `identities=<n>` line to a file named by an env var (for example OMEGA_CELLS_OUT=specs/omega-30k/O3-mac.txt). cells() must also assert the host's expected line itself, so a mismatch fails the test. Every capability acceptance_command then drops `-- --nocapture` and runs `cargo val ... --output plain > log 2>&1; echo EXIT=$?`. Each command then checks the cells file in a separate step, without piping cargo. expected_count becomes `EXIT=0`, the log's `SUMMARY  passed=1 failed=0` line (two spaces, per the cargo val help) and the one exact line from the cells file. Cards 94 and 103 diff the identity lines in that file, not cargo's stdout."
+    },
+    {
+      "section": "acceptance.sh:69-81 (O6) and feature-target-gate fixture block; cards 109, 110, 115",
+      "defect": "O6 counts only `== proxima-omega` rows, filters out `fixture tests`, and never reads the gate's final verdict. A failing proxima-model-interop row is therefore invisible to O6. proxima-model-interop is the main consumer, and none of the five cargo checks covers it. The gate's omega fixture block names 9 omega/tests files that cards 109 and 110 delete, plus the feature metal-grouped-gemm, which card 115 removes. No card edits that block, so on Mac the gate fails from card 109 on, every land is blocked, and acceptance.sh still reports O6 ok.",
+      "evidence": "scripts/feature-target-gate.sh:462-465 `omega_fixture_sets` names packed_row_codecs_msl_identity, packed_row_blocked_s1_byte_identity, q4k_rendered_matvec_parity, q56k_rendered_matvec_parity, q6k_multi_row_rendered_parity, block_codec_render_parity, level_codec_tiled_gemm_parity, bf16_projection_ouro_q_proj and expert_grouped_gemm_stacked_parity. All 9 are omega/tests/*.rs files (git ls-files: 1 each). The gate's final line is `feature-target-gate: ok (` at :507 or `FAIL (` at :504. acceptance.sh:72 runs `grep -v 'fixture tests'`. SPEC.md:46 lists proxima-model-interop as a consumer, and SPEC.md:243 expects 'gate rows all ok'. A grep for omega_fixture_sets across cards and TASKS finds nothing.",
+      "fix": "acceptance.sh O6 should also require `grep -c '^feature-target-gate: ok (' O6-gate.txt` = 1 and zero `^== .* \\.\\.\\. FAIL` lines. Assign the fixture block at feature-target-gate.sh:462-465 to card 109, which deletes the first parity files. That card either rewrites the block to run `--test capability` or deletes it. Its ac then requires `grep -c omega_fixture_sets scripts/feature-target-gate.sh` = 0, or the new row printing `ok`."
+    },
+    {
+      "section": "cards 114, 115, 116 (O5 timing)",
+      "defect": "Card 114 writes O5-tip.tsv. Card 115 runs after it and changes what the Metal kernels compile to: it turns omega-runtime.toml, the build-time Metal kernel sizing, into Config defaults and cuts build.rs from 969 to 150 lines. Card 115 has no O5 re-measure and no identity diff. acceptance.sh therefore judges O5 on measurements taken before the last code-changing card.",
+      "evidence": "omega/omega-runtime.toml:1-2: 'build-time execution-policy sizing for omega's MSL kernel selection. read by build.rs, emitted as consts into OUT_DIR/omega_sized.rs' ([packed_row_block] simdgroups and others). omega/build.rs:239-259 reads it. Card 114:13 writes O5-tip.tsv. Card 115 ac lines 19-25 have no O5 or identity check. Card 116:17 attributes O5-tip.tsv to card 114.",
+      "fix": "Card 115 writes the final O5-tip.tsv (Mac 24 and Versailles 24, reduced by the card 90 reducer). It also gets an ac requiring `sh specs/omega-30k/O5-compare.sh specs/omega-30k/O5-base.tsv specs/omega-30k/O5-tip.tsv` to print `O5 ok`, plus the identity diff. Card 114's run stays as an interim gate. Card 116 ac (c) names card 115 as the writer of O5-tip.tsv."
+    },
+    {
+      "section": "card 96 (acceptance_command, ac (a), artifacts line 14)",
+      "defect": "The `wc -l < omega/src/device_owner.rs` <= 800 bound assumes 283 'cfg-twin' lines exist in device_owner.rs. The file has exactly one cfg line. Removing the whole test module and release_ranges still leaves about 916 lines. To reach 800, the worker must delete about 116 lines of C14 owner code that the card says stays, or the card cannot pass.",
+      "evidence": "`grep -c cfg omega/src/device_owner.rs` = 1 (`#[cfg(test)]` at :922). The test module runs :922-1083 (162 lines). `wc -l` = 1083. release_ranges is at :868-871. Card 96:14 says '283 cfg-twin lines deleted from the 1,083-line owner code'.",
+      "fix": "Replace 800 with a bound built from measured content. For example, 1083 - 5 (release_ranges) - the test lines moved into the C14 cell (cite :922-1083) = 916. Or recount the deletable lines and cite each range. Then fix the removed figure under Lines and the 292,222 running total to match."
+    },
+    {
+      "section": "card 90 (O5 base)",
+      "defect": "The acceptance only counts 48 distinct keys. It never runs the completeness check that the card body itself requires ('Reuse O5-compare.sh with the base file as both inputs'). So a base file with host names other than mac/versailles, a column count other than 9, timed rows with missing times, or a 'not-attempted' status passes card 90 and fails only at card 114/116. The card also produces no reducer, although card 114 reduces its tip rows 'by the S2 reducer'.",
+      "evidence": "O5-compare.sh:11 rejects NF!=9 and any $2 other than mac or versailles. :16 requires positive times on timed rows. :17 accepts only timed or parity-fail. Card 90:21 acceptance_command is the 48 48 awk only. Card 90:11-13 artifacts list no reducer file. Card 114:13 says 'by the S2 reducer'.",
+      "fix": "Add an ac to card 90: `sh specs/omega-30k/O5-compare.sh specs/omega-30k/O5-base.tsv specs/omega-30k/O5-base.tsv` prints exactly `O5 ok`. Add the artifact specs/omega-30k/O5-reduce.sh (sh/awk). It reads one run directory's raw.tsv and writes the 9 columns, with machine set to $HOST_ROLE and medians of ttft_warm_run1_ms and decode_ms_per_token_run1. Cards 114 and 115 rerun this reducer."
+    },
+    {
+      "section": "card 89 (D16 struct-literal pass)",
+      "defect": "The card adds a struct-literal pass to scan.sh but names no output file, no count and no check. Meanwhile ac (c) requires the regenerated scan to still print 729. If the pass writes into the same output, 729 breaks. If it writes nowhere, nothing checks D16.",
+      "evidence": "SPEC.md:275 D16: 'tracked separately from the frozen five scans; each field found is a Request or Config field or a row'. Card 89:14 says 'specs/omega-30k/scan.sh: struct-literal pass (D16) only'. Card 89:19 ac (c) expects 729. Reproduced this session: `sh scan.sh <scratch>` gives UNMAPPED=0, C11 29, NOT-OMEGA 67 and 729, byte-identical to paths-base.txt.",
+      "fix": "Name the separate output (for example specs/omega-30k/struct-literals-base.txt, from `sh scan.sh --struct-literals <out>` or a sibling script) and add an ac that prints `UNMAPPED=0` for it. Every line must name a Request or Config field or a C-row, and the output must include has_output_placements and fuse_cached_attention. Keep ac (c) at 729 for the five frozen scans."
+    },
+    {
+      "section": "cards 89, 94, 103 (identity baseline)",
+      "defect": "Card 89 creates identities-base.txt but gives no producing command or sort order. Cards 94 and 103 diff a sorted stream against that file, so a file written in emission order gives a nonzero diff even when no identity changed. Card 103 also reads `identities=<n> of the capabilities line`, but the pinned capabilities line has no identities= field.",
+      "evidence": "Card 89:13 lists the file with no command. Card 94:15 and card 103:21 run `| sort | diff - specs/omega-30k/identities-base.txt`. The capabilities line at card 89:25 and acceptance.sh:31 contains no `identities=`. Card 103:22 reads 'equal to the identities=<n> of the capabilities line'.",
+      "fix": "Card 89 writes identities-base.txt with a literal command whose last step is `sort`, taken from the cells output file of finding 1. It also records `identities=<n>` as its own line. Card 103's second check reads that line, not the capabilities line."
+    },
+    {
+      "section": "card 115 artifacts line 17 (O6-checks.txt)",
+      "defect": "O6-checks.txt is built by five `>>` appends with no truncation first. Any rerun of card 115, or of one check, doubles the `Finished` lines, and acceptance.sh then fails O6 on a correct tree.",
+      "evidence": "Card 115:17: 'each run with >> specs/omega-30k/O6-checks.txt 2>&1'. acceptance.sh:74 runs `grep -c 'Finished'`, and :80 requires `-eq 5`.",
+      "fix": "Card 115 runs `: > specs/omega-30k/O6-checks.txt` before the five appends, or writes all five in one `{ ...; } > specs/omega-30k/O6-checks.txt 2>&1` block, and states that literal command."
+    },
+    {
+      "section": "card 116 acceptance_command and acceptance.sh exit status",
+      "defect": "The acceptance_command runs `specs/omega-30k/acceptance.sh` directly, but the file is not executable, so the command fails with permission denied. acceptance.sh also exits 0 when all six lines are open, so a caller that reads the exit status sees a pass at base.",
+      "evidence": "`ls -l` shows `-rw-r--r-- specs/omega-30k/acceptance.sh`. `bash specs/omega-30k/acceptance.sh` at base printed 6 open lines: O1 310656; O2 n=0; O3 none; O4 A=3388 B=2451 cfg-macro=97 C=2 proxima_cfg=43 pub-use=17 pub-mod=34 pub-decls=1124; O5 none; O6 gate-rows=20. It ran in 1.1 s with no build and exited 0.",
+      "fix": "Make the acceptance_command `sh specs/omega-30k/acceptance.sh` (or chmod +x the file). acceptance.sh should exit 1 when any line reports open, and card 116's expected_count should add `exit 0`."
+    },
+    {
+      "section": "cards 114 and 116 (acceptance.sh cites)",
+      "defect": "Two cites into acceptance.sh point at the wrong lines.",
+      "evidence": "Card 114:13 says O5-tip.tsv is 'read by acceptance.sh:56-58'. Lines 56-58 are the O4 decl count and its report. The O5-tip.tsv reads are at acceptance.sh:60-62. Card 116:16 cites 'acceptance.sh:36-52 requires $a$b$c$m$p = 00000'. Line 36 is blank, :37-52 compute the counts, and the 00000 test is at :57.",
+      "fix": "Card 114 should cite acceptance.sh:60-62, and card 116 acceptance.sh:57 (counts at :37-52)."
+    },
+    {
+      "section": "all 28 cards and TASKS.md (SPEC provenance)",
+      "defect": "The cards cite SPEC rev 8, blob 7d2fec9d. That is the unstaged working-tree file. The index holds blob 5cb34004, which the workflow names as the frozen rev 7, so the freeze check and the cards' cite disagree.",
+      "evidence": "`git hash-object specs/omega-30k/SPEC.md` gives 7d2fec9d1152ff10452119fc75faa87a979a92b8. `git ls-files -s specs/omega-30k/SPEC.md` gives 5cb340047a06c055e34a7165eebdad62a1d8bdeb. `git status` shows `AM specs/omega-30k/SPEC.md`. Card 89:42 and TASKS.md:3 cite rev 8, 7d2fec9d.",
+      "fix": "The orchestrator either stages and records rev 8 (7d2fec9d) as the frozen SPEC, or the cards are re-cut and re-cited against rev 7 (5cb34004). Either way, the freeze record and all 28 card headers name the same blob."
+    }
+  ]
+}
