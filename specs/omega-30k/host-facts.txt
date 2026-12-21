@@ -1,1 +1,6 @@
 wgpu-adapter=found
+llama-server	/mnt/data4/bix-onnx/omega-base-86351f7bc/llama/llama-server
+flint	/mnt/data4/bix/models/flint-gguf/flint-UD-Q4_K_XL.gguf
+granite	/home/bix/models/granite3.1-moe-1b.gguf
+gemma4	/home/bix/models/gemma4-e2b.gguf
+mac-llama-server	/Users/brianbruggeman/.cache/proxima-onnx/llama-b11671/src/build/bin/llama-server
