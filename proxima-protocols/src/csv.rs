@@ -247,10 +247,13 @@ impl<'a> Iterator for Fields<'a> {
             self.done = true;
             return Some(Ok(Cow::Borrowed(&self.record[start..start])));
         }
-        if self.record[start] == b'"' {
-            return Some(self.next_quoted(start));
-        }
-        Some(self.next_bare(start))
+        let field = if self.record[start] == b'"' {
+            self.next_quoted(start)
+        } else {
+            self.next_bare(start)
+        };
+        self.done |= field.is_err();
+        Some(field)
     }
 }
 
@@ -604,5 +607,50 @@ mod tests {
             .expect("bare lf record one parses");
         assert_eq!(second, lines[1], "bare lf ends record one");
         assert_eq!(consumed, lines[1].len() + 1, "bare lf second is shorter");
+    }
+
+    #[test]
+    fn csv_fields_end_after_text_after_closing_quote() {
+        let mut iter = fields(b"\"ab\"cd,x", b',');
+        assert_eq!(
+            iter.next(),
+            Some(Err(CsvError::TextAfterClosingQuote { offset: 4 })),
+            "fields yields text-after-quote error first"
+        );
+        assert_eq!(
+            iter.next(),
+            None,
+            "fields ends after the text-after-quote error"
+        );
+    }
+
+    #[test]
+    fn csv_fields_end_after_an_unclosed_quote() {
+        let mut iter = fields(b"\"ab,x", b',');
+        assert_eq!(
+            iter.next(),
+            Some(Err(CsvError::UnclosedQuote { offset: 0 })),
+            "fields yields unclosed-quote error first"
+        );
+        assert_eq!(
+            iter.next(),
+            None,
+            "fields ends after the unclosed-quote error"
+        );
+    }
+
+    #[test]
+    fn csv_fields_end_after_a_quote_in_an_unquoted_field() {
+        let mut iter = fields(b"ab\"cd,x", b',');
+        assert_eq!(
+            iter.next(),
+            Some(Err(CsvError::QuoteInUnquotedField { offset: 2 })),
+            "fields yields quote-in-unquoted-field error first"
+        );
+        assert_eq!(
+            iter.next(),
+            None,
+            "fields ends after the quote-in-unquoted-field error"
+        );
     }
 }
