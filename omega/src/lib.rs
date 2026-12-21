@@ -239,3 +239,5 @@ pub use wgsl::{WORKGROUP_SIZE, WgslCaps, WgslKernel, emit_wgsl};
 mod int8_emit_snapshot;
 #[cfg(feature = "cpu")]
 pub mod cpu_step;
+#[cfg(feature = "std")]
+pub mod capability;
