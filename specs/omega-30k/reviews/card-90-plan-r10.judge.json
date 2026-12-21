@@ -1,0 +1,11 @@
+{
+  "verdict": "YES",
+  "prior": [
+    {
+      "finding": "r9-1: when two runs alone of one key both fail, the command layer and the key layer give different next actions. A run alone fit the command layer's (host, model, kvs, prompt) definition, so step 9's first two stops ('a command at one kv and one prompt killed at the cap twice'; 'any other failed command whose own rerun fails too') stopped the card, while the key layer ('at most three runs alone, a run that fails as a command counting as one') allowed a third run.",
+      "resolved": true,
+      "evidence": "The diff against scratch/p74 (git diff --no-index --word-diff=porcelain) shows only these changes. Plan :29 now opens the first layer with 'Model-loop commands (host, model, kvs, prompt): a model-loop command fails when ...'. The key layer reads 'a run alone that is killed or exits without scoreboard.md counting as one; a run alone is never rerun, paired or split by the model-loop layer, and a key still undecided after its third is step 9's stop'. Plan :31 limits the first two stops to 'a model-loop command at one kv and one prompt killed at the cap twice ...; any other failed model-loop command whose own rerun fails too'. Card :15 matches: 'A model-loop command (host, model, kvs, prompt) fails ...'; 'a run alone that is killed or exits without scoreboard.md counting as one; a run alone is never rerun, paired or split by the model-loop rule, and a key still undecided after its third run alone stops the card'. Replaying r9's trace: Mac granite (F16,long) run alone 1 exits 143 (guard-run.sh:24, :28-34). Its llama-server is stopped by plan :29's 'after a command that exits 124, 137 or 143 ... pkill'. Run alone 2 (-r2) exits 143. Stops 1 and 2 no longer apply, because neither run is a model-loop command. That is two of three, so run alone 3 (-r3) runs, and it decides the key or reaches step 9 stop 3. A run alone that exits 2 twice (base :4834 `std::process::exit(2)`) takes the same path. Plan and card now give one next action."
+    }
+  ],
+  "findings": []
+}

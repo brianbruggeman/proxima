@@ -1,0 +1,14 @@
+{
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "Tripwire: toplevel /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88, branch card/proximaomega-88, HEAD 8a18bbb93242a5888fc02ba37ff5ac482b48fafa. All three match.",
+    "Check 1: cat TASKS.md acceptance.sh cards/*.card.md | shasum -a 256 printed 88f9c99f7d7418db4f88b277b58302d2d3f5b100e4a24412362e39de1680f490, the same as pass 75, so the record has not changed. The cards/ directory has 85 entries. git status --porcelain -- specs/omega-30k lists only the expected uncommitted set: M cards 90/114/115 and owner-trace.tsv; ?? PROXIMAOMEGA-90.plan.md, card-90-plan-r1..r9.judge.json and triage-p66..p74.json.",
+    "Check 2: sh specs/omega-30k/acceptance.sh printed exactly 6 lines, with first fields O1 O2 O3 O4 O5 O6 in that order. EXIT=1. The exit comes from acceptance.sh:97 ([ \"$openn\" -eq 0 ] || exit 1) because every criterion is still open: O1 open 312570; O2 n=38 added-minus-deleted=1488; O3 mac=[none] versailles=[none]; O4 A=3479; O5 compare=[none]; O6 gate-rows=20, unresolved-repo-cites=53. That is the expected exit before the epic's work lands, not a failed check. The output is saved in /Users/brianbruggeman/.cache/proxima-onnx/proximaomega-90/scratch/p76-accept.txt.",
+    "Check 2, builds nothing: acceptance.sh:3 states 'Never builds'. grep for cargo|rustc matches only acceptance.sh:96, where 'cargo-check-finished' is a report label inside a string, not a command. O5-base.tsv, O5-tip.tsv and rewrite-table.tsv are absent, so neither O5-compare.sh nor check-rewrites.awk ran.",
+    "Check 3: owner-trace.tsv has 314 lines, and awk -F'\\t' gives NF=6 on all 314 (header included). Exact matching on column 4 finds all 41 ids from PROXIMAOMEGA-89 to PROXIMAOMEGA-129, with 0 missing. The smallest counts are 98, 107 and 111 at 1 row each; the largest is 95 at 43 rows.",
+    "Check 4: grep -n -o 'TASKS\\.md:[0-9]*' specs/omega-30k/cards/*.card.md returns 64 sites across 40 card files. TASKS.md has 188 lines. The cited lines run from 9 to 188, so every cite lands on an existing line (bad=0, no empty line numbers). The sites are saved in /Users/brianbruggeman/.cache/proxima-onnx/proximaomega-90/scratch/p76-cites.txt.",
+    "No cargo, build, test or model run, and no repo edit. The only writes were the two scratch files above, in /Users/brianbruggeman/.cache/proxima-onnx/proximaomega-90/scratch/."
+  ],
+  "record_sha": "88f9c99f7d7418db4f88b277b58302d2d3f5b100e4a24412362e39de1680f490"
+}

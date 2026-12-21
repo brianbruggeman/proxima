@@ -1,0 +1,59 @@
+{
+  "verdict": "NO",
+  "findings": [
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:18 (step 1); card PROXIMAOMEGA-90.card.md:21 (ac c)",
+      "defect": "The Mac incumbent comes from `git clone --depth 1 --branch b11671`. llama.cpp takes its build number and commit from `git rev-list --count HEAD` and `git rev-parse --short HEAD`, so a depth-1 clone reports `build 1 (ba3c05f)`, not `build 11671 (ba3c05f71)`. I12 compares the commit by exact string equality, so every Mac F32/F16/BF16 pair would be INVALID and each of those proxima rows would be written as parity-fail. Separately, step 1's check looks for the wrong text even on a correct build: `--version` prints `version: X (build N, commit C)`. Only the startup line has `build N (C)`.",
+      "evidence": "Base kv_scoreboard.rs:1406 checks `*commit == facts.llama_commit` (exact match). :929-933 parses `common_params_print_info: build N (commit)`, and :1389-1394 applies I12 to the proxima row through its llama peer. On Versailles, llama.cpp-incumbent/cmake/build-info.cmake runs `rev-parse --short HEAD` and `rev-list --count HEAD`. I made a test depth-1 clone of ~/repos/others/llama.cpp (f1ea20621, 4000 objects) in scratch: it printed `f1ea206` and count `1`. llama.cpp common/build-info.cpp.in:33 prints `version: %s (build %d, commit %s)`. The fixture llama_server_start_bf16.log:1 shows the official b11671 printing `build 11671 (ba3c05f71)`. The decision itself is sound: Homebrew's commit cd959bae9 fails :1406 and is not `build 0 (unknown)` (:1401-1403). Homebrew also fails a second way: /opt/homebrew/bin has no libllama.dylib, and :3126 requires one.",
+      "fix": "Pass `-DLLAMA_BUILD_NUMBER=11671 -DLLAMA_BUILD_COMMIT=ba3c05f71` to cmake (CMakeLists.txt:153-157 honours them), or clone without --depth, or use the official b11671 macOS release that kv_scoreboard.rs:38 names. Change the check to `--version` printing `(build 11671, commit ba3c05f71)`, plus a short-cell startup log containing `common_params_print_info: build 11671 (ba3c05f71)`."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:24 (step 7, Versailles `commit f1ea2062`); Facts :9",
+      "defect": "Step 7 passes `--llama-commit f1ea2062` (the 8 characters pinned at SPEC.md:200), but the Versailles incumbent reports the 9-character commit `f1ea20621`. Under I12's exact match every Versailles F32/F16/BF16 pair is INVALID, so 18 of the 24 Versailles rows become parity-fail. Only Q4K stays timeable. ac (a), (b), (d) and (g) still pass, so nothing in the card catches it. Facts :9 names both strings but draws no consequence from the difference.",
+      "evidence": "On versailles, /home/bix/repos/llama.cpp-incumbent/build/common/build-info.cpp sets `LLAMA_COMMIT = \"f1ea20621\"`, and `cat build/bin/libllama-common.so.0.5.0` contains only `f1ea20621`. `git rev-parse --short HEAD` there prints f1ea20621. llama.cpp common.cpp:402 prints `build %d (%s)` with llama_commit(). kv_scoreboard.rs:1406 compares exactly, and :1906-1909 takes `--llama-commit` as given.",
+      "fix": "Run Versailles with `--llama-commit f1ea20621`. Record it as a SPEC.md:200 deviation for the owner, the same way the Mac path is recorded (card ac (c)), and add the check: the startup line of one short cell shows `build 2633 (f1ea20621)` and I12 is ok."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:22-24 (steps 5-7, Versailles llama)",
+      "defect": "No step supplies the `libllama.dylib` that the base harness requires beside `--llama`. On Linux the incumbent directory holds only libllama.so, so `run()` returns an error before it creates raw.tsv. Every Versailles command exits with zero rows.",
+      "evidence": "Base kv_scoreboard.rs:3925-3927 is `llama_dir(llama).join(\"libllama.dylib\")`, with no platform case; the test at :5858 asserts that path. :3126 is `llama_library_sha256: file_sha256(&llama_library(&config.llama))?`, and it runs before RawSink::create at :3142. `ls versailles:/home/bix/repos/llama.cpp-incumbent/build/bin` shows libllama.so -> libllama.so.0.5.0 and no .dylib. The file is unchanged from base to HEAD (`git diff --stat` is empty).",
+      "fix": "Add a Versailles step: create a run-local directory under /mnt/data4/bix-onnx/omega-base-86351f7bc/llama/ with symlinks `llama-server -> /home/bix/repos/llama.cpp-incumbent/build/bin/llama-server` and `libllama.dylib -> .../libllama.so.0.5.0`. Point host-facts.txt `llama-server` at that symlink, or record why the incumbent directory gets the symlink instead. Then check that one short cell writes raw.tsv rows."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:24 (step 7 runs the SPEC.md loop body on Versailles)",
+      "defect": "The loop body hashes each model with `shasum -a 256` (SPEC.md:210). On Versailles, `shasum` is not on the PATH of a non-interactive ssh command, so the sha test compares an empty string and the loop exits before the first Versailles run. Step 7 sets no PATH for runs; step 3's PATH covers only the build.",
+      "evidence": "`ssh versailles cat /proc/self/environ` gives PATH=/usr/local/sbin:/usr/local/bin:/usr/bin. /usr/bin/shasum does not exist; only /usr/bin/core_perl/shasum does. /etc/profile.d/perlbin.sh adds core_perl only for login shells. /usr/bin/sha256sum exists, and step 4 already uses it.",
+      "fix": "In step 7, run Versailles commands with `PATH=/usr/bin/core_perl:$PATH`, or in a login shell, and say so. Also note that the body needs SPEC.md:194-197 (`set -euo pipefail`, `d=`, `fact()`), not only :202-215."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:22-23 (steps 5 and 6)",
+      "defect": "Step 6 copies the run inputs to Versailles with `git archive` from the epic HEAD. Step 5 only edits host-facts.txt in the working tree and does not commit it. The archived host-facts.txt therefore still holds only `wgpu-adapter=found`, and on Versailles `llama=$(fact llama-server)` exits 1 under `set -e` (SPEC.md:197, :200).",
+      "evidence": "specs/omega-30k/host-facts.txt:1 is `wgpu-adapter=found` and is the only line. SPEC.md:197's `fact` exits non-zero unless it finds exactly one match. Plan :23 says \"from the epic HEAD by git archive\".",
+      "fix": "Commit step 5's host-facts.txt, with the trailer, before step 6, or copy the working-tree file. Then run `fact` for each key inside the Versailles run directory as the step check."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:24-25 (step 7 --out, step 8 model from directory name)",
+      "defect": "Each model now runs as two commands (F32,F16 then BF16,Q4K), but step 7 names only the parent directory. Step 8 parses the model from a directory name whose pattern it never gives. A runner following SPEC.md:211 (`O5-$HOST_ROLE-$name-$sha`) points both halves at one directory. The harness truncates raw.tsv when a run starts and rewrites it when the run ends, so the second half erases the first: 12 keys per host are lost. A rerun into the same directory erases every other key of that run in the same way.",
+      "evidence": "Base kv_scoreboard.rs:3182-3184 (RawSink::create writes a fresh header) and :3219-3220 (write_outputs uses fs::write). SPEC.md:211's directory name has no kv part.",
+      "fix": "Name each directory, for example `$runs/O5-$HOST_ROLE-$name-86351f7-{F32F16|BF16Q4K}[-rN]`. Give the reducer that parse, and give every rerun a new directory."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:25 (step 8 status rule) against SPEC.md:217, :219-225",
+      "defect": "The rule writes parity-fail whenever all three proxima rounds ran and any is INVALID. A proxima row is also INVALID when its llama peer was refused by the quiet gate, for example by another session's cargo build, or when its own I10 failed on load1 at launch. Neither is a parity result: the evidence is missing, and SPEC says to remeasure. O5-compare accepts parity-fail as final, so that base row would never be checked against tip times later.",
+      "evidence": "A refused llama row gets the note `not run: quiet gate refused` (kv_scoreboard.rs:3060-3063). For the proxima row, the pair checks become `missing(...)`, which is Failed (:1306, :1326-1330, :1360-1362), so the row is INVALID while its own note does not start with `not run:`. I10 is quiet_check (:1409-1416). SPEC.md:225 says missing evidence blocks acceptance until it is remeasured, and O5-compare.sh:17 accepts parity-fail.",
+      "fix": "Write parity-fail only when the failing invariants are parity checks and both arms ran. Treat a key as not-attempted, and rerun it, when the llama peer of that (round, prompt, kv) has a `not run:` note, when I10 failed, or when a pair check reads `no ... evidence`."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:24-25 (step 7 timing claim, step 8 coverage)",
+      "defect": "Several cases match none of the reducer's three rules. (1) A key with fewer than three proxima rows and no `not run:` note: guard-run kills the command at 1700 s, and raw.tsv keeps only finished groups. (2) A key that appears in two directories after a rerun: the old `not run:` rows keep it not-attempted forever, or six rows appear. (3) A valid exit-0 row whose time is `-`. (4) The date column: raw.tsv has no date. Step 7 also asserts each command is \"well under\" 30 minutes without a measurement, and flint on Versailles may never finish.",
+      "evidence": "Each two-kv command starts 26 processes (3 rounds x 8, plus 2 warmups, :3087-3103). Each waits for at least 30 s of quiet (:122, :1014), so the gate alone takes 13 minutes or more before any model work. RawSink appends per finished group (:3154-3157). fmt_opt writes `-` (:1498-1500). TSV_HEADER :212 has no date. Versailles MemTotal is 16,274,608 kB (/proc/meminfo) against flint at 25,054,688,704 bytes, on an 8 GB RTX 2070.",
+      "fix": "Define these cases in step 8. Fewer than three rows, or a missing or `-` time, means not-attempted. For each key, the newest directory holding all three rounds supersedes older ones. The date comes from raw.jsonl or the run start. Time the first command, and split further (one kv, or one prompt, per command) if it goes over 1500 s. Say what flint on Versailles is recorded as if it never finishes."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:21 (step 4), :30 (Checks at land) against card :21-22 (ac c, h)",
+      "defect": "The plan and the card disagree on two items. Card (h) requires `sha256sum` of each Versailles model path to equal its model-shas.txt row. The plan's step 4 and its land check (h) hash only flint, so granite and gemma4 rest on the gather report. Card (c) has no entry in the plan's Checks at land: the build line, one-at-a-time Mac loads under guard-run, and the Versailles llama path from host-facts.",
+      "evidence": "Plan :30 says \"(h) every Versailles key resolves through fact and flint's sha256 matches\" and does not list (c). Card :22 says \"sha256sum of each model path equals its ... row\". model-shas.txt:1-3 lists flint, granite and gemma4.",
+      "fix": "Hash all three Versailles model paths in step 4 and in land check (h). Add (c) to Checks at land, using the corrected build-line check from the first finding."
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "verdict": "NO",
+  "prior": [
+    {
+      "finding": "r3-1: an L row blocked for want of -fa (`not run: refused: llama -fa ...`) was labelled missing, so a proxima crash before run=start (a bind refusal, flint not fitting) left the key not-attempted forever",
+      "resolved": true,
+      "evidence": "Plan :30 and card :12 now count an L note as missing only when it reads exactly `not run: quiet gate refused`. Both lines say an L refused for want of -fa after a P that ran is a failed round, and Facts :18 names the block. Base source: the blocked case is tested before the quiet gate (kv_scoreboard.rs:3029-3036), and its note (:3060-3061, text :1084) differs from the quiet-gate note (:3063). A P that crashes before run=start (decode_gbps_baseline.rs:393-399, before :445-446) therefore always produces the blocked note, never the quiet one. Traced example, `--kvs BF16,Q4K` with BF16 panicking at bind (groups are prompt-major, :407-432). short-BF16: P exits non-zero with note '; ...' and L is blocked, so the round is failed. long-BF16: L runs, because short-Q4K's P adopted -fa (:3074-3076); P is INVALID with exit != 0, so failed. The key becomes parity-fail after one confirming rerun. Caveat: Facts :18's 'that note follows a P that ran' is false when the round's own P was quiet-refused. The P-note test comes first in the rule, so the label is still right."
+    },
+    {
+      "finding": "r3-2: Versailles procps pgrep/pkill matched the ssh bash -c that ran them, so the TERM killed its own shell and the KILL never ran",
+      "resolved": true,
+      "evidence": "Plan :29 and card :15 use the bracketed pattern `<dir>/[l]lama-server` with Versailles <dir> /mnt/data4/bix-onnx/omega-base-86351f7bc/llama. Versailles pgrep.1 (procps-ng 4.0.7-1): `-A, --ignore-ancestors` at :75-80, and 'never report itself' at :323-324. The calling shell's argv holds `[l]lama-server`, which the regex does not match. The server and its wrapper are started as `/usr/bin/time -v <config.llama>` (base :2221-2223, TimeFormat :571-575), so both argvs hold `.../llama/llama-server` and both match. /usr/bin/time exists on Versailles (ls). The Mac form written in this round has its own defect; see finding 1."
+    },
+    {
+      "finding": "r3-3: the SPEC.md:196 departure was unnamed (git rev-parse exits 128 in the Versailles git-archive copy under set -e), and the tip cards neither listed :196 nor said where the tip sha comes from",
+      "resolved": true,
+      "evidence": "Plan :29: 'SPEC.md:196's `sha=$(git rev-parse --short HEAD)` is replaced by `sha=86351f7` on both hosts ... and :211's --out and :214's `--commit \"$sha\"` use it'. Card :15 says the same, and its directory name now carries 86351f7. 114:14, 114:20 and 115:28 list 'SPEC.md:196, :199, :200, :210, :211 and :214' with 'sha set literally on both hosts to the short sha of the tip binaries under test, read once with git rev-parse --short HEAD on the Mac'. `git rev-parse --verify 86351f7^{commit}` resolves uniquely to 86351f7bce7a."
+    },
+    {
+      "finding": "r2-2: an arm that ran and crashed was labelled missing, never failed, so a deterministic failure was rerun forever",
+      "resolved": true,
+      "evidence": "Plan :30 and card :12 test for missing first and then label 'failed otherwise'. A crash after run=start leaves P INVALID with `FAIL:no evidence` (kv_scoreboard.rs:1323) or `FAIL:no evidence from both engines` (:1326-1330), so the round is failed. A crash before run=start gives the blocked L, also failed (r3-1 above). A flint OOM on Versailles (free -b: 16,665,198,592 total; RTX 2070 8192 MiB, vs-gpu.txt; flint 25,054,688,704 bytes, ls -lL) kills the arm with exit != 0, so failed. A deterministic failure becomes parity-fail after one confirming rerun (plan :30)."
+    },
+    {
+      "finding": "triage pass 68: card :15 never bound $sha, so read alone it would carry the epic HEAD sha",
+      "resolved": true,
+      "evidence": "Card :15 now names directories `O5-$HOST_ROLE-$name-86351f7-$kvs[-$prompt][-rN]` and lists SPEC.md:196 as a departure ('on both hosts sha is set literally to the binaries' short sha, 86351f7 here (TASKS.md:52), and :211's --out and :214's --commit use it'), matching plan :29."
+    }
+  ],
+  "findings": [
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:29 (step 7: 'Mac `<dir>` ~/.cache/proxima-onnx/llama-b11671/src/build/bin', used in `pgrep -f '<pattern>'`, `pkill -TERM -f '<pattern>'` and `pkill -KILL -f '<pattern>'`); step 1 (:23) and step 5 (:27) give the mac-llama-server path only in its ~ form",
+      "defect": "The pattern is single-quoted, so the shell never expands the tilde. The Mac pattern becomes the regex `~/.cache/proxima-onnx/llama-b11671/src/build/bin/[l]lama-server`, and no process matches it. The server and its time wrapper carry the absolute path in argv: the harness runs `/usr/bin/time -l <config.llama>` (base kv_scoreboard.rs:2221-2223), and config.llama is `fact mac-llama-server`, which SPEC.md:203's `test -x \"$llama\"` forces to be absolute. As a result, the 'prints nothing' check before each Mac command passes even while a leftover server runs. After a command exits 124, 137 or 143, the TERM and the KILL stop nothing. The next Mac command's quiet gate counts that llama-server as busy (base :132, :1063-1070) and refuses each row after 900 s (base :123, :3063).",
+      "evidence": "On this Mac on 2026-12-21, `pgrep -f 'HOME=/Users/brianbruggeman SHELL'` printed 1266 (omlx-server, exit 0), and `pgrep -f 'HOME=~ SHELL'` printed nothing (exit 1). Plan :29 is the only place the Mac directory is given, and it uses the ~ form. Card :15 says only `pgrep -f '<dir>/[l]lama-server'`. A leftover server is the case this step exists for: llama-server has its own process group (base :2234), guard-run.sh:24 kills only the scoreboard's group, and the harness has no signal handler (no sigaction, signal or ctrlc in base kv_scoreboard.rs).",
+      "fix": "In step 7, write the Mac <dir> as /Users/brianbruggeman/.cache/proxima-onnx/llama-b11671/src/build/bin. Alternatively, bind `dir=$(dirname \"$(fact mac-llama-server)\")` and use `pgrep -f \"$dir/[l]lama-server\"`: inside double quotes the shell expands $dir and does not glob the brackets. Apply the same pattern to both pkill calls. In step 5, write mac-llama-server's value as the absolute path, not the ~ form from step 1."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:29 (step 7: 'Time each first command per host: one over 1500 s splits that model ... cards 114 and 115 reuse it'); :31 (step 9 stop); PROXIMAOMEGA-90.card.md:15 (same split rule); inherited by 114:14 and 115:28 ('the per-model command split that PROXIMAOMEGA-90.land.md records')",
+      "defect": "A command's wall time includes the quiet gate's waits: up to 900 s per row whenever load1 is >= 4.0 or a busy-list program runs (base :121-123, :1002-1026, :2002-2015). The plan never checks load before a command and does not separate gate time from run time. On a loaded Mac, the first `--kvs F32,F16` command spends its time refusing rows. It has 2 warmup rows (:3087-3103) and 24 round rows (cell_order :407-432, round_plan :457-478), and two refusals (1800 s) outlast guard-run's 1700 s. The command exits 143, and raw.tsv holds only its header (:3184; warmups are never written to it, :3196). The split rule counts this as 'over 1500 s' and splits the model to one kv per command, then to one kv and one prompt. Those commands refuse their rows the same way, so every key stays not-attempted. Step 9 then stops the card without O5-base.tsv and attributes the keys to run length. If the load drops partway, the land record still holds a split chosen because of the load, and cards 114 and 115 reuse it.",
+      "evidence": "Mac on 2026-12-21: `sysctl -n vm.loadavg` read { 4.51 5.37 5.94 }, then four samples 8 s apart gave load1 5.79, 6.03, 5.57 and 5.29 (hw.ncpu 10). In the same window, `ps -axo comm` matched 0 programs from the busy list. The gate needs load1 < 4.0 held for 30 s (base :121-122, :1009-1016) and gives up at 900 s with reason 'load1 ... did not hold below 4' (:1018-1024). Each row's quiet_gate column records the outcome (TSV_HEADER :212, field :1603). Versailles read 0.15 in /proc/loadavg, so this case is Mac-side.",
+      "fix": "In step 7, before each command, check that load1 is below 4.0 and that no busy-list program runs on that host (`sysctl -n vm.loadavg` on the Mac, `cat /proc/loadavg` and pgrep -x on Versailles); wait rather than start. Count a command toward the 1500 s split only when its rows ran, meaning their quiet_gate column reads `clear after Ns`. Rerun a command that was killed while gating, or that left `not run: quiet gate refused` rows, without splitting it. Limit step 9's stop to keys whose rows ran and still exceeded the cap. Say the same in card :15."
+    }
+  ]
+}

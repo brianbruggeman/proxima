@@ -1,0 +1,50 @@
+{
+  "verdict": "NO",
+  "prior": [
+    {
+      "finding": "r2-1: a llama-server left running by a killed command makes the next command's quiet gate refuse every row, and no step stops it",
+      "resolved": true,
+      "evidence": "Plan :29 (step 7) now checks `pgrep -f <this host's llama path>` before each command. After an exit of 124, 137 or 143, or when no scoreboard.md is written, it runs `pkill -TERM -f`, then `pkill -KILL -f` after 10 s, and names the stopped processes in the land record. Plan :17 (Facts) gives the reason (base :2234, guard-run.sh:20 and :24), and card :15's last sentence carries the stop. On Versailles this stop has its own defect; see new finding 2."
+    },
+    {
+      "finding": "r2-2: an arm that crashes is labelled missing, never failed, so a deterministic failure is rerun forever",
+      "resolved": false,
+      "evidence": "Plan :30 and card :12 dropped the `FAIL:no` test and now say a crashed arm is a failed round. That fixes a llama crash and a proxima crash that happens after run=start. It does not fix r2's own examples, a kv that base proxima refuses at bind and flint not fitting on Versailles. Both crash before run=start (base decode_gbps_baseline.rs:393-399, before :445-446). That blocks every later llama row with a `not run:` note (base kv_scoreboard.rs:3018-3020, :3060-3061), and the rule (plan :30, 'P's or L's note starts `not run:`') still labels those rounds missing. See new finding 1."
+    },
+    {
+      "finding": "r2-3: split commands shared one --out directory, and the order between split directories was undefined",
+      "resolved": true,
+      "evidence": "Plan :29 names directories `$runs/O5-$HOST_ROLE-$name-86351f7-$kvs[-$prompt][-rN]` and defines $kvs (F32F16, BF16Q4K or one kv) and $prompt (short or long). Plan :30 and card :12 order directories by raw.tsv modification time. Card :15 carries the split rule. 114:14, 114:20 and 115:28 reuse 'the per-model command split that PROXIMAOMEGA-90.land.md records'."
+    },
+    {
+      "finding": "r2-4: the tip cards lacked the Versailles PATH departure, and the reducer hard-coded sha 86351f7",
+      "resolved": true,
+      "evidence": "Card :15 says 'Versailles commands run with PATH=/usr/bin/core_perl:$HOME/.cargo/bin:$PATH'. 114:14, 114:20 and 115:28 list 'Versailles PATH with /usr/bin/core_perl'. Plan :30 and card :12 take machine, model and sha from the directory name O5-<host>-<model>-<sha>-..., so tip runs carry the tip sha."
+    },
+    {
+      "finding": "r2-5: the rerun cells were cited as SPEC.md:223-224, and :224 is blank",
+      "resolved": true,
+      "evidence": "Plan :16 and card :13 now cite SPEC.md:222-223. SPEC.md:222 is `| parity-fail | gain | neutral | rerun |` and :223 is `| not-attempted | rerun | rerun | rerun |`."
+    }
+  ],
+  "findings": [
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:30 (step 8: a round is missing when 'P's or L's note starts `not run:`'); PROXIMAOMEGA-90.card.md:12; Facts plan :18",
+      "defect": "If the proxima arm crashes before its run=start line, it reports no -fa. The harness then writes every later llama row of that session as `not run:`, so the reducer labels the round missing even though P ran and crashed. Card :12 itself says such a round is failed. When the crash is deterministic, the key never gets a directory with three rounds that are none missing. It becomes not-attempted after every rerun and every split, and step 9 stops the card without O5-base.tsv. Examples: base proxima refusing a kv at bind, which is the BF16/Q4K status D13 (SPEC.md:272) asks to measure, and flint not fitting Versailles (16 GB RAM, 8 GB GPU). In a `--kvs BF16,Q4K` command where only BF16 fails at bind, short-BF16 round 1 is always missing. Its L row runs before any proxima Q4K row has reported -fa, so the key fails the same way on every rerun.",
+      "evidence": "Base decode_gbps_baseline.rs:393-394 (bind panic) and :397-399 (warm expect) come before the run=start eprintln at :445-446. run_proxima sets row.flash only from that line (kv_scoreboard.rs:2384). For a crashed proxima row, adopt_flash records flash_refusal, not llama_flash (:3074-3081). llama_blocked is true while llama_flash is empty (:3018-3020). measure then refuses the llama row and writes the note `not run: refused: llama -fa comes from a proxima row that has not run: ...` (:3029-3031, :3060-3061). The warmup llama row behaves the same way (:3094-3101). Within a group, cells run P then L (:407-434), and round 1 walks the groups forward (:457-478). -fa is adopted only from a proxima row that reported it (:3150-3152).",
+      "fix": "Count an L `not run:` note as missing only when it is the quiet-gate text `not run: quiet gate refused` (base :3063), or when P's own note starts `not run:`. Count an L note `not run: refused: llama -fa comes from a proxima row that has not run` as a failed round when P is present, was run, and has a non-zero exit, which makes the key parity-fail after the confirming rerun. Make the same change in card :12, and name the -fa block in Facts :18."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:29 (step 7: `pgrep -f <this host's llama path>` before each command; `pkill -TERM -f`, then `pkill -KILL -f`); PROXIMAOMEGA-90.card.md:15 (stop sentence, which 114:14 and 115:28 inherit)",
+      "defect": "On Versailles, procps-ng pgrep and pkill exclude only their own process, not their ancestors. The remote `bash -c` that ssh starts holds the llama path in its own command line, so it matches. A stop written as one ssh command, `pkill -TERM -f P; sleep 10; pgrep -f P && pkill -KILL -f P`, forks the first pkill, because it is not the last command. That pkill sends SIGTERM to its own bash, so the sleep and the KILL never run. A llama-server still loading tensors ignores TERM and survives, and the next command's quiet gate refuses rows for 900 s each. A check such as `pgrep -f P; echo rc=$?` prints the shell's own pid, so 'prints nothing' fails when no server is running. On the Mac the step is correct as written: BSD pgrep excludes ancestors by default, and pgrep there matches the time wrapper and the server (argv carries config.llama, base :2221-2223) and nothing else once the command has exited.",
+      "evidence": "Versailles has procps-ng-4.0.7-1 and bash-5.3.20-1 (/var/lib/pacman/local), and bix's login shell is /usr/bin/bash (/etc/passwd). Versailles pgrep.1: `-A, --ignore-ancestors Ignore all ancestors of pgrep, pkill, or pidwait` (man lines 75-80), and a pgrep process 'will never report itself as a match' (:323-324), which excludes only itself. Mac `man pgrep` lines 44-46: 'By default, the current pgrep or pkill process and all of its ancestors are excluded'. In this session, `pgrep -fl /Users/brianbruggeman/.cache/proxima-onnx/llama-b11671/src/build/bin/llama-server` printed nothing (exit 1), although the calling zsh's args held that path (`ps -p $$`). Base kv_scoreboard.rs:2282-2286 says llama-server ignores SIGTERM until its tensor load finishes.",
+      "fix": "On Versailles use `pgrep -A -f` and `pkill -A -f`, or run the stop from a script file whose argv does not hold the path. Keep the Mac form, since macOS pgrep has no `-A` and its `-a` means the opposite. Write both per-host forms in step 7 and in card :15."
+    },
+    {
+      "where": "PROXIMAOMEGA-114.card.md:14, :20; PROXIMAOMEGA-115.card.md:28 (departures listed: SPEC.md:199, :200, :210, :211, :214); PROXIMAOMEGA-90.card.md:15; PROXIMAOMEGA-90.plan.md:29",
+      "defect": "Card 90's Versailles loop runs in a `git archive` extract (plan :28, step 6) that has no .git. There, SPEC.md:196 `sha=$(git rev-parse --short HEAD)` exits 128, and :194's `set -euo pipefail` stops the loop before its first command. The plan drops :196 only implicitly: :196 is left out of the kept-parts parenthetical, and --commit becomes 86351f7. Card :15 cites --commit to TASKS.md:52 but does not name :196 as a departure, and the tip cards' departure list leaves :196 out too. A runner who keeps the loop's :196 on Versailles, as the tip cards direct, stops at :196. The tip cards also name no source for the tip sha on Versailles, which the reducer must read from the directory name (card :12).",
+      "evidence": "On Versailles, `git -C /mnt/data4/bix-onnx rev-parse --show-toplevel` printed 'fatal: not a git repository (or any parent up to mount point /mnt)', exit 128. SPEC.md:196 sets sha, and :211 (--out) and :214 (--commit) use it. Plan :29 lists the kept parts as `set -euo pipefail`, `d=`, `fact()`, the host case and the model loop, and gives the --commit change the reason 'the loop's git rev-parse would name the epic HEAD', which is the Mac reason only.",
+      "fix": "In plan step 7 and card :15, name SPEC.md:196 as a departure: on Versailles, sha is the short sha of the binaries under test, set literally (86351f7 for this card), and :211's --out and :214's --commit use it. Add :196 to the departure list in 114:14, 114:20 and 115:28, with the tip's short sha passed the same way."
+    }
+  ]
+}

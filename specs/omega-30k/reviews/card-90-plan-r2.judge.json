@@ -1,0 +1,82 @@
+{
+  "verdict": "NO",
+  "prior": [
+    {
+      "finding": "r1-1: a depth-1 clone of b11671 reports build 1 and a short commit, and the step 1 check read the wrong text",
+      "resolved": true,
+      "evidence": "Plan :21 adds -DLLAMA_BUILD_NUMBER=11671 -DLLAMA_BUILD_COMMIT=ba3c05f71. It checks `--version` for `(build 11671, commit ba3c05f71)` and a startup log line `common_params_print_info: build 11671 (ba3c05f71)`. b11671 CMakeLists.txt:153-158 accepts both -D values, and common/build-info.cpp.in:6-7 writes them into the binary. Its :33 prints `version: %s (build %d, commit %s)`, and common/common.cpp:406 prints `%s: build %d (%s)`. Card :21 (c) matches."
+    },
+    {
+      "finding": "r1-2: Versailles ran with --llama-commit f1ea2062 against a 9-character build commit",
+      "resolved": true,
+      "evidence": "Plan :27 runs Versailles with commit f1ea20621, and Facts :10 gives the reason. Card :21 records the departure from SPEC.md:200. Land check (c) at plan :33 looks for `build N (f1ea20621)`. Versailles build/common/build-info.cpp:7 holds LLAMA_COMMIT \"f1ea20621\", and `git rev-parse --short HEAD` there prints f1ea20621."
+    },
+    {
+      "finding": "r1-3: no step supplied libllama.dylib beside --llama on Versailles",
+      "resolved": true,
+      "evidence": "Plan :23 makes /mnt/data4/bix-onnx/omega-base-86351f7bc/llama/ holding llama-server and libllama.dylib -> libllama.so.0.5.0 (the target exists on Versailles), and card :14 points host-facts llama-server at that symlink. Base :3921-3927 takes llama.parent() without resolving the link, and file_sha256 (:1992-1994, fs::read) follows it, so :3126 is satisfied."
+    },
+    {
+      "finding": "r1-4: shasum is not on the PATH of a non-login ssh command",
+      "resolved": true,
+      "evidence": "Plan :27 says Versailles commands run with PATH=/usr/bin/core_perl:$HOME/.cargo/bin:$PATH and lists set -euo pipefail, d= and fact() as kept loop parts. On Versailles, /usr/bin/shasum is absent, /usr/bin/core_perl/shasum exists, and a non-login PATH is /usr/local/sbin:/usr/local/bin:/usr/bin. This is resolved for card 90 only; the tip cards do not carry it (see findings)."
+    },
+    {
+      "finding": "r1-5: host-facts.txt was not committed before git archive",
+      "resolved": true,
+      "evidence": "Plan :25 commits host-facts.txt with the trailer before step 6 'so git archive carries it'. Plan :26 checks that `fact` of each of the four keys prints one path and exits 0 in the Versailles run directory."
+    },
+    {
+      "finding": "r1-6: the two halves of a split model shared one --out directory, and the second erased the first",
+      "resolved": true,
+      "evidence": "Plan :27 names directories `$runs/O5-$HOST_ROLE-$name-86351f7-$kvs[-rN]` with $kvs F32F16 or BF16Q4K. Plan :28 takes the model from the directory name and sends reruns to new -rN directories. Card :15 matches. This holds at the two-kv level; the deeper splits are still unnamed (see findings)."
+    },
+    {
+      "finding": "r1-7: a missing llama peer or a failed I10 was written as parity-fail",
+      "resolved": true,
+      "evidence": "Plan :28 and card :12 count a round as missing when L is expected and absent or `not run:`, when any of P's I1-I12 reads `FAIL:no `, or when P's I10 fails. These are the reasons the harness writes at base :1306, :1326-1330, :1361, :1409-1416 and :3060-3063."
+    },
+    {
+      "finding": "r1-8: uncovered cases (fewer than three rows, duplicate directories, a valid row with `-` time, date, timing, flint)",
+      "resolved": true,
+      "evidence": "Plan :28 counts P absent as missing. It takes the newest -rN directory whose three rounds are none missing, counts `valid` with `-` or a non-positive time as missing, and takes the date from the raw.tsv modification time (Versailles directories are copied back with rsync -a). Plan :27 times the first command per host and splits a command over 1500 s. Plan :29 stops the card and reports if a key is still not-attempted."
+    },
+    {
+      "finding": "r1-9: plan step 4 and land check (h) hashed only flint, and land check (c) was missing",
+      "resolved": true,
+      "evidence": "Plan :24 runs sha256sum on all three Versailles model paths against model-shas.txt. Plan :33 (h) says 'the three Versailles models hash to model-shas.txt', and plan :33 now lists (c) with both llama build lines."
+    }
+  ],
+  "findings": [
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:27 (step 7: guard-run 1700 inside timeout, a first command over 1500 s is expected and split); no cleanup step",
+      "defect": "When guard-run kills a command, a llama-server that was running survives it. The harness starts `/usr/bin/time llama-server` in its own process group, and guard-run kills only the scoreboard's group. Step 7 expects commands to run past the cap and be killed, but no step stops the leftover server. The next command's quiet gate counts any llama-server as busy. Every one of its processes then waits 900 s and is written `not run:`, so every key is missing and is rerun. On the Mac the leftover server also keeps flint's 25 GB loaded. The Mac heavy-command-guard counts it too (model-procs) and refuses the next model command.",
+      "evidence": "Base kv_scoreboard.rs:2221-2236 (TimedServer::spawn) sets `.process_group(0)` at :2234. scripts/guard-run.sh:20 calls setpgrp for the scoreboard, and :24 kills -TERM then -KILL only that group. The harness has no signal handler (its only libc::kill calls are :2277 and :2285, inside stop()). So server.stop() at :2314 never runs when the scoreboard is killed. BUSY_PROGRAMS at :132 includes llama-server. busy_from_process_table at :1063-1070 exempts only the scoreboard's own ancestry. gate_step gives up after 900 s (:1018-1024), and the row is written `not run: ...` (:3060-3063). ~/.claude/hooks/lib/model-procs counts any process named llama-server.",
+      "fix": "Add to step 7: after any command that ends by the guard-run or timeout kill (exit 124, 137 or 143, or no scoreboard.md in its directory), stop on that host the `time` and `llama-server` processes that command started. Find them by its port range 18200-19199 or by its model path. Before each next command, check that `pgrep -x llama-server` prints nothing. Name the processes stopped in the land record."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:28 (step 8 status rule); PROXIMAOMEGA-90.card.md:12",
+      "defect": "The rule labels an arm that crashes as missing, never as failed. When either arm exits non-zero without its records, the proxima row of that round always carries a `FAIL:no ...` check, and the rule tests `FAIL:no ` before it reaches the timed/failed split. The 'exit non-zero -> failed' branch that card :12 keeps is therefore unreachable for crashes. A deterministic failure is rerun forever, and plan :29 then stops the card without O5-base.tsv, so ac (a), (b) and (d) cannot pass. Examples: base CUDA proxima or the f1ea20621 llama refusing a kv, or flint (25 GB) on a host with 16 GB of RAM and an 8 GB GPU. D13 (SPEC.md:272) asks for those BF16 and Q4K statuses to be measured. The triage-p66 notes give the exit-non-zero rule as the way a flint OOM gets written as a row.",
+      "evidence": "decode_gbps_baseline.rs:550 (base) panics on a generate error. run_proxima returns at kv_scoreboard.rs:2385 (`parse_proxima(&combined)?`; MissingLine at :641-649) before :2390 sets the evidence. measure keeps the row (:3057-3058). For F32, F16 and BF16, the proxima row then reads `FAIL:no evidence from both engines` on I3 and I4 (:1326-1330). For Q4K it reads `FAIL:no evidence` on I2 (:1323). A crashed llama row returns at :2315 before :2327, so its proxima peer gets the same I3/I4 text plus `FAIL:no llama evidence` (:1360-1361). On Versailles, MemTotal is 16,274,608 kB, the GPU is an RTX 2070 with 8 GB (vs-gpu.txt), and flint is 25,054,688,704 bytes.",
+      "fix": "Count a round as missing only when evidence was never sought: P is absent, P or L has a note starting `not run:`, P's I10 fails, or P is valid with a `-` or non-positive time. When both arms were launched (no `not run:` note) and one exited non-zero or wrote no record, rerun that key once. If the same failure repeats, count the round as failed, which gives parity-fail after three rounds. Name each such key and its exit reason in the land record. Make the same change in card :12."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:27-28 (split rule and directory names); PROXIMAOMEGA-90.card.md:15; PROXIMAOMEGA-114.card.md:14, :20; PROXIMAOMEGA-115.card.md:28",
+      "defect": "Step 7 splits an over-time model to one kv per command and then to one kv and one prompt, but it names directories only for the two-kv level (`$kvs` is F32F16 or BF16Q4K). At the one-kv-one-prompt level, the short and long commands get the same --out. The second command's RawSink::create then truncates the first command's raw.tsv, and its final write overwrites it. Step 8's 'newest by -rN suffix' also gives no order between, for example, O5-mac-flint-86351f7-F32F16 (killed, but holding complete F32 keys) and O5-mac-flint-86351f7-F32. Card :15 and tip cards 114:14, :20 and 115:28 fix 'one model and two kvs per command', so the card disagrees with the plan, and the tip runs repeat the command that went over the cap.",
+      "evidence": "RawSink::create writes a fresh raw.tsv (:3182-3184), and write_outputs overwrites it with fs::write (:3219-3220). Each two-kv command runs 24 rows plus 2 warmups (:3087-3103, :3150-3159), and each process waits for 30 s of quiet first (:122, :1014). That is 13 minutes of gate time alone against guard-run's 1700 s, so flint is likely to need the split.",
+      "fix": "Name split directories `O5-$HOST_ROLE-$name-86351f7-$kv[-$prompt][-rN]`, and order the directories that hold a key by raw.tsv modification time, or give reruns a single counter shared across stems. Add the split rule to card :15. Tell 114:14, :20 and 115:28 to use the same command split that the base needed for each model."
+    },
+    {
+      "where": "PROXIMAOMEGA-114.card.md:14, :20; PROXIMAOMEGA-115.card.md:28 (tip departures cite PROXIMAOMEGA-90.card.md only); PROXIMAOMEGA-90.plan.md:28 (sha 86351f7)",
+      "defect": "The tip cards take 'card 90's departures' from the card text, and that text does not carry the Versailles PATH departure. The tip's Versailles loop therefore stops at SPEC.md:210 before its first scoreboard command, which is the r1-4 failure fixed only in plan step 7. Separately, step 8 hard-codes the reducer's sha column as 86351f7. Card :12 says cards 114 and 115 rerun this reducer for O5-tip.tsv, so every tip row would carry the base sha.",
+      "evidence": "On Versailles, /usr/bin/shasum is absent, shasum exists only as /usr/bin/core_perl/shasum, and a non-login PATH is /usr/local/sbin:/usr/local/bin:/usr/bin (/proc/self/environ). Under `set -euo pipefail` (SPEC.md:194), `test \"$(shasum ...)\" = \"$want\"` (SPEC.md:210) fails and the loop exits. 114:14 and 115:28 list the Mac llama, the Versailles llama and commit, two kvs per command and run directories outside the repo; neither names the PATH. Plan :28 says 'sha 86351f7', and card :12 says 'cards 114 and 115 rerun this reducer for O5-tip.tsv'.",
+      "fix": "Add 'Versailles commands run with PATH=/usr/bin/core_perl:$HOME/.cargo/bin:$PATH' to card :15, or point 114 and 115 at it. Have O5-reduce.sh take the sha from the run directory name (O5-$HOST_ROLE-$name-<sha>-...), not from a constant."
+    },
+    {
+      "where": "PROXIMAOMEGA-90.plan.md:16 (Facts); PROXIMAOMEGA-90.card.md:13",
+      "defect": "The rerun cells are cited as SPEC.md:223-224. SPEC.md:224 is blank, and the parity-fail-base rerun cell (parity-fail to not-attempted) is on :222. This Facts line is not true at its cite.",
+      "evidence": "SPEC.md:221 is the timed row, :222 is `| parity-fail | gain | neutral | rerun |`, :223 is `| not-attempted | rerun | rerun | rerun |`, and :224 is empty.",
+      "fix": "Cite SPEC.md:222-223 in plan :16 and card :13."
+    }
+  ]
+}
