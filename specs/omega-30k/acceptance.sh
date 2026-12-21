@@ -27,13 +27,21 @@ n2=${o2% *}; net2=${o2#* }
 if [ "$n2" -ge 1 ] && [ "$net2" -le 0 ]; then ok=1; else ok=0; fi
 report O2 "n=$n2 added-minus-deleted=$net2" $ok "n >= 1 and added-minus-deleted <= 0"
 
+nxt=$(git grep -nE 'packed_row_multi_row_index32_ab|selection_fold_parity|onnx_door_bge|onnx_door_generic' -- .config/nextest.toml | wc -l | tr -d ' ')
+alloc=$(git ls-files omega/tests | grep -c alloc_count)
+cell=$(git grep -c 'c17_alloc_counts' -- omega/tests | awk -F: '{n+=$2} END{print n+0}')
+bad=0
+for cite in $(git grep -hoE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+(@86351f7bc)?' -- . ':!omega' ':!specs/omega-30k' | sed 's/[.,;:)]*$//' | grep -v '@86351f7bc$' | sort -u); do
+  git cat-file -e "HEAD:$cite" 2>/dev/null || bad=$((bad + 1))
+done
+
 mac=$(grep -hF 'capabilities=24  cells host=mac ' "$d/O3-mac.txt" 2>/dev/null | tail -1)
 ver=$(grep -hF 'capabilities=24  cells host=versailles ' "$d/O3-versailles.txt" 2>/dev/null | tail -1)
 macwant='capabilities=24  cells host=mac cpu=5 metal=20 cuda=0 wgpu=8 coreml=1 mlx=1 hip-listed=0 nodevice=0 passed=35 failed=0'
 verwant='capabilities=24  cells host=versailles cpu=5 metal=0 cuda=16 wgpu=8 coreml=0 mlx=0 hip-listed=3 nodevice=0 passed=29 failed=0'
 veralt='capabilities=24  cells host=versailles cpu=5 metal=0 cuda=16 wgpu=0 coreml=0 mlx=0 hip-listed=3 nodevice=8 passed=21 failed=0'
-if [ "$mac" = "$macwant" ] && { [ "$ver" = "$verwant" ] || [ "$ver" = "$veralt" ]; }; then ok=1; else ok=0; fi
-report O3 "mac=[${mac:-none}] versailles=[${ver:-none}]" $ok "mac passed=35 failed=0 and versailles passed=29 failed=0 (O3-mac.txt, O3-versailles.txt)"
+if [ "$mac" = "$macwant" ] && { [ "$ver" = "$verwant" ] || [ "$ver" = "$veralt" ]; } && [ "$alloc" -eq 0 ] && [ "$cell" -ge 1 ]; then ok=1; else ok=0; fi
+report O3 "mac=[${mac:-none}] versailles=[${ver:-none}] alloc-files=$alloc c17-cell=$cell" $ok "mac passed=35 failed=0 and versailles passed=29 failed=0 alloc-files=0 c17-cell>=1 (O3-mac.txt, O3-versailles.txt)"
 
 araw=$(git grep -hE 'feature = "(metal|cuda|wgpu|hip|coreml|mlx|cpu)|target_os|cfg\((all|any|not|target_|proxima_)|GpuDriver::|Driver::|Engine::|match engine|is_metal|Device::(Cpu|Metal|Cuda|Wgpu|Hip|Coreml|Mlx)|Backend::|Target::' -- 'omega/*.rs' ':!omega/src/leaf' ':!omega/src/ffi' ':!omega/build.rs'); rc=$?
 if [ "$rc" -gt 1 ]; then echo "git grep failed rc=$rc" >&2; exit 2; fi
@@ -84,17 +92,6 @@ else
   rw="no rewrite-table.tsv"
 fi
 if [ -f "$d/paths-tip.txt" ]; then tipun=$(grep -c "^UNMAPPED=0$" "$d/paths-tip.txt"); tipbad=$(grep -cE "^UNMAPPED=[1-9]" "$d/paths-tip.txt"); else tipun=0; tipbad=none; fi
-if [ "$rows" -eq 14 ] && [ "${gate:-0}" -eq 14 ] && [ "${nothing:-1}" -eq 0 ] && [ "${verdict:-0}" -eq 1 ] && [ "${rowfail:-1}" -eq 0 ] && [ "${allfail:-1}" -eq 0 ] && [ "${allexit:-0}" -eq 1 ] && [ "${fin:-0}" -eq 5 ] && [ "$rw" = "729 0" ] && [ "$tipun" -eq 1 ] && [ "$tipbad" = 0 ]; then ok=1; else ok=0; fi
-report O6 "gate-rows=$rows gate-ok=${gate:-0} selected-nothing=${nothing:-none} gate-verdict-ok=${verdict:-0} row-fail=${rowfail:-none} gate-all-failed=${allfail:-none} gate-all-exit0=${allexit:-0} cargo-check-finished=${fin:-0} rewrites=[$rw] tip-unmapped0=$tipun tip-unmapped-bad=$tipbad" $ok "gate-rows=14 gate-ok=14 selected-nothing=0 gate-verdict-ok=1 row-fail=0 gate-all-failed=0 gate-all-exit0=1 cargo-check-finished=5 rewrites=[729 0] tip-unmapped0=1 tip-unmapped-bad=0 (paths-tip.txt, O6-gate.txt, O6-gate-all.txt, O6-checks.txt)"
-
-nxt=$(git grep -nE 'packed_row_multi_row_index32_ab|selection_fold_parity|onnx_door_bge|onnx_door_generic' -- .config/nextest.toml | wc -l | tr -d ' ')
-alloc=$(git ls-files omega/tests | grep -c alloc_count)
-cell=$(git grep -c 'c17_alloc_counts' -- omega/tests | awk -F: '{n+=$2} END{print n+0}')
-bad=0
-for cite in $(git grep -hoE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+(@86351f7bc)?' -- . ':!omega' ':!specs/omega-30k' | sed 's/[.,;:)]*$//' | grep -v '@86351f7bc$' | sort -u); do
-  git cat-file -e "HEAD:$cite" 2>/dev/null || bad=$((bad + 1))
-done
-if [ "$nxt" -eq 0 ] && [ "$alloc" -eq 0 ] && [ "$cell" -ge 1 ] && [ "$bad" -eq 0 ]; then ok=1; else ok=0; fi
-report R14 "nextest-dead=$nxt alloc-files=$alloc c17-cell=$cell unresolved-repo-cites=$bad" $ok "nextest-dead=0 alloc-files=0 c17-cell>=1 unresolved-repo-cites=0"
-
+if [ "$rows" -eq 14 ] && [ "${gate:-0}" -eq 14 ] && [ "${nothing:-1}" -eq 0 ] && [ "${verdict:-0}" -eq 1 ] && [ "${rowfail:-1}" -eq 0 ] && [ "${allfail:-1}" -eq 0 ] && [ "${allexit:-0}" -eq 1 ] && [ "${fin:-0}" -eq 5 ] && [ "$rw" = "729 0" ] && [ "$tipun" -eq 1 ] && [ "$tipbad" = 0 ] && [ "$nxt" -eq 0 ] && [ "$bad" -eq 0 ]; then ok=1; else ok=0; fi
+report O6 "gate-rows=$rows gate-ok=${gate:-0} selected-nothing=${nothing:-none} gate-verdict-ok=${verdict:-0} row-fail=${rowfail:-none} gate-all-failed=${allfail:-none} gate-all-exit0=${allexit:-0} cargo-check-finished=${fin:-0} rewrites=[$rw] tip-unmapped0=$tipun tip-unmapped-bad=$tipbad nextest-dead=$nxt unresolved-repo-cites=$bad" $ok "gate-rows=14 gate-ok=14 selected-nothing=0 gate-verdict-ok=1 row-fail=0 gate-all-failed=0 gate-all-exit0=1 cargo-check-finished=5 rewrites=[729 0] tip-unmapped0=1 tip-unmapped-bad=0 nextest-dead=0 unresolved-repo-cites=0 (paths-tip.txt, O6-gate.txt, O6-gate-all.txt, O6-checks.txt)"
 [ "$openn" -eq 0 ] || exit 1
