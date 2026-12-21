@@ -12,7 +12,7 @@ artifacts:
   - Request and Config gain the fields the tsv names (beyond the positional planner arguments card 91 covers)
   - scan.sh struct-literal pass output consumed by this card (card 89 only adds the scan, card 89:14)
 ac:
-  - (a) specs/omega-30k/struct-fields.tsv (new): one row per (omega struct, field) the card 89 struct-literal scan reports, with the Request field, Config field or capability row that carries it; rows count equals the scan's output line count.
+  - (a) specs/omega-30k/struct-fields.tsv (new): one row per (omega struct, field) the card 89 struct-literal scan reports, with the Request field, Config field or capability row that carries it; rows count equals the scan's output line count. (a2) the struct-literal scan is a scan.sh rule tracked separately from the frozen five scans (SPEC.md:275): the five-scan tally printed by scan.sh without --struct-literals is identical before and after the mode exists.
   - (b) the struct-literal pass joined to struct-fields.tsv: sh specs/omega-30k/scan.sh --struct-literals "$TMPDIR/struct-literals-119.txt" | tail -1 prints UNMAPPED=0 (the card 89 mode, which never touches the five frozen scans), and awk -F'\t' 'NR==FNR {key[$1 FS $2]; next} !(($1 FS $2) in key)' specs/omega-30k/struct-fields.tsv "$TMPDIR/struct-literals-119.txt" | wc -l prints 0 (every struct and field the pass reports has a row in struct-fields.tsv; columns struct, field are the first two tab-separated fields of both files, card 89), and wc -l < "$TMPDIR/struct-literals-119.txt" equals wc -l < specs/omega-30k/struct-fields.tsv, N >= 1.
   - (c) has_output_placements and fuse_cached_attention are rows in the tsv.
   - (d) every field marked Request or Config exists on that type in omega/src (git grep finds it).

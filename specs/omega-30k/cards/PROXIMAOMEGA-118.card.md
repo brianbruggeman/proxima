@@ -8,18 +8,18 @@ goal: PROXIMAOMEGA-88 O3 row C20 (SPEC.md:75)
 criteria: O3, O4
 requires: PROXIMAOMEGA-92
 artifacts:
-  - omega/src/train (855 lines) spoken as Config.train and a TrainingProgram variant of Request
+  - omega/src/train (855 lines) spoken as Config.train and TrainingProgram as a Request program
   - omega/src/capability.rs C20 row with cells; omega/tests/capability.rs
   - specs/omega-30k/surface-tip.txt TrainConfig line updated; parity-ledger.tsv row for training_step_parity.rs
 ac:
-  - (a) capability row C20 (one of the 5 CPU cells C1, C6, C15, C19, C20, SPEC.md:81) has its cell that runs one training step through Device with Request carrying TrainingProgram and Config.train, asserted against the CPU evaluator, on every host (cpu at minimum).
+  - (a) capability row C20 (one of the 5 CPU cells C1, C6, C15, C19, C20, SPEC.md:81) has its cell that runs one training step through Device with Request carrying TrainingProgram and Config.train, asserted against the CPU evaluator, C20 cell on all backends (CPU, Metal, CUDA, wgpu).
   - (b) omega/tests/training_step_parity.rs is deleted only after parity-ledger.tsv maps it to the C20 cell (card 109 then finds it already gone).
   - (c) TrainConfig is folded into Config.train; surface-tip.txt no longer lists TrainConfig as unchanged.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0 (consumer rewrites replace lines one for one).
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?
-expected_count: EXIT=0, val-mac.log holds `SUMMARY  passed=1 failed=0`, and cells-mac.txt holds the card 89 capability line unchanged, cpu=5 passed=35 (C20 is already one of the 5 CPU cells, acceptance.sh:32; the C20 cell is an existing cpu cell, not a new one); no row with zero cells
+expected_count: EXIT=0, val-mac.log holds `SUMMARY  passed=1 failed=0`, and cells-mac.txt holds the card 89 capability line unchanged, cpu=5 passed=35 (C20 is already one of the 5 CPU cells, acceptance.sh:40; the C20 cell is an existing cpu cell, not a new one); no row with zero cells
 existing ir: omega/src/train; card 91 Config fold (card 91:11 leaves TrainConfig out); card 92 Request/RunIn (leaves TrainingProgram out)
 shared lowering: none touched; plan-time and call-site only
 unknown: understood

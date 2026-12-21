@@ -18,6 +18,7 @@ ac:
   - (b) git grep -nE 'include!\(.*omega_sized' -- omega exits 1; sized-consts.tsv has 6 rows and none with an empty source column; a grep for each of the 6 names in omega/src and the consumers finds the same file:line as the tsv.
   - (c) awk -F'|' '!/^#/{n++} END{print n+0}' specs/omega-30k/surface-tip.txt prints 200.
   - (d) the capability line and the training_api tests pass as in card 110 (checked by that card's acceptance command, rerun here after the rewrite); O5 sizing values unchanged: each of the 6 constants equals its base value on the host, shown in sized-consts.tsv.
+  - (e) SPEC.md:160 "never a cfg-gated test function, so O4 holds with no backend name in `omega/tests`" and D9 (SPEC.md:268) "no per-backend test names exist": after the rewrite git grep -nE "fn [a-z0-9_]*(metal|cuda|wgpu|hip)" -- omega/tests exits 1 (training_api.rs:193 metal_config is named by its step, and the cfg-gated #[test] at :403-405 becomes a C20 row of cells()).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
