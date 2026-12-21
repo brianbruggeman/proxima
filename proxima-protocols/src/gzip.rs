@@ -3,7 +3,6 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::mem::replace;
 
 use crc32fast::{Hasher, hash};
 use miniz_oxide::inflate::TINFLStatus;
@@ -217,7 +216,7 @@ impl GzipDecoder {
         }
         let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
         let expected_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-        let actual_crc = replace(&mut self.member_crc, Hasher::new()).finalize();
+        let actual_crc = self.member_crc.clone().finalize();
         self.check_crc(expected_crc, actual_crc)?;
         self.check_isize(expected_isize)?;
         self.advance(8);
@@ -577,6 +576,40 @@ mod tests {
         assert!(
             matches!(&error, GzipError::Truncated { .. }),
             "trailing bytes finish error is truncated, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn gzip_crc32_error_repeats_on_the_next_poll() {
+        let mut corrupted = GZ.to_vec();
+        let crc_index = corrupted.len() - 8;
+        corrupted[crc_index] ^= 0xff;
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&corrupted);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output)
+            .expect_err("flipped crc32 trailer fails the first drain");
+        assert_eq!(
+            decoder.poll().err(),
+            Some(error),
+            "crc32 trailer error repeats unchanged on the next poll"
+        );
+    }
+
+    #[test]
+    fn gzip_isize_error_repeats_on_the_next_poll() {
+        let mut corrupted = GZ.to_vec();
+        let isize_index = corrupted.len() - 1;
+        corrupted[isize_index] ^= 0xff;
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&corrupted);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output)
+            .expect_err("flipped isize trailer fails the first drain");
+        assert_eq!(
+            decoder.poll().err(),
+            Some(error),
+            "isize trailer error repeats unchanged on the next poll"
         );
     }
 }
