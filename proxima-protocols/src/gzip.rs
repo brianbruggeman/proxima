@@ -1,9 +1,11 @@
 //! RFC 1952 gzip members over RFC 1951 deflate as a sans-IO
 //! [`ByteStreamParser`](proxima_primitives::pipe::sans_io::ByteStreamParser).
 
+use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::replace;
 
-use crc32fast::Hasher;
+use crc32fast::{Hasher, hash};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::DecompressorOxide;
 use miniz_oxide::inflate::core::decompress;
@@ -18,7 +20,6 @@ const FNAME: u8 = 0x08;
 const FCOMMENT: u8 = 0x10;
 const RESERVED_FLAGS: u8 = 0xe0;
 
-/// Errors from [`GzipDecoder`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GzipError {
     #[error("bad gzip magic at offset {offset}")]
@@ -79,7 +80,7 @@ pub struct GzipDecoder {
     stream_pos: usize,
     state: State,
     decompressor: DecompressorOxide,
-    window: [u8; WINDOW_BYTES],
+    window: Vec<u8>,
     out_pos: usize,
     member_crc: Hasher,
     member_size: u32,
@@ -101,38 +102,11 @@ impl GzipDecoder {
             stream_pos: 0,
             state: State::Header,
             decompressor: DecompressorOxide::new(),
-            window: [0; WINDOW_BYTES],
+            window: vec![0; WINDOW_BYTES],
             out_pos: 0,
             member_crc: Hasher::new(),
             member_size: 0,
             members: 0,
-        }
-    }
-
-    /// Append compressed bytes without inspecting them.
-    pub fn feed(&mut self, bytes: &[u8]) {
-        if self.pos > 0 {
-            self.input.drain(..self.pos);
-            self.pos = 0;
-        }
-        self.input.extend_from_slice(bytes);
-    }
-
-    /// Attempt one unit of progress: prepare the next member or emit the
-    /// next decompressed chunk.
-    pub fn poll(&mut self) -> Result<Outcome<&[u8]>, GzipError> {
-        self.poll_step()
-    }
-
-    /// `Ok(())` only at a member boundary after at least one member with
-    /// every trailer checked and no fed byte unconsumed.
-    pub fn finish(&self) -> Result<(), GzipError> {
-        if self.members > 0 && self.state == State::Header && self.pos == self.input.len() {
-            Ok(())
-        } else {
-            Err(GzipError::Truncated {
-                offset: self.stream_pos,
-            })
         }
     }
 
@@ -141,10 +115,152 @@ impl GzipDecoder {
         self.stream_pos += count;
     }
 
+    fn drive(&mut self) -> Result<Option<(usize, usize)>, GzipError> {
+        loop {
+            let ready = match self.state {
+                State::Header => self.poll_header()?,
+                State::Trailer => self.poll_trailer()?,
+                State::Body => {
+                    if let Some(range) = self.poll_body()? {
+                        return Ok(Some(range));
+                    }
+                    self.state != State::Body
+                }
+            };
+            if !ready {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn poll_header(&mut self) -> Result<bool, GzipError> {
+        let Some(header_len) = Self::parse_header(&self.input[self.pos..], self.stream_pos)? else {
+            return Ok(false);
+        };
+        self.advance(header_len);
+        self.decompressor = DecompressorOxide::new();
+        self.out_pos = 0;
+        self.member_crc = Hasher::new();
+        self.member_size = 0;
+        self.state = State::Body;
+        Ok(true)
+    }
+
+    fn poll_body(&mut self) -> Result<Option<(usize, usize)>, GzipError> {
+        let start = self.out_pos;
+        let (status, consumed, produced) = self.step_inflate();
+        self.record_output(start, consumed, produced);
+        let event = (produced > 0).then_some((start, start + produced));
+        match status {
+            TINFLStatus::Done => {
+                self.state = State::Trailer;
+                Ok(event)
+            }
+            TINFLStatus::HasMoreOutput | TINFLStatus::NeedsMoreInput => {
+                self.body_progress(status, produced, event)
+            }
+            other => Err(GzipError::Deflate {
+                status: other,
+                offset: self.stream_pos,
+            }),
+        }
+    }
+
+    fn step_inflate(&mut self) -> (TINFLStatus, usize, usize) {
+        let start = self.out_pos;
+        decompress(
+            &mut self.decompressor,
+            &self.input[self.pos..],
+            &mut self.window,
+            start,
+            TINFL_FLAG_HAS_MORE_INPUT,
+        )
+    }
+
+    fn record_output(&mut self, start: usize, consumed: usize, produced: usize) {
+        self.pos += consumed;
+        self.stream_pos += consumed;
+        if produced == 0 {
+            return;
+        }
+        self.member_crc
+            .update(&self.window[start..start + produced]);
+        // produced is at most WINDOW_BYTES (32 KiB), so the cast is exact
+        #[allow(clippy::cast_possible_truncation)]
+        let produced_u32 = produced as u32;
+        self.member_size = self.member_size.wrapping_add(produced_u32);
+        self.out_pos = (start + produced) % WINDOW_BYTES;
+    }
+
+    fn body_progress(
+        &self,
+        status: TINFLStatus,
+        produced: usize,
+        event: Option<(usize, usize)>,
+    ) -> Result<Option<(usize, usize)>, GzipError> {
+        if produced > 0 {
+            return Ok(event);
+        }
+        if status == TINFLStatus::NeedsMoreInput {
+            return Ok(None);
+        }
+        Err(GzipError::Deflate {
+            status,
+            offset: self.stream_pos,
+        })
+    }
+
+    fn poll_trailer(&mut self) -> Result<bool, GzipError> {
+        let trailer = &self.input[self.pos..];
+        if trailer.len() < 8 {
+            return Ok(false);
+        }
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        let actual_crc = replace(&mut self.member_crc, Hasher::new()).finalize();
+        self.check_crc(expected_crc, actual_crc)?;
+        self.check_isize(expected_isize)?;
+        self.advance(8);
+        self.members += 1;
+        self.state = State::Header;
+        Ok(true)
+    }
+
+    fn check_crc(&self, expected: u32, actual: u32) -> Result<(), GzipError> {
+        if actual == expected {
+            return Ok(());
+        }
+        Err(GzipError::Crc32 {
+            expected,
+            actual,
+            offset: self.stream_pos,
+        })
+    }
+
+    fn check_isize(&self, expected: u32) -> Result<(), GzipError> {
+        if self.member_size == expected {
+            return Ok(());
+        }
+        Err(GzipError::Isize {
+            expected,
+            actual: self.member_size,
+            offset: self.stream_pos,
+        })
+    }
+
     fn parse_header(input: &[u8], base: usize) -> Result<Option<usize>, GzipError> {
         if input.len() < 10 {
             return Ok(None);
         }
+        Self::check_prefix(input, base)?;
+        let flags = input[3];
+        let Some(offset) = Self::skip_header_extras(input, flags, 10) else {
+            return Ok(None);
+        };
+        Self::check_header_crc(input, flags, offset, base)
+    }
+
+    fn check_prefix(input: &[u8], base: usize) -> Result<(), GzipError> {
         if input[0] != 0x1f || input[1] != 0x8b {
             return Err(GzipError::Magic { offset: base });
         }
@@ -161,141 +277,64 @@ impl GzipDecoder {
                 offset: base + 3,
             });
         }
-        let mut offset = 10;
-        if flags & FEXTRA != 0 {
-            if input.len() < offset + 2 {
-                return Ok(None);
-            }
-            let xlen = u16::from_le_bytes([input[offset], input[offset + 1]]) as usize;
-            offset += 2;
-            if input.len() < offset + xlen {
-                return Ok(None);
-            }
-            offset += xlen;
-        }
-        if flags & FNAME != 0 {
-            let Some(index) = input[offset..].iter().position(|byte| *byte == 0) else {
-                return Ok(None);
-            };
-            offset += index + 1;
-        }
-        if flags & FCOMMENT != 0 {
-            let Some(index) = input[offset..].iter().position(|byte| *byte == 0) else {
-                return Ok(None);
-            };
-            offset += index + 1;
-        }
-        if flags & FHCRC != 0 {
-            if input.len() < offset + 2 {
-                return Ok(None);
-            }
-            let stored = u16::from_le_bytes([input[offset], input[offset + 1]]);
-            let computed = (crc32fast::hash(&input[..offset]) & 0xffff) as u16;
-            if computed != stored {
-                return Err(GzipError::HeaderCrc {
-                    offset: base + offset,
-                });
-            }
-            offset += 2;
-        }
-        Ok(Some(offset))
+        Ok(())
     }
 
-    fn poll_step(&mut self) -> Result<Outcome<&[u8]>, GzipError> {
-        loop {
-            match self.state {
-                State::Header => {
-                    let Some(header_len) =
-                        Self::parse_header(&self.input[self.pos..], self.stream_pos)?
-                    else {
-                        return Ok(Outcome::NeedMore);
-                    };
-                    self.advance(header_len);
-                    self.decompressor = DecompressorOxide::new();
-                    self.out_pos = 0;
-                    self.member_crc = Hasher::new();
-                    self.member_size = 0;
-                    self.state = State::Body;
-                }
-                State::Body => {
-                    let start = self.out_pos;
-                    let (status, consumed, produced) = decompress(
-                        &mut self.decompressor,
-                        &self.input[self.pos..],
-                        &mut self.window,
-                        start,
-                        TINFL_FLAG_HAS_MORE_INPUT,
-                    );
-                    self.pos += consumed;
-                    self.stream_pos += consumed;
-                    if produced > 0 {
-                        self.member_crc
-                            .update(&self.window[start..start + produced]);
-                        self.member_size = self
-                            .member_size
-                            .wrapping_add(u32::try_from(produced).unwrap_or(u32::MAX));
-                        self.out_pos = (start + produced) % WINDOW_BYTES;
-                    }
-                    match status {
-                        TINFLStatus::Done => {
-                            self.state = State::Trailer;
-                            if produced > 0 {
-                                return Ok(Outcome::Event(&self.window[start..start + produced]));
-                            }
-                        }
-                        TINFLStatus::HasMoreOutput | TINFLStatus::NeedsMoreInput => {
-                            if produced > 0 {
-                                return Ok(Outcome::Event(&self.window[start..start + produced]));
-                            }
-                            if status == TINFLStatus::NeedsMoreInput {
-                                return Ok(Outcome::NeedMore);
-                            }
-                            return Err(GzipError::Deflate {
-                                status,
-                                offset: self.stream_pos,
-                            });
-                        }
-                        other => {
-                            return Err(GzipError::Deflate {
-                                status: other,
-                                offset: self.stream_pos,
-                            });
-                        }
-                    }
-                }
-                State::Trailer => {
-                    let trailer = &self.input[self.pos..];
-                    if trailer.len() < 8 {
-                        return Ok(Outcome::NeedMore);
-                    }
-                    let expected_crc =
-                        u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-                    let expected_isize =
-                        u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-                    let actual_crc =
-                        core::mem::replace(&mut self.member_crc, Hasher::new()).finalize();
-                    if actual_crc != expected_crc {
-                        return Err(GzipError::Crc32 {
-                            expected: expected_crc,
-                            actual: actual_crc,
-                            offset: self.stream_pos,
-                        });
-                    }
-                    let actual_isize = self.member_size;
-                    if actual_isize != expected_isize {
-                        return Err(GzipError::Isize {
-                            expected: expected_isize,
-                            actual: actual_isize,
-                            offset: self.stream_pos,
-                        });
-                    }
-                    self.advance(8);
-                    self.members += 1;
-                    self.state = State::Header;
-                }
+    fn skip_header_extras(input: &[u8], flags: u8, mut offset: usize) -> Option<usize> {
+        if flags & FEXTRA != 0 {
+            offset = Self::skip_extra(input, offset)?;
+        }
+        for flag in [FNAME, FCOMMENT] {
+            if flags & flag != 0 {
+                offset = skip_zero_terminated(input, offset)?;
             }
         }
+        Some(offset)
     }
+
+    fn skip_extra(input: &[u8], offset: usize) -> Option<usize> {
+        if input.len() < offset + 2 {
+            return None;
+        }
+        let xlen = usize::from(u16::from_le_bytes([input[offset], input[offset + 1]]));
+        let end = offset + 2 + xlen;
+        if input.len() < end {
+            return None;
+        }
+        Some(end)
+    }
+
+    fn check_header_crc(
+        input: &[u8],
+        flags: u8,
+        offset: usize,
+        base: usize,
+    ) -> Result<Option<usize>, GzipError> {
+        if flags & FHCRC == 0 {
+            return Ok(Some(offset));
+        }
+        if input.len() < offset + 2 {
+            return Ok(None);
+        }
+        if !header_crc_matches(input, offset) {
+            return Err(GzipError::HeaderCrc {
+                offset: base + offset,
+            });
+        }
+        Ok(Some(offset + 2))
+    }
+}
+
+fn header_crc_matches(input: &[u8], offset: usize) -> bool {
+    let stored = u16::from_le_bytes([input[offset], input[offset + 1]]);
+    let computed = (hash(&input[..offset]) & 0xffff) as u16;
+    computed == stored
+}
+
+fn skip_zero_terminated(input: &[u8], offset: usize) -> Option<usize> {
+    let rest = input.get(offset..)?;
+    let index = rest.iter().position(|byte| *byte == 0)?;
+    Some(offset + index + 1)
 }
 
 impl ByteStreamParser for GzipDecoder {
@@ -306,20 +345,32 @@ impl ByteStreamParser for GzipDecoder {
     type Error = GzipError;
 
     fn feed(&mut self, bytes: &[u8]) {
-        GzipDecoder::feed(self, bytes);
+        if self.pos > 0 {
+            self.input.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.input.extend_from_slice(bytes);
     }
 
     fn poll(&mut self) -> Result<Outcome<Self::Event<'_>>, GzipError> {
-        GzipDecoder::poll(self)
+        let Some((start, end)) = self.drive()? else {
+            return Ok(Outcome::NeedMore);
+        };
+        Ok(Outcome::Event(&self.window[start..end]))
     }
 
     fn finish(&self) -> Result<(), GzipError> {
-        GzipDecoder::finish(self)
+        if self.members > 0 && self.state == State::Header && self.pos == self.input.len() {
+            Ok(())
+        } else {
+            Err(GzipError::Truncated {
+                offset: self.stream_pos,
+            })
+        }
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use proxima_primitives::pipe::sans_io::drive_to_completion;

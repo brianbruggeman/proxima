@@ -3,15 +3,21 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
+#[cfg(feature = "csv-frame-pipe")]
+use bytes::Bytes;
+#[cfg(feature = "csv-frame-pipe")]
+use proxima_codec::ShareBuf;
 use proxima_codec::{FrameCodec, FrameLimits};
 use thiserror::Error;
 
-/// Errors from [`CsvRecordCodec`], [`last_record`] and [`fields`].
+#[cfg(feature = "csv-frame-pipe")]
+use crate::codec_pipe::{Incomplete, OwnFrame};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CsvError {
     #[error("incomplete csv record")]
     Incomplete,
-    #[error("declared frame size {len} exceeds max_frame_bytes")]
+    #[error("csv record of {len} bytes exceeds max_frame_bytes")]
     FrameTooLarge { len: usize },
     #[error("unclosed quote at offset {offset}")]
     UnclosedQuote { offset: usize },
@@ -66,6 +72,43 @@ impl CsvRecordCodec {
     pub const fn limits(self) -> FrameLimits {
         self.limits
     }
+
+    fn scan_byte<'a>(
+        &self,
+        buf: &'a [u8],
+        offset: &mut usize,
+        at_field_start: &mut bool,
+    ) -> Result<Option<(&'a [u8], usize)>, CsvError> {
+        let byte = buf[*offset];
+        if byte == b'"' {
+            open_quote(buf, offset, at_field_start)?;
+            return Ok(None);
+        }
+        if byte == b'\n' {
+            return Ok(Some((&buf[..*offset], *offset + 1)));
+        }
+        if byte == b'\r' && *offset + 1 < buf.len() && buf[*offset + 1] == b'\n' {
+            return Ok(Some((&buf[..*offset], *offset + 2)));
+        }
+        self.advance_unquoted(byte, offset, at_field_start);
+        Ok(None)
+    }
+
+    fn advance_unquoted(&self, byte: u8, offset: &mut usize, at_field_start: &mut bool) {
+        if byte == b'\r' {
+            *at_field_start = false;
+        } else {
+            *at_field_start = byte == self.delimiter;
+        }
+        *offset += 1;
+    }
+
+    fn tail_error<'a>(&self, buf: &'a [u8]) -> Result<(&'a [u8], usize), CsvError> {
+        if buf.len() > self.limits.max_frame_bytes {
+            return Err(CsvError::FrameTooLarge { len: buf.len() });
+        }
+        Err(CsvError::Incomplete)
+    }
 }
 
 impl FrameCodec for CsvRecordCodec {
@@ -73,58 +116,14 @@ impl FrameCodec for CsvRecordCodec {
     type Error = CsvError;
 
     fn parse_frame<'a>(&self, buf: &'a [u8]) -> Result<(&'a [u8], usize), CsvError> {
-        let mut in_quotes = false;
         let mut at_field_start = true;
         let mut offset = 0;
         while offset < buf.len() {
-            let byte = buf[offset];
-            if in_quotes {
-                if byte == b'"' {
-                    if offset + 1 < buf.len() && buf[offset + 1] == b'"' {
-                        offset += 2;
-                        continue;
-                    }
-                    in_quotes = false;
-                }
-                offset += 1;
-                continue;
+            if let Some(frame) = self.scan_byte(buf, &mut offset, &mut at_field_start)? {
+                return Ok(frame);
             }
-            if byte == b'\n' {
-                let end = if offset > 0 && buf[offset - 1] == b'\r' {
-                    offset - 1
-                } else {
-                    offset
-                };
-                return Ok((&buf[..end], offset + 1));
-            }
-            if byte == b'\r' {
-                if offset + 1 == buf.len() {
-                    break;
-                }
-                if buf[offset + 1] == b'\n' {
-                    return Ok((&buf[..offset], offset + 2));
-                }
-                at_field_start = false;
-                offset += 1;
-                continue;
-            }
-            if byte == self.delimiter {
-                at_field_start = true;
-            } else if byte == b'"' {
-                if !at_field_start {
-                    return Err(CsvError::QuoteInUnquotedField { offset });
-                }
-                in_quotes = true;
-                at_field_start = false;
-            } else {
-                at_field_start = false;
-            }
-            offset += 1;
         }
-        if buf.len() > self.limits.max_frame_bytes {
-            return Err(CsvError::FrameTooLarge { len: buf.len() });
-        }
-        Err(CsvError::Incomplete)
+        self.tail_error(buf)
     }
 
     fn encode_frame(&self, frame: &&[u8], dest: &mut Vec<u8>) -> Result<(), CsvError> {
@@ -134,46 +133,80 @@ impl FrameCodec for CsvRecordCodec {
     }
 }
 
+fn skip_quoted(buf: &[u8], mut offset: usize) -> Option<usize> {
+    while offset < buf.len() {
+        if buf[offset] == b'"' {
+            if offset + 1 < buf.len() && buf[offset + 1] == b'"' {
+                offset += 2;
+                continue;
+            }
+            return Some(offset + 1);
+        }
+        offset += 1;
+    }
+    None
+}
+
+fn open_quote(buf: &[u8], offset: &mut usize, at_field_start: &mut bool) -> Result<(), CsvError> {
+    if !*at_field_start {
+        return Err(CsvError::QuoteInUnquotedField { offset: *offset });
+    }
+    let Some(end) = skip_quoted(buf, *offset + 1) else {
+        *offset = buf.len();
+        return Ok(());
+    };
+    *offset = end;
+    *at_field_start = false;
+    Ok(())
+}
+
+fn open_tail_quote(
+    buf: &[u8],
+    offset: &mut usize,
+    at_field_start: &mut bool,
+) -> Result<(), CsvError> {
+    if !*at_field_start {
+        return Err(CsvError::QuoteInUnquotedField { offset: *offset });
+    }
+    let quote_open = *offset;
+    let Some(end) = skip_quoted(buf, quote_open + 1) else {
+        return Err(CsvError::UnclosedQuote { offset: quote_open });
+    };
+    *offset = end;
+    *at_field_start = false;
+    Ok(())
+}
+
+fn last_record_step(
+    buf: &[u8],
+    offset: &mut usize,
+    at_field_start: &mut bool,
+) -> Result<(), CsvError> {
+    let byte = buf[*offset];
+    if byte == b'"' {
+        return open_tail_quote(buf, offset, at_field_start);
+    }
+    *at_field_start = byte == b',';
+    *offset += 1;
+    Ok(())
+}
+
 /// Validates the unterminated final record left after the last
 /// [`CsvRecordCodec::parse_frame`]. `None` for an empty tail; an open
 /// quote names the byte offset where it began.
+///
+/// # Errors
+///
+/// Returns [`CsvError::QuoteInUnquotedField`] for a quote inside an unquoted
+/// field, and [`CsvError::UnclosedQuote`] when the tail ends inside quotes.
 pub fn last_record(buf: &[u8]) -> Result<Option<&[u8]>, CsvError> {
     if buf.is_empty() {
         return Ok(None);
     }
-    let mut in_quotes = false;
     let mut at_field_start = true;
-    let mut quote_open = 0;
     let mut offset = 0;
     while offset < buf.len() {
-        let byte = buf[offset];
-        if in_quotes {
-            if byte == b'"' {
-                if offset + 1 < buf.len() && buf[offset + 1] == b'"' {
-                    offset += 2;
-                    continue;
-                }
-                in_quotes = false;
-            }
-            offset += 1;
-            continue;
-        }
-        if byte == b',' {
-            at_field_start = true;
-        } else if byte == b'"' {
-            if !at_field_start {
-                return Err(CsvError::QuoteInUnquotedField { offset });
-            }
-            in_quotes = true;
-            at_field_start = false;
-            quote_open = offset;
-        } else {
-            at_field_start = false;
-        }
-        offset += 1;
-    }
-    if in_quotes {
-        return Err(CsvError::UnclosedQuote { offset: quote_open });
+        last_record_step(buf, &mut offset, &mut at_field_start)?;
     }
     Ok(Some(buf))
 }
@@ -212,67 +245,98 @@ impl<'a> Iterator for Fields<'a> {
             return Some(Ok(Cow::Borrowed(&self.record[start..start])));
         }
         if self.record[start] == b'"' {
-            let mut offset = start + 1;
-            let content_start = offset;
-            let mut copied = content_start;
-            let mut owned: Option<Vec<u8>> = None;
-            let content_end;
-            loop {
-                if offset >= self.record.len() {
-                    return Some(Err(CsvError::UnclosedQuote { offset: start }));
-                }
-                if self.record[offset] == b'"' {
-                    if offset + 1 < self.record.len() && self.record[offset + 1] == b'"' {
-                        if owned.is_none() {
-                            owned = Some(Vec::with_capacity(self.record.len()));
-                        }
-                        if let Some(buf) = owned.as_mut() {
-                            buf.extend_from_slice(&self.record[copied..offset]);
-                            buf.push(b'"');
-                        }
-                        offset += 2;
-                        copied = offset;
-                        continue;
-                    }
-                    content_end = offset;
-                    offset += 1;
-                    break;
-                }
-                offset += 1;
-            }
-            if let Some(buf) = owned.as_mut() {
-                buf.extend_from_slice(&self.record[copied..content_end]);
-            }
-            if offset < self.record.len() && self.record[offset] == self.delimiter {
-                self.pos = offset + 1;
-            } else if offset >= self.record.len() {
-                self.pos = offset;
-                self.done = true;
-            } else {
-                let rest_start = offset;
-                while offset < self.record.len() && self.record[offset] != self.delimiter {
-                    offset += 1;
-                }
-                if owned.is_none() {
-                    owned = Some(self.record[content_start..content_end].to_vec());
-                }
-                if let Some(buf) = owned.as_mut() {
-                    buf.extend_from_slice(&self.record[rest_start..offset]);
-                }
-                if offset < self.record.len() {
-                    offset += 1;
-                }
-                self.pos = offset;
-            }
-            return Some(Ok(match owned {
-                Some(buf) => Cow::Owned(buf),
-                None => Cow::Borrowed(&self.record[content_start..content_end]),
-            }));
+            return Some(self.next_quoted(start));
         }
+        Some(self.next_bare(start))
+    }
+}
+
+impl<'a> Fields<'a> {
+    fn next_quoted(&mut self, start: usize) -> Result<Cow<'a, [u8]>, CsvError> {
+        let content_start = start + 1;
+        let (content_end, end) = self.find_closing_quote(start, content_start)?;
+        let mut owned = self.unescape_quotes(content_start, content_end);
+        self.advance_quoted_field(content_start, content_end, end, &mut owned);
+        Ok(match owned {
+            Some(buf) => Cow::Owned(buf),
+            None => Cow::Borrowed(&self.record[content_start..content_end]),
+        })
+    }
+
+    fn find_closing_quote(
+        &self,
+        start: usize,
+        mut offset: usize,
+    ) -> Result<(usize, usize), CsvError> {
+        while offset < self.record.len() {
+            if self.record[offset] == b'"' {
+                if offset + 1 < self.record.len() && self.record[offset + 1] == b'"' {
+                    offset += 2;
+                    continue;
+                }
+                return Ok((offset, offset + 1));
+            }
+            offset += 1;
+        }
+        Err(CsvError::UnclosedQuote { offset: start })
+    }
+
+    fn unescape_quotes(&self, start: usize, end: usize) -> Option<Vec<u8>> {
+        let content = &self.record[start..end];
+        if !content.windows(2).any(|pair| pair == b"\"\"") {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(content.len());
+        let mut index = 0;
+        while index < content.len() {
+            buf.push(content[index]);
+            index += if content[index] == b'"' { 2 } else { 1 };
+        }
+        Some(buf)
+    }
+
+    fn advance_quoted_field(
+        &mut self,
+        content_start: usize,
+        content_end: usize,
+        end: usize,
+        owned: &mut Option<Vec<u8>>,
+    ) {
+        if end < self.record.len() && self.record[end] == self.delimiter {
+            self.pos = end + 1;
+        } else if end >= self.record.len() {
+            self.pos = end;
+            self.done = true;
+        } else {
+            self.keep_trailing_text(content_start, content_end, end, owned);
+        }
+    }
+
+    fn keep_trailing_text(
+        &mut self,
+        content_start: usize,
+        content_end: usize,
+        end: usize,
+        owned: &mut Option<Vec<u8>>,
+    ) {
+        let mut offset = end;
+        while offset < self.record.len() && self.record[offset] != self.delimiter {
+            offset += 1;
+        }
+        if owned.is_none() {
+            *owned = Some(self.record[content_start..content_end].to_vec());
+        }
+        if let Some(buf) = owned.as_mut() {
+            buf.extend_from_slice(&self.record[end..offset]);
+        }
+        self.pos = offset + usize::from(offset < self.record.len());
+    }
+
+    fn next_bare(&mut self, start: usize) -> Result<Cow<'a, [u8]>, CsvError> {
         let mut offset = start;
         while offset < self.record.len() && self.record[offset] != self.delimiter {
             if self.record[offset] == b'"' {
-                return Some(Err(CsvError::QuoteInUnquotedField { offset }));
+                return Err(CsvError::QuoteInUnquotedField { offset });
             }
             offset += 1;
         }
@@ -283,33 +347,33 @@ impl<'a> Iterator for Fields<'a> {
             self.pos = offset;
             self.done = true;
         }
-        Some(Ok(Cow::Borrowed(field)))
+        Ok(Cow::Borrowed(field))
     }
 }
 
 #[cfg(feature = "csv-frame-pipe")]
-impl crate::codec_pipe::OwnFrame for CsvRecordCodec {
-    type Source = bytes::Bytes;
-    type Owned = bytes::Bytes;
+impl OwnFrame for CsvRecordCodec {
+    type Source = Bytes;
+    type Owned = Bytes;
 
-    fn own_frame(source: &bytes::Bytes, frame: &&[u8]) -> bytes::Bytes {
-        use proxima_codec::ShareBuf;
+    fn own_frame(source: &Bytes, frame: &&[u8]) -> Bytes {
         source.share(frame)
     }
 }
 
 #[cfg(feature = "csv-frame-pipe")]
-impl crate::codec_pipe::Incomplete for CsvError {
+impl Incomplete for CsvError {
     fn is_incomplete(&self) -> bool {
         matches!(self, CsvError::Incomplete)
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
 
     #[cfg(feature = "csv-frame-pipe")]
     use bytes::Bytes;
@@ -322,10 +386,10 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/pg_catalog_head.csv");
 
     fn block_on<Fut: Future>(future: Fut) -> Fut::Output {
-        let mut pinned = core::pin::pin!(future);
-        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut pinned = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
         loop {
-            if let core::task::Poll::Ready(output) = pinned.as_mut().poll(&mut context) {
+            if let Poll::Ready(output) = pinned.as_mut().poll(&mut context) {
                 return output;
             }
         }
@@ -345,21 +409,10 @@ mod tests {
 
     #[test]
     fn csv_fixture_frames_sixty_four_records_ending_at_record_sixty_three() {
-        let codec = CsvRecordCodec::default();
-        let mut offset = 0;
-        let mut records = Vec::new();
-        loop {
-            match codec.parse_frame(&FIXTURE[offset..]) {
-                Ok((record, consumed)) => {
-                    records.push(record);
-                    offset += consumed;
-                }
-                Err(CsvError::Incomplete) => break,
-                Err(other) => panic!("unexpected csv error: {other:?}"),
-            }
-        }
+        let records = fixture_records();
         assert_eq!(records.len(), 64, "fixture holds 64 records");
-        assert_eq!(offset, FIXTURE.len(), "all fixture bytes are consumed");
+        let consumed: usize = records.iter().map(|record| record.len() + 2).sum();
+        assert_eq!(consumed, FIXTURE.len(), "all fixture bytes are consumed");
         let first_field = fields(records[63], b',')
             .next()
             .expect("first field")
@@ -406,7 +459,7 @@ mod tests {
             .expect("record 2 holds an embedded CRLF");
         let codec = CsvRecordCodec::default();
         assert_eq!(
-            codec.parse_frame(&record_two[..embedded + 1]),
+            codec.parse_frame(&record_two[..=embedded]),
             Err(CsvError::Incomplete),
             "cut inside the quoted CRLF is incomplete"
         );
@@ -489,7 +542,7 @@ mod tests {
             .windows(2)
             .position(|pair| pair == b"\r\n")
             .expect("record 2 holds an embedded CRLF");
-        let split = Bytes::copy_from_slice(&records[2][..embedded + 1]);
+        let split = Bytes::copy_from_slice(&records[2][..=embedded]);
         let partial = block_on(Pipe::call(&pipe, split)).expect("pipe call succeeds");
         assert!(partial.is_none(), "split record returns none");
     }
