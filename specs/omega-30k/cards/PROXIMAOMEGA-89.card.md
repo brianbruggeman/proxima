@@ -40,7 +40,7 @@ size: small
 risk: med
 bound_minutes: 20
 worker_tier: sonnet
-base: the sha of the previous card landed on main; its omega/ line count is written here before dispatch
+base: 86351f7bc (main and merge-base on 2026-12-20; omega/ 310656 lines by git ls-files omega | xargs cat | wc -l)
 ---
 Slice S1 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPEC.md rev 8 (git blob 7d2fec9d1152ff10452119fc75faa87a979a92b8, the on-disk text TASKS.md was cut from). Trailer on every commit: Epic: PROXIMAOMEGA-88.
 
