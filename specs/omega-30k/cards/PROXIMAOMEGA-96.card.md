@@ -12,7 +12,7 @@ artifacts:
   - device_owner.rs:868 DeviceHandle::release_ranges (pub, base) is folded into the one release_names path and deleted
   - device_owner.rs:126,148,211 PlanRegistry::{begin_job, resolve_job_mut} and execute_registered_plan stay (D3c)
   - 167 lines deleted from the 1,083-line owner code: the test module device_owner.rs:922-1083 (162, moved into the C14 cell) and release_ranges :868-871 plus a blank line; 916 remain
-  - README Revision 8 disposition 1 (reviews/README.md:7): the seven Command:: variants Register, Step, Retire, Snapshot, ReleaseNames, ReleaseRanges, Shutdown map to C14 (scan.sh:124, paths-base.txt:672-680)
+  - README Revision 8 disposition 1 (reviews/README.md:7): the seven Command:: variants Register, Step, Retire, Snapshot, ReleaseNames, ReleaseRanges, Shutdown map to C14 (scan.sh:75, paths-base.txt:672-680)
 ac:
   - (a) git grep -c "pub async fn release_ranges" -- omega/src/device_owner.rs exits 1 with no output (base: device_owner.rs:868) and wc -l < omega/src/device_owner.rs prints at most 920 (1,083 - 167 = 916); the acceptance_command prints ok.
   - (a2) awk -F"|" "!/^#/{n++} END{print n+0}" specs/omega-30k/surface-tip.txt still prints 200 (verify, unchanged by this card).

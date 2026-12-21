@@ -11,7 +11,7 @@ artifacts:
   - omega/src/render/ (7,141 lines) to <= 1,250: one render pipe over Dialect
   - Lowered, Rendered and Launch are each the union of the three kernel structs: Lowered is the alias (bind_plan.rs:498-499), Rendered is the union of Kernel (msl/kernel_types_identity.rs:202), CudaKernel (cuda.rs:149-170) and WgslKernel (wgsl.rs:127-140), and Launch (the grid specs) is separate from Rendered; a leaf fills the fields its dialect has (SPEC.md:110)
 ac:
-  - (a) capability lines as S1; emitted kernel text and kernel_identities unchanged for every shape.
+  - (a) capability lines as S1 (Versailles with `,instrument` until card 95, TASKS.md:50); emitted kernel text and kernel_identities unchanged for every shape.
   - (b) OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?; grep -c 'SUMMARY  passed=1 failed=0' specs/omega-30k/val-mac.log; grep -c "^identity " specs/omega-30k/cells-mac.txt; grep "^identity " specs/omega-30k/cells-mac.txt | sort | diff - specs/omega-30k/identities-base.txt | wc -l prints exactly EXIT=0, 1, n (equal to the n in identities-count.txt, n >= 1) and 0, in that order; a failed build leaves the previous card's cells-mac.txt, so EXIT=0 and the SUMMARY line gate the diff.
   - (c) [ "$(git ls-files omega/src/render | xargs cat | wc -l)" -le 1250 ] && echo ok prints exactly ok.
   - (d) O5: Mac core12 re-measured.

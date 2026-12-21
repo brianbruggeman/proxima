@@ -1,0 +1,5 @@
+cargo-val 0.1.0  process=test  jobs=10
+   Compiling proxima-omega v0.1.0 (/Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88/omega)
+    Finished `gate` profile [optimized] target(s) in 3.00s
+PASS proxima-omega::capability cells
+SUMMARY  passed=1 failed=0 ignored=0 not_run=0  wall=4.353s

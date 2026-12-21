@@ -16,7 +16,7 @@ artifacts:
   - test-support fate (SPEC.md:122, D5 SPEC.md:264): the 10 feature = "test-support" lines in omega/src/msl/cached_attention_render.rs:3,901,967,1051,1065,1106, emit_and_classify.rs:2696 and msl/mod.rs:220,263,283 become cfg(test), and omega/Cargo.toml:440 test-support plus required-features at :746,750 are removed
   - C10 variant-selection spoken in the owner form (SPEC.md:65): Request.attention_variant, Config.attention and Config.selection (SelectionMode folded, config.rs:634) are three named fields; Device::inspect_attention_variant stays the leaf verb (surface-tip.txt:162)
 ac:
-  - (a) capability lines as S1 (Mac and Versailles) unchanged.
+  - (a) capability lines as S1 (Mac and Versailles) unchanged (Versailles with `,instrument` until card 95, TASKS.md:50).
   - (b) the git grep in acceptance_command exits 1 (base 45 lines in 25 files).
   - (c) selection measures candidates sequentially in ordered_candidates order, rejected configured driver recorded first, earlier index wins ties (r7 #9).
   - (d) D4 equal samples (SPEC.md:263): a C1/C2 cell asserts MinimumMeasuredWallTime takes the same number of samples per candidate (CandidateMeasurement.samples equal across candidates, else the cell fails), measures them without overlap, fills CandidateMeasurement in ordered_candidates order, and keeps the incumbent on a tie; the cell id is recorded in the card at land. MinimumMeasuredWallTime measures every candidate leaf and returns the plan with the least measured wall time (SPEC.md:263).

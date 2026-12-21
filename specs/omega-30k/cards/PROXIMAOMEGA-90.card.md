@@ -6,7 +6,7 @@ kind: task
 title: the 48 base performance rows are measured at the base sha before any code moves
 goal: PROXIMAOMEGA-88 O5 (every row at the tip is no slower than its base row)
 criteria: O5
-requires: PROXIMAOMEGA-89
+requires: PROXIMAOMEGA-89, PROXIMAOMEGA-129 (TASKS.md section 8: card 129 lands between 89 and 90)
 artifacts:
   - specs/omega-30k/O5-base.tsv (new): 48 rows, columns date, machine, sha, model, kv, prompt, status, prefill_ms, decode_ms_per_token (medians of three valid Proxima rounds of ttft_warm_run1_ms and decode_ms_per_token_run1, kv_scoreboard.rs:212; dash for absent; smaller is faster, as O5-compare.sh:20 assumes)
   - specs/omega-30k/O5-reduce.sh (new, sh and awk): reads one run directory's raw.tsv and writes the 9 O5-base.tsv columns, machine set to $HOST_ROLE (mac or versailles), medians of ttft_warm_run1_ms and decode_ms_per_token_run1; cards 114 and 115 rerun this reducer for O5-tip.tsv

@@ -17,7 +17,7 @@ artifacts:
   - C2 candidate-report (SPEC.md:57): Plan::report() returns the CandidateMeasurement, whose engine: Engine and driver: Option<GpuDriver> fields (backend.rs:794-797 at 86351f7bc) become executes: Executes, leaf: &'static str; consumer examples/ouro_loopcd_lab/engine.rs:67,85-108 rewritten
   - C23 plan-introspection (SPEC.md:78): the nine read-only Plan methods arena_peak_bytes, arena_slot_bytes, arena_slot_count, arena_transient_buffer_id, bound_symbols, dispatch_type, math_mode, numeric_policy, kernel_grids (surface-tip.txt:79-87) are methods of the new Plan in omega/src/plan.rs; consumer residency_caches.rs:6232 reads them
 ac:
-  - (a) capability lines as S1 on both hosts unchanged.
+  - (a) capability lines as S1 on both hosts unchanged (Versailles with `,instrument` until card 95, TASKS.md:50).
   - (b) the git grep in acceptance_command exits 1.
   - (c) O5: Mac 24 and Versailles 24 rows re-measured with O5-compare.sh; tip <= base per row (every decode step awaits run).
   - (d) C2 candidate-report (SPEC.md:57): git grep -nE "engine: Engine|driver: Option<GpuDriver>" -- omega/src/backend.rs exits 1 (base backend.rs:794-797), git grep -c "fn report" -- omega/src/plan.rs omega/src/device.rs prints at least 1 hit, and examples/ouro_loopcd_lab/engine.rs:67,85-108 reads executes and leaf; the C2 cell asserts Plan::report() carries executes and leaf for each candidate on Metal, CUDA and wgpu.

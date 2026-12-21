@@ -1,0 +1,47 @@
+{
+  "verdict": "NO",
+  "findings": [
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-111.card.md:11 against specs/omega-30k/cards/PROXIMAOMEGA-110.card.md:32",
+      "defect": "Card 111 deletes mil_ops_probe.txt because card 110 deletes its only reader, mil_census.rs. But this round's edit to 110:32 leaves that open: intake decides whether the C21 cell takes the 15 census checks or the file is kept within the retained count. Either way a reader of mil_ops_probe.txt survives into card 111, and card 111 would still delete the file. A kept mil_census.rs would then fail on its fixture read. Card 111 ac (b) (capability lines unchanged) does not run mil_census, so it would not catch this.",
+      "evidence": "omega/tests/mil_census.rs reads the file three times: `fixture(\"mil_ops_probe.txt\")` at :141, :157 and :186, through the coreml-lane join at :31. Three of its 15 #[test] fns use the probe: :140 scalar table, :156 altered erf row, :185 negate. 110:32 reads 'intake decides whether the C21 cell (SPEC.md:76) takes them or the file is kept within the retained count'. 111:11 reads 'is deleted by card 110 (110:11)'. 110:11 does not name mil_census.rs. The other claims in 111:11 hold: `git grep -c pbtxt 86351f7bc -- omega ':!omega/tests/fixtures'` exits 1 (also at HEAD); the .pbtxt is 78 lines and the .txt 65; the C21 package is built from the lowered MLP in mlp_mil_package, omega/tests/capability.rs:1404-1415 (two_layer_mlp_bytes -> lower_graph -> write_lowered). No other code reads either probe file; proxima-mil/src/census.rs:84 only names it in a doc comment.",
+      "fix": "Make 111:11 conditional on a check at card 111's base: if `git grep -c mil_ops_probe -- omega ':!omega/tests/fixtures'` exits 1, delete the pair; otherwise keep mil_ops_probe.txt (65 lines) within the retained 100. Or have 110:32 require that any kept form of the census checks carries the probe text itself."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-129.card.md:25 (z) and :10 against specs/omega-30k/cards/PROXIMAOMEGA-90.card.md:9 and TASKS.md",
+      "defect": "Card 129 says it must land before card 90 starts, but nothing a dispatcher reads records that order. Card 90 requires only card 89, TASKS.md has no card 129 entry, and card 116 (the epic close) does not require 129. Following the requires graph, card 90 can start in the shared epic worktree while card 129's proxima-onnx change is still uncommitted there.",
+      "evidence": "PROXIMAOMEGA-90.card.md:9 `requires: PROXIMAOMEGA-89`. A grep for '129' in TASKS.md finds only an unrelated number at :80. TASKS.md:180 says card 116 requires 125, 126, 127 and 128. Card 89 mentions 129 only in PROXIMAOMEGA-89.land.md (last line). The working tree holds uncommitted proxima-onnx edits: 5 files, net +62 by `git diff --numstat`.",
+      "fix": "Add PROXIMAOMEGA-129 to card 90's requires. Add a TASKS.md entry for 129 (deps 89, lands before 90) in the style of the section 8 table at :173-178."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-129.card.md:12-13, :17-24 (no ac covers CI)",
+      "defect": "Card 129 removes the #[ignore] lines from five proxima-onnx tests that need host-local model files. The CI cell 'model-formats (proxima-onnx, default)' runs on ubuntu-latest without those files, so these tests will panic and turn the job red once 129 lands. All of card 129's acs run on the Mac with scripts/host-checkpoint-env.sh sourced, so none of them shows this.",
+      "evidence": ".github/workflows/proxima-tensor.yml:103,107,141 runs `cargo nextest run -p proxima-onnx --no-fail-fast` on ubuntu-latest; proxima-onnx/Cargo.toml:12 sets `default = [\"std\"]`. The variables are set only in the untracked host file ~/repos/mine/.cargo/config.toml:5-7. `git grep -e PROXIMA_MNIST -e BGE_MODEL_PATH -- .cargo` finds nothing, and .config/nextest.toml has no override for these tests (grep exit 1). proxima-onnx/src/tests.rs:700-705 panics when PROXIMA_MNIST_ONNX is unset.",
+      "fix": "Have card 129 state how CI handles these tests: either the job provisions the files and exports the variables, or a nextest filter or profile excludes these binaries with a named reason. The owner picks, since #[ignore] is forbidden. Add an ac that runs the CI command without the variables and states the expected result."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-89.card.md:51 and specs/omega-30k/cards/PROXIMAOMEGA-89.land.md rows (x) and 'the pair's own lines'",
+      "defect": "The land values no longer match a recount. omega/tests/capability.rs was edited at 23:22:37, after land.md (23:14:01) and 89.card.md (23:19:29) were written, so the omega/ total and the pair size are each 2 lines higher. Card 90 would re-size from a total that is 2 lines low.",
+      "evidence": "`git ls-files omega | xargs cat | wc -l` gives 312570; the record says 312,568. `wc -l` gives 211 for omega/src/capability.rs and 1691 for omega/tests/capability.rs (1,902 total); the record says 1,689 and 1,900. cells-mac.txt was rewritten at 23:23. These still match: pattern A 3,479 in omega, of which 6 in src and 85 in tests, and 3,388 outside the pair (acceptance.sh:46 regex); the cells line; identities=2 with hashes equal to identities-base.txt; the cache-hit lines equal cache-hits-base.txt; Mac zero-cell rows 1 (C5), Versailles 8, zero on both hosts 0; struct-literals 37 data lines, 2 matches, rescan cmp 0, all rows in C1-C24; ledger 86 rows, all C1-C24; live scan UNMAPPED=0, cmp 0, C11 29, NOT-OMEGA 67, 729; the scan.sh hash ec90736f; gate-3.log 'ok (65 checks run)' with 0 FAIL.",
+      "fix": "Re-measure the omega/ total and the pair sizes at card 89's land commit, after the last writer edit. Write them into 89:51 and the land.md rows, and re-size card 90 from that value."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-129.card.md:13 against specs/omega-30k/cards/PROXIMAOMEGA-129.opencode-1.md (epilogue_fuse_alloc.rs section, check 1)",
+      "defect": "The card and the brief set different line limits for epilogue_fuse_alloc.rs. The card caps it at the base count, 211 lines. The brief allows up to 218 and its check 1 passes at 218 or fewer. A writer who lands 212-218 lines passes the brief and ac (e) but fails the card's own artifact limit.",
+      "evidence": "Card :13 reads 'no more lines than at base (211)'. The brief reads 'this file may be at most 218 lines. Aim for 211 or fewer', and check 1 is `wc -l` <= 218. `git show HEAD:proxima-onnx/tests/epilogue_fuse_alloc.rs | wc -l` = 211; the tree copy is 278.",
+      "fix": "Use one limit in both files: either 211 in the brief's check 1, or the card's artifact relaxed to 218 (the O2 net <= 0 bound)."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-129.card.md:23 ac (g)",
+      "defect": "Ac (g) says the diff prints exactly one line, `> s1\tmlx\tC22`. diff also prints its hunk header, so the measured output is two lines and a worker who counts lines gets 2, not 1.",
+      "evidence": "I ran the live scan into the scratchpad, removed the one `s1\tmlx\tC22` line (paths-base.txt:192, the only mlx entry), and ran `diff <that> specs/omega-30k/paths-base.txt`. It printed `191a192` and `> s1\tmlx\tC22`; `| wc -l` = 2. The rest of (g) holds: removing the import changes only the s1 scan, because 'mlx' is lowercase and so never enters the type list (scan.sh:70); card 116 ac (h) reads the committed paths-base.txt through check-rewrites.awk, so it still prints 729 0 (SPEC.md:240).",
+      "fix": "Expect the two lines `191a192` and `> s1\tmlx\tC22`, or test only the change lines: `diff ... | grep -c '^[<>]'` prints 1, and the `>` line is `s1\tmlx\tC22`."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-129.card.md:15 against PROXIMAOMEGA-129.opencode-1.md ('Edit only these six files')",
+      "defect": "The record edit in artifact :15 has no owner and no check. It moves the generate/mod.rs:118 cites to :116 at TASKS.md:62, TASKS.md:64, PROXIMAOMEGA-95.card.md:11 and PROXIMAOMEGA-96.card.md:19. The brief limits the writer to the six code files, and no ac checks the cites, so the edit can be skipped silently and cards 95 and 96 would cite the wrong line.",
+      "evidence": "After deleting generate/mod.rs:64-65 (simulated in the scratchpad), the `use omega::backend::release_resident_ranges;` line sits at :116. `git grep 'generate/mod.rs:1[0-9][0-9]'` over the records finds exactly those four cites. interop.patch applies cleanly (`git apply --check` exit 0).",
+      "fix": "Add an ac: `git grep -c 'generate/mod.rs:118' -- specs/omega-30k/TASKS.md specs/omega-30k/cards/PROXIMAOMEGA-95.card.md specs/omega-30k/cards/PROXIMAOMEGA-96.card.md` exits 1. Name in the card who makes the edit (the lander) and when (the land commit)."
+    }
+  ]
+}

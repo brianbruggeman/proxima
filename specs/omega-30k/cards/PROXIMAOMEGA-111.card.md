@@ -8,7 +8,7 @@ goal: PROXIMAOMEGA-88 O1 (35,767 lines leave)
 criteria: O1
 requires: PROXIMAOMEGA-110
 artifacts:
-  - omega/tests/fixtures 35,865 (msl_layout, attn_split_decode, index32, packed_row_codecs, tiled_gemm_kernels, int8_emit, coreml-lane 9,639, ...) to 100 retained (including omega/tests/fixtures/coreml-lane/mil_ops_probe.pbtxt, 78 lines, which the kept coreml c21 cell compiles to c21.mlpackage: TASKS.md:87, card 108 ac (a)), and the loose rope.toml (2 lines)
+  - omega/tests/fixtures 35,865 (msl_layout, attn_split_decode, index32, packed_row_codecs, tiled_gemm_kernels, int8_emit, coreml-lane 9,639, ...) to 100 retained (SPEC.md:139 estimate; the slice's measured retained count replaces it), and the loose rope.toml (2 lines). The coreml-lane probe pair: nothing outside the fixtures reads mil_ops_probe.pbtxt (78 lines; `git grep -c pbtxt 86351f7bc -- omega ':!omega/tests/fixtures'` exits 1), so it goes; mil_ops_probe.txt (65 lines) goes too if `git grep -c mil_ops_probe -- omega ':!omega/tests/fixtures'` exits 1 at this card's base (card 110 moved or deleted its one reader, omega/tests/mil_census.rs, 110:32), and otherwise stays within the retained count. The C21 cell reads neither: it builds its package from the lowered mlp (mlp_mil_package in omega/tests/capability.rs)
   - proxima-mil/src/wire.rs:8 and proxima-mil/src/writer/message.rs:5 name omega/tests/fixtures/coreml-lane/proto/coreml/ as the reference; both comments are repointed to omega/tests/fixtures/coreml-lane/proto/coreml@86351f7bc (comment-only edits, one for one)
 ac:
   - (a) git ls-files omega/tests | grep -cE '\.(msl|proto)$' prints 0.
@@ -23,7 +23,7 @@ expected_count: 1 line, exactly 0
 existing ir: omega/tests/fixtures
 shared lowering: none
 unknown: understood
-why_right: risk low; fixtures are read only by the deleted tests except omega/tests/fixtures/coreml-lane/mil_ops_probe.pbtxt (78 lines, retained within the 100 lines because the kept coreml c21 cell builds from it), and the capability line proves nothing else read them
+why_right: risk low; fixtures are read only by the deleted tests (the coreml-lane probe pair as the artifacts line states, gated on its reader's fate in card 110), and the capability line proves nothing else read them
 epic: PROXIMAOMEGA-88
 worktree: /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 (shared epic worktree)
 stage: todo

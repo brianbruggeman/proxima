@@ -14,7 +14,7 @@ artifacts:
 ac:
   - (a) awk -F'|' '!/^#/{n++} END{print n+0}' specs/omega-30k/surface-tip.txt prints 200 after the edit.
   - (b) every row of surface-tip.txt resolves to a pub item in omega/src (card 116's two-way check) and git grep -nE 'omega::owner_config' -- proxima-model-interop examples tools exits 1.
-  - (c) cards 91 and 120 name the same target path for OwnerConfig and OwnerConfig::layered; capability lines unchanged.
+  - (c) cards 91 and 120 name the same target path for OwnerConfig and OwnerConfig::layered; capability lines unchanged (Versailles with `,instrument` until card 95, TASKS.md:50).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.

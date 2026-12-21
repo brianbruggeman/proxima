@@ -1,0 +1,31 @@
+wgpu-adapter=found
+row C1 cells=3
+row C2 cells=2
+row C3 cells=0
+row C4 cells=0
+row C5 cells=1
+row C6 cells=2
+row C7 cells=1
+row C8 cells=1
+row C9 cells=1
+row C10 cells=0
+row C11 cells=2
+row C12 cells=0
+row C13 cells=2
+row C14 cells=1
+row C15 cells=3
+row C16 cells=1
+row C17 cells=1
+row C18 cells=2
+row C19 cells=3
+row C20 cells=3
+row C21 cells=0
+row C22 cells=0
+row C23 cells=0
+row C24 cells=0
+identity C11:cuda 9facbf7735652c6b7772d21a93a3af9c2b7155a0561bf124f5d67193c653a461
+identity C11:wgpu 36b504d1681b435a0bb2df2e5e65f703f793cd2f12455807ae97dbdc5e34203b
+identities=2
+cache-hit C18:cuda hits=0 lowers=0 renders=0
+cache-hit C18:wgpu hits=0 lowers=0 renders=1
+capabilities=24  cells host=versailles cpu=5 metal=0 cuda=16 wgpu=8 coreml=0 mlx=0 hip-listed=3 nodevice=0 passed=29 failed=0

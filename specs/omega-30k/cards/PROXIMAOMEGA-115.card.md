@@ -11,7 +11,7 @@ artifacts:
   - omega/Cargo.toml:15-459 39 features to 12 (std, instrument, train, alloc, cpu, cuda, leaf-{metal,cuda,hip,wgpu,coreml,mlx}); omega-runtime.toml 867 to Config defaults; build.rs 969 to 150; mlx-gdn (Cargo.toml:23, passed through at proxima-model-interop/Cargo.toml:154) becomes leaf-mlx (SPEC.md:122)
   - specs/algebra-monomorphization.md 288 shrinks; README
   - 26 forward lines in proxima-model-interop/Cargo.toml (:82,142,154,165,172,192,205,212,218,221,229,238,250,255,265,267,269,271,273,275,278,290,293,295) and tools/proxima-cli/Cargo.toml:26,28 renamed
-  - scripts/feature-target-gate.sh:96-111,127,148-150 (20 rows) mapped per D2; 6 rows go, 14 remain (D2 mapping, TASKS.md:95)
+  - scripts/feature-target-gate.sh:96-111,127,148-150 (20 rows) mapped per D2; 6 rows go, 14 remain (D2 mapping, TASKS.md:97)
   - Cargo.toml:503 (root [dev-dependencies], omega = { package = "proxima-omega", features = ["metal", "instrument"] }) renamed to features = ["leaf-metal", "instrument"]; one line, nets zero in O2
   - every manifest that depends on proxima-omega resolves against the 12 tip features: Cargo.toml:503, proxima-model-interop/Cargo.toml:319, tools/candle-arm/Cargo.toml:25, tools/proxima-cli/Cargo.toml:45, tools/proxima-vm/Cargo.toml:54, tools/torch-arm/Cargo.toml:24 (the last four list only cpu and std, which stay; renamed where not)
   - scripts/omega-feature-matrix.sh (run by .github/workflows/proxima-tensor.yml:215) probes the 12 tip features instead of the metal-* features, and the feature name on .github/workflows/proxima-tensor.yml:231 is renamed to leaf-metal (absorbed from the dropped card 128; counted one for one in O2)
@@ -36,7 +36,7 @@ ac:
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: scripts/feature-target-gate.sh --list 86351f7bc | grep -c 'proxima-omega:'
-expected_count: 1 line, exactly 14 (20 - 2 - 4 per TASKS.md:95; if a recount differs the card stops and changes acceptance.sh:95 in the same commit; the 14 is pinned there as `"$rows" -eq 14 ] && [ "${gate:-0}" -eq 14`, the row count is read at :79)
+expected_count: 1 line, exactly 14 (20 - 2 - 4 per TASKS.md:97; if a recount differs the card stops and changes acceptance.sh:95 in the same commit; the 14 is pinned there as `"$rows" -eq 14 ] && [ "${gate:-0}" -eq 14`, the row count is read at :79)
 existing ir: omega/Cargo.toml:15-459, scripts/feature-target-gate.sh:96-111,127,148-150
 shared lowering: none
 unknown: partial (14 is derived)

@@ -13,7 +13,7 @@ artifacts:
   - lowering.rs and lowering/ 4,413 of 5,613 deleted; shared tests bind_inputs_tests 1,466, layout_text_tests 360, lowering_quantize_tests 67 deleted
   - backend.rs stays (declares pub mod cuda; hip; wgpu; stage_totals at :70-75 and typed_feeds at :3373) until the wgpu, coreml and mlx card
 ac:
-  - (a) capability lines as S1 unchanged; OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt run as in card 94 ac (b) (EXIT=0, SUMMARY passed=1 failed=0); grep -c '^cache-hit ' specs/omega-30k/cells-mac.txt equals grep -c . specs/omega-30k/cache-hits-base.txt (card 89 ac (f), n >= 1; zero is red) and the cell names in both files are the same sorted set.
+  - (a) capability lines as S1 unchanged (Versailles with `,instrument` until card 95, TASKS.md:50); OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt run as in card 94 ac (b) (EXIT=0, SUMMARY passed=1 failed=0); grep -c '^cache-hit ' specs/omega-30k/cells-mac.txt equals grep -c . specs/omega-30k/cache-hits-base.txt (card 89 ac (f), n >= 1; zero is red) and the cell names in both files are the same sorted set.
   - (b) the git grep in acceptance_command exits 1.
   - (c) git grep -c proxima_lower_front -- omega/src/backend.rs exits 1 (base 16); the O4 4th count (cfg\((not\()?proxima_) prints 21 (base 43).
   - (d) O5: Mac core12 re-measured.

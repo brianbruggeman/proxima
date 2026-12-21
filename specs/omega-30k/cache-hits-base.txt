@@ -1,0 +1,2 @@
+cache-hit C18:metal hits=1 lowers=0 renders=0
+cache-hit C18:wgpu hits=0 lowers=0 renders=1

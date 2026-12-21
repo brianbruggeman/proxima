@@ -1,0 +1,31 @@
+wgpu-adapter=found
+row C1 cells=3
+row C2 cells=2
+row C3 cells=1
+row C4 cells=1
+row C5 cells=0
+row C6 cells=2
+row C7 cells=1
+row C8 cells=1
+row C9 cells=1
+row C10 cells=1
+row C11 cells=2
+row C12 cells=1
+row C13 cells=1
+row C14 cells=1
+row C15 cells=3
+row C16 cells=1
+row C17 cells=1
+row C18 cells=2
+row C19 cells=3
+row C20 cells=3
+row C21 cells=1
+row C22 cells=1
+row C23 cells=1
+row C24 cells=1
+identity C11:metal 03225c86bd889173d43ad58254a07a313a5362d431875074b91e281e4f698718
+identity C11:wgpu 36b504d1681b435a0bb2df2e5e65f703f793cd2f12455807ae97dbdc5e34203b
+identities=2
+cache-hit C18:metal hits=1 lowers=0 renders=0
+cache-hit C18:wgpu hits=0 lowers=0 renders=1
+capabilities=24  cells host=mac cpu=5 metal=20 cuda=0 wgpu=8 coreml=1 mlx=1 hip-listed=0 nodevice=0 passed=35 failed=0
