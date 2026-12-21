@@ -33,18 +33,20 @@ fn main() -> ExitCode {
 fn run(path: &str) -> Result<String, String> {
     let compressed = read(path).map_err(|error| format!("read {path}: {error}"))?;
     let bytes_in = compressed.len();
-    let (bytes_out, records, window, csv_error) = decode(&compressed)?;
+    let codec = CsvRecordCodec::default();
+    let (bytes_out, records, window, csv_error) = decode(&codec, &compressed)?;
     if let Some(error) = csv_error {
         return Err(format!("csv: {error}"));
     }
-    let records = count_tail(&window, records)?;
+    let records = count_tail(&codec, &window, records)?;
     Ok(format!(
         "bytes_in={bytes_in} bytes_out={bytes_out} records={records}"
     ))
 }
 
-fn decode(compressed: &[u8]) -> Result<(usize, usize, BytesMut, Option<CsvError>), String> {
-    let codec = CsvRecordCodec::default();
+type Decoded = (usize, usize, BytesMut, Option<CsvError>);
+
+fn decode(codec: &CsvRecordCodec, compressed: &[u8]) -> Result<Decoded, String> {
     let mut decoder = GzipDecoder::new();
     let mut window = BytesMut::new();
     let mut csv_error = None;
@@ -52,7 +54,7 @@ fn decode(compressed: &[u8]) -> Result<(usize, usize, BytesMut, Option<CsvError>
     let mut bytes_out = 0_usize;
     drive_to_completion(&mut decoder, compressed.chunks(CHUNK_BYTES), |chunk| {
         consume_chunk(
-            &codec,
+            codec,
             chunk,
             &mut window,
             &mut records,
@@ -101,8 +103,8 @@ fn advance_records(
     }
 }
 
-fn count_tail(window: &[u8], records: usize) -> Result<usize, String> {
-    match last_record(window) {
+fn count_tail(codec: &CsvRecordCodec, window: &[u8], records: usize) -> Result<usize, String> {
+    match last_record(window, codec.delimiter()) {
         Ok(Some(_record)) => Ok(records + 1),
         Ok(None) => Ok(records),
         Err(error) => Err(format!("csv tail: {error}")),

@@ -181,12 +181,13 @@ fn last_record_step(
     buf: &[u8],
     offset: &mut usize,
     at_field_start: &mut bool,
+    delimiter: u8,
 ) -> Result<(), CsvError> {
     let byte = buf[*offset];
     if byte == b'"' {
         return open_tail_quote(buf, offset, at_field_start);
     }
-    *at_field_start = byte == b',';
+    *at_field_start = byte == delimiter;
     *offset += 1;
     Ok(())
 }
@@ -199,14 +200,14 @@ fn last_record_step(
 ///
 /// Returns [`CsvError::QuoteInUnquotedField`] for a quote inside an unquoted
 /// field, and [`CsvError::UnclosedQuote`] when the tail ends inside quotes.
-pub fn last_record(buf: &[u8]) -> Result<Option<&[u8]>, CsvError> {
+pub fn last_record(buf: &[u8], delimiter: u8) -> Result<Option<&[u8]>, CsvError> {
     if buf.is_empty() {
         return Ok(None);
     }
     let mut at_field_start = true;
     let mut offset = 0;
     while offset < buf.len() {
-        last_record_step(buf, &mut offset, &mut at_field_start)?;
+        last_record_step(buf, &mut offset, &mut at_field_start, delimiter)?;
     }
     Ok(Some(buf))
 }
@@ -482,16 +483,16 @@ mod tests {
             "record 1 sits after the header's CRLF"
         );
         assert_eq!(
-            last_record(&FIXTURE[start..start + record_one.len()]),
+            last_record(&FIXTURE[start..start + record_one.len()], b','),
             Ok(Some(record_one))
         );
-        assert_eq!(last_record(b""), Ok(None));
+        assert_eq!(last_record(b"", b','), Ok(None));
     }
 
     #[test]
     fn csv_unclosed_quote_at_end_of_input_names_its_offset() {
         assert_eq!(
-            last_record(b"1,\"unclosed"),
+            last_record(b"1,\"unclosed", b','),
             Err(CsvError::UnclosedQuote { offset: 2 }),
             "offset names the opening quote"
         );
@@ -545,5 +546,27 @@ mod tests {
         let split = Bytes::copy_from_slice(&records[2][..=embedded]);
         let partial = block_on(Pipe::call(&pipe, split)).expect("pipe call succeeds");
         assert!(partial.is_none(), "split record returns none");
+    }
+
+    #[test]
+    fn csv_semicolon_delimiter_frames_and_splits_fields() {
+        let codec = CsvRecordCodec::new(b';', FrameLimits::default());
+        let wire = b"63;\"The Number \"\"e\"\"\";en\r\n";
+        let (record, consumed) = codec.parse_frame(wire).expect("semicolon wire parses");
+        assert_eq!(record, &wire[..wire.len() - 2], "semicolon row keeps bytes");
+        assert_eq!(consumed, wire.len(), "semicolon record consumes whole wire");
+        let parsed: Vec<Vec<u8>> = fields(record, b';')
+            .map(|field| field.expect("semicolon field decodes").into_owned())
+            .collect();
+        assert_eq!(
+            parsed,
+            [b"63".to_vec(), b"The Number \"e\"".to_vec(), b"en".to_vec()],
+            "semicolon fields split and unescape"
+        );
+        assert_eq!(
+            last_record(b"a;\"b\"", b';'),
+            Ok(Some(&b"a;\"b\""[..])),
+            "semicolon tail record is accepted"
+        );
     }
 }
