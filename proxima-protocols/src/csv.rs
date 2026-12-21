@@ -23,6 +23,8 @@ pub enum CsvError {
     UnclosedQuote { offset: usize },
     #[error("quote in unquoted field at offset {offset}")]
     QuoteInUnquotedField { offset: usize },
+    #[error("text after closing quote at offset {offset}")]
+    TextAfterClosingQuote { offset: usize },
 }
 
 /// CSV record framer — zero-copy like `DelimiterCodec`: `parse_frame`
@@ -256,8 +258,8 @@ impl<'a> Fields<'a> {
     fn next_quoted(&mut self, start: usize) -> Result<Cow<'a, [u8]>, CsvError> {
         let content_start = start + 1;
         let (content_end, end) = self.find_closing_quote(start, content_start)?;
-        let mut owned = self.unescape_quotes(content_start, content_end);
-        self.advance_quoted_field(content_start, content_end, end, &mut owned);
+        let owned = self.unescape_quotes(content_start, content_end);
+        self.advance_quoted_field(end)?;
         Ok(match owned {
             Some(buf) => Cow::Owned(buf),
             None => Cow::Borrowed(&self.record[content_start..content_end]),
@@ -296,41 +298,17 @@ impl<'a> Fields<'a> {
         Some(buf)
     }
 
-    fn advance_quoted_field(
-        &mut self,
-        content_start: usize,
-        content_end: usize,
-        end: usize,
-        owned: &mut Option<Vec<u8>>,
-    ) {
-        if end < self.record.len() && self.record[end] == self.delimiter {
-            self.pos = end + 1;
-        } else if end >= self.record.len() {
+    fn advance_quoted_field(&mut self, end: usize) -> Result<(), CsvError> {
+        if end >= self.record.len() {
             self.pos = end;
             self.done = true;
-        } else {
-            self.keep_trailing_text(content_start, content_end, end, owned);
+            return Ok(());
         }
-    }
-
-    fn keep_trailing_text(
-        &mut self,
-        content_start: usize,
-        content_end: usize,
-        end: usize,
-        owned: &mut Option<Vec<u8>>,
-    ) {
-        let mut offset = end;
-        while offset < self.record.len() && self.record[offset] != self.delimiter {
-            offset += 1;
+        if self.record[end] == self.delimiter {
+            self.pos = end + 1;
+            return Ok(());
         }
-        if owned.is_none() {
-            *owned = Some(self.record[content_start..content_end].to_vec());
-        }
-        if let Some(buf) = owned.as_mut() {
-            buf.extend_from_slice(&self.record[end..offset]);
-        }
-        self.pos = offset + usize::from(offset < self.record.len());
+        Err(CsvError::TextAfterClosingQuote { offset: end })
     }
 
     fn next_bare(&mut self, start: usize) -> Result<Cow<'a, [u8]>, CsvError> {
@@ -567,6 +545,15 @@ mod tests {
             last_record(b"a;\"b\"", b';'),
             Ok(Some(&b"a;\"b\""[..])),
             "semicolon tail record is accepted"
+        );
+    }
+
+    #[test]
+    fn csv_text_after_closing_quote_errors() {
+        assert_eq!(
+            fields(b"\"ab\"cd,x", b',').next(),
+            Some(Err(CsvError::TextAfterClosingQuote { offset: 4 })),
+            "text after closing quote names its offset"
         );
     }
 }
