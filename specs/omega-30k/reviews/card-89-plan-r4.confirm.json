@@ -1,0 +1,24 @@
+{
+  "verdict": "NO",
+  "checked": 11,
+  "findings": [
+    {
+      "section": "opencode-4.md:30 vs :34 (r3 finding 5, writer 4's extra compile checks)",
+      "defect": "Fix 5 is in place: the cfg gating sentence is at :22, plan :13 matches it, and the default and cuda compile checks are at :34. But the section header at :30 still says `## Compile check (the one cargo run allowed; rules: one cargo at a time, -j 4)`, while :34 tells the writer to run 'Two more compile checks after the first'. A writer who follows :30 stops after one cargo run and never sees the default-feature and cuda cfg errors this fix was meant to show it.",
+      "evidence": "opencode-4.md:30 `## Compile check (the one cargo run allowed; ...)`. opencode-4.md:34 `Two more compile checks after the first, one at a time, same env, same target dir ...`. opencode-5.md:19 was updated to `(three cargo runs allowed in total, one at a time, -j 4)`, so only prompt 4 still has the old header.",
+      "fix": "Change opencode-4.md:30 to `## Compile check (three cargo runs allowed in total, one at a time, -j 4)`, matching opencode-5.md:19."
+    },
+    {
+      "section": "plan.md:58 verification 12 vs :43 step 7 (r3 finding 3, fixture-set counts)",
+      "defect": ":58 expects the two fixture sets to report `59 tests run` and `12 tests run`, 'or the measured literals recorded at step 7, asserted instead'. Step 7 (:43) lists what is recorded in the card at land: 35/29/21, struct-literal N, the scan.sh hash, gate row count N and the identity count. The fixture-set test counts are not on that list. The fallback at :58 therefore points to a record that no step writes, and the plan never says when to fall back from 59/12.",
+      "evidence": "plan.md:58 `... the log's count is `59 tests run` and `12 tests run` respectively (or the measured literals recorded at step 7, asserted instead)`. plan.md:43 `record in the card at land: 35/29/21, struct-literal N, `git hash-object specs/omega-30k/scan.sh`, the gate row count N, and (only if the C11 pin of 2 identities fails) the measured identity count`. Risks at plan.md:62 and intake.md:72 also leave the fixture counts out of the first-run values.",
+      "fix": "Choose one. Either add 'the two fixture-set test counts (59 and 12 expected; if they differ, the measured literals, written before verification 12 asserts them)' to step 7's record list at :43, or delete the '(or the measured literals recorded at step 7, asserted instead)' clause from :58 so the check asserts 59 and 12 only."
+    },
+    {
+      "section": "plan.md:14 (r3 finding 2, hook sentence deletion)",
+      "defect": "The hook sentence is gone from :14, as the fix asked. The deletion also removed the line break before the next bullet. The surface-tip measured fact now runs on at the end of the numeric-format-guard bullet as `... exits 0 only at 0 (:367-386).- surface-tip.txt: ...` instead of standing as its own bullet. This is formatting damage left by the edit, not a contradiction: no card-89 file cites plan.md line numbers (`grep -noE 'plan\\.md:[0-9]+'` over the card-89 files printed nothing).",
+      "evidence": "plan.md:14 ends `... `--diff <base> [<head>]` prints a line ending `increases=<n>` and exits 0 only at 0 (:367-386).- surface-tip.txt: `git diff --quiet 86351f7bc HEAD -- specs/omega-30k/surface-tip.txt` = EXIT=1 ...`.",
+      "fix": "Insert a newline before `- surface-tip.txt:` on plan.md:14 so the surface-tip fact is its own bullet again."
+    }
+  ]
+}

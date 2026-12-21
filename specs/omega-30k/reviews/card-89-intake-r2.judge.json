@@ -1,0 +1,54 @@
+{
+  "verdict": "NO",
+  "checked_cites": 63,
+  "findings": [
+    {
+      "section": "Acceptance (d), zero-cell rows (intake :54)",
+      "defect": "Ac (d) expects 0 rows with cells=0 on each host separately. The SPEC backend columns make that impossible. On the Mac, C5 (carried-state) runs only on CUDA. On Versailles, 8 rows have no CPU, CUDA or wgpu backend. Card :23 states the rule as 'a row with zero cells on every host is red', which is a check across both hosts, not a per-host count of 0. As written, (d) fails on a correct oracle: Mac prints 1 and Versailles prints 8.",
+      "evidence": "SPEC.md:60 gives C5 as 'CUDA' only. SPEC.md:58 (C3), :59 (C4), :65 (C10), :67 (C12), :78 (C23) and :79 (C24) are Metal only, :76 (C21) is macOS and :77 (C22) is MLX. SPEC.md:81 gives the totals CPU 5 (C1, C6, C15, C19, C20), Metal 20, CUDA 16 and wgpu 8. I recounted these from the table, and they match the Mac passed=35 and Versailles passed=29 lines. The intake at :54 requires `grep -c '^row C[0-9]* cells=0$'` = 0 on both cells-mac.txt and cells-versailles.txt. Card :23 states the across-host rule.",
+      "fix": "Define n in `row <C-id> cells=<n>` as the cells passed on that host, the same cells the capabilities line counts. Expect exactly 1 zero row on the Mac (C5) and exactly 8 on Versailles (C3 C4 C10 C12 C21 C22 C23 C24). Then make the red check a join: `join <(grep -E '^row C[0-9]+ cells=0$' specs/omega-30k/cells-mac.txt | cut -d' ' -f2 | sort) <(grep -E '^row C[0-9]+ cells=0$' specs/omega-30k/cells-versailles.txt | cut -d' ' -f2 | sort) | wc -l` = 0."
+    },
+    {
+      "section": "Reuse, C18 counters and where cells() lives (intake :45, :46, :48; carried item 2)",
+      "defect": "The intake puts the whole driver in the library as `pub fn cells()` in omega/src/capability.rs, and that function reads `BIND_AND_LOWER_CALLS.scoped`. `Counter::scoped` exists only under proxima-telemetry's `scoped-counters` feature, and omega turns that feature on only through a dev-dependency. A normal library build (`cargo check -p proxima-omega`, or proxima-model-interop building omega) therefore fails to compile cells(). The existing plan-twice precedent that the intake cites makes the same call, but from inside `mod tests`. Carried item 2 also says the C20 cell reuses the training_step_parity driver. That is an integration-test file built on dev-only proxima_tensor::test_support::Lcg, so library code cannot call it. Finally, the intake never names omega/tests/door_support/mod.rs, which SPEC.md:81 names as the file that becomes the cell driver.",
+      "evidence": "proxima-telemetry/src/metric/counter.rs:88-89 has `#[cfg(feature = \"scoped-counters\")] pub fn scoped`, while `get()` at :97 is always present. omega/Cargo.toml:774 is the dev-dependency `proxima-telemetry = { ..., features = [\"alloc\", \"scoped-counters\"] }`, and :781 is the dev-dependency proxima-tensor with `test-support`. proxima-tensor/src/lib.rs:268 has `#[cfg(any(test, feature = \"test-support\"))] pub mod test_support`. omega/tests/training_step_parity.rs:45 uses test_support::Lcg. backend.rs:3798-3801 calls `.scoped` inside `mod tests` (backend.rs:3396). SPEC.md:81 reads 'tests/door_support/mod.rs ... (it becomes the cell driver)'.",
+      "fix": "Either (1) read counter deltas in the library with `Counter::get()` before and after the second plan (counter.rs:97). There is one #[test], so the delta is exact. Build the C20 program from omega's pub API without Lcg. Or (2) keep only CAPABILITIES and the in-crate Metal identity read in omega/src, and put the 24 programs and the `.scoped` deltas in omega/tests/capability.rs, built on omega/tests/door_support/mod.rs. In either case, name the chosen base in the Reuse section."
+    },
+    {
+      "section": "Carried item 15, absolute OMEGA_CELLS_OUT (intake :36, :51, :52)",
+      "defect": "cells() is to refuse a relative OMEGA_CELLS_OUT and fail the test. Nineteen existing command lines across 14 cards and TASKS.md pass a relative path, so every later capability check fails as written. The intake names only cards 93, 94, 103 and 115, and says they 'read the same file'. In fact each of them writes the file through its own relative OMEGA_CELLS_OUT. Carried item 17 also says card 115 'copies' cells-*.txt, but card 115 runs cells() itself into O3-<host>.txt.",
+      "evidence": "I ran `grep -noE 'OMEGA_CELLS_OUT=[^ ]+' specs/omega-30k/cards/*.card.md specs/omega-30k/TASKS.md`. Every hit is relative: TASKS.md:81, and cards 89:19,27, 93:16, 94:15, 95:25, 98:20, 99:21, 100:21, 103:22,53, 104:16,53, 105:21, 107:20, 110:27, 115:19,30,31 and 118:21. On the cwd, cargo-val src/test_environment.rs:256,282-283 sets cwd = manifest dir (omega/). Card 115:30 reads `OMEGA_CELLS_OUT=specs/omega-30k/O3-mac.txt git wt cargo val ...`.",
+      "fix": "Have cells() resolve a relative OMEGA_CELLS_OUT against the workspace root, `concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/..\")`, the same rule tasks-r2 #9 gave card 108. All 19 commands then stay valid as written, and the card :12/:19/:27 edits drop out of the triage list. If refusing relative paths is kept, flag all 19 lines, not 4. Either way, correct item 17: card 115 writes O3-*.txt itself (card 115:19, :30-31)."
+    },
+    {
+      "section": "Acceptance (a), (b): runnable command (intake :51, :52)",
+      "defect": "Neither cargo val command carries a deadline. The owner's PreToolUse heavy-command-guard blocks any test run without `timeout -k 30s <dur>`, so neither command can run as written in a session. The guard blocked my own `cargo val --help` in this pass with exactly that message.",
+      "evidence": "~/.claude/hooks/heavy-command-guard:217-221: 'blocked. this command can run with no deadline. Wrap every test ... in `timeout -k 30s <dur>` ... e.g. `timeout -k 30s 25m git wt cargo val -p X`'. Line :71 accepts only timeout or gtimeout. The intake's :51 is `OMEGA_CELLS_OUT=... git wt cargo val -p proxima-omega ... > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?`.",
+      "fix": "Write (a) as `OMEGA_CELLS_OUT=... timeout -k 30s 25m git wt cargo val -p proxima-omega ... > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?`. Write (b) the same way after PATH=$HOME/.cargo/bin. EXIT=124 then means the run timed out and is red."
+    },
+    {
+      "section": "Acceptance (d), #[ignore] and Unimplemented checks (intake :54)",
+      "defect": "`git grep -c '#\\[ignore' omega/tests/capability.rs` 'finds 0' has no exact expected output. On zero matches, git grep -c prints nothing and exits 1. Until the new file is staged, git grep does not search it at all, so the check passes vacuously. Card :23 also forbids Unimplemented, and the intake has no check for it.",
+      "evidence": "omega/tests/capability.rs and omega/src/capability.rs do not exist at base (`git grep` over omega for `Capability|CAPABILITIES|fn cells` is empty). Card :23 reads 'no #[ignore], no Unimplemented'. The intake's :48 says Outcome is modelled on CellStatus without Unimplemented (proxima-model-interop/src/capability.rs:63-66).",
+      "fix": "Use `grep -c '#\\[ignore' omega/tests/capability.rs`, which prints exactly 0, and add `grep -c Unimplemented omega/src/capability.rs omega/tests/capability.rs`, which prints `:0` for each file."
+    },
+    {
+      "section": "Acceptance ledger (intake :58)",
+      "defect": "The ledger check counts 86 non-comment rows and an empty column 2, but it never checks that the rows are the 86 measured paths or that column 2 is a real row id. Any 86 rows with any text in column 2 pass. Card :55 requires 'each of the 77 parity files and each of the 9 golden dirs maps to a C-row'.",
+      "evidence": "I measured `git ls-files omega/tests | grep -c parity` = 77 (all .rs, none in subdirectories) and `find omega -type d -name '*_golden'` = 9 (omega/src/{cuda,msl,wgsl}_{elementwise,leaf,reduce}_golden). The intake's :58 runs only `grep -vc '^#'` and `$2==\"\"`.",
+      "fix": "Add `comm -3 <(awk -F'\\t' '!/^#/{print $1}' specs/omega-30k/parity-ledger.tsv | sort) <({ git ls-files omega/tests | grep parity; find omega -type d -name '*_golden'; } | sort) | wc -l` = 0 and `awk -F'\\t' '!/^#/ && $2 !~ /^C([1-9]|1[0-9]|2[0-4])$/' specs/omega-30k/parity-ledger.tsv | wc -l` = 0."
+    },
+    {
+      "section": "Carried item 10, pinned scan.sh blob (intake :31)",
+      "defect": "Item 10 is marked adopted, but the Acceptance section has no check for it. The review it carries says exactly this: no card runs git hash-object. Its label 'triage-p7 #4' also points to the wrong entry. triage-p7 insufficient[3] is the card 103 EXIT gap; the blob item is notes[5], which carries tasks-r2 #8.",
+      "evidence": "triage-p7.json result.notes[5]: 'tasks-r2 #8 is not counted ... Card 89 (scan.sh --struct-literals) ... none has an ac that records the blob. No card runs git hash-object.' TASKS.md:7 pins scan.sh at a7330b77cb50936ae1aca11f406ff3cd542ae4dc, and `git hash-object specs/omega-30k/scan.sh` prints that same blob now. The intake's :50-61 has no hash-object line.",
+      "fix": "Add an ac: after the --struct-literals edit, `git hash-object specs/omega-30k/scan.sh` differs from a7330b77, and at land `grep -c \"$(git hash-object specs/omega-30k/scan.sh)\" specs/omega-30k/cards/PROXIMAOMEGA-89.card.md` = 1. Relabel the item 'triage-p7 notes[5] (tasks-r2 #8)'."
+    },
+    {
+      "section": "Cites and review labels (intake :13, :22-27, :38, :43)",
+      "defect": "Several cites do not point where the intake says. scan.sh:9 is `work=$(mktemp -d)`; the `$1` output path is at :8. backend.rs:251 is a doc comment; for_target is at :253. acceptance.sh:28-29 is the O2 report; the O3-mac.txt and O3-versailles.txt reads are at :30-31. 'Card 115 copies them' is false, since card 115 writes O3-*.txt itself. The review labels also do not resolve. 'triage-p5 #1' (O3 cell line) is insufficient[5], and position #1 is the pub-decls owner. 'triage-p1 #1-#4' are insufficient[1], [3], [4] and [5].",
+      "evidence": "I opened each line: scan.sh:8 `out=${1:-...}`, :9 `work=$(mktemp -d)`; backend.rs:253 `pub const fn for_target()`; acceptance.sh:30-31 `grep -hF ... \"$d/O3-mac.txt\"`; card 115:19,30,31 `OMEGA_CELLS_OUT=specs/omega-30k/O3-<host>.txt`. `jq .result.insufficient` gives triage-p5[0] = 'O4, the pub-decls <= 200 gate' and [5] = 'O3 exact cell line'.",
+      "fix": "Change the cites to scan.sh:8, backend.rs:253 and acceptance.sh:30-31. Rewrite item 17 as 'card 115 runs cells() into O3-<host>.txt (card 115:19, :30-31)'. Label each carried review item by zero-based array position (for example triage-p5 insufficient[5], triage-p1 insufficient[1]/[3]/[4]/[5]), the convention fix-r2.report.md states."
+    }
+  ]
+}

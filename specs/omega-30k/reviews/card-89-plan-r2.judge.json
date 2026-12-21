@@ -1,0 +1,84 @@
+{
+  "verdict": "NO",
+  "checked_cites": 96,
+  "findings": [
+    {
+      "section": "plan.md:39 verification 11 (Versailles, score d/f)",
+      "defect": "The remote command `PATH=$HOME/.cargo/bin timeout -k 30s 25m cargo val ...` replaces PATH before the command is looked up. `timeout` (/usr/bin) is then not found and the run exits 127. Even if it were found, rustc could not find the `cc` linker or /opt/cuda/bin. The check then reads `val-versailles.log` with no path, the scp destination is never named, and card ac (b) names specs/omega-30k/val-versailles.log.",
+      "evidence": "Locally, `bash -c 'PATH=/nonexistent timeout 1 true'` prints `timeout: command not found`, EXIT=127, and sh behaves the same. Memory versailles-build-on-data4 and versailles-runs-use-cargo-val give the run line as `PATH=$HOME/.cargo/bin:/opt/cuda/bin:$PATH`. Card :19 names specs/omega-30k/val-versailles.log.",
+      "fix": "Use `timeout -k 30s 25m ssh -n versailles 'cd /mnt/data4/bix-onnx/proximaomega-89 && PATH=$HOME/.cargo/bin:/opt/cuda/bin:$PATH OMEGA_CELLS_OUT=$PWD/specs/omega-30k/cells-versailles.txt CARGO_TARGET_DIR=/mnt/data4/bix-onnx/target-89 cargo val ... > specs/omega-30k/val-versailles.log 2>&1; echo EXIT=$?'`. scp both files into the worktree's specs/omega-30k/, and grep specs/omega-30k/val-versailles.log. Flag card :19 (same PATH form) to triage."
+    },
+    {
+      "section": "plan.md:34 verification 6 (Mac acceptance run, score d)",
+      "defect": "The command calls qwen4-omlx-yield.sh directly by path. The file is not executable, so the shell refuses with exit 126 and the acceptance run never starts. The plan says to reload the model afterwards but gives no command. The cold gate-profile build also runs inside the unload window, where an omlx load kills the whole tree.",
+      "evidence": "`ls -la .../kv-epic/scripts/qwen4-omlx-yield.sh` shows `-rw-r--r--`. Its header says `usage: qwen4-omlx-yield.sh <log> <command> [args...]` and 'it does not reload; call /v1/models/<id>/load after the window'.",
+      "fix": "Invoke it as `bash /Users/brianbruggeman/.claude/projects/-Users-brianbruggeman-repos-slot-0/kv-epic/scripts/qwen4-omlx-yield.sh ...`. Before the window, prebuild with `git wt cargo build --profile gate -p proxima-omega --features <mac set> --tests` (PROXIMA_MLX_PREFIX set, under timeout). After it, add the reload step `POST http://127.0.0.1:8907/v1/models/<id>/load` and expect HTTP 200."
+    },
+    {
+      "section": "opencode-5.md:10 C18 Metal counters (score a, card :12 / ac f)",
+      "defect": "The prompt tells the writer to read `metal_stage_totals().emit_calls` once before and once after, and to take Metal PIPELINE_HITS as a separate delta around the second plan. But metal_stage_totals() also snapshot-and-resets PIPELINE_HITS. A `.get()` delta that spans the reset reads 0 or wraps, and wrapping panics under the gate profile's overflow checks. The recorded base `hits=` value is then wrong.",
+      "evidence": "omega/src/metal/pipeline_buffers_upload.rs:1158-1166: `pipeline_hits: PIPELINE_HITS.snapshot_and_reset()` sits inside metal_stage_totals(). Memory model-tests-use-gate-profile says the gate profile has overflow checks.",
+      "fix": "For Metal, call `omega::metal::metal_stage_totals()` once just before the second plan (to reset, value discarded) and once after it. Take both `renders = after.emit_calls` and `hits = after.pipeline_hits` from the after snapshot. Never read PIPELINE_HITS.get() on Metal."
+    },
+    {
+      "section": "opencode-5.md:10 C18 CUDA counters (score b, reuse)",
+      "defect": "`CudaDriver::kernel_compilations` and `disk_cache_hits` are instance methods over `self.runtime`. The prompt names no instance. A test that opens its own `CudaDriver::new` reads a runtime that plan_named never uses, so the Versailles cache-hit line always records 0.",
+      "evidence": "cuda_driver.rs:941-952 shows both read `self.runtime.compile_counters()`. The plan path uses the process-wide driver: backend.rs:3095 `static CUDA_DRIVER`, :3120 `pub fn shared_cuda_driver()`, and per :3110-3112 'the clone shares the driver's context, stream ... and graph counters'.",
+      "fix": "In prompt 5 C18 (and C13/C16/C17 where they read CUDA counters), name `omega::backend::shared_cuda_driver()` (backend.rs:3120, cfg cuda-driver) as the instance whose kernel_compilations/disk_cache_hits deltas are read."
+    },
+    {
+      "section": "opencode-4.md:22,28 and opencode-5.md:16 (format grep vs C12, score e/f)",
+      "defect": "Both end checks expect 0 from `grep -cE '...|gemm|...|dot'` across the whole file. Yet prompt 4 requires C12 to call `diagnose_tiled_gemm_block`, so the check cannot print 0. The guard counts only `fn <name>` declarations for the matrix class, not calls, so the grep is stricter than the rule it stands in for.",
+      "evidence": "opencode-4.md:22: 'C12 emit diagnostics (msl::layout_render, diagnose_tiled_gemm_block ...)'. omega/src/msl/emit_and_classify.rs:3645 is `pub fn diagnose_tiled_gemm_block(`. In ~/.claude/hooks/numeric-format-guard, matrix_fns matches `\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)` names against `gemm(?!a)|gemv|matvec|mat_mul|dot`.",
+      "fix": "Split the check in prompts 4 and 5. Keep `grep -cE '\\b(f16|f32|f64|bf16)\\b|DType::|Codec::|NumericFormat::[A-Z]' omega/tests/capability.rs` = 0. Add `grep -cE 'fn [A-Za-z0-9_]*(gemm|gemv|matvec|mat_mul|dot)' omega/tests/capability.rs` = 0, so calling diagnose_tiled_gemm_block is allowed."
+    },
+    {
+      "section": "opencode-4.md:7 and opencode-5.md:7 (numeric source path)",
+      "defect": "Both prompts tell the writer to take the element type from `omega::NumericFormat::default().to_dtype()`. omega does not re-export NumericFormat, so that path does not compile.",
+      "evidence": "`git grep -nw NumericFormat omega/src/lib.rs` has 0 hits. backend.rs:89 is `use proxima_numeric::{NumericFormat, NumericPolicy};`, and omega/Cargo.toml:491 lists proxima-numeric as a normal dependency. omega/tests/backend_parity.rs imports from proxima_numeric.",
+      "fix": "Write `proxima_numeric::NumericFormat::default().to_dtype()` (the backend.rs:3752-3754 form) and `proxima_numeric::NumericPolicy` for plan_named's numeric_policy."
+    },
+    {
+      "section": "opencode-3/4/5 compile checks and plan.md:30 verification 2 (feature coverage)",
+      "defect": "Every writer check and clippy builds only the Mac acceptance feature set. tests/capability.rs (required-features std,cpu) also builds in two other places. First, under omega's default features in the gate's `proxima-omega:` check row (and others), which lack instrument and train. Second, under the Versailles set with cuda-driver. Code in the test that uses instrument-only, train-only or cuda-driver-only items without the matching cfg first breaks at verification 11/12, after the commit.",
+      "evidence": "omega/Cargo.toml:21 `default = [\"std\", \"metal\", \"cpu\"]`. scripts/feature-target-gate.sh:96-105 has rows `proxima-omega:`, `cuda-driver`, `wgpu-backend`, `coreml-lane` and `train,cpu`, run as `check --all-targets` (:387, :424-428). metal_stage_totals and PIPELINE_HITS are `#[cfg(feature = \"instrument\")]` (pipeline_buffers_upload.rs:808-816, :1157). take_captured_dispatches and CapturedDispatch are exported only under instrument (metal/mod.rs pub use). device_owner is cfg(cuda-driver) (lib.rs:164-165), and cuda_kernel_identities is cfg(cuda-driver) (backend.rs:~2406).",
+      "fix": "In prompts 4 and 5, name the cfg for each API: instrument for C16/C18/C24 metal, train for C20, cuda-driver for C5/C13/C14/C18 cuda, mlx-gdn+proxima_mlx for C22, coreml-lane+macos for C21. Add to writer 5 and to verification 2 two checks, each expecting EXIT=0: `cargo check -j 4 -p proxima-omega --tests` (default features) and `cargo check -j 4 -p proxima-omega --no-default-features --features std,cpu,cuda-driver,wgpu-backend,train --tests`."
+    },
+    {
+      "section": "opencode-1.md:10-11 struct-literal pass (card :14, ac e, D16 baseline)",
+      "defect": "The prompt counts every bare `Type {` in consumer files as a struct-literal opener. That also matches fn return types, type and impl declarations, consumer-local types that share an omega name, and text inside format strings. Fn bodies would be read as literal fields. The writer would then add rules to map that noise to UNMAPPED=0, and card 119 would join the polluted baseline.",
+      "evidence": "Using the base type list from paths-base.txt (81 names), a bare `Name {` grep over proxima-model-interop, examples and tools returns 78 lines. They include `-> Command {` (examples/kv_scoreboard.rs:3840), `-> Engine {` (src/generate/residency_caches.rs:3618), `-> &MetalContext {` (serving_context.rs:207), `-> MathMode {` (serving_settings.rs:120), `enum Engine {` and `impl Engine {` (kv_scoreboard.rs:360,368), `enum Command {` (tools/proxima-cli/src/main.rs:46), consumer-local `struct Target {` (tests/float_layout_family_linear/reencode.rs:9) with its literals (linear_targets.rs:83), and the string `TILED_GEMM_MIN_TOKENS {}` (serving.rs:1756).",
+      "fix": "Tell writer 1 to count an opener only in expression position. Exclude a name preceded by `->`, `fn`, `impl`, `struct`, `enum`, `trait` or `for`. Blank string contents first. Skip ALL_CAPS names. Accept a bare name only in a file whose s2 import brings that name from omega. Add an end check that `grep -cE '^(Engine|Command|Target|MetalContext|MathMode)\\t' struct-literals-base.txt` = 0."
+    },
+    {
+      "section": "plan.md:15 doc-cite qualification vs plan.md:38 ac (y) = `0 0`",
+      "defect": "The plan says to qualify bare `capability.rs:<n>` cites in docs/ in the same commit. The doc_citations scope has none. The only bare cites sit in docs/bench-campaigns, which doc_citations never reads. Editing those files moves ac (y) from `0 0` to `4 0`.",
+      "evidence": "`git grep -n 'capability\\.rs' -- docs/omega docs/proxima-vs-x` gives N=0. proxima-numeric/tests/doc_citations.rs:483-489 scans only docs/omega and docs/proxima-vs-x. The bare cites are docs/bench-campaigns/2026-09-03-gpu-one-risc/design-2026-09-04/{byte-levers-probe.md:31,design-A.md:1194,design-B.md:138,design-B2.md:268}. (y) at HEAD prints `0 0`.",
+      "fix": "Replace the sentence with: 'no bare capability.rs cite exists in doc_citations scope (git grep N=0); edit no file under docs/'. Rely on verification 9 (passed=35) to catch any clash."
+    },
+    {
+      "section": "plan.md:40 verification 12 (land gate, score d/f)",
+      "defect": "The land gate gives no expected row count, so a `--list` that selects nothing passes vacuously. It also drops the two omega Metal fixture sets that the land procedure runs before the ff, deferring all GPU checks to pre-push.",
+      "evidence": "The rule 'Always assert N; N==0 is RED' applies. scripts/feature-target-gate.sh:462-480 defines omega_fixture_sets, run through guard-run.sh. Memory land-runs-metal-fixture-rows-first and feedback-do-not-hog-the-gpu say: 'run every listed row except the proxima-omega test rows ... plus the two Metal fixture sets through guard-run.sh at one thread' before `merge --ff-only`.",
+      "fix": "Record `N=$(scripts/feature-target-gate.sh --list \"$base\" | grep -vc 'proxima-omega:@')` and expect N rows run, each EXIT=0, with N > 0. Add both fixture sets (`--features metal` and `metal,metal-grouped-gemm`) through scripts/guard-run.sh with `--test-threads 1`, serial after verification 6, and expect each set's test count from the gate's own row."
+    },
+    {
+      "section": "plan.md:36 verification 8 (identities, score f)",
+      "defect": "The identity check expects `n >= 1`, not an exact count. That passes for any non-empty output, including a run that dropped one backend's identities. Cards 94, 103 and 104 inherit whatever n is recorded.",
+      "evidence": "plan.md:36: '`grep -c .` of the first equals n in the second, n >= 1'. On Mac the C11 cells are metal and wgpu (SPEC.md:66 lists Metal, CUDA, HIP, wgpu).",
+      "fix": "In prompt 4, pin the C11 program to one elementwise op so each GPU cell renders one kernel. Then expect `grep -c '^identity C11:metal ' cells-mac.txt` = 1, `grep -c '^identity C11:wgpu ' cells-mac.txt` = 1 and `identities=2`. If the counts cannot be pinned, step 7 writes the measured n into the card before the check, and the check asserts that literal n."
+    },
+    {
+      "section": "opencode-5.md:9 missing-fact outcome (card ac d, :23)",
+      "defect": "Prompt 5 says 'a missing fact is a panic inside the program naming the shape'. Card ac (d) and SPEC say a missing fact is Refused(shape). After writer 5, nothing constructs Outcome::Refused, so the driver's Refused-is-failed path in prompt 4 step 3 is dead.",
+      "evidence": "card :23: 'a missing fact is Refused(shape)'. SPEC.md:52: 'a leaf that lacks a fact returns Error::Refused(shape) and the cell asserts the refusal'. opencode-4.md:19 says Refused leads to a failed test that panics naming row, label and shape.",
+      "fix": "Change prompt 5:9 to: a program returns `Outcome::Refused(omega::render::Refusal::...)` naming the missing fact; it never panics for a missing fact. The driver in prompt 4 step 3 fails the test naming row, label and shape, so failed=0 still holds on a clean host."
+    },
+    {
+      "section": "plan.md:28-40 verification list vs card :15 (surface-tip, score a)",
+      "defect": "Card :15 requires verifying surface-tip.txt:199-202 without appending to it, or card 96 counts 204. No verification command reads surface-tip.txt. Prompt 3 only counts pub items in capability.rs.",
+      "evidence": "card :15. Card 96 ac (a2) (PROXIMAOMEGA-96.card.md:17) expects 200. At HEAD, `awk -F\"|\" '!/^#/{n++} END{print n+0}' specs/omega-30k/surface-tip.txt` prints 200, and :199-202 column 1 reads `Capability Outcome CAPABILITIES cells`.",
+      "fix": "Add a verification: `git diff --quiet 86351f7bc HEAD -- specs/omega-30k/surface-tip.txt; echo EXIT=$?` = EXIT=0; the awk count = 200; and `sed -n 199,202p specs/omega-30k/surface-tip.txt | cut -d'|' -f1 | paste -sd' ' -` = `Capability Outcome CAPABILITIES cells`."
+    }
+  ]
+}
