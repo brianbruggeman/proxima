@@ -36,3 +36,16 @@ Measured 2026-12-21 on the Mac at ef1537fbc296ac3461607fc7a27b36f385d900a4. The 
 | ledger | comm check prints 0 lines | runner 19 step 6 |
 | doc cites | `SUMMARY  passed=34 failed=0 ignored=0 not_run=0` | ~/.cache/proxima-onnx/proximaomega-89/land/step7-doc-citations.log |
 | land gate | `feature-target-gate: ef1537fbc clean`, 65 rows, 0 FAIL, `ok (65 checks run)` | ~/.cache/proxima-onnx/proximaomega-89/land/step8-feature-target-gate.log |
+
+## After the rebase onto the moved main
+
+Main moved to 731143eb30822a141f84ea64503d5b865fefe81c before the fast-forward: 11 commits from another session (proxima-protocols, docs/proxima-vs-x, ai_docs, Cargo.lock), none touching omega/ or specs/omega-30k and none cited by these records. The card branch was rebased onto it on 2026-12-21, so the hashes above are pre-rebase: the card's commits are now d4f9a733b, de00e5350, c04a4896e and f9530eb42, and a96977736 became e7b03f9d3. `HEAD:omega` is still 2a9183aefbb7a00ccf8595a5a8128c0d160b7fdb, and every omega/ and specs/ file equals the pre-rebase tree.
+
+| row | measured at e7b03f9d3 against merge-base 731143eb3 | source |
+|---|---|---|
+| (x) omega/ lines | 312,570 | coordinator |
+| (y) outside omega/ | `0 0` | coordinator |
+| (z) trailers | 43 of 43 | coordinator |
+| format guard | `numeric-format-guard: files=6 increases=0` | coordinator |
+| doc cites | `SUMMARY  passed=34 failed=0 ignored=0 not_run=0` | runner 20 (PROXIMAOMEGA-89.opencode-20.md), ~/.cache/proxima-onnx/proximaomega-89/land/step7-doc-citations-rebased.log |
+| land gate | `feature-target-gate: e7b03f9d3 clean`, 65 rows, 0 FAIL, `ok (65 checks run)` | runner 20, ~/.cache/proxima-onnx/proximaomega-89/land/step8-feature-target-gate-rebased.log |
