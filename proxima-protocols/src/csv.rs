@@ -386,6 +386,14 @@ mod tests {
         records
     }
 
+    fn physical_lines() -> Vec<&'static [u8]> {
+        FIXTURE
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| line.strip_suffix(b"\r").expect("physical line ends crlf"))
+            .collect()
+    }
+
     #[test]
     fn csv_fixture_frames_sixty_four_records_ending_at_record_sixty_three() {
         let records = fixture_records();
@@ -395,7 +403,7 @@ mod tests {
         let first_field = fields(records[63], b',')
             .next()
             .expect("first field")
-            .expect("field parses");
+            .expect("fixture last record first field parses");
         assert_eq!(first_field.as_ref(), b"63", "last record starts at 63");
     }
 
@@ -405,7 +413,7 @@ mod tests {
         let title = fields(records[2], b',')
             .nth(3)
             .expect("field 4")
-            .expect("field parses");
+            .expect("fixture record two title field parses");
         assert_eq!(
             title.as_ref(),
             b"The United States Bill of Rights\r\nThe Ten Original Amendments to the Constitution of the United States",
@@ -417,37 +425,35 @@ mod tests {
     fn csv_record_sixty_three_title_unescapes_doubled_quotes() {
         let records = fixture_records();
         let mut iter = fields(records[63], b',');
-        let first = iter.next().expect("field 1").expect("field parses");
+        let first = iter.next().expect("field 1");
+        let first = first.expect("first field of record 63 parses");
         assert!(matches!(first, Cow::Borrowed(_)), "field 1 borrows");
-        assert_eq!(first.as_ref(), b"63");
-        let title = iter.nth(2).expect("field 4").expect("field parses");
-        assert!(
-            matches!(title, Cow::Owned(_)),
-            "doubled quote forces owned title"
-        );
-        assert_eq!(title.as_ref(), b"The Number \"e\"");
+        assert_eq!(first.as_ref(), b"63", "record 63 first field is 63");
+        let title = iter.nth(2).expect("field 4");
+        let title = title.expect("title field of record 63 parses");
+        assert!(matches!(title, Cow::Owned(_)), "title becomes owned");
+        assert_eq!(title.as_ref(), b"The Number \"e\"", "title 63 unescapes");
     }
 
     #[test]
     fn csv_record_split_mid_quote_is_incomplete_until_the_rest_arrives() {
-        let records = fixture_records();
-        let record_two = records[2];
-        let embedded = record_two
-            .windows(2)
-            .position(|pair| pair == b"\r\n")
-            .expect("record 2 holds an embedded CRLF");
+        let lines = physical_lines();
+        let cut = lines[2].len() + 2;
+        let mut record_two = lines[2].to_vec();
+        record_two.extend_from_slice(b"\r\n");
+        record_two.extend_from_slice(lines[3]);
         let codec = CsvRecordCodec::default();
         assert_eq!(
-            codec.parse_frame(&record_two[..=embedded]),
+            codec.parse_frame(&record_two[..cut]),
             Err(CsvError::Incomplete),
-            "cut inside the quoted CRLF is incomplete"
+            "cut after quoted crlf lf is incomplete"
         );
-        let mut buf = record_two.to_vec();
+        let mut buf = record_two.clone();
         buf.extend_from_slice(b"\r\n");
-        buf.extend_from_slice(records[3]);
+        buf.extend_from_slice(lines[4]);
         let (parsed, consumed) = codec.parse_frame(&buf).expect("record 2 parses");
-        assert_eq!(parsed, record_two);
-        assert_eq!(consumed, record_two.len() + 2);
+        assert_eq!(parsed, record_two, "record two parses back");
+        assert_eq!(consumed, record_two.len() + 2, "whole record consumed");
     }
 
     #[test]
@@ -480,7 +486,10 @@ mod tests {
     fn csv_quote_inside_unquoted_field_errors() {
         let record = b"1,ab\"cd,3";
         let mut iter = fields(record, b',');
-        let first = iter.next().expect("field 1").expect("field parses");
+        let first = iter
+            .next()
+            .expect("field 1")
+            .expect("quoted record first field parses");
         assert_eq!(first.as_ref(), b"1");
         assert_eq!(
             iter.next(),
@@ -502,26 +511,29 @@ mod tests {
         let mut wire = Vec::new();
         codec.encode_frame(&record_two, &mut wire).expect("encode");
         let (parsed, consumed) = codec.parse_frame(&wire).expect("parse");
-        assert_eq!(parsed, record_two);
-        assert_eq!(consumed, record_two.len() + 2);
+        assert_eq!(parsed, record_two, "encoded record parses back");
+        assert_eq!(
+            consumed,
+            record_two.len() + 2,
+            "encoded record consumes two terminator bytes"
+        );
     }
 
     #[cfg(feature = "csv-frame-pipe")]
     #[test]
     fn csv_frame_codec_pipe_returns_owned_record_and_consumed() {
-        let records = fixture_records();
+        let lines = physical_lines();
         let pipe = FrameCodecPipe::new(CsvRecordCodec::default());
         let outcome =
             block_on(Pipe::call(&pipe, Bytes::from_static(FIXTURE))).expect("pipe call succeeds");
         let (record, consumed) = outcome.expect("complete record");
-        assert_eq!(record.as_ref(), records[0]);
-        assert_eq!(consumed, records[0].len() + 2);
-
-        let embedded = records[2]
-            .windows(2)
-            .position(|pair| pair == b"\r\n")
-            .expect("record 2 holds an embedded CRLF");
-        let split = Bytes::copy_from_slice(&records[2][..=embedded]);
+        assert_eq!(record.as_ref(), lines[0], "pipe returns the header record");
+        assert_eq!(consumed, lines[0].len() + 2, "pipe reports record bytes");
+        let mut record_two = lines[2].to_vec();
+        record_two.extend_from_slice(b"\r\n");
+        record_two.extend_from_slice(lines[3]);
+        let cut = lines[2].len() + 2;
+        let split = Bytes::copy_from_slice(&record_two[..cut]);
         let partial = block_on(Pipe::call(&pipe, split)).expect("pipe call succeeds");
         assert!(partial.is_none(), "split record returns none");
     }
@@ -555,5 +567,42 @@ mod tests {
             Some(Err(CsvError::TextAfterClosingQuote { offset: 4 })),
             "text after closing quote names its offset"
         );
+    }
+
+    #[test]
+    fn csv_record_over_max_frame_bytes_is_frame_too_large() {
+        let lines = physical_lines();
+        let mut record_two = lines[2].to_vec();
+        record_two.extend_from_slice(b"\r\n");
+        record_two.extend_from_slice(lines[3]);
+        let limits = FrameLimits::new(record_two.len() - 1, false);
+        let codec = CsvRecordCodec::new(b',', limits);
+        assert_eq!(
+            codec.parse_frame(&record_two),
+            Err(CsvError::FrameTooLarge {
+                len: record_two.len(),
+            }),
+            "unterminated record over max frame bytes is too large"
+        );
+    }
+
+    #[test]
+    fn csv_bare_lf_ends_a_record() {
+        let lines = physical_lines();
+        let mut wire = lines[0].to_vec();
+        wire.push(b'\n');
+        wire.extend_from_slice(lines[1]);
+        wire.push(b'\n');
+        let codec = CsvRecordCodec::default();
+        let (first, consumed) = codec
+            .parse_frame(&wire)
+            .expect("bare lf record zero parses");
+        assert_eq!(first, lines[0], "bare lf ends record zero");
+        assert_eq!(consumed, lines[0].len() + 1, "bare lf first is shorter");
+        let (second, consumed) = codec
+            .parse_frame(&wire[consumed..])
+            .expect("bare lf record one parses");
+        assert_eq!(second, lines[1], "bare lf ends record one");
+        assert_eq!(consumed, lines[1].len() + 1, "bare lf second is shorter");
     }
 }

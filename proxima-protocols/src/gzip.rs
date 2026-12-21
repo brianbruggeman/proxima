@@ -387,6 +387,17 @@ mod tests {
         }
     }
 
+    fn flagged_header() -> Vec<u8> {
+        let mut header = vec![0x1f, 0x8b, 8, 0x16];
+        header.extend_from_slice(&GZ[4..10]);
+        header.extend_from_slice(&[4, 0]);
+        header.extend_from_slice(b"xtra");
+        header.extend_from_slice(b"comment\0");
+        let crc = (hash(&header) & 0xffff) as u16;
+        header.extend_from_slice(&crc.to_le_bytes());
+        header
+    }
+
     #[test]
     fn gzip_fixture_inflates_to_the_csv_fixture_bytes() {
         let mut decoder = GzipDecoder::new();
@@ -458,6 +469,114 @@ mod tests {
         assert!(
             matches!(&error, GzipError::Truncated { .. }),
             "finish error names truncated input, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn gzip_fextra_fcomment_fhcrc_header_inflates() {
+        let mut member = flagged_header();
+        member.extend_from_slice(&GZ[30..]);
+        let mut decoder = GzipDecoder::new();
+        let mut output = Vec::new();
+        drive_to_completion(&mut decoder, [member.as_slice()], |chunk| {
+            output.extend_from_slice(chunk);
+        })
+        .expect("flagged header member inflates");
+        assert_eq!(output, CSV, "flagged header inflates same csv");
+        decoder.finish().expect("flagged header finishes");
+    }
+
+    #[test]
+    fn gzip_wrong_header_crc_errors() {
+        let mut header = flagged_header();
+        let last = header.len() - 1;
+        header[last] ^= 0xff;
+        let mut member = header;
+        member.extend_from_slice(&GZ[30..]);
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&member);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output).expect_err("wrong header crc errors");
+        assert!(
+            matches!(&error, GzipError::HeaderCrc { .. }),
+            "header crc error names header crc, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn gzip_reserved_flag_bit_errors() {
+        let mut corrupted = GZ.to_vec();
+        corrupted[3] |= 0x20;
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&corrupted);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output).expect_err("reserved flag bit errors");
+        assert!(
+            matches!(&error, GzipError::ReservedFlags { .. }),
+            "reserved flag error names flags, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn gzip_bad_magic_errors() {
+        let mut corrupted = GZ.to_vec();
+        corrupted[0] = 0x00;
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&corrupted);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output).expect_err("bad magic errors");
+        assert_eq!(
+            error,
+            GzipError::Magic { offset: 0 },
+            "magic error names offset zero"
+        );
+    }
+
+    #[test]
+    fn gzip_method_other_than_deflate_errors() {
+        let mut corrupted = GZ.to_vec();
+        corrupted[2] = 9;
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&corrupted);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output).expect_err("non deflate method errors");
+        assert_eq!(
+            error,
+            GzipError::Method {
+                method: 9,
+                offset: 2
+            },
+            "method error names method and offset"
+        );
+    }
+
+    #[test]
+    fn gzip_isize_mismatch_errors() {
+        let mut corrupted = GZ.to_vec();
+        let isize_index = corrupted.len() - 1;
+        corrupted[isize_index] ^= 0xff;
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&corrupted);
+        let mut output = Vec::new();
+        let error = drain(&mut decoder, &mut output).expect_err("changed isize errors");
+        assert!(
+            matches!(&error, GzipError::Isize { .. }),
+            "changed isize names isize, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn gzip_trailing_bytes_after_member_fail_finish() {
+        let mut with_trailing = GZ.to_vec();
+        with_trailing.extend_from_slice(&[0xff, 0xff, 0xff]);
+        let mut decoder = GzipDecoder::new();
+        decoder.feed(&with_trailing);
+        let mut output = Vec::new();
+        drain(&mut decoder, &mut output).expect("member before trailing drains");
+        let error = decoder.finish().expect_err("trailing bytes fail finish");
+        assert!(
+            matches!(&error, GzipError::Truncated { .. }),
+            "trailing bytes finish error is truncated, got {error:?}"
         );
     }
 }
