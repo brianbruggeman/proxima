@@ -269,7 +269,7 @@ group.bench_with_input(
 );
 ```
 
-Source: `bench_with_input` (`proxima-protocols/benches/bench_http1_codec_trait.rs:55-89`), whose arms are `concrete` at `:56`, `trait` at `:68` and `httparse` at `:79`; the three arms are named at `proxima-protocols/benches/bench_http1_codec_trait.rs:15-22`, with 6, 30 and 80 headers (`proxima-protocols/benches/bench_http1_codec_trait.rs:51`). Run: `cargo bench -p proxima-protocols --bench bench_http1_codec_trait --features http1_codec-codec-trait` (`proxima-protocols/Cargo.toml:508-510`). The numbers are in the table under this job and in Measured.
+Source: `bench_with_input` (`proxima-protocols/benches/bench_http1_codec_trait.rs:55-89`), whose arms are `concrete` at `:56`, `trait` at `:68` and `httparse` at `:79`; the three arms are named at `proxima-protocols/benches/bench_http1_codec_trait.rs:15-22`, with 6, 30 and 80 headers (`proxima-protocols/benches/bench_http1_codec_trait.rs:51`). Run: `cargo bench -p proxima-protocols --bench bench_http1_codec_trait --features http1_codec-codec-trait` (`proxima-protocols/Cargo.toml:525-527`). The numbers are in the table under this job and in Measured.
 
 Microbench:
 
@@ -293,23 +293,23 @@ Incumbent version: httparse 1.10.1 (`./Cargo.lock:2297-2298`; registry copy
 
 | question | proxima | httparse 1.10.1 |
 |---|---|---|
-| can I pick one over the other | no. choosing proxima's h1 codec also compiles httparse: `http1_codec` includes `dep:httparse`, `proxima-protocols/Cargo.toml:225` | httparse is the parser inside the codec, `h1.rs:1-5` |
+| can I pick one over the other | no. choosing proxima's h1 codec also compiles httparse: `http1_codec` includes `dep:httparse`, `proxima-protocols/Cargo.toml:227` | httparse is the parser inside the codec, `h1.rs:1-5` |
 | which is faster | the bare head parse is measured in Measured: `concrete` and `trait` against `httparse` at 6, 30 and 80 headers, one run, 2026-12-03, `930bb0fcb18`; the connection wrapper has no httparse arm, so its cost over httparse is unknown | measured on the same bytes, home turf per the bench |
 | what is it | sans-IO h1 codec: head parse, body framing, response writer, connection FSM, `proxima-protocols/src/http1_codec/h1.rs:1-23` | "A push library for parsing HTTP/1.x requests and responses", `src/lib.rs:11` |
 | does proxima have its own head parser | no. `parse_head_with_limits` calls `httparse::Request::parse`, `h1.rs:241-243`; the streaming variant does the same, `h1.rs:283-288` | n/a |
 | response head | wraps `httparse::Response::parse`, `proxima-protocols/src/http1_codec/h1_client.rs:121-124` | `Response::parse`, `httparse-1.10.1/src/lib.rs:630` |
-| `no_std` | `proxima-protocols` is `no_std` unless `std`, `proxima-protocols/src/lib.rs:27`; `http1_codec` feature pulls `dep:httparse`, `proxima-protocols/Cargo.toml:225` | `no_std` unless feature `std` (default on), `httparse-1.10.1/src/lib.rs:1`; `[features]` `default = ["std"]`, `httparse-1.10.1/Cargo.toml:40-42` |
+| `no_std` | `proxima-protocols` is `no_std` unless `std`, `proxima-protocols/src/lib.rs:27`; `http1_codec` feature pulls `dep:httparse`, `proxima-protocols/Cargo.toml:227` | `no_std` unless feature `std` (default on), `httparse-1.10.1/src/lib.rs:1`; `[features]` `default = ["std"]`, `httparse-1.10.1/Cargo.toml:40-42` |
 | SIMD | inherited, none of proxima's own | SSE4.2 / AVX2 / NEON / SWAR modules, `src/simd/{sse42,avx2,neon,swar}.rs`; vectored matchers called at `httparse-1.10.1/src/lib.rs:913,1141,1201` |
 | limits | `ParserLimits`: method 16 B, path 8192 B, header line 8192 B, 100 headers, `h1.rs:204-220`; checked after parse in `check_limits`, `h1.rs:326-353` | header count is the length of the caller's slice; no byte caps; proxima's own differential example records the three divergences, `examples/differential/main.rs:163,171,179` |
 | header storage | stack `[EMPTY_HEADER; 100]` in the streaming path, headers surfaced via callback, `h1.rs:283-300` | caller-supplied `&mut [Header]`, `httparse-1.10.1/src/lib.rs:466,472` |
 | error type | own `ParseError` (9 variants) mapped from `httparse::Error`, enum `h1.rs:161-171`, mapping `h1.rs:191-201` | `httparse::Error` |
-| dependency edges | `proxima-protocols` (optional, `proxima-protocols/Cargo.toml:29`), `proxima-http` (`proxima-http/Cargo.toml:30`), root crate (`./Cargo.toml:340`) | n/a |
+| dependency edges | `proxima-protocols` (optional, `proxima-protocols/Cargo.toml:30`), `proxima-http` (`proxima-http/Cargo.toml:30`), root crate (`./Cargo.toml:340`) | n/a |
 
 ## Where httparse is called
 
 | crate | declares httparse | calls it |
 |---|---|---|
-| `proxima-protocols` | `proxima-protocols/Cargo.toml:29` (optional, via feature `http1_codec`, `:225`) | yes: `h1.rs:241-243`, `h1.rs:283-288`, `h1_client.rs:121-124` |
+| `proxima-protocols` | `proxima-protocols/Cargo.toml:30` (optional, via feature `http1_codec`, `:227`) | yes: `h1.rs:241-243`, `h1.rs:283-288`, `h1_client.rs:121-124` |
 | `proxima-http` | `proxima-http/Cargo.toml:30` (required, feature `std`) | no call site. `grep httparse` over `proxima-http/` returns only the Cargo.toml line. Re-exports the protocols module instead, `proxima-http/src/http1/mod.rs:22` |
 | root crate (`proxima`) | `./Cargo.toml:340` (required; comment at `:336-339` says "we do NOT reimplement what it does"); workspace entry `./Cargo.toml:182` is `default-features = false` | no call in `src/`. Its only direct call is the `differential` example, `examples/differential/main.rs:187-192`, registered at `./Cargo.toml:1773-1775` |
 
@@ -356,7 +356,7 @@ cargo bench --bench h1_dispatch
 ```
 
 - `bench_http1_codec_trait` needs `http1_codec-codec-trait`
-  (`proxima-protocols/Cargo.toml:508-510`). Criterion output lands in
+  (`proxima-protocols/Cargo.toml:525-527`). Criterion output lands in
   `target/criterion/`.
 - `h1_dispatch` (`./Cargo.toml:1310-1313`) lists no `required-features`. It
   times `parse_head`, then a full `Connection` round trip with and without a

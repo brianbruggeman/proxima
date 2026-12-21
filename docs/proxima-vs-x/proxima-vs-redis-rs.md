@@ -1,10 +1,10 @@
 # proxima vs redis-rs
 
-Counterpart: `proxima-redis` (async client `Pipe` and blocking driver under feature `client`; server side under feature `listen`) over the sans-IO RESP2/RESP3 codec in `proxima-protocols::redis`. Incumbent named in the ticket: the `redis` crate (redis-rs). It is not a dependency anywhere in this repo and is not in the cargo registry copy, so every redis-rs fact below is "upstream docs, not verified here". The only Redis crate in the tree is `redis-protocol` 6.0.0 (`./Cargo.lock:5814-5815`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/redis-protocol-6.0.0`, cited as `redis-protocol/`), a codec used as a bench baseline, not a client.
+Counterpart: `proxima-redis` (async client `Pipe` and blocking driver under feature `client`; server side under feature `listen`) over the sans-IO RESP2/RESP3 codec in `proxima-protocols::redis`. Incumbent named in the ticket: the `redis` crate (redis-rs). It is not a dependency anywhere in this repo and is not in the cargo registry copy, so every redis-rs fact below is "upstream docs, not verified here". The only Redis crate in the tree is `redis-protocol` 6.0.0 (`./Cargo.lock:5816-5817`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/redis-protocol-6.0.0`, cited as `redis-protocol/`), a codec used as a bench baseline, not a client.
 
 Status: partial. The codec has bench arms against `redis-protocol` and against a hand-rolled parser. No bench, test or log compares the client, pipelining, pub/sub or the server against redis-rs.
 
-Proof redis-rs is absent (run 2026-12-03): `grep -n -E '^name = "(redis|redis-async|redis-protocol)"' Cargo.lock` returns only `5803:name = "redis-protocol"`; `grep -rn -E '^\s*redis\s*=' --include=Cargo.toml . --exclude-dir=.wt --exclude-dir=target` returns only `proxima-protocols/Cargo.toml:191`, which is the `redis` codec feature, not a dependency. The redis-protocol baseline is a dev-dependency (`./Cargo.toml:217,458`, `proxima-protocols/Cargo.toml:384`). `proxima-redis/src/client/mod.rs:1-2` says "no `redis` crate".
+Proof redis-rs is absent (run 2026-12-03): `grep -n -E '^name = "(redis|redis-async|redis-protocol)"' Cargo.lock` returns only `5805:name = "redis-protocol"`; `grep -rn -E '^\s*redis\s*=' --include=Cargo.toml . --exclude-dir=.wt --exclude-dir=target` returns only `proxima-protocols/Cargo.toml:193`, which is the `redis` codec feature, not a dependency. The redis-protocol baseline is a dev-dependency (`./Cargo.toml:217,458`, `proxima-protocols/Cargo.toml:397`). `proxima-redis/src/client/mod.rs:1-2` says "no `redis` crate".
 
 ## Use it
 
@@ -234,7 +234,7 @@ Proxima is slower at every concurrency, and the gap grows from 1.07 times at 1 c
 | connection pooling | none: one cached authenticated connection, "pool of one" (`proxima-redis/src/client/pipe.rs:30-39`); a pub/sub or MONITOR stream consumes it and the next call reconnects (`:33-35`) | upstream docs, not verified here |
 | config | `RedisClientConfig` is the bon builder, the serde shape and the `REDIS_CLIENT_*` env surface in one type (`proxima-redis/src/client/config.rs:1-4`, `:35-37`); fields host, port, username, password, db, resp3 (`:42-77`); DSN `redis://[username[:password]@]host[:port][/db]` (`:87,97`) | upstream docs, not verified here |
 | server side | yes, feature `listen`: `serve_connection` (`proxima-redis/src/connection.rs:408`), `RedisBroker`, `RedisAnyProtocol` mounting into `Listener::builder().accept("redis")` (`proxima-redis/src/lib.rs:15-24`) | none, client library |
-| no_std tier | codec: `redis = ["link-alloc","dep:memchr"]`, tier-1 no_std + alloc (`proxima-protocols/Cargo.toml:187-191`). `proxima-redis --no-default-features` re-exports the codec only; `client` and `listen` imply `std` (`proxima-redis/src/lib.rs:26-30`, `proxima-redis/Cargo.toml:41-42,47,69`). Gate cell `proxima-redis-bare` (`scripts/_floor-crate-matrix.sh:214`). Not built this session | the baseline codec `redis-protocol` has `std` and `alloc` features (`redis-protocol-6.0.0/Cargo.toml:125-148`); redis-rs: upstream docs, not verified here |
+| no_std tier | codec: `redis = ["link-alloc","dep:memchr"]`, tier-1 no_std + alloc (`proxima-protocols/Cargo.toml:189-193`). `proxima-redis --no-default-features` re-exports the codec only; `client` and `listen` imply `std` (`proxima-redis/src/lib.rs:26-30`, `proxima-redis/Cargo.toml:41-42,47,69`). Gate cell `proxima-redis-bare` (`scripts/_floor-crate-matrix.sh:214`). Not built this session | the baseline codec `redis-protocol` has `std` and `alloc` features (`redis-protocol-6.0.0/Cargo.toml:125-148`); redis-rs: upstream docs, not verified here |
 
 ## Measured
 
@@ -266,7 +266,7 @@ Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-
 cargo bench -p proxima-protocols --bench bench_redis --features redis
 ```
 
-`required-features = ["redis"]` is at `proxima-protocols/Cargo.toml:569`; the `[[bench]]` entry is `:566-569`.
+`required-features = ["redis"]` is at `proxima-protocols/Cargo.toml:586`; the `[[bench]]` entry is `:583-586`.
 
 ## Run it
 
@@ -274,7 +274,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_redis --features redis` (`proxima-protocols/Cargo.toml:566-569`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_redis --features redis` (`proxima-protocols/Cargo.toml:583-586`) |
 | no-server proof gate | `bash scripts/proxima-redis-gate.sh` (runs `cargo nextest`, `scripts/proxima-redis-gate.sh:34-45`) |
 | capture real server bytes with proxima's own client | `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo run -p proxima-redis --features client --example capture_realredis` against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/Cargo.toml:104-106`, `examples/capture_realredis.rs:12-15`) |
 

@@ -227,7 +227,7 @@ Incumbent version: h2 0.4.15 (`./Cargo.lock:2056-2057`; registry copy
 | HPACK Huffman | no current number. `hpack_huffman` times encode and decode against a vendored h2 copy, `proxima-protocols/benches/hpack_huffman.rs:56,69,97,109` | private `hpack` module, not importable, `h2-0.4.15/src/lib.rs:111` |
 | what it is | sans-IO codec: frame parse/encode, stream FSM, connection FSM, HPACK, `proxima-protocols/src/http2_codec/mod.rs:1-13` | HTTP/2 client and server over tokio IO, `h2-0.4.15/src/lib.rs` (`pub mod client`, `:127`) |
 | runtime coupling | none in the codec. The std IO adapter is `proxima-http::http2` and keeps tokio at its edge, `http2_codec/mod.rs:34-36` | requires `tokio` with `io-util`, `h2-0.4.15/Cargo.toml:102-104` |
-| `no_std` | `--no-default-features --features http2_codec` is tier-3 (stream FSM only); `http2_codec-alloc` adds frame, stream table, connection, `proxima-protocols/src/http2_codec/mod.rs:18-26`; features at `proxima-protocols/Cargo.toml:257-263` | not offered, upstream docs, not verified here beyond the tokio dependency above |
+| `no_std` | `--no-default-features --features http2_codec` is tier-3 (stream FSM only); `http2_codec-alloc` adds frame, stream table, connection, `proxima-protocols/src/http2_codec/mod.rs:18-26`; features at `proxima-protocols/Cargo.toml:262-268` | not offered, upstream docs, not verified here beyond the tokio dependency above |
 | connection FSM | `Connection::feed(&mut self, bytes)`, `http2_codec/connection.rs:250,507` | internal `proto` module, public only under `unstable`, `h2-0.4.15/src/lib.rs:116-118` |
 | frame layer public | `FrameHeader::parse` `proxima-protocols/src/http2_codec/frame.rs:112`, `parse_payload` `:460`, `encode_frame` `:606`, `encode_frame_vectored` `:662` | `frame` is `pub` only with feature `unstable`, `h2-0.4.15/src/lib.rs:123-125`; `Head::parse` `h2-0.4.15/src/frame/head.rs:40`. HPACK stays private (`mod hpack`, `h2-0.4.15/src/lib.rs:111`) |
 | HPACK | `proxima-protocols/src/hpack/{encoder,decoder,dynamic_table,huffman,integer,static_table}.rs` | private `hpack` module, not importable |
@@ -299,7 +299,7 @@ cargo bench -p proxima-protocols --bench hpack_huffman --features hpack
 
 Features are the `required-features` lines in `Cargo.toml`:
 `h2_native_frame` `./Cargo.toml:1364-1367`, `h2_native_vs_h2_crate` `:1370-1373`, `h2_native_vs_h2_crate_e2e` `:1376-1379`,
-`h2_native_vs_h2_crate_tail` `:1382-1385`, `h2_native_vs_h2_crate_alloc` `:1388-1391`; and `proxima-protocols/Cargo.toml:485`
+`h2_native_vs_h2_crate_tail` `:1382-1385`, `h2_native_vs_h2_crate_alloc` `:1388-1391`; and `proxima-protocols/Cargo.toml:502`
 (`hpack_huffman`). `tail` and `alloc` are not criterion benches; they print
 their own tables (`h2_native_vs_h2_crate_tail.rs:21-23`,
 `h2_native_vs_h2_crate_alloc.rs:12-16`). Not run in this pass.
@@ -318,4 +318,4 @@ their own tables (`h2_native_vs_h2_crate_tail.rs:21-23`,
 | DATA encode | vectored segments, payload `Bytes` shared by refcount, `proxima-protocols/src/http2_codec/frame.rs:662`; bench note at `h2_native_vs_h2_crate.rs:19-22` | not verified here |
 | compared scope in DATA encode | the h2 arm is labelled `h2_crate_head_only` (`h2_native_vs_h2_crate.rs:313`), so it encodes the header only | n/a |
 | header events | owned `Vec<(Bytes,Bytes)>` per request, recycled per connection, `docs/proxima-h2/alloc-budget.md:36,42` | not verified here |
-| feature tiers | `http2_codec` / `-alloc` split, `proxima-protocols/Cargo.toml:257-263` | no |
+| feature tiers | `http2_codec` / `-alloc` split, `proxima-protocols/Cargo.toml:262-268` | no |

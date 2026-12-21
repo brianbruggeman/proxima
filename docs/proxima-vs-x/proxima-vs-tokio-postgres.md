@@ -1,8 +1,8 @@
 # proxima vs tokio-postgres
 
-Counterpart: `proxima-pgwire`, the PostgreSQL wire facade over the sans-IO codec and session FSM in `proxima-protocols::pgwire_codec`. It is mostly a server: the SQL engine is a user-supplied `QueryRequest -> PgReply` pipe, not a database. It also has a small client (`PgClient`, `PgwireClientUpstream`). Incumbent: tokio-postgres 0.7.18 (`./Cargo.lock:6851-6852`; workspace dependency `./Cargo.toml:239`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/tokio-postgres-0.7.18`, cited as `tokio-postgres-0.7.18/`). tokio-postgres is "an asynchronous, pipelined, PostgreSQL client" (`tokio-postgres-0.7.18/src/lib.rs:1`) and nothing else, so the roles overlap only on the client half.
+Counterpart: `proxima-pgwire`, the PostgreSQL wire facade over the sans-IO codec and session FSM in `proxima-protocols::pgwire_codec`. It is mostly a server: the SQL engine is a user-supplied `QueryRequest -> PgReply` pipe, not a database. It also has a small client (`PgClient`, `PgwireClientUpstream`). Incumbent: tokio-postgres 0.7.18 (`./Cargo.lock:6853-6854`; workspace dependency `./Cargo.toml:239`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/tokio-postgres-0.7.18`, cited as `tokio-postgres-0.7.18/`). tokio-postgres is "an asynchronous, pipelined, PostgreSQL client" (`tokio-postgres-0.7.18/src/lib.rs:1`) and nothing else, so the roles overlap only on the client half.
 
-Status: not measured. There is no client-vs-client bench. The codec bench's incumbent arm is the `pgwire` server-side codec crate 0.28.0 (`./Cargo.lock:3641-3642`, dev-dependency `proxima-protocols/Cargo.toml:382`), not tokio-postgres. `bench_scram_kdf` measures proxima alone.
+Status: not measured. There is no client-vs-client bench. The codec bench's incumbent arm is the `pgwire` server-side codec crate 0.28.0 (`./Cargo.lock:3641-3642`, dev-dependency `proxima-protocols/Cargo.toml:395`), not tokio-postgres. `bench_scram_kdf` measures proxima alone.
 
 tokio-postgres is a dev-dependency of `proxima-pgwire` (`proxima-pgwire/Cargo.toml:111`). It is the real-client oracle for proxima's server, never a subject of measurement:
 
@@ -33,7 +33,7 @@ The listener side is `Listener::builder()`. `.pgwire(query)` is the typed sugar 
 
 ### Connect and query
 
-tokio-postgres connects with `tokio_postgres::connect`, spawns the returned `connection` future on its own task, and queries through the returned `client`. This is the crate's own example, from the locked copy (tokio-postgres 0.7.18, `./Cargo.lock:6851-6852`):
+tokio-postgres connects with `tokio_postgres::connect`, spawns the returned `connection` future on its own task, and queries through the returned `client`. This is the crate's own example, from the locked copy (tokio-postgres 0.7.18, `./Cargo.lock:6853-6854`):
 
 ```rust
 #[tokio::main] // By default, tokio_postgres uses the tokio crate as its runtime.
@@ -215,7 +215,7 @@ What proxima adds or lacks for this job:
 | connection pooling | none: "pool of one" cached connection (`proxima-pgwire/src/client/pipe.rs:29-31`) | none in the crate: no match for `pool` in `tokio-postgres-0.7.18/README.md` or `tokio-postgres-0.7.18/src/lib.rs` |
 | config | `PgClientConfig` (builder, serde, `PGWIRE_CLIENT_*` env, password redacted in `Debug`) (`proxima-pgwire/src/client/config.rs:27-32`, `:66-70`); DSN parsing not checked | `Config`, `connect` (`tokio-postgres-0.7.18/src/config.rs`, not read) |
 | runtime | server and client are runtime-agnostic over `futures::io`; default features carry no tokio, `tokio-compat` is opt-in (`proxima-pgwire/Cargo.toml:62-90`) | tokio, `io-util` feature required (`tokio-postgres-0.7.18/Cargo.toml:131-133`) |
-| no_std tier | codec `pgwire_codec = ["dep:memchr"]` is tier-3, bare no_std without alloc (`proxima-protocols/Cargo.toml:124-127`, `src/pgwire_codec/mod.rs:13-21`); zero-allocation test `proxima-protocols/tests/pgwire_codec_integration/alloc_counter.rs:262`; gate step builds it for `thumbv7em-none-eabihf` (`scripts/proxima-pgwire-gate.sh:32-37`). The facade needs `std` (`proxima-pgwire/Cargo.toml:12`). Not built this session | not a no_std crate: depends on tokio (`tokio-postgres-0.7.18/Cargo.toml:131`) |
+| no_std tier | codec `pgwire_codec = ["dep:memchr"]` is tier-3, bare no_std without alloc (`proxima-protocols/Cargo.toml:126-129`, `src/pgwire_codec/mod.rs:13-21`); zero-allocation test `proxima-protocols/tests/pgwire_codec_integration/alloc_counter.rs:262`; gate step builds it for `thumbv7em-none-eabihf` (`scripts/proxima-pgwire-gate.sh:32-37`). The facade needs `std` (`proxima-pgwire/Cargo.toml:12`). Not built this session | not a no_std crate: depends on tokio (`tokio-postgres-0.7.18/Cargo.toml:131`) |
 
 ## Measured
 
@@ -245,7 +245,7 @@ cargo bench -p proxima-protocols --bench bench_pgwire_codec --features pgwire_co
 cargo bench -p proxima-pgwire --bench bench_scram_kdf --features scram
 ```
 
-The first fills the 11 `B` rows: `required-features = ["pgwire_codec"]` at `proxima-protocols/Cargo.toml:550`. The second fills the `K` row: `required-features = ["scram"]` at `proxima-pgwire/Cargo.toml:126`.
+The first fills the 11 `B` rows: `required-features = ["pgwire_codec"]` at `proxima-protocols/Cargo.toml:567`. The second fills the `K` row: `required-features = ["scram"]` at `proxima-pgwire/Cargo.toml:126`.
 
 ## Run it
 
@@ -253,7 +253,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec vs `pgwire` 0.28 | `cargo bench -p proxima-protocols --bench bench_pgwire_codec --features pgwire_codec` (`proxima-protocols/Cargo.toml:547-550`) |
+| codec vs `pgwire` 0.28 | `cargo bench -p proxima-protocols --bench bench_pgwire_codec --features pgwire_codec` (`proxima-protocols/Cargo.toml:564-567`) |
 | SCRAM key derivation cost | `cargo bench -p proxima-pgwire --bench bench_scram_kdf --features scram` (`proxima-pgwire/Cargo.toml:123-126`) |
 | tokio-postgres against proxima's server | `cargo test -p proxima-pgwire --test integration --features listen tokio_postgres_` (`proxima-pgwire/Cargo.toml:118-121`; some tests in `client_smoke.rs` drive `psql` (`proxima-pgwire/tests/integration/client_smoke.rs:2-4`), so a libpq install may be needed) |
 | real PostgreSQL differential with proxima's client | `PGWIRE_REALPG_HOST=127.0.0.1 cargo test -p proxima-pgwire --test differential_realpg --features scram,listen` (`differential_realpg.rs:13-18`); skips with a logged reason when the host is unset |

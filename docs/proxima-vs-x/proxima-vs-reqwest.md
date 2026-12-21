@@ -4,7 +4,7 @@ Counterpart: proxima's outbound HTTP side, the h1, h2 and h3 clients in
 proxima-http (each a `SendPipe`: request in, response out), plus the upstream
 pipes the root crate registers. Incumbent: reqwest 0.13.5, read from
 `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/reqwest-0.13.5/`. reqwest
-is a dev-dependency of proxima-http only, for one bench arm (`proxima-http/Cargo.toml:97`; locked at 0.13.5, `./Cargo.lock:5896-5897`). No library code depends on it.
+is a dev-dependency of proxima-http only, for one bench arm (`proxima-http/Cargo.toml:97`; locked at 0.13.5, `./Cargo.lock:5898-5899`). No library code depends on it.
 
 reqwest owns pooling, redirects, cookies, proxies, retries and decompression in
 one `Client`. proxima ships transport clients and composes policy around them

@@ -2,7 +2,7 @@
 
 Counterpart: `proxima-amqp`, an AMQP 0-9-1 client pipe (`AmqpClientUpstream`), a blocking driver (`AmqpClient`) and a listener-side broker (`AmqpBroker`, mounted as `AmqpAnyProtocol`), built on a sans-IO frame envelope in `proxima_protocols::amqp` (`proxima-amqp/src/lib.rs:1-22`). Incumbent: lapin. No copy of lapin is in `<cargo registry src>/*/`, `Cargo.lock` or any `Cargo.toml` (`grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .`, excluding `.wt/`, `target/`, `.claude/`, matches nothing, run 2026-12-03). Every lapin fact is "upstream docs, not verified here".
 
-Status: partial. A codec-level comparison exists against `amq-protocol` 7.2.3 (`./Cargo.lock:100-101`), a wire crate. The bench file's own comment says lapin uses it (`bench_amqp.rs:211-213`); not verified here. No client-vs-client or broker round-trip arm exists. `amq-protocol` is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:363`, pin `./Cargo.toml:133`), so "no incumbent is a dependency" is true of lapin only.
+Status: partial. A codec-level comparison exists against `amq-protocol` 7.2.3 (`./Cargo.lock:100-101`), a wire crate. The bench file's own comment says lapin uses it (`bench_amqp.rs:211-213`); not verified here. No client-vs-client or broker round-trip arm exists. `amq-protocol` is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:376`, pin `./Cargo.toml:133`), so "no incumbent is a dependency" is true of lapin only.
 
 ## Use it
 
@@ -199,7 +199,7 @@ The incumbent arm is one of two kinds, named per row. `amq_protocol` is the crat
 cargo bench -p proxima-protocols --bench bench_amqp --features amqp
 ```
 
-`required-features = ["amqp"]` is at `proxima-protocols/Cargo.toml:420`; the `[[bench]]` entry is `:417-420`, and `amqp = ["dep:thiserror"]` is at `:85`.
+`required-features = ["amqp"]` is at `proxima-protocols/Cargo.toml:437`; the `[[bench]]` entry is `:434-437`, and `amqp = ["dep:thiserror"]` is at `:87`.
 
 ## Run it
 
@@ -207,7 +207,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_amqp --features amqp` (`proxima-protocols/Cargo.toml:417-420`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_amqp --features amqp` (`proxima-protocols/Cargo.toml:434-437`) |
 
 Criterion output lands in `target/criterion/`.
 

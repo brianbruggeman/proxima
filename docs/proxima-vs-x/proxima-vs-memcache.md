@@ -186,7 +186,7 @@ Proxima is slower at 1 caller (1.33 times) and at 64 callers (2.72 times), and f
 | connection pooling | none: "pool of one", one cached connection behind a `Mutex` (`proxima-memcached/src/client/pipe.rs:59-61`) | upstream docs, not verified here |
 | UDP mode | codec only: the 8-byte datagram header and an encoder (`proxima-protocols/src/memcached/codec_trait.rs:1-12`); multi-datagram reassembly is out of scope (`:7-11`) | upstream docs, not verified here |
 | server side | yes, feature `listen`: `MemcachedFramedApp` plus `MemcachedAnyProtocol`, mounted through `Listener::builder().accept("memcached")` over the generic `FramedAny` driver (`proxima-memcached/src/lib.rs:15-33`); `quit` and protocol violations close, a shed `noreply` command stays silent (`proxima-memcached/src/framed_app.rs:7-12`, `proxima-memcached/src/lib.rs:29-33`) | none, client libraries |
-| no_std tier | codec: `memcached = ["link-alloc","dep:thiserror"]` (`proxima-protocols/Cargo.toml:94`), in the alloc floor set (`scripts/_floor-crate-matrix.sh:91`). `proxima-memcached --no-default-features` is codec re-exports only; `client` and `listen` imply `std` (`proxima-memcached/src/lib.rs:36-37,52`, `proxima-memcached/Cargo.toml:38-39,44,72`; gate cell `scripts/_floor-crate-matrix.sh:268`). Not built this session | upstream docs, not verified here |
+| no_std tier | codec: `memcached = ["link-alloc","dep:thiserror"]` (`proxima-protocols/Cargo.toml:96`), in the alloc floor set (`scripts/_floor-crate-matrix.sh:91`). `proxima-memcached --no-default-features` is codec re-exports only; `client` and `listen` imply `std` (`proxima-memcached/src/lib.rs:36-37,52`, `proxima-memcached/Cargo.toml:38-39,44,72`; gate cell `scripts/_floor-crate-matrix.sh:268`). Not built this session | upstream docs, not verified here |
 
 ## Measured
 
@@ -225,14 +225,14 @@ No row has an incumbent crate. The comparator is named per row:
 | `memcached_frame_end_to_end/malformed_unknown_verb` (`F:422`, label `F:204`) / no incumbent arm | 58.195 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 | `memcached_frame_end_to_end/malformed_oversized` (`F:422`, label `F:209`) / no incumbent arm | 79.936 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 
-24 rows. The `F` bench also prints an allocation table from the same invocation (`print_alloc_report`, `F:439`; run once by `alloc_report_bench`, `F:506`); allocation counts are asserted by the test `memcached_frame_ownership_alloc` (`proxima-protocols/Cargo.toml:437-440`).
+24 rows. The `F` bench also prints an allocation table from the same invocation (`print_alloc_report`, `F:439`; run once by `alloc_report_bench`, `F:506`); allocation counts are asserted by the test `memcached_frame_ownership_alloc` (`proxima-protocols/Cargo.toml:454-457`).
 
 ```
 cargo bench -p proxima-protocols --bench bench_memcached --features memcached
 cargo bench -p proxima-protocols --bench bench_memcached_frame_ownership --features memcached-codec-trait
 ```
 
-The first fills the three `B` rows: `required-features = ["memcached"]` at `proxima-protocols/Cargo.toml:430`. The second fills the 21 `F` rows: `required-features = ["memcached-codec-trait"]` at `proxima-protocols/Cargo.toml:435`.
+The first fills the three `B` rows: `required-features = ["memcached"]` at `proxima-protocols/Cargo.toml:447`. The second fills the 21 `F` rows: `required-features = ["memcached-codec-trait"]` at `proxima-protocols/Cargo.toml:452`.
 
 ## Run it
 
@@ -240,9 +240,9 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec vs hand-rolled parity | `cargo bench -p proxima-protocols --bench bench_memcached --features memcached` (`proxima-protocols/Cargo.toml:427-430`) |
-| frame ownership | `cargo bench -p proxima-protocols --bench bench_memcached_frame_ownership --features memcached-codec-trait` (`proxima-protocols/Cargo.toml:432-435`) |
-| frame-ownership allocation assertions | `cargo test -p proxima-protocols --features memcached-codec-trait --test memcached_frame_ownership_alloc` (`proxima-protocols/Cargo.toml:437-440`) |
+| codec vs hand-rolled parity | `cargo bench -p proxima-protocols --bench bench_memcached --features memcached` (`proxima-protocols/Cargo.toml:444-447`) |
+| frame ownership | `cargo bench -p proxima-protocols --bench bench_memcached_frame_ownership --features memcached-codec-trait` (`proxima-protocols/Cargo.toml:449-452`) |
+| frame-ownership allocation assertions | `cargo test -p proxima-protocols --features memcached-codec-trait --test memcached_frame_ownership_alloc` (`proxima-protocols/Cargo.toml:454-457`) |
 | client and server end to end | `cargo test -p proxima-memcached --features listen --test any_protocol_end_to_end` (`proxima-memcached/Cargo.toml:109-112`) |
 
 ## Gaps

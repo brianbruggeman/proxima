@@ -228,8 +228,8 @@ Adds:
 ## Answer table
 
 Incumbent versions from `Cargo.lock`: h3 0.0.8 (`./Cargo.lock:2075-2076`), h3-quinn 0.0.10
-(`./Cargo.lock:2089-2090`), quinn 0.11.11 (`./Cargo.lock:5570-5571`), quinn-proto 0.11.16
-(`./Cargo.lock:5591-5592`). Registry copies under `<cargo registry src>/*/`. Workspace
+(`./Cargo.lock:2089-2090`), quinn 0.11.11 (`./Cargo.lock:5572-5573`), quinn-proto 0.11.16
+(`./Cargo.lock:5593-5594`). Registry copies under `<cargo registry src>/*/`. Workspace
 requirements: `./Cargo.toml:170,171,210`.
 
 | question | proxima | incumbent |
@@ -297,8 +297,8 @@ cargo bench -p proxima-protocols --bench quic_bench_c15_newreno --features quic
 Features are each bench's `required-features` in `Cargo.toml`:
 `./Cargo.toml:1460-1463` (`h3_native_vs_quinn`), `:1199-1201` (`bench_h3_upstream`), `:1436-1439`
 (`h3_runtime_swap`), `:1442-1445` (`h3_tail_scaling`), `:1448-1451` (`h3_tail_multi_conn`);
-`proxima-protocols/Cargo.toml:584` (`quic_bench_c1_varint`), `:589`
-(`quic_bench_c2_packet_header`) and `:642` (`quic_bench_c15_newreno`).
+`proxima-protocols/Cargo.toml:601` (`quic_bench_c1_varint`), `:606`
+(`quic_bench_c2_packet_header`) and `:659` (`quic_bench_c15_newreno`).
 Notes:
 
 - `h3_native_vs_quinn` is a manual-timing bench, not criterion; it prints a

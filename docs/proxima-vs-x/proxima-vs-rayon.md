@@ -1,6 +1,6 @@
 # proxima vs rayon
 
-Counterpart: the data-parallel layer `prime::os::par` over `ProximaBackgroundPool` (`prime/src/os/par.rs`, `prime/src/os/background.rs`), and the `BackgroundPool` trait in `proxima-runtime` that a rayon pool can also implement. Incumbent: rayon 1.12.0 (`./Cargo.lock:5780-5781`) with rayon-core 1.13.0 (`./Cargo.lock:5790-5791`); registry copies under `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/`, cited below as `rayon-1.12.0/` and `rayon-core-1.13.0/`.
+Counterpart: the data-parallel layer `prime::os::par` over `ProximaBackgroundPool` (`prime/src/os/par.rs`, `prime/src/os/background.rs`), and the `BackgroundPool` trait in `proxima-runtime` that a rayon pool can also implement. Incumbent: rayon 1.12.0 (`./Cargo.lock:5782-5783`) with rayon-core 1.13.0 (`./Cargo.lock:5792-5793`); registry copies under `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/`, cited below as `rayon-1.12.0/` and `rayon-core-1.13.0/`.
 
 Status: filled from the Linux run at commit 930bb0fcb18 (2026-12-03, i7-9700K 8 cores, Linux 7.3.5-zen1) for latency and multi_producer, and from the rerun of 2026-12-04 on the same machine and commit for the other groups.
 
@@ -8,7 +8,7 @@ Status: filled from the Linux run at commit 930bb0fcb18 (2026-12-03, i7-9700K 8 
 
 Four jobs people use rayon for: run an iterator chain in parallel, sort a slice in parallel, run work on a pool you chose, and push work onto a background pool. Each job shows rayon's idiomatic code, then proxima's, then what to know before swapping.
 
-How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. rayon blocks are the doc-comment examples in the locked registry copies (`rayon-1.12.0`, `rayon-core-1.13.0`; `./Cargo.lock:5780-5781`, `./Cargo.lock:5790-5791`), with the `//!` or `///` markers stripped. No cargo ran for this page, so none of the commands below was run here.
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. rayon blocks are the doc-comment examples in the locked registry copies (`rayon-1.12.0`, `rayon-core-1.13.0`; `./Cargo.lock:5782-5783`, `./Cargo.lock:5792-5793`), with the `//!` or `///` markers stripped. No cargo ran for this page, so none of the commands below was run here.
 
 The proxima `par.rs` surface is async: each combinator takes a `&Arc<ProximaBackgroundPool>` and returns a future, so the call ends in `.await`, not in a blocking return. Its tests below are `#[proxima::test]` bodies in `prime/src/os/par.rs` (module `par` of the `prime` library, package `proxima-prime`, `prime/Cargo.toml:2`), gated on `runtime-prime-bgpool-par` (`prime/src/os/par.rs:31`).
 
