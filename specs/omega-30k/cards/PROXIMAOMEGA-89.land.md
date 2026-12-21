@@ -21,3 +21,18 @@ Measured 2026-12-20 on the Mac (versailles where named), epic worktree on 514666
 | land gate | `feature-target-gate: ok (65 checks run)`, 0 FAIL (gate-3.log, after the default-feature fix, before writer 17); rerun at the card's HEAD written below | plan step 12 |
 
 Split out on 2026-12-20: the proxima-onnx host-file test changes (net +62 lines outside omega/, which (y) forbids) and the unused `omega::mlx` import (whose removal drops the one C22 consumer key, so (c) would read 728) moved to PROXIMAOMEGA-129, which lands after this card and before card 90.
+
+## At the card's HEAD
+
+Measured 2026-12-21 on the Mac at ef1537fbc296ac3461607fc7a27b36f385d900a4. The card's commits over 51466624a: e3769935a (metal timed paths count their command buffers), 6367a4054 (the mlx cfg only with the bridge, built as c++20), 4f9904e20 (the capability test), ef1537fbc (these records). `HEAD:omega` is 2a9183aefbb7a00ccf8595a5a8128c0d160b7fdb, the tree runner 18 ran on versailles. Runner 19 (PROXIMAOMEGA-89.opencode-19.md) ran every row; the coordinator re-ran every row but the ledger, the doc cites and the gate.
+
+| row | measured at HEAD | source |
+|---|---|---|
+| (x) omega/ lines | 312,570, unchanged and red as above | `git ls-files omega \| xargs cat \| wc -l` |
+| (y) outside omega/ | `0 0` | `git diff --numstat 86351f7bc HEAD`, 89:25 form |
+| (z) trailers | 42 of the 42 commits since 86351f7bc carry `Epic: PROXIMAOMEGA-88` | `git log --format=%B`, `git rev-list --count` |
+| format guard | `numeric-format-guard: files=6 increases=0` over 86351f7bc..HEAD | runner 19 step 4 |
+| (c) scan | UNMAPPED=0, cmp with paths-base.txt 0 | runner 19 step 5 |
+| ledger | comm check prints 0 lines | runner 19 step 6 |
+| doc cites | `SUMMARY  passed=34 failed=0 ignored=0 not_run=0` | ~/.cache/proxima-onnx/proximaomega-89/land/step7-doc-citations.log |
+| land gate | `feature-target-gate: ef1537fbc clean`, 65 rows, 0 FAIL, `ok (65 checks run)` | ~/.cache/proxima-onnx/proximaomega-89/land/step8-feature-target-gate.log |
