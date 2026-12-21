@@ -1,0 +1,13 @@
+{
+  "verdict": "NO",
+  "findings": [
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-128.card.md:22 (ac (e), Route sentence, parenthetical \"(loss within 1e-4, equal state values)\")",
+      "defect": "Edit B gets the state-value assertion wrong. The check it moves (omega/tests/training_api.rs:403-444) does not assert that Metal and CPU state values are equal. It asserts equal state lengths (:436), finite Metal values (:438) and a largest absolute difference under 1e-4 (:439-442). A worker who follows the card text writes an exact-equality assert. After three Adam steps the Metal and CPU values will almost certainly differ by a small rounding amount, so the c20_training_step metal cell fails and card 110's acceptance line stops being failed=0. That breaks card 128 ac (d), which requires the capability line unchanged.",
+      "evidence": "PROXIMAOMEGA-128.card.md:22 says: \"the Metal-against-CPU build_optimizer_step check of training_api.rs:403-444 (loss within 1e-4, equal state values) is added to the existing c20_training_step cell\". The cited source says: training_api.rs:425-428 `assert!((cpu_loss - metal_loss).abs() < 1e-4, ...)`; :436 `assert_eq!(values.len(), metal_values.len(), \"{name} length\")`; :438 `assert!(got.is_finite(), ...)`; :439 `worst = worst.max((want - got).abs())`; :442 `assert!(worst < 1e-4, \"training-state parity worst_diff={worst}\")`. SPEC.md:52 says cells check numbers against the CPU evaluator. Nothing in SPEC.md or card 89 calls for bit-equal GPU state. Everything else in A, B and C checks out against the cited lines. SPEC.md:139 and D15 at :274 are met: lower_graph (proxima-onnx/src/lower.rs:371-373) and SharedPath's lower_graph_pinned_decoded (shared_path.rs:111, lower.rs:411-417) give the same Lowered for empty pins. Target::CPU exists at shared_path.rs:58. The onnx_door.rs:25-26 values and 1e-3 tolerance match opencode-4.md:14. The C grep's only hits in training_api.rs are :192 and :403, and metal_config is used only at :409. Cell counts (plan.md:29, SPEC.md:81) are unchanged. card 110:24 (g) agrees with card 128 (e). opencode-5.md C20 (all labels, Lcg values) agrees with the B route. No line in plan.md, the intake, opencode-4 or opencode-5 still says C21 has no CPU comparison.",
+      "fix": "In PROXIMAOMEGA-128.card.md:22, replace \"(loss within 1e-4, equal state values)\" with \"(each of 3 steps: loss within 1e-4, training_api.rs:425-428; then the same state names and lengths, every Metal value finite, and the largest absolute state difference < 1e-4, :432-442)\", and write the tolerances as untyped literals."
+    }
+  ],
+  "run": "wf_f25fe0c8-651",
+  "round": 4
+}

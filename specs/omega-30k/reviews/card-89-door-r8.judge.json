@@ -1,0 +1,19 @@
+{
+  "verdict": "NO",
+  "findings": [
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-121.card.md:9 and :16 (with PROXIMAOMEGA-110.card.md:11)",
+      "defect": "121 (c) says pattern A over omega/tests prints 0, but omega/tests keeps a card 117 line that 121 cannot count on being gone. Card 89's omega/tests/capability.rs:11-12 mounts `mod support;`, which is omega/tests/support/mod.rs (877 lines). That file has a pattern A line at :354, `#[cfg(feature = \"metal-attn-variants\")]`. Card 117 owns every `feature = \"metal-` line (117:14, 117:18 counts 87 in tests), and 117 is not an ancestor of 121. 121 requires 113 and 128 (121:9), so its ancestors are cards 89 to 113 plus 118, 123, 126 and 128, and 121 can land before 117. Card 121 (c) names shared_path.rs:17,52-68 and training_api.rs:11 but not support/mod.rs:354. Card 110:11's retained list names shared_path.rs and door_support/mod.rs 'both of which capability.rs mounts' but leaves out support/mod.rs, which capability.rs also mounts.",
+      "evidence": "`git grep -nE <acceptance.sh:46 alternation> HEAD -- omega/tests/support omega/tests/door_support omega/tests/training_api.rs` prints support/mod.rs:354 plus the shared_path.rs and training_api.rs lines that 121 (c) names. omega/tests/capability.rs:12 is `mod support;`. At HEAD plan_under_variant is used only by benches/attn_single_row.rs, tests/attn_single_row_alloc_count.rs, tests/attn_single_row_op_timing.rs and tests/cached_attention_row_tiled_parity.rs. Cards 110 and 113, both ancestors of 121, delete all four, so the gated fn has no caller left at 121.",
+      "fix": "Either add PROXIMAOMEGA-117 to 121:9 requires, or name omega/tests/support/mod.rs:354 in 121 (c): plan_under_variant and its metal-attn-variants gate are deleted because no caller is left after cards 110 and 113, and 117:18's tests base drops by one. Also add support/mod.rs to 110:11's retained list, or have card 89 drop the `mod support;` mount."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-102.card.md:9,:17; PROXIMAOMEGA-105.card.md:9,:16; PROXIMAOMEGA-98.card.md:9,:44 (pre-existing, not part of this round's edits)",
+      "defect": "The pattern A limits come from TASKS.md's cumulative A column (TASKS.md:11-42), which assumes the slices run in numeric order. The requires graph does not enforce that order. Card 102 requires only 89, yet its limit of 2,457 assumes S3 to S13 have landed. Card 105 requires 95 and 96 (ancestors 89-92, 95, 96, 123), yet its limit of 1,812 assumes the msl folds S14 to S16 (-988) have landed. Card 98 requires only 89, yet its Lines line says 3,072, the count after S9. Under the new scope only the capability.rs pair is excluded before card 110, so nothing else offsets the gap.",
+      "evidence": "Arithmetic otherwise checks out. Every limit and Lines figure for cards 89 to 113 equals the TASKS A column: 3,388, 3,388, 3,384, 3,303, 3,197, 3,162, 3,156, 3,156, 3,076, 3,072, 2,947, 2,892, 2,852, 2,457, 2,106, 1,864, 1,812, 1,613, 1,608, 1,057, 689, 451, 451, 140, 43. 451 = examples 311 + benches 97 + lib.rs 43 (TASKS.md:89), so excluding omega/tests from card 110 on leaves 110, 112 and 113 correct. The working tree measures 3,430 = 3,388 + capability.rs 6 + tests/capability.rs 36, which matches 89:51. The order gap: if 102 is dispatched right after 89, the count is about 3,388 - 395 = 2,993, above 2,457. If 105 is dispatched after 96, it is about 3,156 - 52 = 3,104, above 1,812.",
+      "fix": "Either state that cards dispatch in numeric id order (this gives the A column its meaning), or add the missing requires: 102 on 101, 98 on 97, 105 on 104. Another option is to restate each limit as 'previous measured count minus this slice's own delta'."
+    }
+  ],
+  "run": "wf_d3804579-f01",
+  "round": 8
+}

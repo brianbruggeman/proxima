@@ -1,0 +1,19 @@
+{
+  "verdict": "NO",
+  "findings": [
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-121.card.md:16 (ac (c), first sentence)",
+      "defect": "Ac (c) says all five O4 counts except pattern B are 0 when card 121 lands. Card 114 lands after 121 and owns cutting lib.rs pattern A from 43 to 0. Pattern A over omega/*.rs therefore cannot be 0 at 121's land. The 121 worker either fails (c) or does 114's lib.rs cutover.",
+      "evidence": "114:9 requires PROXIMAOMEGA-121. 114:11 says 'omega/src/lib.rs ... (241 to 121 lines, pattern A 43 to 0)', 114:50 says 'O4 pattern A after: 0', and TASKS.md:95 says 'pattern A -43, 0'. 113:16 and :45 leave 'pattern A 43' after card 113, which is 121's ancestor (121:9). The acceptance.sh:46 alternation run with git grep on 86351f7bc -- omega/src/lib.rs prints 43 lines (lib.rs:54 to :240). Four of them are metal-* gates (lib.rs:126, :189-200, :209) that card 117 owns (117:21 counts 'lib.rs 4'), and 117 is not an ancestor of 121. The tsort order of the requires graph puts 121 before 120, 127, 124 and 114.",
+      "fix": "Scope the first sentence of 121 (c) to what card 121 owns: pattern C, cfg-macro and proxima_cfg are 0 over omega/*.rs, and pattern A over omega/tests prints 0. Pattern A in lib.rs closes at card 114 (114:11) and pattern B at card 115."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-113.card.md:16 (ac (b) 'pattern A 43 or less') and :45; the same assumption in 110:19 (451) and 112:15 (140)",
+      "defect": "The pattern A limits for cards 110, 112 and 113 come from TASKS arithmetic in which omega/tests reaches 0 at card 110. This round makes card 121 the owner of the omega/tests pattern A lines, and 121 lands after 110, 112 and 113. The retained files therefore still hold pattern A lines when 113 measures. lib.rs keeps its 43 lines until card 114, so 113 (b) exceeds 43 and the 113 worker fails a check whose excess belongs to card 121.",
+      "evidence": "TASKS.md:89 defines the limit as '1,057 or less (= tests 606 + examples 311 + benches 97 + lib.rs 43)'. TASKS.md:93 gives 'pattern A -97, 43' for benches, which leaves lib.rs alone. 114:11 carries lib.rs 43 into card 114. 121:9 requires 113, so 121 lands after it. Lines that only card 121 removes: shared_path.rs:63 `#[cfg(feature = \"metal\")]`, which is not an omega::backend:: line, so card 92's rewrite of the 384 lines does not cover it; training_api.rs:11, plus :3, :192 and :403 until card 128, which is not ordered against 113; and capability.rs gates such as capability.rs:1 `#![cfg(all(feature = \"std\", feature = \"cpu\"))]` and :22, of 35 pattern A lines in the current tree. At 113 the count is at least 43 + 2 = 45. Card 89's Lines line (89:51, 'pattern A after: 3,388') also books capability.rs at 0.",
+      "fix": "Measure the limits in 110 (b), 112 (b) and 113 (b) with ':!omega/tests' added, with card 121 named as the owner of omega/tests. Alternatively, raise each limit by the measured omega/tests residual (capability.rs, shared_path.rs, training_api.rs) and state that card 121 removes it."
+    }
+  ],
+  "run": "wf_bc189508-517",
+  "round": 7
+}

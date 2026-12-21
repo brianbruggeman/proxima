@@ -1,0 +1,16 @@
+{
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "tripwire: git rev-parse --show-toplevel printed /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 and the branch is card/proximaomega-88; HEAD d9dc3b3de. Card 89 writer files and many cards/*.card.md show as modified in git status, as the brief expected; the hash below is over the working tree.",
+    "check 1: cat specs/omega-30k/TASKS.md specs/omega-30k/acceptance.sh specs/omega-30k/cards/*.card.md | shasum -a 256 printed 59aa850ee0dc79f84d66eae4923ae257e91c8c6246b400b1d8ace994114ffebd, the same as pass 27's record_sha.",
+    "check 2: sh specs/omega-30k/acceptance.sh printed exactly 6 lines with no stderr, in order O1..O6, every one 'open'. O1 open 310662 want <= 31500. O2 open n=0 added-minus-deleted=0. O3 open mac=[none] versailles=[none] alloc-files=3 c17-cell=0. O4 open A=3388 B=2451 cfg-macro=97 C=2 proxima_cfg=43 surface-items=200 pub-use=17 pub-mod=35 pub-decls=1124 surface-diff-lines=none. O5 open compare=[none] tip-keys=[no O5-tip.tsv]. O6 open gate-rows=20 nextest-dead=4 unresolved-repo-cites=53 rewrites=[no rewrite-table.tsv]. The last line printed EXIT=1, which comes from specs/omega-30k/acceptance.sh:97.",
+    "check 2, builds nothing: a grep for cargo, rustc, make, xcodebuild and nvcc in specs/omega-30k/acceptance.sh found none (rc=1); the only 'cargo' text is the cargo-check-finished label. The two helper calls are sh O5-compare.sh at acceptance.sh:71 and awk check-rewrites.awk at acceptance.sh:90. Neither ran: O5-base.tsv, O5-tip.tsv and rewrite-table.tsv do not exist in specs/omega-30k/. Neither helper contains a cargo, rustc, make, python or perl call either.",
+    "O1 reads 310662, 6 lines more than the epic's 310,656 at 86351f7bc. I did not trace the source of the extra 6 lines. It does not affect check 2, which asks for six lines and EXIT=1.",
+    "check 3: owner-trace.tsv has 303 lines, a header plus 302 data rows, and every data row has 6 tab-separated fields. Column 4 is 'card id' (owner-trace.tsv:1). I counted each id 89..128 by exact match on column 4: 40 checked, 0 missing. The smallest counts are PROXIMAOMEGA-98:224, PROXIMAOMEGA-107:241 and PROXIMAOMEGA-111:280, with 1 row each. The first row for each of the others: 89:243 90:9 91:23 92:14 93:85 94:58 95:28 96:69 97:255 99:258 100:263 101:266 102:269 103:272 104:230 105:66 106:275 108:95 109:278 110:128 112:281 113:283 114:3 115:4 116:2 117:126 118:92 119:164 120:13 121:150 122:121 123:285 124:287 125:290 126:293 127:295 128:148.",
+    "No file was edited, and no cargo, build, test, model run, Perl or Python was used."
+  ],
+  "record_sha": "59aa850ee0dc79f84d66eae4923ae257e91c8c6246b400b1d8ace994114ffebd",
+  "run": "wf_3e1cd94f-6d4",
+  "pass": 28
+}
