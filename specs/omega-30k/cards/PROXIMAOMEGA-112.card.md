@@ -15,7 +15,7 @@ ac:
   - (b) pattern A 140 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests' added: card 89's table and the kept omega/tests files, whose gates card 121 removes, 121:16); every kept example compiles against the one api.
   - (c) every example, config and TOML that docs/omega and docs/proxima-vs-x name for proxima-omega exists at HEAD: for each --example name on a -p proxima-omega command and each omega/examples/[A-Za-z0-9_./-]+ cite, git ls-files prints the path; the worker lists 0 missing; the 24 of ac (a) includes these survivors.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git ls-files omega/examples | wc -l
 expected_count: 1 line, exactly 24

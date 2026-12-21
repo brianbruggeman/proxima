@@ -16,7 +16,7 @@ ac:
   - (b) git grep -nE 'omega/src/msl' -- proxima-model-interop examples tools prints 0 lines once cards 103 and 104 land.
   - (c) cargo check -p proxima-model-interop --all-targets with the gate's feature sets (scripts/feature-target-gate.sh:422-429) prints Finished for each, run by the worker.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -nE 'omega/src/msl' -- proxima-model-interop examples tools
 expected_count: exit status 1 with no output (base 1 line, proxima-model-interop/tests/float_layout_parity/main.rs:273)

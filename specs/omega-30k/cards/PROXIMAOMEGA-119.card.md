@@ -17,7 +17,7 @@ ac:
   - (c) has_output_placements and fuse_cached_attention are rows in the tsv.
   - (d) every field marked Request or Config exists on that type in omega/src (git grep finds it).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0 (consumer rewrites replace lines one for one).
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0 (consumer rewrites replace lines one for one).
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: sh specs/omega-30k/scan.sh --struct-literals "$TMPDIR/struct-literals-119.txt" | tail -1; awk -F'\t' 'NR==FNR {key[$1 FS $2]; next} !(($1 FS $2) in key)' specs/omega-30k/struct-fields.tsv "$TMPDIR/struct-literals-119.txt" | wc -l; wc -l < "$TMPDIR/struct-literals-119.txt"; wc -l < specs/omega-30k/struct-fields.tsv
 expected_count: 4 lines, in order: `UNMAPPED=0`; `0` (struct-literal lines with no struct-fields.tsv row); N, the struct-literal pass's output line count recorded in the card at land (N >= 1; zero is red); and the same N for struct-fields.tsv. The default five-scan mode prints UNMAPPED=0 at base and proves nothing for this card

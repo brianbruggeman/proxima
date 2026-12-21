@@ -17,7 +17,7 @@ ac:
   - (d) O5: Mac core12 re-measured.
   - (f) C11 kernel-emit (SPEC.md:66): `device.render()` is the Device verb (git grep -c "pub fn render" -- omega/src/device.rs prints at least 1) and the `executes` fns are `device.facts()`; C11 cell on Metal, CUDA, HIP and wgpu.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: [ "$(git ls-files omega/src/render | xargs cat | wc -l)" -le 1250 ] && echo ok
 expected_count: 1 line, exactly ok (the measured line count is written into the card at land); the identity step of ac (b) is a second literal check printing exactly EXIT=0, 1, n, 0 (n from identities-count.txt)

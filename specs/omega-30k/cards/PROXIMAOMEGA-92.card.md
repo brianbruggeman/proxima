@@ -26,7 +26,7 @@ ac:
   - (g) C6 refit and C17 counters on the Plan (SPEC.md:61,72): `Plan::refit_counters()` and per-plan `Plan::kernel_identities()` are methods of the new Plan (git grep -cE "fn (refit_counters|kernel_identities)" -- omega/src/plan.rs prints at least 2); the C6 cell and C17 cell read them.
   - (h) C19 errors and C24 dispatch-replay (SPEC.md:74,79): `Error` is the one error type (C19 cell, all backends) and `PlanRegistryError` stays (D3); `CapturedDispatch` keeps its consumer-called methods, each run supplies RunIn.capture_step and Device::take_captured_dispatches drains the results (C24 cell on Metal).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -c 'pub fn execute_' -- omega/src/backend.rs
 expected_count: exit status 1 with no output (zero matches)

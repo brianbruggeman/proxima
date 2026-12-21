@@ -33,7 +33,7 @@ ac:
   - (j) docs features resolve: every --features list on a command with -p proxima-omega in docs/omega and docs/proxima-vs-x names only features in the omega/Cargo.toml [features] table (the awk of ac (f)); git grep -nE 'proxima-omega.*--features[ =]"?(metal|wgpu-backend|cuda-driver)' -- docs exits 1; git grep -c 'OMEGA_ENGINE' -- omega/src prints at least 1 whenever docs/omega/01-config.md names it.
   - (k) D2 (SPEC.md:261) row :102: scripts/feature-target-gate.sh:102 `instrument,alloc-count,metal-attn-variants` becomes `instrument` (the zero-allocation checks ride the cell test via the Counters allocation counters, the attention variants are Config values): git grep -nE "alloc-count|metal-attn-variants" -- scripts/feature-target-gate.sh exits 1.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: scripts/feature-target-gate.sh --list 86351f7bc | grep -c 'proxima-omega:'
 expected_count: 1 line, exactly 14 (20 - 2 - 4 per TASKS.md:97; if a recount differs the card stops and changes acceptance.sh:95 in the same commit; the 14 is pinned there as `"$rows" -eq 14 ] && [ "${gate:-0}" -eq 14`, the row count is read at :79)

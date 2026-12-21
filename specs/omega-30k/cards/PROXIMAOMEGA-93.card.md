@@ -19,7 +19,7 @@ ac:
   - (d) O5: Mac core12 re-measured.
   - (e) D14, a hit skips render as well as lower: the C18 cells (card 89) plan the same Request twice; grep '^cache-hit ' specs/omega-30k/cells-mac.txt | grep -vc ' hits=1 lowers=0 renders=0' prints 0 (every second run is a LoweredKey hit with no lower call and no render call, counted at the render pipe), grep -c '^cache-hit ' there prints n >= 1, and the cell fails the test (not only the file) when renders > 0 on a hit; negative test recorded in the card: a hit path that calls render makes the cell fail. The C18 cell runs on Metal, CUDA and wgpu: Mac cache-hit lines in specs/omega-30k/cells-mac.txt and Versailles cache-hit lines in specs/omega-30k/cells-versailles.txt (grep -c "^cache-hit " there prints n >= 1).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -cE 'fn plan_(cpu|gpu)_(named|configured)' -- omega/src
 expected_count: exit status 1 with no output (zero matches)

@@ -19,7 +19,7 @@ ac:
   - (c) git grep -nE 'execute_and_hazards|cached_attention_render' -- proxima-numeric/tests prints 0 lines.
   - (d) repo-wide: git grep -noE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' | awk -F: '{p=$3; sub(/[.,;:)`]+$/,"",p); print p}' | sort -u, then for each path, git cat-file -e HEAD:<path> exits 0 or the cite line ends in @86351f7bc; the worker lists 0 failures and the row count of repo-cite-rewrites.tsv equals the base 2,367 less dropped lines. (e) git grep -nE 'omega::[A-Za-z_]+' -- . ':!omega' ':!specs/omega-30k' | grep -E ':[0-9]+:[[:space:]]*(//|///|//!|*)' lists no item path absent from surface-tip.txt (comment-only consumer lines, base 21).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
-  - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
+  - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: grep -c '^exit=0$' specs/omega-30k/O6-gate-all.txt
 expected_count: 1 (exit status 0 of the whole gate), with 0 FAILED rows from ac (a); N==0 rows run is red
