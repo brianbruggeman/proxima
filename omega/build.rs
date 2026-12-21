@@ -53,15 +53,15 @@ fn emit_mlx_presence() {
     let header = prefix.join("include/mlx/mlx.h");
     let library = prefix.join("lib/libmlx.dylib");
     if header.is_file() && library.is_file() {
-        println!("cargo:rustc-cfg=proxima_mlx");
-        println!("cargo:rustc-env=PROXIMA_MLX_PREFIX={}", prefix.display());
         if env::var_os("CARGO_FEATURE_MLX_GDN").is_some() {
             cc::Build::new()
                 .cpp(true)
                 .file("src/mlx_bridge.cc")
-                .include(prefix.join("include"))
-                .flag_if_supported("-std=c++17")
+                .std("c++20")
+                .flag(format!("-isystem{}", prefix.join("include").display()))
                 .compile("proxima_mlx_bridge");
+            println!("cargo:rustc-cfg=proxima_mlx");
+            println!("cargo:rustc-env=PROXIMA_MLX_PREFIX={}", prefix.display());
             println!(
                 "cargo:rustc-link-search=native={}",
                 prefix.join("lib").display()
