@@ -2,12 +2,12 @@
 //! `Conv/BatchNormalization/Relu/Flatten/Gemm/LogSoftmax` stack exported
 //! from a real training run, not a synthetic fixture), run through
 //! [`proxima_onnx::pipe::parse_complete`] -> [`proxima_onnx::lower::lower_graph`]
-//! -> [`proxima_tensor::cpu::evaluate_named`]. `#[ignore]`d and skips
-//! cleanly when the host-local checkout is absent, the same convention
+//! -> [`proxima_tensor::cpu::evaluate_named`]. Panics with a named message
+//! when the host-local checkout is absent, the same convention
 //! `proxima-model-interop/tests/real_lfm2_checkpoint.rs` uses for its own
 //! host-local `.gguf` fixture.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "host-checkpoints")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::vec::Vec;
@@ -44,7 +44,6 @@ fn checkpoint_present() -> bool {
 /// convolution's own `h*stride + r*dilation` already uses, so
 /// `IndexMap::Affine`'s no-div/mod restriction is never touched.
 #[test]
-#[ignore = "depends on a real .onnx checkout outside this repo"]
 fn real_mnist_onnx_parses_lowers_and_evaluates_end_to_end() {
     if !checkpoint_present() {
         panic!("no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");

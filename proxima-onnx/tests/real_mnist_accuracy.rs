@@ -10,12 +10,12 @@
 //! `u8` pixel, never predivided — confirmed against `burn-dataset`'s own
 //! `MnistItem::image`, a `[[f32; 28]; 28]` of the *raw* `0..=255` pixel
 //! value, `BytesToImage::map` in `burn-dataset-0.21.0/src/vision/mnist.rs`).
-//! `#[ignore]`d and skips cleanly when either the checkpoint or the idx
+//! Panics with a named message when either the checkpoint or the idx
 //! dataset files are absent, the same convention
 //! `real_mnist_checkpoint.rs`/`proxima-model-interop/tests/real_lfm2_checkpoint.rs`
 //! use for their own host-local fixtures.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "host-checkpoints")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -112,7 +112,6 @@ fn argmax(values: &[f32]) -> usize {
 /// own doc calls for: "only checks the output is a finite distribution"
 /// becomes "matches the label".
 #[test]
-#[ignore = "depends on a real .onnx checkout and the real MNIST idx dataset outside this repo"]
 fn real_mnist_onnx_classifies_real_test_images_at_reference_accuracy() {
     if !checkpoint_present() {
         panic!("no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");

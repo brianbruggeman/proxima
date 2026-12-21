@@ -10,10 +10,11 @@
 //! BGE weight fold carries one, so arm C (arena + fusion) packs nothing here
 //! and must still match arm A exactly.
 //!
-//! Skips cleanly (like `bge_eval.rs`) when `BGE_MODEL_PATH` is unset or the
-//! path does not exist -- this crate never hardcodes another repo's model
-//! path.
+//! reads `BGE_MODEL_PATH`, exported by `scripts/host-checkpoint-env.sh`; an
+//! unset or missing path panics by name, since this crate never hardcodes
+//! another repo's model path.
 
+#![cfg(feature = "host-checkpoints")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
@@ -84,15 +85,10 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn arena_fusion_matches_evaluate_named_fused_bit_for_bit_on_real_bge() {
-    let Ok(model_path) = env::var(MODEL_PATH_ENV) else {
-        eprintln!(
-            "skipping: set {MODEL_PATH_ENV} to a local BGE-small-en-v1.5 model.onnx checkout"
-        );
-        return;
-    };
+    let model_path = env::var(MODEL_PATH_ENV)
+        .unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to a local BGE-small-en-v1.5 model.onnx"));
     if !Path::new(&model_path).exists() {
-        eprintln!("skipping: {MODEL_PATH_ENV}={model_path:?} does not exist");
-        return;
+        panic!("{MODEL_PATH_ENV}={model_path:?} does not exist");
     }
     let bytes = fs::read(&model_path).expect("read bge model.onnx");
     let model = proxima_onnx::pipe::parse_complete(&bytes).expect("parse");

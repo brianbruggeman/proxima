@@ -15,6 +15,8 @@ alloc = []
 # std-only (Settings/env/file), so it rides in only here -- the
 # no_std+alloc floor never sees it and always uses `crate::sized` directly.
 std = ["alloc", "thiserror/std", "proxima-protocols/std", "dep:bon", "dep:conflaguration", "dep:serde"]
+# host-local checkpoint tests (`BGE_MODEL_PATH`, `PROXIMA_MNIST_ONNX`, `PROXIMA_MNIST_DIR`)
+host-checkpoints = ["std"]
 # the sealed mnist f32 inference-lane bench (`benches/mnist_f32_lane.rs`):
 # default-off so a normal build/test never needs the real mnist.onnx
 # checkout + MNIST idx dataset on disk (the bench itself clean-skips when

@@ -3,12 +3,11 @@
 //! `Vec<BoundOp>` on the real BGE-small-en-v1.5 graph, so the arena can bind
 //! through the step front without changing one bound op.
 //!
-//! `#[ignore]`d like this crate's other real-model tests (it depends on a
-//! checkout outside this repo), but never a silent pass: once run with
-//! `--ignored`, an unset or missing `BGE_MODEL_PATH` fails loudly, and zero
-//! bound ops compared is a failure.
+//! reads `BGE_MODEL_PATH`, exported by `scripts/host-checkpoint-env.sh`; an
+//! unset or missing path fails loudly, and zero bound ops compared is a
+//! failure.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "host-checkpoints")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
@@ -26,7 +25,6 @@ const MODEL_PATH_ENV: &str = "BGE_MODEL_PATH";
 const SEQUENCE_LENGTHS: [usize; 3] = [8, 9, 7];
 
 #[test]
-#[ignore = "depends on a real BGE-small-en-v1.5 model.onnx checkout outside this repo"]
 fn the_arena_binds_exactly_as_the_step_path_on_real_bge() {
     let model_path = env::var(MODEL_PATH_ENV)
         .unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to a local BGE-small-en-v1.5 model.onnx"));

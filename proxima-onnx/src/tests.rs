@@ -693,9 +693,9 @@ fn unknown_field_numbers_are_skipped_gracefully() {
     assert_fixture_parsed(&model, &fixture);
 }
 
-// -- real-world file: best effort, never fails the suite if absent.
+// -- real-world file: PROXIMA_MNIST_ONNX must point at mnist.onnx; missing fails the suite.
 
-#[cfg(feature = "std")]
+#[cfg(feature = "host-checkpoints")]
 fn real_onnx_bytes() -> Vec<u8> {
     let Some(candidate) = std::env::var_os("PROXIMA_MNIST_ONNX") else {
         panic!("PROXIMA_MNIST_ONNX is not set: export it as the path to mnist.onnx");
@@ -707,7 +707,7 @@ fn real_onnx_bytes() -> Vec<u8> {
     std::fs::read(candidate).expect("read real onnx file")
 }
 
-#[cfg(feature = "std")]
+#[cfg(feature = "host-checkpoints")]
 fn print_producer_and_opset(model: &ModelProto<'_>) {
     println!(
         "producer: {} {}",
@@ -720,7 +720,7 @@ fn print_producer_and_opset(model: &ModelProto<'_>) {
     );
 }
 
-#[cfg(feature = "std")]
+#[cfg(feature = "host-checkpoints")]
 fn print_node_census(graph: &GraphProto<'_>) {
     println!("node_count: {}", graph.node.len());
     for node in graph.node.iter().take(5) {
@@ -728,9 +728,8 @@ fn print_node_census(graph: &GraphProto<'_>) {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(feature = "host-checkpoints")]
 #[test]
-#[ignore = "depends on a real .onnx checkout outside this repo"]
 fn parses_a_real_onnx_file_if_one_is_present() {
     let bytes = real_onnx_bytes();
     let model = parse_complete(&bytes).expect("parse real onnx file");

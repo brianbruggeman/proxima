@@ -86,7 +86,7 @@ mod tests {
     use crate::lower::{LowerError, SUPPORTED_OPS, lower_graph};
     use crate::messages::{GraphProto, NodeProto};
     use crate::op_coverage::parse_supported_ops;
-    #[cfg(feature = "std")]
+    #[cfg(feature = "host-checkpoints")]
     use crate::pipe::parse_complete;
 
     const LOWER_RS_SOURCE: &str = include_str!("lower.rs");
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(census_names, vec![op_type.as_str()]);
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "host-checkpoints")]
     fn census_line_of(path: &str) -> alloc::string::String {
         let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("read {path}: {error}"));
         let Ok(model) = parse_complete(&bytes) else {
@@ -217,7 +217,7 @@ mod tests {
         render_census(&census(&graph))
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "host-checkpoints")]
     fn bge_model_path() -> alloc::string::String {
         std::env::var("BGE_MODEL_PATH").unwrap_or_else(|_| {
             let home = std::env::var("HOME").unwrap_or_default();
@@ -227,7 +227,7 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "host-checkpoints")]
     #[test]
     fn onnx_census_bge_small_reports_1244_nodes_19_distinct_0_unlowerable() {
         let rendered = census_line_of(&bge_model_path());
@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(rendered, "census nodes=1244 distinct=19 unlowerable=0\n");
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "host-checkpoints")]
     #[test]
     fn onnx_census_mnist_reports_13_nodes_6_distinct_0_unlowerable() {
         let path = std::env::var("PROXIMA_MNIST_ONNX")
