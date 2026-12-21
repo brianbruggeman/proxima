@@ -1,0 +1,16 @@
+{
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "Pass 83 found no failing check, so unnecessary=0 and insufficient=0.",
+    "Tripwire passed: toplevel /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88, branch card/proximaomega-88, HEAD 42a633bacd3db59e7fe346948b57299845be5d55. git status --porcelain -- specs/omega-30k matches the brief: 4 modified files (TASKS.md, cards 120, 123, 91) and 11 untracked files (123.plan.md, judge r1..r5, triage p77..p81).",
+    "Check 1 passed: cat TASKS.md acceptance.sh cards/*.card.md | shasum -a 256 printed 3f5dcbc1206a6e26211cc3130939903a387ef3ad172c85f76d4e5be6de6d95aa, the same as the previous pass. The record has not changed since then.",
+    "Check 2 passed: sh specs/omega-30k/acceptance.sh printed exactly 6 lines, one per report call at acceptance.sh:23, :28, :44, :68, :77, :96. Then EXIT=1, because all six criteria are still open, which is expected for this epic. Measured values: O1 open 312570; O2 open n=38 added-minus-deleted=1488; O3 open mac=[none] versailles=[none] alloc-files=3 c17-cell=2; O4 open A=3479 B=2527 cfg-macro=106 C=2 proxima_cfg=44 surface-items=200 pub-use=17 pub-mod=35 pub-decls=1128 surface-diff-lines=none; O5 open compare=[none] tip-keys=[no O5-tip.tsv]; O6 open gate-rows=20 gate-ok=0 nextest-dead=4 unresolved-repo-cites=53.",
+    "Check 2, builds: grep -n cargo found no match in acceptance.sh, and grep for cargo|rustc|make|build in O5-compare.sh and check-rewrites.awk returned rc=1 (no match). Neither helper ran anyway: O5-base.tsv and O5-tip.tsv are missing (acceptance.sh:71 branch) and rewrite-table.tsv is missing (acceptance.sh:88 branch). The script ran only git, awk, grep and wc.",
+    "Check 3 passed: owner-trace.tsv has 314 lines and awk -F'\\t' NF gives 6 fields on all 314, including the '# id' header at line 1. The card-id column (field 4) holds 42 distinct ids: PROXIMAOMEGA-88 plus all 41 ids from 89 to 129. missing=0, and the cards/ directory holds 41 *.card.md files.",
+    "Check 4 passed: grep -n -o 'TASKS\\.md:[0-9]*' specs/omega-30k/cards/*.card.md returned 64 cite sites (N=64). TASKS.md has 188 lines and bad=0, so every cite lands on a line that exists. Targets by count: :9 x1, :50 x8, :52 x2, :62 x1, :95 x1, :97 x3, :99 x3, :187 x1, :188 x44.",
+    "Nit only, not a failed check: the single :187 hit comes from the range 'TASKS.md:187-188' at PROXIMAOMEGA-129.card.md:17, and TASKS.md:187 is a blank line. The note it means to cite is at TASKS.md:188, which is inside the range, so the cite still resolves.",
+    "Read-only throughout: no cargo, no builds, no tests, no repo edits. ~/.cache/proxima-onnx/proximaomega-90 and the kv_scoreboard and llama-server processes were not touched. The only file written was the cite list at /private/tmp/claude-501/-Users-brianbruggeman-repos/7d191b0b-312a-460a-9686-133eeaebca9b/scratchpad/cites.txt."
+  ],
+  "record_sha": "3f5dcbc1206a6e26211cc3130939903a387ef3ad172c85f76d4e5be6de6d95aa"
+}

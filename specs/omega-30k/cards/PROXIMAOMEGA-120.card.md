@@ -8,7 +8,7 @@ goal: PROXIMAOMEGA-88 O6 and O2 (207 consumer lines in 52 files)
 criteria: O2, O6
 requires: PROXIMAOMEGA-119, PROXIMAOMEGA-113
 artifacts:
-  - consumer lines: omega::MathMode 25, omega::Attention* 62, omega::DispatchType 15, omega::Codec 8, omega::CudaDriver 6, omega::plan_named, omega::try_write_placed_buffer_f32, omega::cpu_step 15 (residency_caches.rs:5388, tools/proxima-cli/src/tensor_run.rs:10, tools/torch-arm/benches/torch_jobs.rs:55), omega::device_owner 8 (cuda_async.rs:16, residency_caches.rs:21, error.rs:119), omega::owner_config 4, omega::probe_wgpu 4, omega::bind_plan 2, plus cuda_driver, gpu_runtime, wgsl, mlx
+  - consumer lines: omega::MathMode 25, omega::Attention* 62, omega::DispatchType 15, omega::Codec 8, omega::CudaDriver 6, omega::plan_named, omega::try_write_placed_buffer_f32, omega::cpu_step 15 (residency_caches.rs:5388, tools/proxima-cli/src/tensor_run.rs:10, tools/torch-arm/benches/torch_jobs.rs:55), omega::device_owner 8 (cuda_async.rs:16, residency_caches.rs:21, error.rs:119), omega::owner_config 4 (card 91 repoints these to omega::config::OwnerConfig when it moves the struct, before this card), omega::probe_wgpu 4, omega::bind_plan 2, plus cuda_driver, gpu_runtime, wgsl, mlx
   - specs/omega-30k/consumer-rewrites.tsv (new); rewrite-table.tsv rows of card 116 join against it
 ac:
   - (a) specs/omega-30k/consumer-rewrites.tsv (new): one row per consumer line at 86351f7bc (207 lines in 52 files of proxima-model-interop, examples and tools, measured by git grep -nE with the acceptance regex at 86351f7bc) with its replacement; rows count 207, the same number as the expected_count.
