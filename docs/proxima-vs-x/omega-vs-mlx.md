@@ -17,7 +17,7 @@ Incumbent: MLX, no local checkout and no version recorded in the tree. Every MLX
 | model format | writes MLX plain and affine 4-bit directories: `export_mlx_directory`, `proxima-model-interop/src/transform/mlx_directory.rs:61`; `export_affine`, `mlx_affine.rs:284`. Reads MLX plain through the HF path; refuses MLX affine quantized by design, `MlxQuantizedNotLoadable`, `proxima-model-interop/src/error.rs:722`, `TODO.md:269-270` | MLX / mlx-lm directories, upstream docs, not verified here |
 | array API | none; program as data, `omega/README.md:35` | lazy arrays with `eval()`, upstream docs, not verified here beyond the two `eval()` calls at `mlx_bridge.cc:47-48` |
 
-Call site: a search of the tree (excluding `.wt/`, `.claude/` and `target/`) for `run_gdn_prefill_scan` finds the MLX wrapper's own definition and tests (`omega/src/mlx.rs:42`, `:106`, `:198`), the CPU reference, and no other caller of the MLX one. The only other `mlx` module reference is the import at `proxima-model-interop/src/generate/mod.rs:64-65` (under `feature = "mlx-gdn"`); no `mlx::` call follows it in `proxima-model-interop/src`. I found no code that dispatches `GdnPrefillBackend::Mlx` to the bridge.
+Call site: a search of the tree (excluding `.wt/`, `.claude/` and `target/`) for `run_gdn_prefill_scan` finds the MLX wrapper's own definition and tests (`omega/src/mlx.rs:42`, `:106`, `:198`), the CPU reference, and no other caller of the MLX one. No code in `proxima-model-interop/src` references `omega::mlx`. I found no code that dispatches `GdnPrefillBackend::Mlx` to the bridge.
 
 ## Measured
 

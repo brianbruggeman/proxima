@@ -61,17 +61,13 @@ use core::ops::Range;
 #[cfg(unix)]
 use memmap2::Advice;
 use memmap2::Mmap;
-#[cfg(feature = "mlx-gdn")]
-use omega::mlx;
-use proxima_numeric::{NumericFormat, PackedRows};
 use proxima_gguf::pipe::ParsedGguf;
+use proxima_numeric::{NumericFormat, PackedRows};
 use proxima_primitives::pipe::Pipe;
 use proxima_primitives::sync::blocking::Mutex;
 
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use proxima_primitives::sync::AsyncMutex;
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-use serving_context::ServingContext;
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 use proxima_tensor::cpu::evaluate_quantized_named_with_scratch_and_experts_with_binder;
 use proxima_tensor::cpu::{
@@ -86,6 +82,8 @@ use proxima_tensor::spec::{
     gqa_descriptor_from_shape,
 };
 use proxima_tokenizer::{SamplingConfig, TokenType, Vocab, sample_next_token};
+#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+use serving_context::ServingContext;
 use std::cell::RefCell;
 use std::fs::File;
 use std::sync::Arc;
@@ -116,20 +114,23 @@ use omega::backend::{
 // only the metal-gated `SharedWeights` drop calls these; ungated, they are unused on cuda-only builds.
 #[cfg(feature = "cuda")]
 use omega::backend::release_resident_ranges;
-#[cfg(all(feature = "metal", not(all(feature = "metal-output-placement", target_os = "macos"))))]
+#[cfg(all(
+    feature = "metal",
+    not(all(feature = "metal-output-placement", target_os = "macos"))
+))]
 use omega::backend::{release_resident_names, unregister_checkpoint_mapping};
 // `set_math_mode` (unlike `mark_resident` above) takes `metal::MathMode` in
 // its own signature, so unlike the ungated import above it needs the same
 // `metal`+macos gate that type itself lives behind.
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use omega::backend::set_math_mode;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use omega::backend::refit_symbols;
 #[cfg(all(
     feature = "instrument",
     any(feature = "cuda", all(feature = "metal", target_os = "macos"))
 ))]
 use omega::OpGpuTiming;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use omega::backend::refit_symbols;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use omega::backend::set_math_mode;
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 use omega::metal::metal_stage_totals;
 // Persistent device-resident KV: `PlacedBuffer`/`allocate_placed_buffer`/
@@ -165,8 +166,7 @@ use omega::execute_plan_named_with_placements_op_timed;
 use omega::try_read_placed_buffer_f32;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use omega::{
-    PlacedBuffer, allocate_placed_buffer,
-    execute_plan_named_with_placements_and_expert_sources,
+    PlacedBuffer, allocate_placed_buffer, execute_plan_named_with_placements_and_expert_sources,
     execute_plan_named_with_placements_overlapping, plan_named_with_placed_inputs_laid_out,
 };
 // this module is only compiled under `feature = "std"` (lib.rs's own
@@ -203,9 +203,6 @@ use crate::hf_bind::{HfShard, bind_all_weights_from_safetensors};
 #[cfg(any(test, all(feature = "metal-output-placement", target_os = "macos")))]
 use crate::lowering::KvCacheShape;
 use crate::lowering::{KvLayout, StepInput, bind_symbols, rope_freq_factors, sliding_rope_inputs};
-use crate::serving_defaults::measured_serving_defaults;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use crate::serving_settings::DispatchTypeName;
 use crate::recurrent_config::RecurrentConfig;
 use crate::rope_scaling::{RopeScaling, f32_from_u32};
 #[cfg(feature = "gpu")]
@@ -214,6 +211,9 @@ use crate::serving::apply_serving_config;
 use crate::serving::{
     GdnPrefillBackend, PromptCacheConfig, ServingConfig, SpeculativeConfig, resolve_context_length,
 };
+use crate::serving_defaults::measured_serving_defaults;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::serving_settings::DispatchTypeName;
 
 #[cfg(any(
     feature = "instrument",
@@ -275,8 +275,6 @@ mod forward_from_ids_tests;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 mod greedy_device;
 pub(crate) mod hashed_ngram_rows;
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-mod program_cache;
 mod kv_ring;
 #[cfg(test)]
 mod kv_seal_tests;
@@ -289,21 +287,25 @@ mod prefix_trie;
 mod prewarm;
 mod prewarm_follow_up;
 mod prewarm_gate;
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-mod serving_context;
 mod prewarm_queue;
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod prewarm_real_model_tests;
+#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+mod program_cache;
 mod prompt_cache;
+#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+mod serving_context;
 #[cfg(feature = "test-support")]
 pub(crate) use prompt_cache::probes as prompt_cache_probes;
+#[cfg(all(test, feature = "metal", feature = "instrument", target_os = "macos"))]
+mod fused_recurrent_attention_tests;
+#[cfg(test)]
+mod hobbit_expert_tests;
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod prompt_cache_chunk_shift_real_model_tests;
 mod prompt_cache_key;
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod prompt_cache_real_model_tests;
-#[cfg(test)]
-mod hobbit_expert_tests;
 #[cfg(test)]
 mod recurrent_checkpoint_fixture;
 #[cfg(test)]
@@ -314,19 +316,17 @@ mod recurrent_hf_tests;
 mod recurrent_mainline_tests;
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod recurrent_metal_tests;
-#[cfg(all(test, feature = "metal", feature = "instrument", target_os = "macos"))]
-mod fused_recurrent_attention_tests;
 #[cfg(test)]
 mod recurrent_verify_tests;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 mod resident_plans;
 #[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
 mod resident_plans_real_model_tests;
+#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+mod resident_slot;
 #[cfg(all(test, feature = "cuda"))]
 mod resident_weights_tests;
 mod ring_checkpoint;
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-mod resident_slot;
 #[cfg(all(test, feature = "cuda"))]
 mod row_refit_oracle_tests;
 #[cfg(all(test, feature = "cuda"))]
@@ -355,8 +355,6 @@ use decode::*;
 use device_kv::{DeviceKv, KvLeafNodes, RewindOutcome, device_step_rows, kv_leaf_nodes};
 use draft_model::ModelProposer;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-use resident_slot::{ResidentAsk, ResidentRefusal, ResidentSlot, ResidentSlots, SlotTake};
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use greedy_device::device_token;
 #[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
 use kv_ring::test_attention_cache;
@@ -367,11 +365,13 @@ use kv_ring::{
 pub use load_model::*;
 pub(crate) use pregather::*;
 pub use prewarm::{PrewarmReport, PrewarmSkip};
-pub use warm_load::LoadWarm;
 use prewarm_gate::PrewarmGate;
 use prewarm_queue::PrewarmQueue;
 use prompt_cache::PromptCache;
 pub use prompt_cache::{CachePath, CacheReport, ColdTier, EvictionRule, MissReason};
 use prompt_cache_key::CacheKey;
 pub use residency_caches::*;
+#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+use resident_slot::{ResidentAsk, ResidentRefusal, ResidentSlot, ResidentSlots, SlotTake};
 use ring_checkpoint::{RingCheckpoint, planned_positions, retained_positions};
+pub use warm_load::LoadWarm;
