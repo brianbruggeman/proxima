@@ -2655,6 +2655,7 @@ pub fn execute_plan_timed(
     // every position this loop just encoded is `resolved`, so the diagnostics
     // cover it exactly the same way a chunked commit's own
     // `BufferDiagnostics` do, not the untracked `single()` fallback.
+    let gpu_exec_started = read_ticks();
     commit_and_wait(
         &command_buffer,
         BufferDiagnostics {
@@ -2669,6 +2670,8 @@ pub fn execute_plan_timed(
             encoder_status_requested: plan.diagnostics.metal_encoder_error_status,
         },
     )?;
+    counter!(GPU_EXEC_CALLS, 1);
+    counter!(GPU_EXEC_TICKS, elapsed_ticks(gpu_exec_started));
     let gpu_ns =
         ((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1e9).max(0.0) as u64;
 

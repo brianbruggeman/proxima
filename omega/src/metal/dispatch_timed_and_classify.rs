@@ -131,6 +131,7 @@ pub(super) fn execute_op_timed(
     // one `BoundOp` encoded, this call's whole reason for existing -- the
     // diagnostics name it directly rather than falling through to the
     // untracked `BufferDiagnostics::single` shape.
+    let gpu_exec_started = read_ticks();
     commit_and_wait(
         &command_buffer,
         BufferDiagnostics {
@@ -142,6 +143,8 @@ pub(super) fn execute_op_timed(
             encoder_status_requested: diagnostics.metal_encoder_error_status,
         },
     )?;
+    counter!(GPU_EXEC_CALLS, 1);
+    counter!(GPU_EXEC_TICKS, elapsed_ticks(gpu_exec_started));
     let gpu_ns =
         ((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1e9).max(0.0) as u64;
     if let Some((fault_buffer, gathers)) = fault {
