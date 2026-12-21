@@ -16,6 +16,7 @@ ac:
   - (b) git ls-files omega/src/backend.rs | wc -l prints 0; O4 4th count prints 0.
   - (c) pattern A 1,057 or less.
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
+  - (f) C21 coreml-edge and C22 mlx-edge (SPEC.md:76,77): one `render` leaf each; C21 cell on macOS, C22 cell on MLX; D15 (SPEC.md:274): no field check only a proto decode could make is lost (the CPU evaluator checks the values, xcrun coremlcompiler checks the format).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
