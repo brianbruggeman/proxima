@@ -1,0 +1,27 @@
+{
+  "pass": 17,
+  "kind": "hunt",
+  "unnecessary": 0,
+  "insufficient": 0,
+  "result": {
+    "unnecessary": [],
+    "insufficient": [],
+    "notes": [
+      "Tripwire held: toplevel /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88, branch card/proximaomega-88, HEAD a1bf5a3a8. The tree has 23 uncommitted edits to TASKS.md, acceptance.sh and cards 90-96, 98, 99, 104, 105, 108, 110, 113-120 and 125, so record_sha is the hash of the on-disk text, not of HEAD. owner-trace.tsv is untracked and is not in the hash.",
+      "Card-id column: all 40 cards (89-128) appear in owner-trace.tsv column 4. Row counts per card run from 1 (cards 98, 107, 111, 121) to 42 (card 95). Column 4 matches the file in column 5 on every row but one. File line 151 (D10.4) names PROXIMAOMEGA-88 and cites SPEC.md:269 itself ('met by SPEC rev 8 itself'). D10 is still carried, because card 89:51 says 'Owns: D9, D10, D16'. Not counted.",
+      "Rows checked: all 297 data rows at both ends. I read SPEC.md:1-277, reviews/README.md:1-61 and PROXIMAOMEGA-88.card.md:1-32 in full. An automatic check found the quoted card text on the cited card line in 179 rows. I read the cited line by eye for the 107 rows with no quote and the 11 near-misses.",
+      "The 11 near-misses are quoting artifacts only. The quotes use '...' or drop backticks, and the cited card line holds the text. They are on owner-trace.tsv file lines 4 (115:31), 22 (92:23), 68 (105:19), 72 (96:23), 86 (93:12), 95 and 97 (108:19, which has `render` in backticks), 117 (95:15), 166 (116:21, 'A clean tip (git grep exit 1, count 0) prints ok'), 204 (115:11) and 237 (115:66, which has backticks). Not counted.",
+      "Wrong-line cite: owner-trace.tsv file line 257 (O3) cites 99:19, which is the C23 line. The O3 capability line is 99:15 '(a) Mac capability line: metal=20 passed=35', and the row text says so itself. Not counted.",
+      "C14.3 'handle' (file line 71) matches 96:23 only through the word 'handler'. The card carries the owner's handle and registry by their type names, 'Omega retains the protocol, completions, DeviceHandle and PlanRegistry' (96:23). Not counted.",
+      "Owner text with no trace row, carried in shortened form: SPEC.md:192 'On Versailles S1 records llama-server, flint, granite and gemma4 as tab-separated keys and absolute paths in host-facts.txt'. Card 89:13 lists host-facts.txt as a new artifact, 90:19 says 'the Versailles llama path comes from host-facts.txt' and 90:52 says 'After S1 records the host paths'. No card line names the flint, granite and gemma4 keys. The O5 loop's fact() (SPEC.md:197,208) exits 1 when a key is missing. This is a check-quality item for card 89's Intake under R15, not a mapping gap.",
+      "Owner text with no trace row, carried reworded: SPEC.md:225 'Wgpu has capability coverage only'. Card 108:28 says 'wgpu has cell timing only ... so no scoreboard row can regress', and the O5 keys at 90:20 are mac and versailles only.",
+      "Owner text with no trace row, carried verbatim on the cards: SPEC.md:151 'Every child commit carries Epic: PROXIMAOMEGA-88' is on every card's (z) line, for example 89:26. README.md:59 'Fold O7 into O4 to keep six results' is at 116:16 ('prints exactly 6 lines'). SPEC.md:240 'Regenerate paths-base.txt only at 86351f7bc' is at 116:13 ('729 non-comment lines at 86351f7bc'), and card 89 rescans into $TMPDIR (89:20). SPEC.md:166 nodevice=8 is at 89:19. For SPEC.md:180 'no backend name and no Target::' in omega/tests, pattern A is 0 over omega/*.rs (116:17) and per-backend fn names are blocked by the grep at 110:24.",
+      "Small detail, not counted: SPEC.md:217 asks for a 'commented header' in the O5 TSVs. Card 90:11 lists the columns but not the header; 90:16 skips /^#/ lines. SPEC.md:210 checks each model blob's sha256 against model-shas.txt; no card names that file. Cards 90:52, 114:14 and 115:28 take 'the scoreboard loop of SPEC section 6' as a whole. Both go to Intake.",
+      "Search before ruling anything uncarried, all with git grep -lF over specs/omega-30k/cards/PROXIMAOMEGA-*.card.md. 'llama-server': 0 cards, 0 trace rows. 'capability coverage only': 0 and 0. 'cell timing only': card 108. 'model-shas': 0 and 0. 'Epic: PROXIMAOMEGA-88': all 40 cards, 0 trace rows. 'guard-run': cards 90, 114, 115.",
+      "Section 3, 4, 6 and 8 items, the README dispositions and revision-7 change requests, and the O1-O6 rows at PROXIMAOMEGA-88.card.md:27-32 were each checked against the trace and the cards. Every one is carried on a card line in the owner's form, with a trace row or one of the untraced carriers named above. Under ruling R15 (mapping only): unnecessary=0, insufficient=0."
+    ],
+    "cards_read": 40,
+    "rows_checked": 297,
+    "record_sha": "12226dcf5b688f39ffa4dbfb944c07cf5101b5708e465a76eabdc9ab4ba36596"
+  }
+}

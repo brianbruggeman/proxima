@@ -1,0 +1,47 @@
+{
+  "pass": 13,
+  "kind": "hunt",
+  "unnecessary": 18,
+  "insufficient": 2,
+  "result": {
+    "unnecessary": [
+      "PROXIMAOMEGA-89: no row in owner-trace.tsv column 4. The card is read-only and declares criteria O3 (89:8). It already carries owner text that the trace lacks: SPEC.md:52 at 89:11, 89:23 and 89:30, plus D16 at 89:14, D10/RD1 at 89:20 and RD3's 'S1 uses the base driver feature' at 89:19.",
+      "PROXIMAOMEGA-97: no trace row. Criteria are O1 and O4 (97:8). It carries the O4 proxima_cfg count of 2 (97:17) and pattern A at or below 3,076 (97:18).",
+      "PROXIMAOMEGA-99: no trace row. Criteria are O1, O4 and O3 (99:8). It carries C23 'read-only methods of Plan' (SPEC.md:78) at 99:13 and 99:19, but the trace cites only 92:18 and 92:24 for C23.",
+      "PROXIMAOMEGA-100: no trace row. Criteria are O1, O4 and O3 (100:8). It carries the Mac capability line for rows C3, C4 and C16 (100:14).",
+      "PROXIMAOMEGA-101: no trace row. Criteria are O1, O4 and O3 (101:8). It carries the Mac capability line for rows C9, C12 and C17 (101:14).",
+      "PROXIMAOMEGA-102: no trace row. Criteria are O1 and O3 (102:8), cutting 33,745 lines. Its 'properties against the CPU evaluator, not text' (102:13) is SPEC.md:52 text that has no trace row.",
+      "PROXIMAOMEGA-103: no trace row. Criteria are O1, O4 and O3 (103:8). It carries rows C10, C11 and C12 (103:12) and pattern A at or below 2,106 (103:17).",
+      "PROXIMAOMEGA-106: no trace row. Criteria are O1, O4 and O3 (106:8), covering rows C5 and C13 (106:50) and pattern A at or below 1,613 (106:16).",
+      "PROXIMAOMEGA-109: no trace row. Criteria are O1 and O3 (109:8): 39,293 lines and 77 parity files ledgered to rows.",
+      "PROXIMAOMEGA-111: no trace row. Criteria are O1 only (111:8): 35,767 fixture lines.",
+      "PROXIMAOMEGA-112: no trace row. Criteria are O1 and O3 (112:8): examples go from 25,137 lines to about 1,560, one per capability row.",
+      "PROXIMAOMEGA-113: no trace row. Criteria are O1 and O5 (113:8): the benches become one scoreboard bench.",
+      "PROXIMAOMEGA-123: no trace row. Criteria are O4 (123:8): it is the only card that keeps surface-tip.txt in sync (123:41).",
+      "PROXIMAOMEGA-124: no trace row. Criteria are O2 and O6 (124:8): 349 consumer lines outside the fold prefixes, and 5 Finished at 124:18.",
+      "PROXIMAOMEGA-125: no trace row. Criteria are O2 and O6 (125:8). It carries O6's 'Consumers pass the feature gate' for the gate rows outside proxima-omega (125:17, 125:24).",
+      "PROXIMAOMEGA-126: no trace row. Criteria are O2 and O6 (126:8): consumer targets that name omega files by path.",
+      "PROXIMAOMEGA-127: no trace row. Criteria are O2, O4 and O6 (127:8). It carries the D5 consumer pass-through 'proxima-model-interop/Cargo.toml:202,226,235,248,288' (SPEC.md:264), which the trace's D5.1 row sends only to 117:23.",
+      "PROXIMAOMEGA-128: no trace row. Criteria are O4 (128:8): the reachable API of train and sized has to match surface-tip.txt."
+    ],
+    "insufficient": [
+      "Missing rows for SPEC.md:52 (section 3). No trace row cites SPEC.md:52, and four owner requirements there have no row: (1) 'omega/src/capability.rs holds CAPABILITIES: &[Capability] (name, consumers, backends: data)'; (2) no Unimplemented status and no #[ignore] ('AGENTS.md \"Non-negotiable\": no #[ignore], no deferral'); (3) 'Cells assert numbers against the CPU evaluator (proxima_tensor::cpu, Executes::CPU), not a recorded fixture'; (4) 'A row whose cells ran on zero backends on every host is red.' D9.1 and D9.3 (SPEC.md:268) cover only 'data rows of one test function' and the ban on per-backend test names. Items 1, 2 and 4 are carried only by read-only card 89 (89:11 and 89:23); item 3 by 89:30, 102:13 and 118:15. No card from 90 to 128 carries 2 or 4: a grep for ignore], Unimplemented and zero-cells finds nothing there. Possible homes are rows citing 89:11, 89:23 and 89:30, or the closest card, 110, which owns cells() and D9 at 110:24.",
+      "Missing row for reviews/README.md:53: 'Test B separately with mixed gates.' This is an owner request on the O4 pattern B check. D17.1 (SPEC.md:276, mapped to 116:14 'pattern B counts tokens') and RD2 (README.md:8, mapped to 116:17 'base 2,451') carry per-token counting. No row or card runs the mixed-gate test. At base, omega/src/lib.rs:142 is `#[cfg(all(test, feature = \"std\", feature = \"cached-attention-streaming\"))]`, the line-filter case README.md:53 names. Card 116 already holds the other O4/D1 negative tests (116:19, 116:21), so it is the closest home."
+    ],
+    "notes": [
+      "Tripwire passed. The toplevel is /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 and the branch is card/proximaomega-88. No files were edited. No cargo, Perl or Python was run. The checks used awk scripts at /private/tmp/claude-501/-Users-brianbruggeman-repos/7d191b0b-312a-460a-9686-133eeaebca9b/scratchpad/verb.awk and /private/tmp/claude-501/-Users-brianbruggeman-repos/7d191b0b-312a-460a-9686-133eeaebca9b/scratchpad/carry.awk.",
+      "Scope: owner-trace.tsv has N=236 data rows (237 lines with the header), every line with 6 tab fields. Column 4 holds 23 distinct ids: PROXIMAOMEGA-88 plus 22 of the 40 cards (89-128). The other 18 cards are listed under unnecessary.",
+      "Verbatim check on all 236 rows: the owner text was read at the cited file:line (ranges read in full; X2's ' ... ' segments checked one by one). 225 rows match byte for byte. 11 rows match only after removing markdown backticks or bold from the owner line, with the words unchanged: X1, X3, X8, X10, X11, X13, X15, X16 (two rows), X17 and X23. For example, SPEC.md:87 reads '`Device` is the one entry value' and the trace reads 'Device is the one entry value'.",
+      "Card-line check on all 236 rows: every cited card line exists and is non-empty. For every row whose how-column quotes text, the quote was searched for on the card line. All are found except 4, where the card line has the same content in slightly different words: C13.b at 105:19 ('in the C13 cell on CUDA, HIP (listed) and wgpu, and Refused(shape) on Metal and CPU'), D3.2 at 95:15 (a comma missing), D8.1 at 116:13 ('it still prints UNMAPPED=0 and 729 non-comment lines') and RD2 at 116:21 ('A clean tip (git grep exit 1, count 0) prints ok').",
+      "Read by hand against their card lines: every C row (C1.1-C24.b, 95 rows), every README row (RD1-RD6, RP1-RP7, RQ1, X23: 23 rows), all 12 O rows and every D, R, X, M, N, L and F row.",
+      "Rows that pass but are weak. D7.3 is carried only by slice body text at 96:56, 'closed state re-checked under the state lock'; the owner wrote 'after taking the state lock', and no ac asserts it. L1 at 116:17 holds only through acceptance.sh:46-51, which applies the leaf, ffi and build.rs exclusions and the std|instrument|train|alloc filter; the how-column's 'with the leaf, ffi and build.rs exclusions (SPEC.md:173)' does not appear on 116:17. D2.3 is cited to a docs-repoint line, 115:22; 115:11 and 115:66 carry leaf-cuda versus cuda-driver more directly.",
+      "D10.4 maps to PROXIMAOMEGA-88 with SPEC.md:269 as its carrier, so no card line carries it. I did not count it as failed: the requirement is that the owner's read-only section 3 and surface-tip.txt cites were corrected, which rev 8 states it did, and no card can edit those files.",
+      "Coverage of sections 3, 4 and 8 and the epic O-rows. All 18 D items (D1-D18) have rows. Every C row has its spoken-as items and its backend list. Section 4 lines :85, :87, :91-97, :106-112, :114, :116, :118, :120 and :122 all have rows (X1-X23, R1-R13, M1-M3, N1-N3, L1, F1-F3). The comment at SPEC.md:98 ('same shape' verbs) is covered by X1, and the RunIn placements and capture text at SPEC.md:109 by RP3-RP5. All six epic O rows and their measured-by text have rows (X22 covers O4's limits).",
+      "README rev-7 requests at :55, :57 and :59 are covered by RD3/O3, RD4/D8.2/D8.4 (116:12 has the two-to-one merge and missing-key tests) and RD5 (the unlisted-pub-fn negative test at 116:19). The README:61 request 'Specify the units and reducer for value' has no row, but the owner meets it at SPEC.md:217 and card 90:11 carries the medians in ms, so I did not count it.",
+      "The unnecessary list applies the task's definition mechanically. Each of the 18 cards names O criteria on its line 8 and does line-cut, consumer or gate work for O1, O2, O4 or O6. What is missing is a trace row, not a reason to drop the card.",
+      "cards_read is 40: all 40 card files were opened by cat for the hash and by grep. 23 were read at their artifact, ac and acceptance lines (89-96, 98, 104, 105, 107, 108, 110, 114-122). The other 17 were read through grep for criteria and owner cites."
+    ],
+    "cards_read": 40,
+    "record_sha": "fc0c91c1c3e7ae57417114a2912045cdcc4098d3066c6d9b541ebd274b1d23f7"
+  }
+}

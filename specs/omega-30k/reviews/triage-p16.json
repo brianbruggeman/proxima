@@ -1,0 +1,30 @@
+{
+  "pass": 16,
+  "kind": "hunt",
+  "unnecessary": 0,
+  "insufficient": 1,
+  "result": {
+    "unnecessary": [],
+    "insufficient": [
+      "SPEC.md:182 (section 6, the O4 public-API check), with reviews/README.md:59 ('Compare actual tip declarations against the inventory with the same scope for both'). The owner text reads: 'S28 enumerates reachable public declarations from public modules and re-exports across supported builds. Deduplicate aliases of the same definition, qualify methods by receiver and compare (name, kind) with surface-tip.txt in both directions. Fail on missing, ambiguous or extra items, even below the cap.' No trace row cites SPEC.md:182; the trace's source column names no section 6 line at all. No card line carries 'across supported builds', alias deduplication, qualifying methods by receiver, or failing on an ambiguous item. git grep -nF for across, supported, qualif, dedup, ambiguous, alias and 'same scope' over specs/omega-30k/cards finds no hit in this sense. Card 116:19 (the S28 card) narrows the scope to 'reachable public items (name and kind, from the tip build)', which is one build. Concrete failure: SPEC.md:116 allows the tier gates above leaf/. The Mac O3 build (SPEC.md:162) has no alloc and the Versailles build (SPEC.md:163) has no instrument. So an unlisted pub fn under #[cfg(feature = \"alloc\")] or #[cfg(feature = \"instrument\")] never appears in the single enumerated build. surface-diff.txt stays empty and O4 passes, although README:59 says an unlisted public function must fail."
+    ],
+    "notes": [
+      "Tripwire: toplevel is /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 and the branch is card/proximaomega-88. Nothing was edited, and no cargo, Perl or Python ran.",
+      "Card-id column: all 40 cards, PROXIMAOMEGA-89 through PROXIMAOMEGA-128, appear in owner-trace.tsv. Rows per card range from 1 (cards 98, 107, 111, 121) to 42 (card 95). Every card has at least one line that carries an owner requirement, so unnecessary is 0.",
+      "C-rows: I checked all 91 C1.1-C24.b rows at both ends, against SPEC.md:56-79 and the cited card lines. Each cited line carries the owner's spoken-as form, for example C2 at 92:17, C10 at 91:17, C12 at 95:17 and 95:23, C13 at 92:25 and 105:13, and C23 at 92:18.",
+      "README rows: I checked all 26 rows sourced from reviews/README.md (RD1-RD6, RP1-RP7, RQ1, X23, R53) at both ends, and found every one carried. I also checked the rev-7 requests at README.md:38-61 that have no trace row against the cards. Each one is carried: 96:22 (C14 7 mappings, Command::new), 116:21 (grep exit status, pattern B per token, mixed gates), 115:25 and 115:31-32 (O3 and gate rows together, cuda=16 and hip-listed=3), 116:12 and 116:20 (729 keys, two-to-one merge, missing key, UNMAPPED=0), 116:16 (six results), and 90:11 plus 115:28 (units, reducer, rerun, 48 keys). The one gap is the scope rule listed under insufficient.",
+      "Trace row D10.4 (file line 151) points at PROXIMAOMEGA-88 / SPEC.md:269, not at a card. Card 89:55 says 'Owns: D9, D10, D16', 89:15 verifies surface-tip.txt, and 89:55 carries the r7 #12 cite corrections, so D10 is carried. Not counted.",
+      "SPEC.md:246 and README.md:57 ask for a 'documented dash' and 'explicit reasons' on exclusions and prefix records. Card 116:12 says only '- exactly on the 67 NOT-OMEGA keys and 5 s2 prefix keys'. The rule is still enforced: check-rewrites.awk:20 rejects a dash row whose note column is blank, and 116:22 requires that awk to print 729 0. Not counted.",
+      "SPEC.md:225 'Wgpu has capability coverage only' has no trace row. Card 108:28 carries it reworded, on the why_right line only: 'wgpu has cell timing only (kv_scoreboard.rs:2601) so no scoreboard row can regress'. Not counted.",
+      "SPEC.md:192 says S1 records llama-server, flint, granite and gemma4 as keys in host-facts.txt. Card 89:13 creates host-facts.txt, 90:19 reads the Versailles llama path from it, and 90:52 follows the SPEC section 6 loop, whose fact() reads the model keys. Card 89 never spells out the four key names. Not counted.",
+      "SPEC.md:217 'commented header' is only implied, by the !/^#/ awk at 90:16. Not counted.",
+      "Check-quality item for card 110's Intake, not counted: 110:24 exempts training_api.rs (metal_config at :193, metal_and_cpu_run_the_same_training_step_at_parity at :405) with 'until card 128 rewrites it'. But 128:14 rewrites training_api.rs only to call listed items and never names removing backend test names. D9.3 itself is carried at 110:24.",
+      "Check-quality item, not counted: 126:11 says omega/tests/fixture_format/mod.rs is 'one of the 1,700 lines card 110 retains', while 110:11 says 1,236 retained lines and does not name fixture_format.",
+      "Wording only, not counted: 110:13, 113:12, 115:17 and 117:15 say 'absorbed from the dropped card 128'. The current card 128 is its replacement (128:42), so the ids are consistent.",
+      "rows_checked: I opened all 295 trace data rows at both ends. The owner side covers SPEC.md:52, 56-79, 81, 85, 87, 91-97, 106-122 and 260-277, reviews/README.md:7-14, 44 and 53, and PROXIMAOMEGA-88.card.md:27-32. The card side is each cited file:line."
+    ],
+    "cards_read": 40,
+    "rows_checked": 295,
+    "record_sha": "90a4366f7b49dbdb5b9ebcd0f1e0b3b5cc9fa12117553b9e73df6761b07b36e9"
+  }
+}

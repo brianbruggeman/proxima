@@ -1,0 +1,21 @@
+{
+  "pass": 18,
+  "kind": "confirm",
+  "unnecessary": 0,
+  "insufficient": 0,
+  "result": {
+    "unnecessary": [],
+    "insufficient": [],
+    "notes": [
+      "Tripwire held. Toplevel is /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 and the branch is card/proximaomega-88. No files were edited.",
+      "Check (1) holds: `cat specs/omega-30k/TASKS.md specs/omega-30k/acceptance.sh specs/omega-30k/cards/*.card.md | shasum -a 256` printed 12226dcf5b688f39ffa4dbfb944c07cf5101b5708e465a76eabdc9ab4ba36596, the same as pass 17. That covers 40 *.card.md files: PROXIMAOMEGA-89 through 128. The hashed record is working-tree state: git status shows TASKS.md, acceptance.sh and several card files modified and uncommitted (e.g. cards/PROXIMAOMEGA-104,105,108,110,113-116).",
+      "Check (2) holds: `sh specs/omega-30k/acceptance.sh; echo EXIT=$?` printed exactly 6 lines (wc -l = 6), O1 through O6 in order, all 'open', then EXIT=1 (acceptance.sh:97). Measured values: O1 310656; O2 n=0 net=0; O3 mac=[none] versailles=[none] alloc-files=3 c17-cell=0; O4 A=3388 B=2451 cfg-macro=97 C=2 proxima_cfg=43 surface-items=200 pub-use=17 pub-mod=34 pub-decls=1124 surface-diff=none; O5 compare=[none]; O6 gate-rows=20 nextest-dead=4 unresolved-repo-cites=53.",
+      "Check (2), builds nothing: acceptance.sh:1-97 only runs git ls-files, git grep, git diff --numstat, git cat-file, grep, awk, and sh O5-compare.sh / awk -f check-rewrites.awk (both gated on files that are absent, acceptance.sh:70,89). Grepping O5-compare.sh and check-rewrites.awk for cargo|rustc|make|build found nothing (rc=1).",
+      "Check (3) holds: owner-trace.tsv has 298 lines (1 header + 297 data rows), all with 6 tab-separated fields. Every id from PROXIMAOMEGA-89 to 128 appears in column 4. The only other column-4 value is PROXIMAOMEGA-88, at owner-trace.tsv:151 (D10.4), whose card file:line is specs/omega-30k/SPEC.md:269. That line exists and holds the D10 row it cites, so it passes.",
+      "Check (3), cites: all 297 card file:line cites in column 5 point to an existing file, have a numeric line number, and fall within the file's length (bad=0). Every row except row 151 cites the card file named in column 4."
+    ],
+    "cards_read": 40,
+    "rows_checked": 297,
+    "record_sha": "12226dcf5b688f39ffa4dbfb944c07cf5101b5708e465a76eabdc9ab4ba36596"
+  }
+}
