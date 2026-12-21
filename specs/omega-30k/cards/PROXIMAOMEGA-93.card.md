@@ -8,8 +8,8 @@ goal: PROXIMAOMEGA-88 O1 and O4 (plan_ and proxima_lower_front forms leave backe
 criteria: O1, O4
 requires: PROXIMAOMEGA-92
 artifacts:
-  - omega/src/backend.rs:1906,1953,1218,1314 plan_{cpu,gpu}_{named,configured} and :1785 lower_under onto one lower pipe plus through (lowered_cache.rs:71)
-  - cuda_kernel_cache.rs 571 and cuda_ptx_store/ 299 deleted; wgpu per-plan map folded behind through keyed by LoweredKey (lowered_cache.rs:26-37)
+  - omega/src/backend.rs:1906,1953,1218,1314 plan_{cpu,gpu}_{named,configured} and :1785 lower_under onto one lower pipe plus through (lowered_cache.rs:71); device.lower() is the Request to (ops, Lowered) pipe and device.render() the pipe to Vec<Rendered>, and plan = device.lower().and_then(device.render()) (SPEC.md:92-95); this Size stage proves by code that infer, bind and lower are transform pipes, cache is an and_then around lower and render, and driver.run is a sink (SPEC.md:85)
+  - cuda_kernel_cache.rs 571 and cuda_ptx_store/ 299 deleted; wgpu per-plan map folded behind through keyed by LoweredKey (lowered_cache.rs:26-37); LoweredKey keeps all ten key parts: program, symbols, blocks, outputs, numeric policy, layout, fusion, activation storage, placed nodes and facts: Executes (SPEC.md:73)
   - lowering.rs and lowering/ 4,413 of 5,613 deleted; shared tests bind_inputs_tests 1,466, layout_text_tests 360, lowering_quantize_tests 67 deleted
   - backend.rs stays (declares pub mod cuda; hip; wgpu; stage_totals at :70-75 and typed_feeds at :3373) until the wgpu, coreml and mlx card
 ac:
@@ -17,7 +17,7 @@ ac:
   - (b) the git grep in acceptance_command exits 1.
   - (c) git grep -c proxima_lower_front -- omega/src/backend.rs exits 1 (base 16); the O4 4th count (cfg\((not\()?proxima_) prints 21 (base 43).
   - (d) O5: Mac core12 re-measured.
-  - (e) D14, a hit skips render as well as lower: the C18 cells (card 89) plan the same Request twice; grep '^cache-hit ' specs/omega-30k/cells-mac.txt | grep -vc ' hits=1 lowers=0 renders=0' prints 0 (every second run is a LoweredKey hit with no lower call and no render call, counted at the render pipe), grep -c '^cache-hit ' there prints n >= 1, and the cell fails the test (not only the file) when renders > 0 on a hit; negative test recorded in the card: a hit path that calls render makes the cell fail.
+  - (e) D14, a hit skips render as well as lower: the C18 cells (card 89) plan the same Request twice; grep '^cache-hit ' specs/omega-30k/cells-mac.txt | grep -vc ' hits=1 lowers=0 renders=0' prints 0 (every second run is a LoweredKey hit with no lower call and no render call, counted at the render pipe), grep -c '^cache-hit ' there prints n >= 1, and the cell fails the test (not only the file) when renders > 0 on a hit; negative test recorded in the card: a hit path that calls render makes the cell fail. The C18 cell runs on Metal, CUDA and wgpu: Mac cache-hit lines in specs/omega-30k/cells-mac.txt and Versailles cache-hit lines in specs/omega-30k/cells-versailles.txt (grep -c "^cache-hit " there prints n >= 1).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.

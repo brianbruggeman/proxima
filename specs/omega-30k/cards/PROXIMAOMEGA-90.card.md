@@ -17,6 +17,7 @@ ac:
   - (b) awk -F'\t' '!/^#/{n++; if($5=="F16"||$5=="F32") a++; else b++} END{print a+0, b+0, n+0}' specs/omega-30k/O5-base.tsv prints 24 24 48; the status column ($7) of the 24 BF16 and Q4K rows is measured here, never inferred from the kv format.
   - (d) sh specs/omega-30k/O5-compare.sh specs/omega-30k/O5-base.tsv specs/omega-30k/O5-base.tsv prints exactly O5 ok (completeness: 9 columns, hosts mac or versailles only, positive times on timed rows, statuses timed or parity-fail; O5-compare.sh:11,16,17).
   - (c) Mac model loads run one at a time under scripts/guard-run.sh; the Versailles llama path comes from host-facts.txt.
+  - (g) D18 (SPEC.md:277): O5 compares 48 distinct keys and both timings using the status matrix in section 6; O5-compare.sh fails a duplicate or missing key among the 48 distinct mac/versailles, flint/granite/gemma4, F32/F16/BF16/Q4K and short/long combinations.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.

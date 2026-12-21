@@ -9,12 +9,13 @@ criteria: O1, O3
 requires: PROXIMAOMEGA-93
 artifacts:
   - omega/src/render/ (7,141 lines) to <= 1,250: one render pipe over Dialect
-  - Rendered is the union of Kernel (msl/kernel_types_identity.rs:202), CudaKernel (cuda.rs:149-170), WgslKernel (wgsl.rs:127-140)
+  - Lowered, Rendered and Launch are each the union of the three kernel structs: Lowered is the alias (bind_plan.rs:498-499), Rendered is the union of Kernel (msl/kernel_types_identity.rs:202), CudaKernel (cuda.rs:149-170) and WgslKernel (wgsl.rs:127-140), and Launch (the grid specs) is separate from Rendered; a leaf fills the fields its dialect has (SPEC.md:110)
 ac:
   - (a) capability lines as S1; emitted kernel text and kernel_identities unchanged for every shape.
   - (b) OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?; grep -c 'SUMMARY  passed=1 failed=0' specs/omega-30k/val-mac.log; grep -c "^identity " specs/omega-30k/cells-mac.txt; grep "^identity " specs/omega-30k/cells-mac.txt | sort | diff - specs/omega-30k/identities-base.txt | wc -l prints exactly EXIT=0, 1, n (equal to the n in identities-count.txt, n >= 1) and 0, in that order; a failed build leaves the previous card's cells-mac.txt, so EXIT=0 and the SUMMARY line gate the diff.
   - (c) [ "$(git ls-files omega/src/render | xargs cat | wc -l)" -le 1250 ] && echo ok prints exactly ok.
   - (d) O5: Mac core12 re-measured.
+  - (f) C11 kernel-emit (SPEC.md:66): `device.render()` is the Device verb (git grep -c "pub fn render" -- omega/src/device.rs prints at least 1) and the `executes` fns are `device.facts()`; C11 cell on Metal, CUDA, HIP and wgpu.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.

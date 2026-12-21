@@ -10,7 +10,7 @@ requires: PROXIMAOMEGA-89
 artifacts:
   - delete omega/src/cpu_bind_differential.rs 1,219 and omega/src/cpu_bind_differential/ (activation_dot.rs, axis_classifier.rs) 860, omega/src/int8_emit_snapshot.rs 254 (2,333 lines); remove their two mod lines in omega/src/lib.rs (:145,239; the golden-case mod lines :139,141 move to card 106)
   - each deleted file has a row in specs/omega-30k/parity-ledger.tsv (C1, C6 or C15)
-  - omega adds no CPU kernels (backend.rs:116,2892 route to proxima_tensor::cpu)
+  - the CPU leaf is Executes::CPU over the proxima-tensor evaluator (backend.rs:116,2892 route to proxima_tensor::cpu); omega adds no CPU kernels and moves none (O2, SPEC.md:116)
 ac:
   - (a) the capability line keeps cpu=5 and passed=35 on Mac.
   - (b) every deleted file is in parity-ledger.tsv; a deleted file with no row is red.
