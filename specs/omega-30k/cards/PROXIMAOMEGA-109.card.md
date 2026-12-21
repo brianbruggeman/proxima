@@ -14,7 +14,7 @@ artifacts:
 ac:
   - (a) git ls-files omega/tests | grep -c parity prints 0 (base 77).
   - (b0) in the same commit, every omega/tests file this card deletes is removed from the omega_fixture_sets block of scripts/feature-target-gate.sh:462-465 (packed_row_codecs_msl_identity, packed_row_blocked_s1_byte_identity, q4k_rendered_matvec_parity, q56k_rendered_matvec_parity, q6k_multi_row_rendered_parity, block_codec_render_parity, level_codec_tiled_gemm_parity, bf16_projection_ouro_q_proj, expert_grouped_gemm_stacked_parity; card 125 verifies the whole gate), so no land is blocked by a fixture row naming a deleted file: git grep -nE for the deleted names -- scripts/feature-target-gate.sh exits 1.
-  - (b) capability lines unchanged on both hosts; pattern A 689 or less.
+  - (b) capability lines unchanged on both hosts; pattern A 689 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (n) git grep -nE 'selection_fold_parity' -- .config/nextest.toml exits 1 (base :49) in the deleting commit.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
@@ -44,7 +44,7 @@ Slice S21 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 39,293 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 121,196 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 689
+- omega/ lines after this slice: 121,196 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 689 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

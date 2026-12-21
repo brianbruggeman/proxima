@@ -6,7 +6,7 @@ kind: task
 title: the shared residual (identity, bind_plan, geometry, error, block contract, epilogue) folds into lower and render
 goal: PROXIMAOMEGA-88 O4 (proxima_lower_front and the pattern A cfg lines leave omega)
 criteria: O1, O4
-requires: PROXIMAOMEGA-93, PROXIMAOMEGA-94
+requires: PROXIMAOMEGA-93, PROXIMAOMEGA-94, PROXIMAOMEGA-96
 artifacts:
   - omega/src/identity.rs 1,377, bind_plan.rs 772, attention_geometry.rs 839, error.rs 501, block_contract.rs 330, epilogue.rs 258 onto the lower and render identity (retained about 600, 400, 400, 300, 200, 150)
   - the 22 pattern A lines of route_compaction, grid, sized (cfg only) removed
@@ -15,7 +15,7 @@ ac:
   - (a) capability lines as S1 unchanged.
   - (b) git grep -c proxima_lower_front -- omega exits 1.
   - (c) the O4 4th count (cfg\((not\()?proxima_ in omega/*.rs) prints 2 (proxima_mlx in lib.rs and build.rs:42).
-  - (d) the O4 pattern A command prints 3,076 or less.
+  - (d) the O4 pattern A command prints 3,076 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
@@ -43,7 +43,7 @@ Slice S9 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPE
 - removed: 2,027 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 290,311 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,076
+- omega/ lines after this slice: 290,311 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,076 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

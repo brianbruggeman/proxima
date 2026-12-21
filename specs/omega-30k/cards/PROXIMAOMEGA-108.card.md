@@ -14,7 +14,7 @@ artifacts:
 ac:
   - (a) Mac capability line wgpu=8 coreml=1 mlx=1; the coreml cell writes <repo>/target/coreml-cell/c21.mlpackage via concat!(env!("CARGO_MANIFEST_DIR"), "/../target/coreml-cell/c21.mlpackage") (absolute, not cwd-relative) and xcrun coremlcompiler compile <repo>/target/coreml-cell/c21.mlpackage <repo>/target/coreml-cell/out exits 0.
   - (b) git ls-files omega/src/backend.rs | wc -l prints 0; O4 4th count prints 0.
-  - (c) pattern A 1,057 or less.
+  - (c) pattern A 1,057 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (f) C21 coreml-edge and C22 mlx-edge (SPEC.md:76,77): one `render` leaf each; C21 cell on macOS, C22 cell on MLX; D15 (SPEC.md:274): no field check only a proto decode could make is lost (the CPU evaluator checks the values, xcrun coremlcompiler checks the format).
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
@@ -44,7 +44,7 @@ Slice S20 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 6,719 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 150 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 160,489 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 1,057
+- omega/ lines after this slice: 160,489 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 1,057 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

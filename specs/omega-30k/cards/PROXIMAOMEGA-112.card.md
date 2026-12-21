@@ -12,7 +12,7 @@ artifacts:
   - named survivors read by docs (docs/omega/00-hello-tensor.md:11,59,97,152,213,225,237; 01-config.md:27,40,120,135; 02-programs-as-data.md:14; docs/proxima-vs-x/omega-vs-llvmlite.md:44-46): omega/examples/omega_hello_tensor.rs, omega_hello_tensor.toml, hello_add.plan.toml, config_layers.rs, run_plan.rs, configs/gpu.toml, configs/bad_engine.toml, configs/bad_workers.toml, configs/typo.toml, real_forward_packed_probe.rs, cuda_smoke.rs, wgpu_smoke.rs; or, per doc line, the line is rewritten one for one to a survivor or dropped with its sentence; ledger specs/omega-30k/doc-example-refs.tsv (new) holds one row per doc line: old, new or dropped
 ac:
   - (a) git ls-files omega/examples | wc -l prints 24.
-  - (b) pattern A 140 or less; every kept example compiles against the one api.
+  - (b) pattern A 140 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests' added: card 89's table and the kept omega/tests files, whose gates card 121 removes, 121:16); every kept example compiles against the one api.
   - (c) every example, config and TOML that docs/omega and docs/proxima-vs-x name for proxima-omega exists at HEAD: for each --example name on a -p proxima-omega command and each omega/examples/[A-Za-z0-9_./-]+ cite, git ls-files prints the path; the worker lists 0 missing; the 24 of ac (a) includes these survivors.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
@@ -41,7 +41,7 @@ Slice S24 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 25,137 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 1,560 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 32,299 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 140
+- omega/ lines after this slice: 32,299 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 140 outside omega/src/capability.rs and omega/tests (card 121 owns both)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

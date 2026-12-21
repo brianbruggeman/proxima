@@ -53,7 +53,7 @@ Cards 117 (metal-* variants), 119 (struct-literal fields) extend this card; Slic
 - removed: 1,787 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 300 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 74
-- omega/ lines after this slice: 310,069 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,384
+- omega/ lines after this slice: 310,069 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,384 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

@@ -48,7 +48,7 @@ Slice S1 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPE
 - removed: 0 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 900 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 311,556 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,388
+- omega/ lines after this slice: 311,556 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,388 outside the capability.rs pair; the pair's own lines (omega/src/capability.rs 6 and omega/tests/capability.rs 36 in the tree on 2026-12-20, both files still in progress) are measured and written here at land, and card 121 removes them (121:16)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

@@ -42,7 +42,7 @@ Slice S23 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 35,767 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 55,876 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 451
+- omega/ lines after this slice: 55,876 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 451 outside omega/src/capability.rs and omega/tests (card 121 owns both)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

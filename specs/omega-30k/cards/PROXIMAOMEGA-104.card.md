@@ -14,7 +14,7 @@ artifacts:
 ac:
   - (a) git ls-files omega/src/msl | wc -l prints 0 (a .cc or leftover fails it). (a2) no format is picked by name (SPEC.md:122): formats ride the bound operand slot (proxima-tensor/src/bind/leaf_formats.rs:65); the worker runs git grep -nE "match .*format" -- omega/src/render omega/src/leaf and each hit selects by the bound operand slot, none by a format name.
   - (b) Mac capability line metal=20 passed=35; identity step: OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?; grep -c 'SUMMARY  passed=1 failed=0' specs/omega-30k/val-mac.log; grep -c "^identity " specs/omega-30k/cells-mac.txt; grep "^identity " specs/omega-30k/cells-mac.txt | sort | diff - specs/omega-30k/identities-base.txt | wc -l prints EXIT=0, 1, n (the n in identities-count.txt, n >= 1) and 0, in that order; a failed build leaves the previous card's cells-mac.txt, so EXIT=0 and the SUMMARY line gate the diff.
-  - (c) pattern A 1,864 or less; O5 Mac core12 re-measured.
+  - (c) pattern A 1,864 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16); O5 Mac core12 re-measured.
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
@@ -43,7 +43,7 @@ Slice S16 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 14,558 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 200 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 52
-- omega/ lines after this slice: 195,112 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 1,864
+- omega/ lines after this slice: 195,112 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 1,864 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

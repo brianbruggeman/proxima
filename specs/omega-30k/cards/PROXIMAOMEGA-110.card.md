@@ -8,7 +8,7 @@ goal: PROXIMAOMEGA-88 O1 (29,553 lines leave)
 criteria: O1, O3
 requires: PROXIMAOMEGA-109, PROXIMAOMEGA-126
 artifacts:
-  - omega/tests/*.rs other than parity (30,789) less 1,236 retained (training_api.rs, support/shared_path.rs 186 and door_support/mod.rs 129, both of which capability.rs mounts, ...; the slice's measured retained count replaces 1,236); backend_last_counts.rs (464) deleted with its ledger row
+  - omega/tests/*.rs other than parity (30,789) less 1,236 retained (training_api.rs; support/shared_path.rs 186, door_support/mod.rs 129 and support/mod.rs 877, all three of which capability.rs mounts, support/mod.rs trimmed to the items capability.rs and the kept files still call; ...; the slice's measured retained count replaces 1,236); backend_last_counts.rs (464) deleted with its ledger row
   - alloc-count tests fold into a Counters assertion (SPEC section 4)
   - scripts/omega-train-gate.sh:71 (--test training_api, kept) and :100 (doc test on src/train.rs, path re-measured at the tip) repointed in the commit that moves them (absorbed from the dropped card 128; edits counted one for one in O2)
   - .config/nextest.toml:41,93,98 overrides on packed_row_multi_row_index32_ab, onnx_door_bge, onnx_door_generic removed in the commit that deletes those omega/tests files; any other override naming a proxima-omega test binary not kept (training_api, fixture_format) is removed too
@@ -16,7 +16,7 @@ artifacts:
 ac:
   - (a) capability lines unchanged on both hosts.
   - (b0) in the same commit, every omega/tests file this card deletes is removed from the omega_fixture_sets block of scripts/feature-target-gate.sh:462-465 (the 9 names are listed in card 109 ac (b0); card 125 verifies the whole gate): git grep -nE for the deleted names -- scripts/feature-target-gate.sh exits 1.
-  - (b) pattern A 451 or less.
+  - (b) pattern A 451 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests' added: card 89's table and the kept omega/tests files, whose gates card 121 removes, 121:16).
   - (c) git grep -nE 'training_api|src/train' -- scripts .github names only files that exist at HEAD (ls each), and sh -n scripts/omega-train-gate.sh exits 0.
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (n) git grep -nE 'packed_row_multi_row_index32_ab|selection_fold_parity|onnx_door_bge|onnx_door_generic' -- .config/nextest.toml exits 1, and every binary or test name in a .config/nextest.toml override that targets proxima-omega resolves to a file in git ls-files omega/tests (the worker lists each and ls's it).
@@ -49,7 +49,7 @@ Slice S22 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 29,553 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 91,643 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 451
+- omega/ lines after this slice: 91,643 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 451 outside omega/src/capability.rs and omega/tests (card 121 owns both)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

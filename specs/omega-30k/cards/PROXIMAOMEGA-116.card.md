@@ -30,7 +30,7 @@ expected_count: exactly 6 lines, O1 to O6, each ok, then EXIT=0 (acceptance.sh i
 existing ir: specs/omega-30k/check-rewrites.awk, scan.sh
 shared lowering: none
 unknown: understood
-why_right: risk medium; owns no omega/ lines, and every O4 count is already 0 before it because cards 117 (metal-*), 120 (consumer paths) and 121 (pattern C, cfg!/cfg_attr) own the rest
+why_right: risk medium; owns no omega/ lines, and every O4 count is already 0 before it because cards 114 (lib.rs pattern A, 114:11), 115 (pattern B), 117 (metal-*), 120 (consumer paths) and 121 (pattern C, cfg!/cfg_attr, and the backend gates in omega/tests and omega/src/capability.rs, its ac (c)) own the rest
 epic: PROXIMAOMEGA-88
 worktree: /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 (shared epic worktree)
 stage: todo

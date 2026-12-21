@@ -6,7 +6,7 @@ kind: task
 title: the CPU leaf is Executes::CPU over proxima_tensor::cpu, and the differential and snapshot tests retire
 goal: PROXIMAOMEGA-88 O1 (lines) and O3 (cpu=5 cells stay)
 criteria: O1, O3
-requires: PROXIMAOMEGA-89
+requires: PROXIMAOMEGA-89, PROXIMAOMEGA-97
 artifacts:
   - delete omega/src/cpu_bind_differential.rs 1,219 and omega/src/cpu_bind_differential/ (activation_dot.rs, axis_classifier.rs) 860, omega/src/int8_emit_snapshot.rs 254 (2,333 lines); remove their two mod lines in omega/src/lib.rs (:145,239; the golden-case mod lines :139,141 move to card 106)
   - each deleted file has a row in specs/omega-30k/parity-ledger.tsv (C1, C6 or C15)
@@ -41,7 +41,7 @@ Slice S10 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 2,333 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 287,978 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,072
+- omega/ lines after this slice: 287,978 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,072 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

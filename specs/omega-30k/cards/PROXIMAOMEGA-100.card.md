@@ -12,7 +12,7 @@ artifacts:
   - 80 consumer lines naming omega::metal:: rewritten
 ac:
   - (a) Mac capability line: metal=20 passed=35 (rows C3, C4, C16).
-  - (b) O4 pattern A after: 2,892 or less.
+  - (b) O4 pattern A after: 2,892 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
   - (c) O5: Mac 24 re-measured.
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
@@ -42,7 +42,7 @@ Slice S12 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 8,481 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 100 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 80
-- omega/ lines after this slice: 264,983 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 2,892
+- omega/ lines after this slice: 264,983 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 2,892 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

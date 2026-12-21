@@ -20,7 +20,7 @@ ac:
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -cE 'omega::(MathMode|Attention[A-Za-z]*|DispatchType|Codec|CudaDriver|plan_named|try_write_placed_buffer_f32|cpu_step|device_owner|owner_config|probe_wgpu|bind_plan|cuda_driver|gpu_runtime|wgsl|mlx)([^A-Za-z0-9_]|$)' -- proxima-model-interop examples tools
 expected_count: exit status 1 with no output (zero matches; the regex was measured at base 86351f7bc to match 207 lines in 52 files, and the earlier \b form matched 0, so it passed with zero work); wc -l specs/omega-30k/consumer-rewrites.tsv prints the base match count of the fixed regex (207), and the remaining consumer lines are owned by PROXIMAOMEGA-124
-existing ir: omega/src/lib.rs:90-236 root re-exports; cards 96 (device_owner, states 0 rewrites) and 114 (closes lib.rs, states 0 at card 114:45) rely on this card
+existing ir: omega/src/lib.rs:90-236 root re-exports; cards 96 (device_owner, states 0 rewrites) and 114 (closes lib.rs, states 0 at card 114:44) rely on this card
 shared lowering: none touched; plan-time and call-site only
 unknown: understood
 why_right: risk high; 79 files across the workspace, and card 114 makes the old paths private, so any unrewritten line breaks the build; every rewrite replaces a line one for one so O2 net stays <= 0

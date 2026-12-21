@@ -6,14 +6,14 @@ kind: task
 title: Metal leaf part 1 folds arena planning into the shared lower
 goal: PROXIMAOMEGA-88 O1 and O4 (Metal planning leaves the backend tree)
 criteria: O1, O4, O3
-requires: PROXIMAOMEGA-93, PROXIMAOMEGA-95
+requires: PROXIMAOMEGA-93, PROXIMAOMEGA-95, PROXIMAOMEGA-98
 artifacts:
   - omega/src/metal/arena_encode_dispatch_finish.rs 9,049 (CapturedDispatch :2082 stays), device_buffers_arena_plan.rs 3,074, arena_layout 564, wavefront_schedule 496, refit_rows 167 (:70), warm_resident_buffers 438, encoded_outputs 135, shared_transient 107, executes 22 (14,052) plus metal tests 2,162; retained 1,400 under omega/src/leaf/metal/
   - 80 consumer lines naming omega::metal:: rewritten
   - C23 plan-introspection (SPEC.md:78): the nine Plan read-only methods (surface-tip.txt:79-87) move with device_buffers_arena_plan.rs and stay methods of Plan
 ac:
   - (a) Mac capability line: metal=20 passed=35.
-  - (b) O4 pattern A after: 2,947 or less.
+  - (b) O4 pattern A after: 2,947 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
   - (c) O5: Mac 24 re-measured, one model-loading run at a time.
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (d) C23 (SPEC.md:78): git grep -cE "fn (arena_peak_bytes|arena_slot_bytes|arena_slot_count|arena_transient_buffer_id|bound_symbols|dispatch_type|math_mode|numeric_policy|kernel_grids)" -- omega/src prints 9 or more, same as before the move, and the C23 cell of card 92 still passes.
@@ -44,7 +44,7 @@ Slice S11 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 14,814 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 200 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 80
-- omega/ lines after this slice: 273,364 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 2,947
+- omega/ lines after this slice: 273,364 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 2,947 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

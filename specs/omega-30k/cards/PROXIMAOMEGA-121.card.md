@@ -3,17 +3,17 @@ slotid: pending
 crumb: ragd.tickets.proximaomega.121
 id: PROXIMAOMEGA-121
 kind: task
-title: O4 pattern C and the cfg!/cfg_attr count are driven to zero
+title: O4 pattern C, the cfg!/cfg_attr count and the backend gates in omega/tests and the capability table are driven to zero
 goal: PROXIMAOMEGA-88 O4 (pattern C base 2; cfg!/cfg_attr supplemental base 97)
 criteria: O4
-requires: PROXIMAOMEGA-113
+requires: PROXIMAOMEGA-113, PROXIMAOMEGA-128, PROXIMAOMEGA-117
 artifacts:
   - the 2 pattern C lines and 97 cfg!/cfg_attr lines rewritten into leaf-level gating or Config values
   - the two incidental model matches TASKS.md assigns to S26 (TASKS.md:97, 116)
 ac:
   - (a) pattern C hits omega/examples/q8_0_flat_gate.rs:255 and omega/tests/format_matrix.rs:45 resolved (the fixtures are deleted or rewritten) and the pattern C count of SPEC section 6 prints 0.
   - (b) git grep -cE 'cfg!\(|cfg_attr\(' -- 'omega/*.rs' excluding the lib.rs:43 no_std attribute prints 0 (base 97: msl 66, tests 15, backend.rs 9, route_compaction 3, identity 2, cuda_driver 1, examples 1).
-  - (c) the five O4 counts (A, B, cfg-macro, C, proxima_cfg) are 0 apart from pattern B, which card 115 closes.
+  - (c) the cfg-macro, C and proxima_cfg counts are 0 over omega/*.rs, and pattern A over omega/tests and omega/src/capability.rs prints 0; pattern A in omega/src/lib.rs closes at card 114 (114:11) and pattern B at card 115. The counts scan omega/*.rs (acceptance.sh:46), so they include omega/tests, which this card makes clean per SPEC.md:160 "never a cfg-gated test function, so O4 holds with no backend name in `omega/tests`", SPEC.md:180 "Cells open leaves through `Config::targets()`, so `omega/tests` holds no backend name and no `Target::`" and SPEC.md:116 "Outside `omega/src/leaf`, `omega/src/ffi` and `omega/build.rs` the tip holds no feature `cfg` except the four tier gates (`std`, `instrument`, `train`, `alloc`) and `cfg(test)`": omega/src/capability.rs compiled_in (card 89's cfg! lines) and omega/tests/capability.rs take their labels from Config::targets() (card 91) with no per-label cfg gate, no `feature = "cpu"` header and no Engine::, GpuDriver:: or Target:: form; omega/tests/support/shared_path.rs:17,52-68 (its Target struct over Engine and GpuDriver and the cfg(feature = "metal") METAL const) becomes a Config::targets() entry that the C1 and C21 cells pass; omega/tests/training_api.rs:11 keeps only `feature = "train"`; omega/tests/support/mod.rs (capability.rs mounts it) loses its `feature = "metal-attn-variants"` gate at :354 to card 117, which this card requires; git grep -hE with the acceptance.sh:46 alternation over omega/tests and omega/src/capability.rs prints 0 lines and the capability line is unchanged on both hosts.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0 (consumer rewrites replace lines one for one).
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.

@@ -52,7 +52,7 @@ Card 118 adds TrainingProgram to Request; Card 120 rewrites the root-re-export c
 - removed: 3,964 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 900 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 384
-- omega/ lines after this slice: 307,005 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,303
+- omega/ lines after this slice: 307,005 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,303 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

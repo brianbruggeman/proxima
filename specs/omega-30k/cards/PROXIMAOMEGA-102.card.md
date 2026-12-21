@@ -6,7 +6,7 @@ kind: task
 title: msl in-module tests and all msl golden text retire against ledgered properties
 goal: PROXIMAOMEGA-88 O1 (33,745 lines leave)
 criteria: O1, O3
-requires: PROXIMAOMEGA-89
+requires: PROXIMAOMEGA-89, PROXIMAOMEGA-101
 artifacts:
   - delete omega/examples/record_attn_goldens.rs 83 (its omega::msl::attn_golden_tests import, omega/examples/record_attn_goldens.rs:15, would not compile after the module goes; ledger row C10; S24 no longer counts it) and the 25,685 test-named lines in omega/src/msl (tests.rs 14,938, attn_rows_tests 3,692, layout_render_tests 1,204, {elementwise,leaf,reduce}_golden_tests.rs, ...)
   - delete msl/{contraction_pin,encode,tiled_key}_golden.txt 4,952 and omega/src/msl_{elementwise,leaf,reduce}_golden/ (40 files, 3,025 lines)
@@ -14,7 +14,7 @@ artifacts:
 ac:
   - (a) git ls-files omega/src/msl | grep -cE 'tests|golden' prints 0.
   - (b) git ls-files omega/src | grep -cE '^omega/src/msl_[a-z]+_golden/' prints 0 (base 40).
-  - (c) Mac capability line metal=20; pattern A 2,457 or less.
+  - (c) Mac capability line metal=20; pattern A 2,457 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
@@ -43,7 +43,7 @@ Slice S14 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SP
 - removed: 33,745 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 223,927 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 2,457
+- omega/ lines after this slice: 223,927 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 2,457 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 

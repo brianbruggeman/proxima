@@ -49,7 +49,7 @@ Slice S8 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPE
 - removed: 167 (measured at base 86351f7bc unless TASKS marks it derived)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
-- omega/ lines after this slice: 292,338 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,156
+- omega/ lines after this slice: 292,338 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 3,156 outside the capability.rs pair (card 121 removes its gates)
 
 ## Slice text from TASKS.md (rows kept, owned items, behaviour to keep)
 
