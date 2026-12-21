@@ -838,3 +838,7 @@ required-features = ["std", "cuda"]
 [[example]]
 name = "q8_0_flat_gate"
 required-features = ["metal", "instrument"]
+
+[[test]]
+name = "capability"
+required-features = ["std", "cpu"]
