@@ -1,0 +1,114 @@
+{
+  "verdict": "NO",
+  "rows_checked": 230,
+  "findings": [
+    {
+      "row": "X1 (owner-trace.tsv:205)",
+      "defect": "The owner text is not verbatim. It silently drops the Pipe type parameters and uses no ... marker.",
+      "evidence": "SPEC.md:87 reads \"returning an opaque `impl Pipe<In = X, Out = Y, Err = Error>` (RPITIT; no public type per verb)\". The trace has \"returning an opaque impl Pipe (RPITIT; no public type per verb)\". The card side passes: PROXIMAOMEGA-92.card.md:11 carries it.",
+      "fix": "Quote SPEC.md:87 exactly, or mark the cut with ..."
+    },
+    {
+      "row": "X2 (owner-trace.tsv:206-207)",
+      "defect": "The owner text is the writer's prose summary of the code block, not owner text. \"open is sync and returns Result<Device, Error>; facts returns &Executes; lower and render are separate pipes; ...\" appears nowhere in SPEC.md:91-97.",
+      "evidence": "SPEC.md:91-97 is a rust block of signatures, for example `pub fn open(config: &Config) -> Result<Device, Error>;        // sync; ...`. The card side passes: 92.card.md:25 (f2) and 93.card.md:11 carry the signatures.",
+      "fix": "Quote the signature lines verbatim, one row per verb or one row with ... between them."
+    },
+    {
+      "row": "X4 (owner-trace.tsv:209)",
+      "defect": "The owner text is not verbatim. It drops the cite between \"flags\" and \"become\" with no ... marker.",
+      "evidence": "SPEC.md:107 reads \"three configs and the `metal-*` flags (`Cargo.toml:15-459`) become one `Settings` struct (skill `conflag`)\". The trace omits \"(Cargo.toml:15-459)\". The card side passes at 91.card.md:11.",
+      "fix": "Restore the parenthetical or insert ..."
+    },
+    {
+      "row": "X6 (owner-trace.tsv:211)",
+      "defect": "The owner text is not verbatim. It drops the wrapper line list with no ... marker.",
+      "evidence": "SPEC.md:109 reads \"the seven `execute_*` wrappers (`:2060,2076,2090,3135,3165,3197,3225`) collapse into it\". The trace has \"the seven execute_* wrappers collapse into it\". The card side passes at 92.card.md:12.",
+      "fix": "Restore the parenthetical or insert ..."
+    },
+    {
+      "row": "X7 (owner-trace.tsv:212)",
+      "defect": "Two defects. (1) The owner text joins table column 1, a colon and column 3 into a sentence the owner never wrote. (2) The card line does not carry the owner's form: it makes Launch a member of the Rendered union and never names Lowered.",
+      "evidence": "SPEC.md:110 is a table row: \"| `Lowered`, `Rendered`, `Launch` | ... | the union of the three kernel structs; a leaf fills the fields its dialect has |\". PROXIMAOMEGA-94.card.md:12 reads \"Rendered is the union of Kernel (...), CudaKernel (...), WgslKernel (...) and Launch, the grid and launch spec: all are the union of the three kernel structs\". Lowered is absent from that line.",
+      "fix": "Quote only the requirement cell. Edit 94:12 so Lowered, Rendered and Launch are each named as the owner names them, with Launch separate from Rendered."
+    },
+    {
+      "row": "X12 (owner-trace.tsv:217)",
+      "defect": "Two defects. (1) The owner text drops \"(today's Metal, CUDA text and probe functions)\" with no ... marker. (2) The cited card line is a goal line that carries only \"reached only through Device\". It omits \"stay inside leaf modules\", says Device where the owner says \"Device verbs\", and has no check.",
+      "evidence": "SPEC.md:116 reads \"Backend-specific free functions (today's Metal, CUDA text and probe functions) stay inside leaf modules and are reached only through `Device` verbs\". PROXIMAOMEGA-95.card.md:7 reads \"goal: PROXIMAOMEGA-88 O4 (one api; backend free functions reached only through Device)\".",
+      "fix": "Quote verbatim or with .... Cite or add an artifact or ac line, in card 95 or 114, that keeps backend free functions inside leaf modules and reaches them only through Device verbs."
+    },
+    {
+      "row": "X14 (owner-trace.tsv:219)",
+      "defect": "Two defects. (1) The owner text drops \"(`backend.rs:116,2892`)\" with no ... marker. (2) The card line carries only \"omega adds no CPU kernels\". It omits \"and moves none (O2)\" and \"The CPU leaf is Executes::CPU over the proxima-tensor evaluator\".",
+      "evidence": "SPEC.md:116 reads \"The CPU leaf is `Executes::CPU` over the `proxima-tensor` evaluator (`backend.rs:116,2892`); omega adds no CPU kernels and moves none (O2).\" PROXIMAOMEGA-98.card.md:13 reads \"omega adds no CPU kernels (backend.rs:116,2892 route to proxima_tensor::cpu)\".",
+      "fix": "Quote verbatim. Extend 98:13, or cite another line, to carry Executes::CPU as the CPU leaf and \"moves none\"."
+    },
+    {
+      "row": "X18 (owner-trace.tsv:224-225)",
+      "defect": "The owner text is not verbatim. With no ... marker it drops \"the 7 non-`metal-` variant features (cached-attention-streaming, ...)\" and the \"(msl/emit_knobs.rs:35,59,65)\" cite. Without ..., the quote reads as if only the metal-* features and EmitKnobs become Config or Executes values.",
+      "evidence": "SPEC.md:122 reads \"The 18 `metal-*` features, the 7 non-`metal-` variant features (...) and `EmitKnobs.packed_rows`, `packed_k_split`, `ReductionLiteral` (`msl/emit_knobs.rs:35,59,65`) become `Config` or `Executes` values whose default makes the path degenerate.\" The card side passes at 117.card.md:17 and 104.card.md:12.",
+      "fix": "Quote the full sentence, or mark both cuts with ... and point to D5.1 (117:23) for the seven features."
+    },
+    {
+      "row": "X19 (owner-trace.tsv:226)",
+      "defect": "The owner text is not verbatim. It drops both parentheticals with no ... marker.",
+      "evidence": "SPEC.md:122 reads \"No format is picked by name (AGENTS.md \\\"Non-negotiable\\\"); formats ride the bound operand slot (`proxima-tensor/src/bind/leaf_formats.rs:65`).\" The card side passes at 104.card.md:15 (a2).",
+      "fix": "Restore the parentheticals or insert ..."
+    },
+    {
+      "row": "X21 (owner-trace.tsv:228)",
+      "defect": "The owner text is reworded. The source quote uses semicolons and its own ...; the trace replaces them with commas and adds \"and\". The first sentence also quotes another plan, specs/proxnum-775-backend-last/TASKS.md:95; the owner's own sentence is only \"The Size stage proves it by code.\"",
+      "evidence": "SPEC.md:85 reads \"infer, bind and lower are transform pipes; ... cache is an `and_then` around lower and render; driver.run is a sink. Not yet proven by code.\" ... \"The Size stage proves it by code.\" The trace has \"infer, bind and lower are transform pipes, cache is an and_then around lower and render, and driver.run is a sink. The Size stage proves it by code.\" The card side passes at 93.card.md:11.",
+      "fix": "Quote the SPEC.md:85 text exactly, with its ..., or quote only \"The Size stage proves it by code.\""
+    },
+    {
+      "row": "X22 (owner-trace.tsv:229-230)",
+      "defect": "The owner text is not verbatim. \"measured by: \" does not appear on the cited line, and the quote drops \"SPEC §6 pattern counts zero,\".",
+      "evidence": "PROXIMAOMEGA-88.card.md:30 cell reads \"SPEC §6 pattern counts zero, <= 200 items, <= 3 re-export statements, <= 8 public modules\". The card side passes at 114.card.md:17 and :21.",
+      "fix": "Quote the cell text exactly, without the added \"measured by:\" label."
+    },
+    {
+      "row": "C20.2 (owner-trace.tsv:93)",
+      "defect": "The cited card line does not carry the owner's form. The owner says TrainingProgram is a Request program. 118:11 makes it \"a TrainingProgram variant of Request\", but Request is one struct (SPEC.md:108), not an enum.",
+      "evidence": "SPEC.md:75 spoken-as reads \"`TrainingProgram` as a `Request` program\". PROXIMAOMEGA-118.card.md:11 reads \"spoken as Config.train and a TrainingProgram variant of Request\". The owner form does appear at 118.card.md:6 (title) and :41.",
+      "fix": "Change 118:11 to \"TrainingProgram as a Request program\", or cite 118:15, which reads \"Request carrying TrainingProgram\"."
+    },
+    {
+      "row": "D3.2 (owner-trace.tsv:117)",
+      "defect": "The appended text attaches to the wrong subject. \"and its body lives in leaf/\" was added at the end of the line, after the cuda_refit_counters and cuda_kernel_identities clause, so it reads as their body, not as the body of alloc_over.",
+      "evidence": "PROXIMAOMEGA-95.card.md:15 reads \"allocate_placed_buffer_over stays an unsafe constructor device.alloc_over() (arch_data_baseline.rs:2349); cuda_refit_counters [u64; 5] and cuda_kernel_identities Option<Vec<String>> stay per plan and typed (D3b) and its body lives in leaf/ (SPEC.md:262)\". SPEC.md:262 reads \"`allocate_placed_buffer_over` stays an unsafe constructor, `device.alloc_over()`, body in `leaf/`\".",
+      "fix": "Move \"body in leaf/\" right after \"device.alloc_over()\" on 95:15, or start the appended clause with \"alloc_over's body lives in leaf/\"."
+    },
+    {
+      "row": "D10.4 (owner-trace.tsv:151)",
+      "defect": "The cited card line does not carry the requirement. The trace's own how column admits it is \"met by SPEC rev 8 itself\".",
+      "evidence": "SPEC.md:269 reads \"the cites of r5 #10 are corrected in section 3 and `surface-tip.txt`\". PROXIMAOMEGA-123.card.md:16 reads \"every row of surface-tip.txt resolves to a pub item in omega/src ... and git grep -nE 'omega::owner_config' ... exits 1\". That line says nothing about r5 #10 cites.",
+      "fix": "Cite a card line that checks the corrected cites in section 3 and surface-tip.txt, or add an ac that does. Otherwise mark the row as met by the SPEC text and give no card line."
+    },
+    {
+      "row": "RD1 (owner-trace.tsv:165)",
+      "defect": "Partly carried. The cited line carries \"C14 75\" and the seven Command mappings. \"C11 29\" is carried only by read-only card 89 (PROXIMAOMEGA-89.card.md:20). No line in cards 90-128 carries it, and no trace row covers \"The extra exclusion is the numeric Codec re-export found in R7.\"",
+      "evidence": "reviews/README.md:7 reads \"The regenerated scan has 729 keys, C14 75, C11 29 and 67 exclusions. The extra exclusion is the numeric Codec re-export found in R7.\" PROXIMAOMEGA-96.card.md:22 carries UNMAPPED=0, C14 75 and Command grep 7. 116.card.md:12 carries 729 and the 67 NOT-OMEGA keys. git grep \"C11 29\" over cards/ hits only 89.card.md:20.",
+      "fix": "Add rows for 729 keys and 67 exclusions citing 116:12. Add \"C11 29\" and the Codec exclusion to the closest card in 90-128 (for example 96:22's tally, or 120:16 for Codec), then cite them."
+    },
+    {
+      "row": "RD3 (owner-trace.tsv:168)",
+      "defect": "Partly carried. The cited line carries only the first sentence, leaf-cuda and leaf-hip on Versailles. \"S1 uses the base driver feature until S27 renames it\" has no row.",
+      "evidence": "reviews/README.md:9 reads \"O3 enables leaf-cuda and leaf-hip on Versailles. S1 uses the base driver feature until S27 renames it.\" PROXIMAOMEGA-115.card.md:32 carries the leaf-cuda and leaf-hip features only. Lines that would carry the second sentence exist but are not cited: 105.card.md:23 and 107.card.md:20 (cuda-driver before S27) and 115.card.md:66 (\":101 to leaf-cuda\").",
+      "fix": "Add an RD3 row that cites a card line for using the base driver feature until S27 renames it, for example 115:66 for the rename, plus a pre-S27 card line that uses cuda-driver."
+    },
+    {
+      "row": "D16.1 (owner-trace.tsv:160)",
+      "defect": "Partly carried. 119:15 names the struct-literal scan only as card 89's input. It does not carry \"`scan.sh` gains a struct-literal scan\" or \"tracked separately from the frozen five scans\". That requirement falls to card 89 (TASKS.md:50, S1 owns D16), so by the rule it must go to the closest card in 90-128.",
+      "evidence": "SPEC.md:275 reads \"`scan.sh` gains a struct-literal scan (...), tracked separately from the frozen five scans\". PROXIMAOMEGA-119.card.md:15 reads \"one row per (omega struct, field) the card 89 struct-literal scan reports, with the Request field, Config field or capability row that carries it\".",
+      "fix": "Add to 119 (or 116) an ac saying the struct-literal scan is a scan.sh rule tracked separately from the frozen five, for example that the base five-scan tally is unchanged, and cite it."
+    },
+    {
+      "row": "X16 (owner-trace.tsv:221-222)",
+      "defect": "Partly carried. Neither cited line carries \"It includes the four capability items\" or the inventory breakdown (63 types, 120 methods including 40 Device verbs, 10 free functions and 7 constants). 114:21 carries <= 200, and 96:11 carries the 17 C14 items and the file total of 200.",
+      "evidence": "SPEC.md:120 reads \"The proposed inventory has 200 items (63 types, 120 methods including 40 Device verbs, 10 free functions and 7 constants). It includes the four capability items and 17 owner items in S8.\" git grep \"four capability|capability items\" over cards/ returns no hit.",
+      "fix": "Add the four capability items, and the kind counts if the owner means them to be checked, to 96:11 or 114:21 (surface-tip.txt's own count awk prints per-kind totals), then cite that line."
+    }
+  ]
+}

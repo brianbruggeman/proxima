@@ -1,0 +1,12 @@
+{
+  "verdict": "NO",
+  "checked_cites": 33,
+  "findings": [
+    {
+      "section": "PROXIMAOMEGA-114.card.md:19 ac (d) and PROXIMAOMEGA-115.card.md:27 ac (h), repeat rule (score b)",
+      "defect": "The repeat rule the writer added can be read two ways, so different writers would fill O5-base.tsv and O5-tip.tsv with different values. Both cards say a slowdown within 5% 'is repeated once with alternating runs, base, tip, base, tip', then say 'the repeated base and tip rows for each slowed key replace that key's rows' and 'each file keeps 48 rows'. Reading 1: base, tip, base, tip is the repeat itself. That gives two base run directories and two tip run directories per slowed key, but each file holds one row per key, and nothing says which run, or what combination of runs, becomes that row. Reading 2: the sequence includes the first measurement, so the repeat is one base run and one tip run. SPEC.md:225 says only 'repeat once with alternating base and tip runs, then apply the same comparison'. The cards also do not list O5-base.tsv as an artifact, although the rule rewrites it, and they do not say that the base runs use the 86351f7bc binaries (card 90:51).",
+      "evidence": "PROXIMAOMEGA-114.card.md:19 and PROXIMAOMEGA-115.card.md:27 have the same text: 'repeated once with alternating runs, base, tip, base, tip ... the repeated base and tip rows for each slowed key replace that key's rows in O5-base.tsv and O5-tip.tsv, and each file keeps 48 rows'. O5-reduce.sh 'reads one run directory's raw.tsv' (PROXIMAOMEGA-90.card.md:12). O5-compare.sh:13 fails a duplicate key and :24 requires exactly 48 rows per file, so only one row per side can enter the file. In the 114 artifacts (card 114:13-14), O5-tip.tsv is the only O5 file listed; card 115:16-22 lists no O5 file at all. SPEC.md:225: 'For a slowdown within 5% repeat once with alternating base and tip runs, then apply the same comparison.'",
+      "fix": "In both cards, name the replacement rows exactly. Either (1) the repeat is one base run at 86351f7bc, then one tip run, on the same host, and the O5-reduce.sh row of each run replaces that key's row; or (2) keep base, tip, base, tip and say how the two run directories per side reduce to one row (for example, the second base and second tip run, or the median over the six pooled rounds). Add 'O5-base.tsv (slowed keys' rows replaced by the repeat)' to the artifacts of 114 and 115, and state that the base runs use the 86351f7bc binaries from card 90 and are rebuilt if they were reaped."
+    }
+  ]
+}
