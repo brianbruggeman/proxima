@@ -1,6 +1,6 @@
 # proxima vs tokio-postgres
 
-Counterpart: `proxima-pgwire`, the PostgreSQL wire facade over the sans-IO codec and session FSM in `proxima-protocols::pgwire_codec`. It is mostly a server: the SQL engine is a user-supplied `QueryRequest -> PgReply` pipe, not a database. It also has a small client (`PgClient`, `PgwireClientUpstream`). Incumbent: tokio-postgres 0.7.18 (`./Cargo.lock:6853-6854`; workspace dependency `./Cargo.toml:239`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/tokio-postgres-0.7.18`, cited as `tokio-postgres-0.7.18/`). tokio-postgres is "an asynchronous, pipelined, PostgreSQL client" (`tokio-postgres-0.7.18/src/lib.rs:1`) and nothing else, so the roles overlap only on the client half.
+Counterpart: `proxima-pgwire`, the PostgreSQL wire facade over the sans-IO codec and session FSM in `proxima-protocols::pgwire_codec`. It is mostly a server: the SQL engine is a user-supplied `QueryRequest -> PgReply` pipe, not a database. It also has a small client (`PgClient`, `PgwireClientUpstream`). Incumbent: tokio-postgres 0.7.18 (`./Cargo.lock:6874-6875`; workspace dependency `./Cargo.toml:239`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/tokio-postgres-0.7.18`, cited as `tokio-postgres-0.7.18/`). tokio-postgres is "an asynchronous, pipelined, PostgreSQL client" (`tokio-postgres-0.7.18/src/lib.rs:1`) and nothing else, so the roles overlap only on the client half.
 
 Status: not measured. There is no client-vs-client bench. The codec bench's incumbent arm is the `pgwire` server-side codec crate 0.28.0 (`./Cargo.lock:3641-3642`, dev-dependency `proxima-protocols/Cargo.toml:395`), not tokio-postgres. `bench_scram_kdf` measures proxima alone.
 
@@ -33,7 +33,7 @@ The listener side is `Listener::builder()`. `.pgwire(query)` is the typed sugar 
 
 ### Connect and query
 
-tokio-postgres connects with `tokio_postgres::connect`, spawns the returned `connection` future on its own task, and queries through the returned `client`. This is the crate's own example, from the locked copy (tokio-postgres 0.7.18, `./Cargo.lock:6853-6854`):
+tokio-postgres connects with `tokio_postgres::connect`, spawns the returned `connection` future on its own task, and queries through the returned `client`. This is the crate's own example, from the locked copy (tokio-postgres 0.7.18, `./Cargo.lock:6874-6875`):
 
 ```rust
 #[tokio::main] // By default, tokio_postgres uses the tokio crate as its runtime.

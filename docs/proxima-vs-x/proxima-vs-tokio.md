@@ -1,6 +1,6 @@
 # proxima vs tokio
 
-Counterpart: `prime` (per-core async runtime: inbox, reactor, executor, timer, background pool) behind the `proxima_runtime::Runtime` trait, plus the `proxima::sync` / `proxima::time` surface that mirrors `tokio::sync` / `tokio::time`. Incumbent: tokio 1.53.3 (`./Cargo.lock:6826-6827`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/tokio-1.53.3`, cited below as `tokio/`).
+Counterpart: `prime` (per-core async runtime: inbox, reactor, executor, timer, background pool) behind the `proxima_runtime::Runtime` trait, plus the `proxima::sync` / `proxima::time` surface that mirrors `tokio::sync` / `tokio::time`. Incumbent: tokio 1.53.3 (`./Cargo.lock:6847-6848`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/tokio-1.53.3`, cited below as `tokio/`).
 
 Status: filled from the Linux run at commit 930bb0fcb18 (2026-12-03, i7-9700K 8 cores, Linux 7.3.5-zen1). The sync, time and blocking-offload rows were filled from the reruns of the same machine and commit (2026-12-04).
 
@@ -8,7 +8,7 @@ Status: filled from the Linux run at commit 930bb0fcb18 (2026-12-03, i7-9700K 8 
 
 Five jobs people use tokio for: run an `async fn main` service, spawn tasks and join them, pass values over a channel, bound work with a timer, and keep existing tokio code running when the runtime underneath is proxima's. Each job shows tokio's idiomatic code, then proxima's, then what to know before swapping.
 
-How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. tokio blocks are the doc-comment examples in the locked registry copy (`tokio-1.53.3`, `./Cargo.lock:6826-6827`), with the `//!` or `///` markers stripped and the doctest's hidden `# ` lines omitted. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or its `[[example]]` / `[[test]]` `required-features` entry.
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. tokio blocks are the doc-comment examples in the locked registry copy (`tokio-1.53.3`, `./Cargo.lock:6847-6848`), with the `//!` or `///` markers stripped and the doctest's hidden `# ` lines omitted. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or its `[[example]]` / `[[test]]` `required-features` entry.
 
 ### Run an `async fn main` service
 

@@ -4,14 +4,14 @@ Counterpart: the `Pipe` trait in proxima-primitives (`In -> Result<Out, Err>`,
 async) and the combinators and patterns built on it in proxima-primitives and
 proxima-patterns. Incumbent: tower 0.5.3, `tower-service` 0.3.3, `tower-layer`
 0.3.3, read from `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/`
-(a 0.5.2 copy is also there; 0.5.3 is the one in `./Cargo.lock:7070-7071`).
+(a 0.5.2 copy is also there; 0.5.3 is the one in `./Cargo.lock:7091-7092`).
 
 tower is a direct dependency of one proxima manifest, as a dev-dependency of
 `proxima-primitives` with features `util` and `timeout`
-(`proxima-primitives/Cargo.toml:215`; `./Cargo.lock:5109`), added for the
+(`proxima-primitives/Cargo.toml:215`; `./Cargo.lock:5117`), added for the
 compare bench below. Everywhere else it is in `./Cargo.lock` only
 transitively, through `axum` (`./Cargo.lock:462`), `tonic`
-(`./Cargo.lock:7052`) and `reqwest` (`./Cargo.lock:5917`). `grep -rn '^tower'
+(`./Cargo.lock:7073`) and `reqwest` (`./Cargo.lock:5938`). `grep -rn '^tower'
 --include=Cargo.toml .` over the workspace (excluding `.wt/`, `target/`) finds
 that one manifest entry.
 

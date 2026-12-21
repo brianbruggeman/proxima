@@ -228,8 +228,8 @@ Adds:
 ## Answer table
 
 Incumbent versions from `Cargo.lock`: h3 0.0.8 (`./Cargo.lock:2075-2076`), h3-quinn 0.0.10
-(`./Cargo.lock:2089-2090`), quinn 0.11.11 (`./Cargo.lock:5572-5573`), quinn-proto 0.11.16
-(`./Cargo.lock:5593-5594`). Registry copies under `<cargo registry src>/*/`. Workspace
+(`./Cargo.lock:2089-2090`), quinn 0.11.11 (`./Cargo.lock:5585-5586`), quinn-proto 0.11.16
+(`./Cargo.lock:5606-5607`). Registry copies under `<cargo registry src>/*/`. Workspace
 requirements: `./Cargo.toml:170,171,210`.
 
 | question | proxima | incumbent |
