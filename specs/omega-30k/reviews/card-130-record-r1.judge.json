@@ -1,0 +1,60 @@
+{
+  "verdict": "NO",
+  "prior": [],
+  "findings": [
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:17 (ac (a))",
+      "defect": "The filter `-E 'test(wait)'` passes without the new test. Another test name already contains `wait`, so `N >= 1` is met at HEAD. The unfiltered run is stated as 146 tests, but with the new test it prints 147.",
+      "evidence": "In cargo-val's help (strings in ~/.cargo/bin/cargo-val), `test()` with plain text is a contains match, and `--example` and `-E` are accepted. Only one of the 146 `#[test]` functions (all after kv_scoreboard.rs:4838) has `wait` in its name: `gate_gives_up_at_the_wait_limit_naming_the_busy_process` at kv_scoreboard.rs:5315. So the ac (a) command prints `SUMMARY  passed=1 failed=0` whether or not the new test exists, or whatever it is named. The card names no test, so 'the new test among them' cannot be checked.",
+      "fix": "Give the test a name in the card with a unique substring, such as `readiness_wait_ends_when_the_server_exits`. Filter on it (`test(readiness_wait)`) and expect exactly `passed=1 failed=0`. State the unfiltered result as `SUMMARY  passed=147 failed=0 ignored=0`."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:14 (formatting artifact)",
+      "defect": "The prescribed `rustfmt +nightly ... --file-lines '[...]'` command has no file path argument. Run as written, it formats nothing and exits 0.",
+      "evidence": "I copied HEAD to ~/.cache/proxima-onnx/proximaomega-130/scratch/judge-r1/kv_noarg.rs and ran the card's form with stdin from /dev/null and no path argument. It printed `Warning: Extra file listed in file_lines option '.../kv_noarg.rs'`, exited 0, and `cmp` shows the file unchanged. From a terminal it waits on stdin. With the path added (kv_fl.rs, range [2257,2310]) it gives `25 6`, and every hunk falls inside 2257-2310 (2260, 2271, 2287, 2301, 2309).",
+      "fix": "Put the path after the JSON: `... --file-lines '[{\"file\":\"proxima-model-interop/examples/kv_scoreboard.rs\",\"range\":[A,B]}, ...]' proxima-model-interop/examples/kv_scoreboard.rs`."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:13 (invariant: 'the same stop')",
+      "defect": "Once the new wait's `try_wait` has reaped the `/usr/bin/time` child, the unchanged `stop` still sends SIGTERM to a pid or process group that has already exited. The card keeps `stop` as it is and says nothing about this.",
+      "evidence": "std caches the status. Child::try_wait (std sys/process/unix/unix.rs:1050-1053) and wait (:1035) both return it, so in `stop` the grace loop (:2279) and the SIGKILL check (:2283) see Some: no SIGKILL is sent, and :2287 returns time's exit code (1, the same as today's rows). But :2277 calls `libc::kill(target, SIGTERM)` unconditionally on `signal_target` (:2270-2272). That target is either the pgrep'd server pid, which time reaped at 0.26 s, or `-timer pid`, a group whose leader this card's wait has just reaped. Today the timer stays a zombie until `stop`, so its pgid cannot be recycled; after the fix it can. std refuses exactly this case (unix.rs:1005-1011 and :1020-1023 return Ok when the status is cached) because the pid can be recycled. Both callers bind `let server` (:2301, :3816). They need `let mut server` for a `&mut self` wait. The closure called on the spot (:2303-2313) then compiles, and its borrow ends before `server.stop()` at :2314.",
+      "fix": "Add to the invariant: `stop` sends no signal when `self.timer.try_wait()` already returns Some, one guard before :2277 that mirrors std's send_signal. Also say that both callers bind `let mut server`."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:18 (ac (b))",
+      "defect": "ac (b) asks for raw.jsonl 'whose llama note names the exit', but raw.jsonl run records have no note field. The note is written only to raw.tsv and stdout.",
+      "evidence": "`jq -c 'select(.arm==\"llama.cpp\")|keys'` on ~/.cache/proxima-onnx/proximaomega-90/runs/O5-mac-flint-86351f7-F32/raw.jsonl lists admitted…timings with no note. The note is raw.tsv's `note` column (column 52), set at kv_scoreboard.rs:3057-3058 and printed at :3065. Card 90's F32 raw.tsv llama rows read `; llama-server: never became healthy`. The 5 s part can be checked: the llama records run 11:35:39.209949→11:38:39.477232, 11:40:40→11:43:40 and 11:48:06→11:51:06 (about 180.27-180.34 s each). That is about 0.3 s of spawn and stop on top of the 180 s wait, so under 5 s is reachable. The keys are the same for proxima and llama records, so 'same fields' can be checked with jq keys.",
+      "fix": "Check the note in raw.tsv: the `note` column of each llama row names the exit, not `never became healthy`. Keep the 5 s and same-fields checks on raw.jsonl."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:19 (ac (c))",
+      "defect": "ac (c) cannot tell a range format from a reflow. Its first half passes any reflow, and its second half gives no number to compare against.",
+      "evidence": "A whole-file rustfmt of HEAD gives 0 `Diff in` hunks, which passes 'at most 401'. Scratch kv_whole.rs gives numstat `3445 763` with both stable 1.11.0 and nightly 1.13.0, and the two outputs are byte-identical. A wider range such as :2190-2330 also passes, because it only clears the hunks at 2210, 2228, 2241, 2257, 2268, 2284, 2298 and 2306. 'is the card's own change only' is a judgement with no count. I reproduced 401 at HEAD (check_head.txt). Formatting :2257-2310 brings it to 396.",
+      "fix": "Make the check mechanical. Every `@@` old range in `git diff -U0 <card base> HEAD -- proxima-model-interop/examples/kv_scoreboard.rs` must lie inside wait_ready (:2257-2267), run_llama (:2300-2313), run_llama_stage (:3814-3822) or the new test. Each base `Diff in` line outside those ranges must still be reported, shifted, after the change."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:14 and owner-trace.tsv X31",
+      "defect": "The card misreads AGENTS.md:95 and presents a departure from the owner's rule as the rule. AGENTS.md:95 formats each changed path whole, and :96 forbids only `cargo fmt -p`, which reflows untouched files. Neither says 'forbids reflowing untouched code'. Formatting only line ranges with nightly `--file-lines` departs from the owner's `rustfmt ... <paths>`, and O2 forces that departure (+2,682).",
+      "evidence": "AGENTS.md:95 reads: 'Format the paths the card changed (`rustfmt --edition 2024 --config skip_children=true <paths>`);'. :96 reads: '`cargo fmt -p <crate>` reflows untouched files ...'. Card 90 labels its own departures from owner text as the owner's call (PROXIMAOMEGA-90.card.md:15, :21).",
+      "fix": "Label it as a departure: AGENTS.md:95 would reflow the whole file (+3,445 -763), which breaks O2. The card therefore formats its changed ranges only, and amending AGENTS.md:95 is the owner's call. Word X31 to match."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-91.card.md:28 (ac (s) feature-cfg grep)",
+      "defect": "The grep misses a mixed gate. `grep -vE` drops any line that names a tier gate, so `#[cfg(all(feature = \"std\", feature = \"cuda-driver\"))]` on the moved struct prints nothing and passes the check.",
+      "evidence": "I put that line in scratch judge-r1/mixed.txt. The card's pipeline prints nothing on it. The `-o` form below prints `feature = \"cuda-driver\"`. At HEAD both forms print nothing (rc 1 1), so the base claim 'none at base' holds. Card 91 stays at 60 lines. Owner-trace C15.1 and C15.b still find 'C15 numeric-config' and 'C15 cell' on 91:28, and X4 still finds 'one Settings struct, skill conflag' on 91:11. SPEC.md:69 (C14 OwnerConfig), :107 (Config folds OwnerConfig) and :116 (the four tier gates outside leaf, ffi and build.rs) are read correctly.",
+      "fix": "Use `git grep -ho 'feature = \"[^\"]*\"' -- omega/src/config.rs | grep -vxE 'feature = \"(std|instrument|train|alloc)\"'`, which should print nothing."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:12",
+      "defect": "The arithmetic is wrong. 7 llama rows x 180 s plus a 30 s hold on each of 14 rows comes to 1,680 s, which is under the 1,700 s cap. So the llama waits and holds do not 'pass the 1700 s cap before any proxima row runs'. The 7 proxima rows on top of them do.",
+      "evidence": "7 x 180 + 14 x 30 = 1,680 s, with DEFAULT_HOLD_SECS 30 at kv_scoreboard.rs:122. The proxima records in card 90's F32 raw.jsonl ran 21.2 s, 12.4 s and 28.4 s. The 14 rows are 2 warm-ups (run_warmups :3085-3103) plus 3 rounds x 2 prompts x 2 engines.",
+      "fix": "Say that the llama waits and holds take 1,680 s of the 1,700 s cap, so the 7 proxima rows push the command past it."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-91.card.md:11 (bon-drop reason)",
+      "defect": "The card cites surface-tip.txt:31 for 'sets the fields by struct literal', but that row does not say it.",
+      "evidence": "surface-tip.txt:31 reads `OwnerConfig|T|C14|unchanged value type`. The struct-literal rewrite of the one consumer builder call is card 123's (PROXIMAOMEGA-123.card.md:12, plan :28, paths-base.txt:718 `OwnerConfig::builder`). The rest of the reason checks out: Cargo.toml:229 `\"dep:bon\"` and :495 match, `git grep -nw bon` shows OwnerConfig is bon's only user, and under `std` conflaguration and serde are present (Cargo.toml:22).",
+      "fix": "Cite PROXIMAOMEGA-123.card.md:12 for the struct literal. Cite surface-tip.txt:31 and :131 only for 'the builder has no tip row'."
+    }
+  ]
+}

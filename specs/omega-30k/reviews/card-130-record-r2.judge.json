@@ -1,0 +1,76 @@
+{
+  "verdict": "NO",
+  "prior": [
+    {
+      "finding": "r1 #1 ac (a): the filter `test(wait)` passes without the new test, and the unfiltered count is wrong",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:15 names the test `readiness_wait_ends_when_the_server_exits`. :17 filters `-E 'test(readiness_wait)'` and expects exactly `SUMMARY  passed=1 failed=0`. The cargo-val binary's strings say 'contains for test()'. At HEAD, grep finds no fn with `readiness_wait` in its name: the only test with wait in its name is kv_scoreboard.rs:5315, and wait_ready :2257 is not a test. So the filter matches only the named test. The unfiltered run is now stated as one more than at the card base, with 146 `#[test]` at HEAD and 0 `#[ignore]`."
+    },
+    {
+      "finding": "r1 #2 the `--file-lines` command has no path argument",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:14 now ends the command with `proxima-model-interop/examples/kv_scoreboard.rs` and says the path is required."
+    },
+    {
+      "finding": "r1 #3 stop signals a reaped child; callers need `let mut server`",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:13 says stop sends no signal once `self.timer.try_wait()` returns Some, and that both callers bind `let mut server` (:2301, :3816). The guard is sound. `stop(mut self)` (:2274) can call try_wait. In std unix.rs:1035 and :1051, wait and try_wait return the cached status, so the grace loop :2279 and the SIGKILL check :2283 see Some and :2287 returns the same code. TimedServer has no Drop impl; the only `impl Drop` in the file is :4037, for LlamaVocabModel. So nothing else is signalled after a reap. (The line cost of `let mut` is a new finding below.)"
+    },
+    {
+      "finding": "r1 #4 ac (b): raw.jsonl has no note field",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:18 now reads the note from raw.tsv's `note` column (52, set at :3057-3058). The code matches: kv_scoreboard.rs:3057-3058 `row.note = format!(\"{}; {error}\", row.note)`. Keys are compared with `jq -c keys`."
+    },
+    {
+      "finding": "r1 #5 ac (c) cannot tell a range format from a reflow",
+      "resolved": false,
+      "evidence": "PROXIMAOMEGA-130.card.md:19 is now mechanical, but it is wrong both ways. It goes red on the card's own required change, because rustfmt's `Diff in` header sits 3 context lines above the changed line. It goes green on a +1,347 -276 reflow of the test module, because the whole module (:4838 on) is allowed. Both are findings below."
+    },
+    {
+      "finding": "r1 #6 the card misreads AGENTS.md:95",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:14 now reads 'formatting, a departure from AGENTS.md:95 ... Amending AGENTS.md:95 ... is the owner's call'. owner-trace.tsv row 316 (X31) quotes AGENTS.md:95 word for word and calls it a labelled departure."
+    },
+    {
+      "finding": "r1 #7 card 91 :28 grep misses a mixed feature gate",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-91.card.md:28 now uses `git grep -hoE 'feature[[:space:]]*=[[:space:]]*\"[^\"]+\"' -- omega/src/config.rs | grep -vE '\"(std|instrument|train|alloc)\"$'`. Run at HEAD, it prints nothing (rc 1 1). On scratch judge-r2/mixed.txt it prints `feature = \"cuda-driver\"`, `feature=\"metal\"` and `feature = \"metal-msl\"`. It matches acceptance.sh:49-52 (the btok/b token check)."
+    },
+    {
+      "finding": "r1 #8 the :12 arithmetic is wrong",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:12 now says 7 x 180 s plus 14 x 30 s (DEFAULT_HOLD_SECS, kv_scoreboard.rs:122) is 1,680 s, and that the 7 proxima rows push past 1,700 s. :38's split case also checks: 2 warm-ups (run_warmups :3087-3103, one per engine) plus 3 rounds x 2 engines is 8 rows, and 4 x 180 + 8 x 30 = 960 s."
+    },
+    {
+      "finding": "r1 #9 card 91 :11 cites the wrong source for the struct literal",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-91.card.md:11 now cites PROXIMAOMEGA-123.card.md:12 for the struct literal, which reads `OwnerConfig { queue_depth: 1, owned_host_bytes: 4, ..OwnerConfig::default() }`. It cites surface-tip.txt rows :31 and :131 for OwnerConfig, with :127 Config::builder and :130 Config::into_builder as the kept builders, and no row names OwnerConfig::builder. All of these match the files. O4 at PROXIMAOMEGA-88.card.md:30 matches too."
+    }
+  ],
+  "findings": [
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:13-14 against ac (d) :20",
+      "defect": "The card requires `let mut server` at :2301 and :3816, and :14 requires formatting each changed hunk. Those two edits alone add a net +20 lines, which is twice ac (d)'s ceiling of +10, before wait_ready, the stop guard or the test add anything. ac (d) cannot pass in the shape the card prescribes. The range [3816,3816] also reflows the untouched signature at :3814, which contradicts :14's claim that nightly 'keeps to the range'.",
+      "evidence": "There is no rustfmt.toml in the repo, so max_width is the default 100. Lines :2301 and :3816 with `mut` are 145 and 106 characters. On the scratch copy judge-r2/kv_mut.rs, I made only those two sed edits and ran the card's nightly `--file-lines` command with ranges [2301,2301] and [3816,3816] and the path. `git diff --no-index --numstat` gives `23 3` (net +20), with hunks `-2301 +2301,8`, `-3814 +3821,7` and `-3816 +3829,8`. On judge-r2/kv_one.rs, the range [3816,3816] alone rewrites `fn run_llama_stage(...)` at :3814 into 7 lines. The budget of +10 comes from PROXIMAOMEGA-123.plan.md:67 (-11 becomes -10).",
+      "fix": "Prescribe a shape that leaves :2301 and :3816 unedited. One option is a readiness check that takes `&self` and does not reap, for example waitid on timer.id() with WEXITED|WNOHANG|WNOWAIT. That also leaves the timer unreaped until `stop`, so stop needs no guard. Another option is a short `let mut server = server;` rebinding line. Then write into the card the net measured on a scratch draft against +10, the test included. Also drop 'keeps to the range' from :14."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:19 (ac (c), second half)",
+      "defect": "The second half fails on the card's own required change. rustfmt's `Diff in <file>:N` header names the first of 3 leading context lines, not the line it changes. Two base hunks whose changed lines lie inside run_llama and run_llama_stage are therefore reported at 2298 and 3811, outside the named ranges (:2300-2313, :3814-3822). The prescribed `let mut` edit, formatted by hunk, clears them, so 'still reported, at its shifted line' is false for a correct change. The rustfmt command in this half also has no path argument, which r1 #2 flagged on :14.",
+      "evidence": "In judge-r2/check_head.txt, the HEAD copy has 401 hunks. Hunk 2298 changes :2301 (`let server = TimedServer::spawn(context.config, ...`). Hunk 3811 changes :3814 and :3816. After the kv_mut.rs edit and range format, check_mut.txt has 399 hunks. 2298 is gone, and 3811 (+7 = 3818) is gone. Hunks outside the change still appear shifted by +7, for example 3794 to 3801 and 3761 to 3768.",
+      "fix": "Key the second half on each base hunk's first `-` line (the header line plus its leading context lines), not on the `Diff in` header line. Name the path in both rustfmt commands, and say that each runs on the base copy and the tip copy of kv_scoreboard.rs."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:19 (ac (c), 'the test module (:4838 on)')",
+      "defect": "Allowing any hunk from :4838 to the end lets a reflow of the whole test module through both halves. That span is 1,951 lines and holds 137 of the 401 base `Diff in` hunks, and none of them is protected by the second half. r1's fix said 'the new test', not the module.",
+      "evidence": "On judge-r2/kv_testmod.rs, I ran nightly `--file-lines` with range [4838,6789] and the path. numstat gives `1347 276`, and `rustfmt --check` drops from 401 to 264 hunks. Every `@@` old range starts at or after 4838, so the first half passes. The 264 hunks left are all outside the ranges and unchanged, so the second half passes too.",
+      "fix": "In the test module, allow only one pure insertion hunk (`@@ -L,0 +M,K @@` with L >= 4838) that holds `readiness_wait_ends_when_the_server_exits`. Keep the module's 137 base hunks under the second half."
+    },
+    {
+      "where": "specs/omega-30k/cards/PROXIMAOMEGA-130.card.md:17 (ac (a), the run without `-E`)",
+      "defect": "ac (a) also asks for 'the same command without `-E`', at the base and after the change. The heavy-command guard refuses that run every time, because it lacks `-- --test-threads 1`. A lander copying it trips the guard, and must run it at both points.",
+      "evidence": "In ~/.claude/hooks/heavy-command-guard, :113 sets needs_serial for `cargo val` on proxima-model-interop. Only a positive `-E` filter clears it (:236), and :333 blocks the run with 'add `-- --test-threads 1`'. While any model process runs, :329 also blocks it. In this session the guard refused `timeout ... cargo val --help` with those two reasons. The filtered `test(readiness_wait)` form is admitted, since :236 counts it as positive-only.",
+      "fix": "Write the unfiltered run as `timeout -k 30s 15m git wt cargo val -p proxima-model-interop --features std --profile gate --example kv_scoreboard --output plain -- --test-threads 1`, run on a quiet box, at the card base and after the change."
+    }
+  ]
+}

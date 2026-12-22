@@ -6,7 +6,7 @@ kind: task
 title: cutover makes the old paths private, uses neutral names, and closes lib.rs at 3 re-exports and 7 modules
 goal: PROXIMAOMEGA-88 O4 (pattern A 0, <= 3 root re-exports, <= 8 public modules)
 criteria: O4, O2, O5
-requires: PROXIMAOMEGA-113, PROXIMAOMEGA-117, PROXIMAOMEGA-118, PROXIMAOMEGA-120, PROXIMAOMEGA-121, PROXIMAOMEGA-122, PROXIMAOMEGA-123, PROXIMAOMEGA-124
+requires: PROXIMAOMEGA-113, PROXIMAOMEGA-117, PROXIMAOMEGA-118, PROXIMAOMEGA-120, PROXIMAOMEGA-121, PROXIMAOMEGA-122, PROXIMAOMEGA-123, PROXIMAOMEGA-124, PROXIMAOMEGA-130 (the llama readiness wait its O5 runs use on both hosts)
 artifacts:
   - omega/src/lib.rs: 7 pub mod (capability, config, device, error, plan, sized, train) and 3 pub use (241 to 121 lines, pattern A 43 to 0)
   - neutral names Snapshot, StageTotals, ResidencyGuard (use lines only)

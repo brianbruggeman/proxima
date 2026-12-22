@@ -1,0 +1,16 @@
+{
+  "record_sha": "719d6e09ff1e059244ba8e1462e908a4f3ec2ec8238da1372a0dee6eec65d347",
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "Tripwire passed: toplevel /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88, branch card/proximaomega-88, HEAD 2d27e7edf40c8849b4d1878ff1e9a0ce74be9c2e. record_sha read the same at the start and at the end of the pass.",
+    "Check (1): against p88-records, 6 of 7 record files are byte-identical and only PROXIMAOMEGA-130.card.md differs (5 added, 5 removed: :13, :16, :20, :21, :28). All 7 live files equal p89-records. The word-level changes are: :13 gains the one sentence on the closure's error type; :16 draft-5 and `47 13`; :20 range :2303-2306, draft-5, 69 and 69, 47 and 47; :21 draft-5, `47 13`, `69 61`; :28 draft-5. No draft-4, `46 12` or `68 60` remains in the live records; the only hits under specs/omega-30k are the round-5 review files triage-p88.json and card-130-record-r5.judge.json, which are history.",
+    "Check (2): the cites land at HEAD. proxima-model-interop/examples/kv_scoreboard.rs:2303 is `let outcome = (|| {`, :2304 the wait_ready(context.port, 180) test, :2305 `return Err(HarnessError::Server(\"never became healthy\".to_owned()));`, :2306 the closing brace; Cargo.toml:81 is `rust-version = \"1.96\"`. kv_scoreboard.rs and Cargo.toml have no uncommitted change.",
+    "Draft-5 figures reproduced on /Users/brianbruggeman/repos/proximaomega-130-work/draft-5: base.rs is identical to HEAD's file; base to w1 `47 13` (+34; test 22, code 12), w1 to final `22 48` (-26), base to final `69 61` (+8). With fresh rustfmt copies under /Users/brianbruggeman/repos/proximaomega-130-work/review-r6/, ac (c)(2) gives 47 and 47 lines for w1 and 69 and 69 for final, cmp clean on both. Every old range of the base-to-final -U0 diff lies in ac (c)(1)'s list, now including `@@ -2303,4 @@`, and the test is one pure insertion at -6788,0.",
+    "Check (3): the new sentence at 130:13 and the widened range at 130:20 are needed details of the readiness wait, which maps to O5 (PROXIMAOMEGA-88.card.md:31). The numbers at 130:16, :21 and :28 map to O2 (PROXIMAOMEGA-88.card.md:28). 130:20's no-reflow check belongs to the labelled departure from AGENTS.md:95 at 130:14.",
+    "Check (4): +34, -26 and +8 agree at 130:16, :21 and TASKS.md:190 (+34, removes 26, +8) and trace X32 (owner-trace.tsv:317: +34, 26 deletions, +8). 130:28 states only +34 and -26, with no net, and does not disagree. X30 lands on 130:19 (ac (b)), X31 on 130:14, X32 on 130:21 (ac (d)). owner-trace.tsv has 317 rows, all with 6 tab-separated fields. The O2 trailer command prints `11 -11` at HEAD, as :16 and :21 say.",
+    "Check (5): git diff HEAD over the eight owner files is empty.",
+    "PROXIMAOMEGA-130.writer-1.md agrees with the card: :11 names :2303 and the same annotated closure while :2304-2306 names only the branch that folds, as 130:13 does; :13 cites draft-5/w1.rs `47 13`, +34. writer-2.md, land-runner-1.md and PROXIMAOMEGA-90.plan.md name no draft directory and no :2304 range, so nothing there went stale.",
+    "Unverified: the drafts are uncompiled, so the claim that :2305 fixes the closure's error type, and that the annotation is what restores it, was judged by reading. No cargo, ssh, Perl, Python or repo edits were run; rustfmt ran only on the review-r6 copies."
+  ]
+}

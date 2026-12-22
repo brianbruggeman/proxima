@@ -1,0 +1,14 @@
+{
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "Tripwire: toplevel /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88, branch card/proximaomega-88, HEAD 2d27e7edf40c8849b4d1878ff1e9a0ce74be9c2e, same before and after the checks. The record itself has uncommitted edits in that worktree (e.g. TASKS.md modified, PROXIMAOMEGA-130.card.md untracked), so the sha describes the working tree, not HEAD.",
+    "(1) The shasum command printed 719d6e09ff1e059244ba8e1462e908a4f3ec2ec8238da1372a0dee6eec65d347, before and again after acceptance.sh ran; it equals the expected value.",
+    "(2) acceptance.sh printed exactly six report lines, O1..O6, with EXIT=1. All six read open: O1 312570 (want <= 31500); O2 n=38 added-minus-deleted=1488; O3 no mac or versailles record, alloc-files=3 c17-cell=2; O4 A=3479 B=2527 cfg-macro=106 C=2 proxima_cfg=44 surface-items=200 pub-use=17 pub-mod=35 pub-decls=1128 surface-diff-lines=none; O5 no O5-tip.tsv; O6 gate-rows=20 gate-ok=0 nextest-dead=4 unresolved-repo-cites=53. EXIT=1 comes from the script's last line (exit 1 when any criterion is open). The script text contains no cargo or rustc invocation, only git, grep, awk, wc, cat and sh of O5-compare.sh, which was not reached because O5-tip.tsv is absent.",
+    "(3) 42 ids checked (89..130), 0 missing from column 4 of specs/omega-30k/owner-trace.tsv; all 317 lines, including the header at :1, have 6 tab-separated fields.",
+    "(4) The grep returned 66 cite sites; the cited lines are 9, 50, 52, 62, 95, 97, 99, 187, 188 and 190, and TASKS.md has 190 lines, so all 66 exist.",
+    "Observation, not a failed check: specs/omega-30k/TASKS.md:187 is blank. Its one cite, specs/omega-30k/cards/PROXIMAOMEGA-129.card.md:17, is the range TASKS.md:187-188, and :188 carries the cited O2 note.",
+    "Only the four listed checks were run; the card 130 changes and the scratch drafts were not reviewed in this pass."
+  ],
+  "record_sha": "719d6e09ff1e059244ba8e1462e908a4f3ec2ec8238da1372a0dee6eec65d347"
+}

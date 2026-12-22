@@ -1,0 +1,11 @@
+{
+  "verdict": "YES",
+  "prior": [
+    {
+      "finding": "r5 #1: folding :2304-2306 removed what fixed the error type of run_llama's closure, and the line where the annotation goes (:2303) was outside ac (c)(1)'s ranges",
+      "resolved": true,
+      "evidence": "PROXIMAOMEGA-130.card.md:20 (c)(1) now allows :2303-2306. Card :13 and writer-1.md:11 both name `let outcome = (|| -> Result<_, HarnessError> {`, and draft-5/w1.rs:2319 and final.rs:2302 carry it. The hunk `@@ -2303,4 +2319,2 @@` (`+2302,2` in final) lies inside the allowed range. Counts match at card :16, :20 and :21 and writer-1.md:13 (`47 13`, +34)."
+    }
+  ],
+  "findings": []
+}
