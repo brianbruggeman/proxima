@@ -2254,16 +2254,32 @@ impl TimedServer {
         None
     }
 
-    fn wait_ready(port: u16, seconds: u64) -> bool {
+    fn wait_ready(&self, port: u16, seconds: u64) -> Result<(), HarnessError> {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(seconds) {
+        while started.elapsed() < Duration::from_secs(seconds) && !self.timer_exited() {
             let answer = http_exchange(port, "GET", "/health", "", Duration::from_secs(5)).unwrap_or_default();
             if answer.contains("\"ok\"") {
-                return true;
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        false
+        let reason = if self.timer_exited() {
+            "exited before /health answered"
+        } else {
+            "never became healthy"
+        };
+        Err(HarnessError::Server(reason.to_owned()))
+    }
+
+    fn timer_exited(&self) -> bool {
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: a zeroed siginfo_t is a valid waitid out-param whose si_pid stays 0 with no exit
+        // to report, and the id is our own unreaped child, which WNOWAIT leaves for stop to reap.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, self.timer.id(), &mut info, options);
+            info.si_pid() != 0
+        }
     }
 
     /// the server pid when pgrep found it, else the timer's whole process group, so stop never depends on the lookup.
@@ -2300,10 +2316,8 @@ struct RunContext<'a> {
 fn run_llama(context: &RunContext, cell: &Cell, row: &mut Row) -> Result<(), HarnessError> {
     let server = TimedServer::spawn(context.config, context.prompt.capacity, cell.kv, context.port, &context.log_path, context.llama_flash)?;
     row.flash = context.llama_flash.to_owned();
-    let outcome = (|| {
-        if !TimedServer::wait_ready(context.port, 180) {
-            return Err(HarnessError::Server("never became healthy".to_owned()));
-        }
+    let outcome = (|| -> Result<_, HarnessError> {
+        server.wait_ready(context.port, 180)?;
         let body = completion_body(&context.prompt.ids);
         let ask = || {
             http_exchange(context.port, "POST", "/completion", &body, Duration::from_secs(300))
@@ -3814,11 +3828,9 @@ fn llama_stage_requests(port: u16, prompt: &StagePrompt, ready_ms: f64) -> Resul
 fn run_llama_stage(config: &Config, prompt: &StagePrompt, port: u16, flash: &str, log_path: &Path) -> Result<LlamaStage, HarnessError> {
     let started = Instant::now();
     let server = TimedServer::spawn(config, prompt.capacity, config.stage_kv, port, log_path, flash)?;
-    let outcome = if TimedServer::wait_ready(port, 180) {
-        llama_stage_requests(port, prompt, started.elapsed().as_secs_f64() * 1e3)
-    } else {
-        Err(HarnessError::Server("never became healthy".to_owned()))
-    };
+    let outcome = server
+        .wait_ready(port, 180)
+        .and_then(|()| llama_stage_requests(port, prompt, started.elapsed().as_secs_f64() * 1e3));
     server.stop();
     let log_text = fs::read_to_string(log_path).map_err(io_error(log_path))?;
     Ok(LlamaStage {
@@ -6785,5 +6797,27 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
         let contract = load_contract().expect("contract.json");
         let version = llama_arm_version(&llama_row(vec![1]), &fixture_context(&contract));
         assert!(version.contains("+dev=MTL0,BLAS+"), "{version}");
+    }
+
+    #[test]
+    fn readiness_wait_ends_when_the_server_exits() {
+        let serve = |program: &str| {
+            let mut command = Command::new(program);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let timer = command.process_group(0).spawn().expect("spawn");
+            TimedServer {
+                timer,
+                server_pid: None,
+            }
+        };
+        let (mut gone, alive) = (serve("false"), serve("cat"));
+        let mut stdout = gone.timer.stdout.take().expect("piped stdout");
+        stdout.read_to_end(&mut Vec::new()).expect("stdout eof");
+        let exited = gone.wait_ready(9, 180).expect_err("exited").to_string();
+        assert_eq!(exited, "llama-server: exited before /health answered");
+        let silent = alive.wait_ready(9, 0).expect_err("silent").to_string();
+        assert_eq!(silent, "llama-server: never became healthy");
+        gone.stop();
+        alive.stop();
     }
 }
