@@ -201,7 +201,7 @@ Timing (quiet box each run, Ollama stopped, arms interleaved, same binary):
   process runs: paired literal - runtime medians between -175 and +80 ns per
   dispatch, sign flips between runs on 4 of 6 shapes, every range spans 0.
   No separable effect.
-- isolated prefill probe (`reduction_literal_prefill_speed_probe`): literal
+- isolated prefill probe (`omega/examples/reduction_literal_prefill_speed_probe.rs@86351f7bc`): literal
   slower on 48/48 pairs: attn_k K 1536 +1.02% (t 26), +6.76% (t 510);
   ffn_down K 12288 +2.24% (t 26), +4.91% (t 510). One pipeline per arm in
   the timed loop, so pipeline switching is not the cause.

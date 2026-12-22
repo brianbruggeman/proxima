@@ -167,7 +167,7 @@ The Microbench tables above carry one criterion run of `torch_jobs`: 2026-12-04,
 
 The parity row's producer is `torch_jobs.rs:675-712` (20 steps, same ordered batches, relative tolerance 1/1000, asserted before any timing); its value is from a correctness run, `--test`, which times nothing. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:728`, called at `:984`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:640`, `sweep_arena` `:686`, `report_sweep` `:786`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
 
-`omega/benches/train_step_llama.rs` (`omega/Cargo.toml:797-800`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
+`omega/benches/train_step_llama.rs` (`omega/Cargo.toml:737-740`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
 
 ## Run it
 

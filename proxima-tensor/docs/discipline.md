@@ -5474,7 +5474,7 @@ reason that did not land.
 
 ## ROW 78 — omega EMITS the whole real 7B forward: 1196/1196 ops, 0 failures. The blocker is wiring, not the backend.
 
-**Host:** Apple M1 Max. **Probe:** `omega/examples/real_forward_emit_probe.rs`
+**Host:** Apple M1 Max. **Probe:** `omega/examples/real_forward_emit_probe.rs@86351f7bc`
 — needs no GGUF and no weights, because `gqa_cached_forward_program`
 builds the program from architecture parameters alone and `bind`/`emit` are
 pure functions of it.
@@ -7626,7 +7626,7 @@ and `token_breakdown_metal`'s printout exactly like every existing term.
 
 ### Task 2 — root cause: `emit` built a 12 KB string to key a lookup that already hits
 
-`omega/examples/real_forward_emit_probe.rs` gained a permanent `source_len`/
+`omega/examples/real_forward_emit_probe.rs@86351f7bc` gained a permanent `source_len`/
 `entry_len` measurement (this row's own separate commit, ahead of this one):
 over the real 7B decode program's 1196 bound ops, **`kernel.source.len()`
 averages 12,225 bytes (max
@@ -9086,7 +9086,7 @@ llama-cli -m openchat-3.5-1210.Q4_K_S.gguf -ngl 99 -n 24 \
 
 `<testbin>` = the `--no-run` build's emitted path, e.g. `$CARGO_TARGET_DIR/release/deps/proxima_model_interop-<hash>`; `cargo test --release --lib --features metal,instrument -- --ignored --exact <test-name> --nocapture` runs it directly without needing the hash.
 
-**Gap, named exactly:** the exact `llama-cli` invocation that produced the standing **17.62** figure is NOT recorded anywhere in this repo — grepped `discipline.md`, `omega/examples/q4k_matvec_probe.rs` (which cites the number: "the bar, measured on this box with llama.cpp `-ngl 99` on a 7B `Q4_K_S` checkpoint: 17.62 ms/token"), and every `.md`/`.sh`/`.rs` file for `ngl 99`/`llama-cli` — only the flag (`-ngl 99`) and the resulting number survive; the full invocation (thread count, sampler flags, prompt) was never committed. This row's `llama-metal` command is a **reconstruction**: ROW 67's own verbatim CPU command with `-ngl 0 -t 8` swapped for `-ngl 99`, same everything else. It reproduces the standing figure closely (17.50 median vs 17.62, -0.68%) which is corroborating evidence the reconstruction is faithful, but it is not proof of verbatim identity, and future rows should not assume it is.
+**Gap, named exactly:** the exact `llama-cli` invocation that produced the standing **17.62** figure is NOT recorded anywhere in this repo — grepped `discipline.md`, `omega/examples/q4k_matvec_probe.rs@86351f7bc` (which cites the number: "the bar, measured on this box with llama.cpp `-ngl 99` on a 7B `Q4_K_S` checkpoint: 17.62 ms/token"), and every `.md`/`.sh`/`.rs` file for `ngl 99`/`llama-cli` — only the flag (`-ngl 99`) and the resulting number survive; the full invocation (thread count, sampler flags, prompt) was never committed. This row's `llama-metal` command is a **reconstruction**: ROW 67's own verbatim CPU command with `-ngl 0 -t 8` swapped for `-ngl 99`, same everything else. It reproduces the standing figure closely (17.50 median vs 17.62, -0.68%) which is corroborating evidence the reconstruction is faithful, but it is not proof of verbatim identity, and future rows should not assume it is.
 
 ### Cleanup
 
@@ -11086,7 +11086,7 @@ each one was reached. 21 files changed, one commit
 
 ### Task 2, step 1 — the rejection table, printed from the real bound graph
 
-New probe, `omega/examples/attention_tiled_gemm_probe.rs`, sibling to ROW
+New probe, `omega/examples/attention_tiled_gemm_probe.rs@86351f7bc`, sibling to ROW
 113's `real_forward_packed_probe.rs`: same `gqa_cached_forward_program`
 (Mistral-7B/openchat-3.5 architecture), same `bind` +
 `correct_packed_matmul_layouts` sequence, extended to also visit the
@@ -12503,7 +12503,7 @@ exists to answer, and it requires the timed run this row could not do.**
 
 ### Task 3 — the MEASURED-ceiling probe, built, compiled, clippy-clean, NOT executed for a number
 
-New file, `omega/examples/membw_probe.rs` — a bench-shaped example, not a
+New file, `omega/examples/membw_probe.rs@86351f7bc` — a bench-shaped example, not a
 library type (pipe question: nothing here is composed by a caller; it is a
 `fn main` that prints numbers, same posture as `q4k_matvec_probe.rs`).
 
@@ -17310,7 +17310,7 @@ git diff a4bdabf HEAD -- proxima-tensor/src/cpu.rs   # empty -- confirms this ro
 
 ### Pre-registration (before running the fresh measurement this session)
 
-The only pre-existing GPU-side bandwidth citation on this box, read before running anything new: `omega/examples/q4k_matvec_probe.rs`'s own docstring bar, **214.7 GB/s** (llama.cpp Metal, 3.784 GB / 17.62 ms/token, an older-day citation). Predicted ns/mac from that bar at Q4_K's 0.5625 B/MAC: 0.5625 / 214.7 = **2.62e-3 ns/mac**. No pre-existing GPU-**kernel-only** ceiling citation existed for OUR arm before this session (the gap this row's `rooflines.md` addition closes) -- the CPU lane's own kernel figure (147.72-150.60 GMAC/s, ROW 116) was the only anchor, with no stated basis to predict whether Metal would sit above or below it.
+The only pre-existing GPU-side bandwidth citation on this box, read before running anything new: `omega/examples/q4k_matvec_probe.rs@86351f7bc`'s own docstring bar, **214.7 GB/s** (llama.cpp Metal, 3.784 GB / 17.62 ms/token, an older-day citation). Predicted ns/mac from that bar at Q4_K's 0.5625 B/MAC: 0.5625 / 214.7 = **2.62e-3 ns/mac**. No pre-existing GPU-**kernel-only** ceiling citation existed for OUR arm before this session (the gap this row's `rooflines.md` addition closes) -- the CPU lane's own kernel figure (147.72-150.60 GMAC/s, ROW 116) was the only anchor, with no stated basis to predict whether Metal would sit above or below it.
 
 **GPU streaming bandwidth ceiling, attempted:** `cargo run --release --example membw_probe -p proxima-omega` (built + run this session, `EXIT=0`). Its Metal arm uses a reduce-to-scalar (`Add`) pattern, not a trivial streaming copy, and returned **0.3-0.4 GB/s** -- three orders of magnitude below any plausible M1 Max figure. This is a MEASURED number, tagged **not a bandwidth ceiling**: the reduce-to-scalar shape is almost certainly dispatch/serialization-bound (single accumulator across the whole grid), not a memory-bandwidth probe, and this row's own host was never near the "two consecutive `uptime` readings <=~4" precondition the prior row (`discipline.md:12512`) named for a trustworthy run. **GPU streaming bandwidth ceiling remains DEBT** -- reported honestly rather than substituted with the ASSUMED ~400 GB/s chip-wide spec figure as a measurement.
 

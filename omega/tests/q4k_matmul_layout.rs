@@ -1,6 +1,6 @@
 //! The gate that was missing: every existing omega test binds `Float32`
 //! operands only (`support::real_forward_fixture`, `metal_parity.rs`,
-//! `backend_parity.rs`), and `q4k_matvec_probe.rs`'s own synthetic weight
+//! `backend_parity.rs`), and `omega/examples/q4k_matvec_probe.rs@86351f7bc`'s own synthetic weight
 //! shape (`[rows, k]`, output axis first) happens to already match a packed
 //! weight's physical byte order -- so none of them can catch a Q4_K weight
 //! bound in the OTHER declared axis order, reduction-axis-first, which is
@@ -32,7 +32,7 @@ fn random_vec(seed: u64, count: usize) -> Vec<f32> {
 
 /// One `Multiply`-then-`Add` matmul, weight declared `[in_dim, out_dim]` --
 /// the mistral spec's own convention (reduction axis first, output axis
-/// after), the opposite of `q4k_matvec_probe.rs`'s `[rows, k]`.
+/// after), the opposite of `omega/examples/q4k_matvec_probe.rs@86351f7bc`'s `[rows, k]`.
 fn matmul_program(in_dim: u32, out_dim: u32) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let weight = append(

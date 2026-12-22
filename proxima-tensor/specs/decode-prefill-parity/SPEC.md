@@ -384,7 +384,7 @@ directory); raw logs that were too large to commit sit in
   `omega/omega-runtime.toml`, 6 unit tests (`msl::tests::expert_grouped_gemm`) and 8 Metal tests against the
   f32 CPU oracle (`omega/tests/expert_grouped_gemm_parity.rs`, includes a control that must fail and the
   out-of-range-expert fault).
-- `37dc2980` `omega/examples/expert_grouped_gemm_speed_probe.rs`, the isolated GPU timer used for every
+- `37dc2980` `omega/examples/expert_grouped_gemm_speed_probe.rs@86351f7bc`, the isolated GPU timer used for every
   kernel row below. `9eaa9b63` `decode_arms --dump-llama-ids`. `8c629a45` test
   `prefill_width_parity_with_llama_granite_moe` and its llama.cpp fixture (1000 prompt ids, 128 greedy ids).
 - `b3f5e7aa` joins the feature into omega's `metal` set, so a default `std,metal` build takes the path.
@@ -640,7 +640,7 @@ that directory.
   `PROXIMA_TILED_GEMM_SLIM_TGMEM`. Both levers existed with byte-identity tests and isolated-kernel numbers (docs
   `docs/model-interop/discipline.md` rows C4.12 and C4.19) and had been left default off; the existing parity tests
   pin their baseline arm to `0` instead of relying on unset. `PROXIMA_TILED_GEMM_DIRECT_STORE` stays default off.
-- `96eb42d1`, `7feb78e3` `omega/examples/tiled_gemm_q4_0_speed_probe.rs`: GPU time of one dense Q4_0 matmul through
+- `96eb42d1`, `7feb78e3` `omega/examples/tiled_gemm_q4_0_speed_probe.rs@86351f7bc`: GPU time of one dense Q4_0 matmul through
   `omega::metal::execute_plan_named_op_timed` at six E2B weight shapes (K 1536 against 12288, 6144, 4096 and 2048
   rows; 1536 rows against K 6144 and 12288) and 160, 512 and 971 tokens, with an FNV-1a hash of the output bits.
 - `6e8729fe` `PROXIMA_TILED_GEMM_MM_LAYOUT` (`omega/src/msl/tiled_gemm_cooperative_scan.rs`
@@ -947,7 +947,7 @@ entry in `proposed slices`) landed between `3a933038` and `6875fe1c` and is not 
 
 ### tool: the mm kernel ladder
 
-`omega/examples/mm_kernel_ladder.rs` (`ee640ea2`) times, under one GPU clock and interleaved, the production tiled
+`omega/examples/mm_kernel_ladder.rs@86351f7bc` (`ee640ea2`) times, under one GPU clock and interleaved, the production tiled
 `Q4_0` kernel (emitted by `omega::emit`), any number of hand-edited MSL variants of it, and ggml's own
 `kernel_mul_mm_q4_0_f32` assembled at run time from a llama.cpp `f1ea20621` checkout (local includes pasted in order,
 the six `function_constant`s replaced by the values ggml's host code computes for the shape, everything after the legacy
@@ -1020,7 +1020,7 @@ is untraced below the AIR.
 ### what landed
 
 - `2b0e56d2` and `7c5e25c4`: the two lint findings (above). The refactor is emission-neutral: the render check
-  (`omega/examples/tiled_gemm_render_diff_check.rs`, fixed in `6875fe1c`) renders 12 kernels (Q4_0 and Q4_K tiled at 971 tokens, the dense-batched fold, each at the four explicit
+  (`omega/examples/tiled_gemm_render_diff_check.rs@86351f7bc`, fixed in `6875fe1c`) renders 12 kernels (Q4_0 and Q4_K tiled at 971 tokens, the dense-batched fold, each at the four explicit
   `WIDE_WEIGHT_STAGE` x `DIRECT_STORE` combinations) at the slice 2 tip (`41736dc4`) and at `7c5e25c4`, and
   `diff -r` of the two output directories exits 0 with 12 files in each (`evidence/slice2fix/render_identity/`, sha256
   lists equal). That covers both arms of the restructured branch: the mm path (`WIDE_WEIGHT_STAGE=1`) and the row-major
@@ -1208,8 +1208,8 @@ std,metal --example decode_gbps_baseline`, `CARGO_TARGET_DIR=/private/tmp/cargo_
 touching `omega/src/lib.rs` and `proxima-model-interop/src/lib.rs`, a rebuild recompiled both crates and produced the same
 sha256, and a second rebuild at `2e2933e6` (after a local-variable rename in `tiled_gemm_cooperative_scan.rs` and the example
 fixes) did too (`interleaved/rebuild_at_2e2933e6.sha256`), so the build re-proves the binary from the commit. `base` and `prev` hashes equal the ones the slice 2 run recorded
-(`slice2/interleaved/binaries.sha256`). `git diff --stat 3a933038..2e2933e6` lists four files: `omega/examples/mm_kernel_ladder.rs`,
-`omega/examples/tiled_gemm_render_diff_check.rs` (examples that `decode_gbps_baseline` does not link),
+(`slice2/interleaved/binaries.sha256`). `git diff --stat 3a933038..2e2933e6` lists four files: `omega/examples/mm_kernel_ladder.rs@86351f7bc`,
+`omega/examples/tiled_gemm_render_diff_check.rs@86351f7bc` (examples that `decode_gbps_baseline` does not link),
 `omega/src/msl/tiled_gemm_cooperative_scan.rs` (a local variable renamed and one line-number citation in a doc comment,
 10 lines) and this `SPEC.md` (`ae2c5847`); the rebuilt binary from that tree has the same sha256.
 

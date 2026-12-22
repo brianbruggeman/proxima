@@ -505,7 +505,7 @@ DESIGN ITERATION PAUSED. The next step is measurement, not v4.
 - **Slice M0:** per-kernel GPU time for one gemma4 decode step. Replay each distinct
   emitted kernel in isolation on captured buffers, N iterations each, timed with GPU
   timestamps. That avoids the 50-100x contaminated per-dispatch profiler.
-  - An existing precedent is `omega/examples/attn_fused_replay.rs`.
+  - An existing precedent is `omega/examples/attn_fused_replay.rs@86351f7bc`.
   - Reconcile the sum of per-kernel times against the measured whole-step gpu_exec.
   - Output: ms per op class (matvec by codec, norm, rope, softmax, attention dot/AV,
     elementwise, head).

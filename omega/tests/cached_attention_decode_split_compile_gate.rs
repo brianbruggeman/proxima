@@ -113,7 +113,7 @@ fn with_constant(kernel: &Kernel, name: &str, value: u64) -> Kernel {
 }
 
 /// `[attention_decode]` is a build-time key, so one build compiles one lane
-/// layout; the sweep harness (`examples/attn_decode_split_probe.rs`) rewrites
+/// layout; the sweep harness (`omega/examples/attn_decode_split_probe.rs@86351f7bc`) rewrites
 /// the two constants in the emitted text instead. This is the same rewrite
 /// over every legal layout, so a layout the defaults do not select is still
 /// known to be Metal before a sweep reaches it.

@@ -81,7 +81,7 @@ use support::as_named_blocks;
 /// renders width `1` (today's strictly-sequential body, unchanged);
 /// `llama_relaxed` renders the block-staged body this row's own timed cells
 /// exercise but never checked against a reference. This function is the
-/// functional parity check the timed cells (the `row_376_cached_attention_timed_cells` example) are missing: same fixture,
+/// functional parity check the timed cells (`omega/examples/row_376_cached_attention_timed_cells.rs@86351f7bc`) are missing: same fixture,
 /// same plan shape, two numeric policies, one un-timed `execute_plan_named`
 /// call each.
 fn assert_block_staging_parity(context_length: u64) {

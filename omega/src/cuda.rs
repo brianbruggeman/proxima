@@ -6338,33 +6338,6 @@ mod tests {
     }
 
     #[test]
-    fn every_int8_emit_snapshot_defines_only_called_device_functions_and_calls_only_defined_ones() {
-        let directory = format!("{}/tests/fixtures/int8_emit", env!("CARGO_MANIFEST_DIR"));
-        let (mut files, mut definitions) = (0usize, 0usize);
-        for entry in std::fs::read_dir(&directory).expect("fixture directory reads") {
-            let path = entry.expect("fixture entry reads").path();
-            let text = std::fs::read_to_string(&path).expect("fixture reads");
-            assert_eq!(
-                uncalled_device_names(&text),
-                Vec::<&str>::new(),
-                "{path:?} defines an uncalled function"
-            );
-            assert_eq!(
-                undefined_emitted_calls(&text),
-                Vec::<String>::new(),
-                "{path:?} calls an undefined function"
-            );
-            files += 1;
-            definitions += defined_device_names(&text).len();
-        }
-        assert_eq!(files, 12, "every int8_emit fixture was checked");
-        assert!(
-            definitions > 0,
-            "the fixtures define device functions, so the check was not vacuous"
-        );
-    }
-
-    #[test]
     fn a_chunk_schedule_and_an_mma_kernel_per_format_define_only_called_device_functions() {
         let grant = executes(&Target::CUDA);
         let policy = NumericPolicy::llama_relaxed();

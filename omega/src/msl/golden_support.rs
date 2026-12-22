@@ -1,4 +1,3 @@
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -8,8 +7,6 @@ use proxima_tensor::{
 };
 
 use super::*;
-
-const DECODER_START: &str = "static inline float scaled_e3m2_field";
 
 pub fn matmul_op(m: u32, k: u32, n: u32) -> BoundOp {
     let mut program = Vec::new();
@@ -65,26 +62,4 @@ pub fn matmul_op(m: u32, k: u32, n: u32) -> BoundOp {
     .expect("matmul lowers");
     lower(&mut ops, policy, &executes());
     ops.into_iter().next().expect("one fused bound emitted")
-}
-
-pub fn e3m2_kernel_source(bound: &BoundOp) -> String {
-    e3m2_kernel_source_under(bound, NumericPolicy::default())
-}
-
-pub fn e3m2_kernel_source_under(bound: &BoundOp, policy: NumericPolicy) -> String {
-    let packed =
-        crate::fixture_format::reading_packed(bound.clone(), bound.operands()[0].0, Codec::Fp6E3M2);
-    emit(&packed, policy).expect("an e3m2 kernel emits").source
-}
-
-pub fn full_matvec_source(rows: u32, reduction: u32) -> String {
-    e3m2_kernel_source(&matmul_op(rows, reduction, 1))
-}
-
-pub fn matvec_source(rows: u32, reduction: u32) -> String {
-    let source = full_matvec_source(rows, reduction);
-    let start = source
-        .find(DECODER_START)
-        .expect("the e3m2 decoders are spliced in");
-    source[start..].to_string()
 }

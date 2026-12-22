@@ -104,7 +104,7 @@ cuda_tiled_min_tokens = 2
 # the gate where it was: it was 64 routed rows in total, and the 8-expert shapes the CUDA goldens
 # and tests render are 64 / 8. UNMEASURED in this unit: no CUDA device was available for this
 # change, so the value carries the prior gate, not a measurement. Pending a measurement on the
-# RTX 2070 owner's device with `packed_expert_crossover`'s CUDA counterpart.
+# RTX 2070 owner's device with `omega/examples/packed_expert_crossover.rs@86351f7bc`'s CUDA counterpart.
 grouped_min_tokens = 8
 
 # the numeric format name the CUDA tensor-core instruction accepts as a multiplicand, split into a
@@ -165,7 +165,7 @@ dense_min_threadgroups = 32
 # waiting for `min_tokens`, because their row-wise multi-row body loses to the tiled body at fewer
 # rows than the shared minimum. 2 is the first count that is more than one row. Q4_K, 4096x4096
 # synthetic weight, token-major, release, Metal, op-timed GPU us per dispatch, median of n=7
-# rounds x 3 runs (2026-12-11, Apple M1 Max, `q4k_multi_row_crossover --format q4_k`, commit
+# rounds x 3 runs (2026-12-11, Apple M1 Max, `omega/examples/q4k_multi_row_crossover.rs@86351f7bc --format q4_k`, commit
 # baf6af510; logs ~/.cache/proxima-onnx/logs-p775-lbd1/): R=2/3/4/8/30 tiled 325/325/325/327/332
 # against the generic row-wise body's 346/396/395/528/1913 (the tiled minimum raised above R), so
 # tiled is faster at every R from 2 (6% at R=2, CoV <= 1 permille in 2 of 3 runs); the sum of R
@@ -213,7 +213,7 @@ block_k = 32
 # value also changed top-8 routed expert ops at token_total 8. emitted with `[tiled_gemm]
 # min_tokens` (the `metal-tiled-gemm` gate, which `metal-grouped-gemm` implies).
 # 3: gathered Q4_K, 32 experts, rows 1024, k 512, balanced route, release, Metal, op-timed GPU us
-# per dispatch, median of n=7 rounds x 3 runs (2026-12-11, Apple M1 Max, `packed_expert_crossover
+# per dispatch, median of n=7 rounds x 3 runs (2026-12-11, Apple M1 Max, `omega/examples/packed_expert_crossover.rs@86351f7bc
 # --format q4_k`, commit baf6af510, grouped form forced by min 1 against the row-wise body forced
 # by min 10^6; logs ~/.cache/proxima-onnx/logs-p775-lbd1/). routed rows R (per expert) grouped /
 # row-wise: 8 (1) 138 / 74; 16 (1) 204 / 98; 32 (1) 298 / 178; 33 (2) 301 / 183; 48 (2) 254 / 260;

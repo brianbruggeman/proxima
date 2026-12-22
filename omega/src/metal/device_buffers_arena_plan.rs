@@ -847,7 +847,7 @@ fn warm_probe_source() -> String {
 ///
 /// [`execute`] re-ran `infer` + `bind` on every call, then re-derived which
 /// operands are packed, allocated fresh device buffers, and read the result
-/// back. Measured on this box (`omega/examples/q4k_matvec_probe.rs`, two
+/// back. Measured on this box (`omega/examples/q4k_matvec_probe.rs@86351f7bc`, two
 /// problem sizes so the intercept separates from the slope): **0.191 ms of
 /// fixed cost per call on the f32 arm and 0.400 ms on the packed arm**. A
 /// real forward is 1196 nodes, so at one `execute` per node that is 228-478

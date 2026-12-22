@@ -879,7 +879,7 @@ fn push_grouped_consume(source: &mut String, geometry: &GroupedGeometry) {
 /// ([`push_block_cursor_advance`]) and one K step of activations (32 floats)
 /// per step. Measured on a `Q8_0` gathered 8-of-32-expert (1024 by 512)
 /// gate projection, uniform routing, 1000 tokens, tiles dealt round robin to four threadgroups
-/// (`expert_grouped_gemm_speed_probe`): 700 us with the staging inside the
+/// (`omega/examples/expert_grouped_gemm_speed_probe.rs@86351f7bc`): 700 us with the staging inside the
 /// barrier pair and the pointers rebuilt every step, 402 us in this order.
 #[cfg(feature = "metal-grouped-gemm")]
 fn push_grouped_tile(

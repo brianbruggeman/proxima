@@ -31,10 +31,10 @@
 //! 70.76 GB/s -- see that block's own comment for why it cancels the fixed
 //! cost and why shapes[0]/shapes[1] (not shapes[2]) are the valid pair.
 //!
-//! `q4k_matvec_probe.rs`'s OWN 3D-projection program shape
+//! `omega/examples/q4k_matvec_probe.rs@86351f7bc`'s OWN 3D-projection program shape
 //! (`[rows, k]`/`[k, 1]`) was tried first and rejected on a false lead: its
 //! CPU-vs-Metal check disagreed by `max_relative=122.8` at 4096x4096. A
-//! bisection (`examples/q4k_bisect_probe.rs`, in_dim=512 fixed, out_dim
+//! bisection (`omega/examples/q4k_bisect_probe.rs@86351f7bc`, in_dim=512 fixed, out_dim
 //! 3..4096) then localized the SAME divergence pattern on
 //! `q4k_matmul_layout.rs`'s own PROVEN 2D shape: `max_metal_rel` (Metal vs
 //! an independent from-scratch dequantize+dot oracle) stays bounded
@@ -316,7 +316,7 @@ fn run() {
         }
 
         // warm loop -- plan once, execute repeatedly, the serving-loop
-        // shape `q4k_matvec_probe.rs` already established.
+        // shape `omega/examples/q4k_matvec_probe.rs@86351f7bc` already established.
         omega::execute_plan(&plan, &blocks).expect("warmup executes");
         let mut samples_ms = Vec::with_capacity(RUNS);
         for _ in 0..RUNS {

@@ -1,9 +1,9 @@
 //! Does the real 7B forward's Q4_K matmuls actually take the row-blocked
-//! packed kernel [`omega::examples::q4k_matvec_probe`]'s 143.5 GB/s
+//! packed kernel `omega/examples/q4k_matvec_probe.rs@86351f7bc`'s 143.5 GB/s
 //! (`proxima-tensor/docs/discipline.md` ROW 77) measured, or the generic
 //! scalar `q4k_element` path?
 //!
-//! `real_forward_emit_probe.rs` answers "can the emitter emit every op" with
+//! `omega/examples/real_forward_emit_probe.rs@86351f7bc` answers "can the emitter emit every op" with
 //! `q4k_operands` EMPTY -- every operand looks like `Float32` to `emit`, so
 //! it never exercises `msl::packed_row_block` at all. This probe marks every
 //! matmul-weight `Op::Input` the real checkpoint binds as `Q4_K` packed

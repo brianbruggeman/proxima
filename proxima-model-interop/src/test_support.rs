@@ -56,7 +56,7 @@ pub(crate) fn dispatch_type_from_env() -> omega::DispatchType {
     }
 }
 
-/// `PROXIMA_OPENCHAT_GGUF` read the same way `omega/tests/device_streaming_ceiling.rs`
+/// `PROXIMA_OPENCHAT_GGUF` read the same way `omega/examples/device_streaming_ceiling.rs@86351f7bc`
 /// already reads it: unset panics naming the variable; set names the
 /// host-local gguf checkout.
 /// `PROXIMA_GEMMA4_E2B_GGUF` read the way [`openchat_gguf_path`] reads

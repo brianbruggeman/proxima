@@ -515,8 +515,8 @@ objc2 = { version = "0.6.4", optional = true }
 # `MTLCommandBuffer::GPUStartTime`/`GPUEndTime` (`CFTimeInterval`), which the
 # `instrument`-gated per-op diagnostic timing in `metal.rs` reads back --
 # nothing on the production `execute`/`execute_plan` path calls either.
-# `MTLBlitCommandEncoder` is test-only (`omega/tests/device_streaming_ceiling.rs`'s
-# `storageModePrivate` arm needs a blit fill; no production call site uses it).
+# `MTLBlitCommandEncoder` carries the blit passes in `omega/src/metal`
+# (pipeline_buffers_upload, arena_encode_dispatch_finish, placements_execute_named).
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice", "MTLLibrary", "MTLBuffer", "MTLResource", "MTLAllocation", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLTypes", "MTLBlitCommandEncoder", "MTLCounters", "MTLBinaryArchive", "MTLComputePass", "block2", "objc2-core-foundation", "MTLResidencySet"], optional = true }
 # objc2-foundation: NSString (kernel source and entry name go in), NSError
 # (a compile failure's localizedDescription comes out) — the two Foundation
@@ -571,38 +571,6 @@ required-features = ["cpu"]
 [[example]]
 name = "wgpu_smoke"
 required-features = ["wgpu-backend"]
-
-[[example]]
-name = "q4k_multi_row_crossover"
-required-features = ["instrument"]
-
-[[example]]
-name = "packed_expert_crossover"
-required-features = ["instrument"]
-
-[[example]]
-name = "attn_fused_replay"
-required-features = ["metal"]
-
-[[example]]
-name = "attn_unfused_reduce_replay"
-required-features = ["metal"]
-
-[[example]]
-name = "attn_node_gate"
-required-features = ["metal"]
-
-[[example]]
-name = "attn_partial_fusion_chain"
-required-features = ["metal"]
-
-[[example]]
-name = "reduction_literal_speed_probe"
-required-features = ["metal", "metal-reduction-literal", "instrument"]
-
-[[example]]
-name = "reduction_literal_prefill_speed_probe"
-required-features = ["metal", "metal-reduction-literal", "instrument"]
 
 [[test]]
 name = "cached_attention_row_tiled_parity"
@@ -737,22 +705,6 @@ required-features = ["cpu"]
 name = "real_forward_packed_probe"
 required-features = ["alloc"]
 
-[[example]]
-name = "real_forward_emit_probe"
-required-features = ["alloc"]
-
-[[example]]
-name = "record_scaled_e3m2_fixtures"
-required-features = ["test-support"]
-
-[[example]]
-name = "matvec_roofline_ladder"
-required-features = ["cpu"]
-
-[[example]]
-name = "row_376_cached_attention_timed_cells"
-required-features = ["cpu"]
-
 [dev-dependencies]
 anyhow = "1.0.104"
 conflaguration = { workspace = true, features = ["toml"] }
@@ -777,7 +729,6 @@ proxima-telemetry = { workspace = true, features = ["alloc", "scoped-counters"] 
 proxima-tensor = { path = "../proxima-tensor", version = "0.1.0", features = ["config", "test-support", "cached-attention-streaming"] }
 proxima-test = { path = "../proxima-test", version = "0.1.0", features = ["alloc-count"] }
 rayon.workspace = true
-rustix.workspace = true
 sha2.workspace = true
 temp-env.workspace = true
 tempfile.workspace = true
@@ -803,14 +754,6 @@ name = "wide_cooperative_reduce"
 harness = false
 required-features = ["metal"]
 
-[[example]]
-name = "prefill_gemm_probe"
-required-features = ["cuda-driver", "cpu"]
-
-[[example]]
-name = "prefill_gemm_int8_probe"
-required-features = ["cuda-driver", "cpu"]
-
 [[bench]]
 name = "q4_0_matvec"
 harness = false
@@ -830,10 +773,6 @@ required-features = ["cuda-driver"]
 name = "staged_matvec_emit"
 harness = false
 required-features = ["std", "cuda"]
-
-[[example]]
-name = "q8_0_flat_gate"
-required-features = ["metal", "instrument"]
 
 [[test]]
 name = "capability"

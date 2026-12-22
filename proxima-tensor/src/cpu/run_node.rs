@@ -1168,7 +1168,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
 /// 1. `group_max[row] = max(max_k cached_scores[row, k], new_scores[row])`
 ///    (152's own reduce over `cached_scores` ALONE, fold from
 ///    `NegativeInfinity`, combined with node 151's own `max(new_scores)`
-///    via 152's own EPILOGUE — `attn_partial_fusion_chain.rs:968`'s own
+///    via 152's own EPILOGUE — `omega/examples/attn_partial_fusion_chain.rs@86351f7bc:968`'s own
 ///    reference stage, `epi_step2 = max(epi_step1, epi0_value)` where
 ///    `epi0_value = out151[row]` — the harness's own byte-exact production
 ///    oracle, proven against a real captured payload:

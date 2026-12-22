@@ -2855,7 +2855,7 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
 /// MUST participate in the max when it is the LARGEST value in the row --
 /// production's own 152 folds `cached_scores` alone in its OWN reduce, but
 /// 151's own `max(new_scores)` is combined in via 152's own EPILOGUE
-/// (`attn_partial_fusion_chain.rs:968`'s reference stage,
+/// (`omega/examples/attn_partial_fusion_chain.rs@86351f7bc:968`'s reference stage,
 /// `epi_step2 = max(epi_step1, epi0_value)`) -- the harness's byte-exact
 /// production oracle, proven against a real captured decode-step payload
 /// (`gate3/REPORT.md`/`gate3/row_max_table.txt`, the omega renderer's own
@@ -10630,7 +10630,7 @@ fn matmul_q4k_f32_matches_an_f64_dequant_reference_tighter_than_the_int8_path_on
 /// 5`, so nothing in this crate's test suite verified
 /// [`dot_q4k_q8k`]/[`matmul_q4k_q8k_f32`] at the `out_dim` (row count)
 /// real Mistral-7B tensors actually carry -- 4096 (attention/FFN square
-/// projections). A proxima-debugger probe (`q4k_bisect_probe.rs`,
+/// projections). A proxima-debugger probe (`omega/examples/q4k_bisect_probe.rs@86351f7bc`,
 /// `proxima-wt-gpuker`) reported the CPU int8-dot path diverging from a
 /// dequantize-then-dot oracle by "up to 872%" once `out_dim >= 1024` and
 /// concluded the kernel was wrong at scale.
@@ -10668,7 +10668,7 @@ fn matmul_q4k_q8k_f32_stays_within_tolerance_at_real_forward_out_dim_above_the_r
     let blocks_per_row = 16;
     let k = QK_K * blocks_per_row;
 
-    // per-row-reseeded (`1000 + row`), matching `q4k_bisect_probe.rs`'s
+    // per-row-reseeded (`1000 + row`), matching `omega/examples/q4k_bisect_probe.rs@86351f7bc`'s
     // own fixture shape exactly (`17 + row`) rather than one continuous
     // stream sliced into row-length chunks: that is what surfaces the
     // reported "some row's true dot product lands near a zero crossing"

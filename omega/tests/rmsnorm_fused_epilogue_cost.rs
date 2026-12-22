@@ -23,7 +23,7 @@
 //! encoded into ONE command buffer via [`omega::plan_named`]/
 //! [`omega::execute_plan_named`] (that pair's own doc: one
 //! `computeCommandEncoder`, `endEncoding`d once) -- the same batching
-//! `matvec_roofline_ladder.rs`'s `multi_tensor_matmul_program`+`plan`/
+//! `omega/examples/matvec_roofline_ladder.rs@86351f7bc`'s `multi_tensor_matmul_program`+`plan`/
 //! `execute_plan` arm uses, through the public API rather than a hand-rolled
 //! encoder. All 32 chains share the SAME `x`/`gamma`/`inv_dim`/`eps` input
 //! nodes -- this file measures per-dispatch/kernel-body cost, not memory
@@ -31,7 +31,7 @@
 //! times is the right shape, not a confound.
 //!
 //! Warm-up + median-of-7 wall time, same discipline as
-//! [`warmed_up_samples`](../matvec_roofline_ladder.rs) (one untimed warm-up
+//! `warmed_up_samples` (`omega/examples/matvec_roofline_ladder.rs@86351f7bc`) (one untimed warm-up
 //! dispatch of the whole batch, then `REPEATS` timed repeats, encode loop
 //! before the timer starts). The write loop's own division-class instruction
 //! count (owner directive, ROW 368: read the AIR before timing) is checked

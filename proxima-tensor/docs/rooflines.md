@@ -408,8 +408,8 @@ lane's Binding Constraint section already cites).
 
 | ceiling | value | cite |
 |---|---|---|
-| GPU streaming bandwidth (trivial-copy or read-only probe) | **DEBT -- not measured**. `membw_probe`'s Metal arm uses a reduce-to-scalar (`Add`) pattern, not a streaming copy, and returned 0.3-0.4 GB/s on a loaded host -- tagged not-a-ceiling, not substituted with a spec-sheet figure. | ROW 193 |
-| llama.cpp Metal, achieved (incumbent's own kernel+driver, today) | **234.1 GB/s** (17.086 ms/token, 2.403e-3 ns/mac, 416.1 GMAC/s) | ROW 193, fresh; corroborates the older 214.7-230.99 GB/s citations (`q4k_matvec_probe.rs` docstring; `discipline.md:7882`) within the same order |
+| GPU streaming bandwidth (trivial-copy or read-only probe) | **DEBT -- not measured**. `omega/examples/membw_probe.rs@86351f7bc`'s Metal arm uses a reduce-to-scalar (`Add`) pattern, not a streaming copy, and returned 0.3-0.4 GB/s on a loaded host -- tagged not-a-ceiling, not substituted with a spec-sheet figure. | ROW 193 |
+| llama.cpp Metal, achieved (incumbent's own kernel+driver, today) | **234.1 GB/s** (17.086 ms/token, 2.403e-3 ns/mac, 416.1 GMAC/s) | ROW 193, fresh; corroborates the older 214.7-230.99 GB/s citations (`omega/examples/q4k_matvec_probe.rs@86351f7bc` docstring; `discipline.md:7882`) within the same order |
 | proxima Metal, achieved, kernel-only (batched, steady-state `gpu_exec`) | **70.14 GB/s** (57.032 ms/token GPU-exec, 8.02e-3 ns/mac, 124.7 GMAC/s) | ROW 193 |
 | proxima Metal, achieved, full decode loop (incl. CPU-side orchestration) | **57.24 GB/s** (69.86 ms/token, 9.65e-3 ns/mac, 103.6 GMAC/s) | ROW 193 |
 | proxima CPU, achieved, kernel-only (for reference, same MAC constant) | 147.72-150.60 GMAC/s | ROW 116, cited in the CPU lane above |
@@ -418,7 +418,7 @@ lane's Binding Constraint section already cites).
 
 **GPU-side, unresolved this session (DEBT):** no independent GPU streaming-bandwidth
 ceiling exists to compute a fraction-of-ceiling against, the same gap the
-`membw_probe` landing row (`discipline.md:12461` vicinity) named and deferred.
+`omega/examples/membw_probe.rs@86351f7bc` landing row (`discipline.md:12461` vicinity) named and deferred.
 Read at face value against the incumbent's OWN achieved rate rather than a
 hardware ceiling: proxima's Metal kernel (124.7 GMAC/s) sits at **30.0%** of
 llama.cpp Metal's achieved rate (416.1 GMAC/s) -- notably BELOW proxima's own
@@ -460,7 +460,7 @@ achieved rate, not against this box's hardware limit.
 
 ### Debts
 
-- **GPU streaming bandwidth ceiling never cleanly measured** -- `membw_probe`'s
+- **GPU streaming bandwidth ceiling never cleanly measured** -- `omega/examples/membw_probe.rs@86351f7bc`'s
   Metal arm is the wrong probe shape (reduce-to-scalar, not streaming copy)
   and this session's host was never quiet enough to trust even that shape.
   Re-prove command in ROW 193; needs both a corrected probe shape AND a quiet
@@ -801,7 +801,7 @@ such — never silently promoted to a machine-roofline gap.
 | mnist f32 inference | NEON per-core compute | 0.057 ms/image | N/A (no composed self-limit derived this lane) | 0.393907 ms/image (ROW 190) | **6.91x** | full-net AMX roofline unmeasured |
 | train-step (MLP 784-128-10, b32, Adam) | NEON per-core compute (6,545,408 MACs @ 48.5 GMAC/s; bandwidth candidate 41.8-48.6us is non-binding, AMX candidate unmeasured at this shape) | **~135 us/step** | ~0.768-0.778 ms/step, composed from this crate's own 0.26-0.29 ns/element interpreted-dispatch rate (DERIVED) | 1.3699 ms/step (ROW 179) | **~10.1x** (pytorch itself is 2.8x off this ceiling, ROW 159) | whole-step MAC count and byte-traffic enumeration are both formula-derived, not counter-measured; AMX candidate unmeasured at M=32 |
 | q4_K int8 dot (decode GEMV) | co-bound: kernel is at/just-over the DRAM streaming ceiling | 124.4-144.4 GMAC/s (bandwidth) | N/A (kernel already at the physics ceiling — no distinct self-limit below it) | 147.72-150.60 GMAC/s (kernel, ROW 116) | **effectively closed, ~1.0x** (kernel already at ceiling; gap lives in production orchestration, 3.74-3.81x on w=1) | read-only bandwidth ceiling never independently measured |
-| q4_K GPU decode (Metal, same MAC constant) | **GPU-BW DEBT** — no independent GPU streaming-bandwidth ceiling measured (`membw_probe`'s Metal arm is the wrong probe shape, reduce-to-scalar not streaming copy) | **DEBT — not measured** (GPU-BW DEBT; not substituted with a spec-sheet figure) | N/A (no composed self-limit derived this lane; kernel-only 124.7 GMAC/s, 57.032 ms/token, ROW 193, is a measured point, not a derived floor) | **69.9 ms/token** full decode loop (103.6 GMAC/s, ROW 193) | **not computable to machine** (roofline unmeasured); reference-only vs incumbent llama.cpp Metal achieved **17.1 ms/token** (416.1 GMAC/s, ROW 193) — **4.02x under incumbent** (3.34x on kernel-only) | GPU streaming bandwidth ceiling never cleanly measured; per-shape numbers op-isolated, not batched |
+| q4_K GPU decode (Metal, same MAC constant) | **GPU-BW DEBT** — no independent GPU streaming-bandwidth ceiling measured (`omega/examples/membw_probe.rs@86351f7bc`'s Metal arm is the wrong probe shape, reduce-to-scalar not streaming copy) | **DEBT — not measured** (GPU-BW DEBT; not substituted with a spec-sheet figure) | N/A (no composed self-limit derived this lane; kernel-only 124.7 GMAC/s, 57.032 ms/token, ROW 193, is a measured point, not a derived floor) | **69.9 ms/token** full decode loop (103.6 GMAC/s, ROW 193) | **not computable to machine** (roofline unmeasured); reference-only vs incumbent llama.cpp Metal achieved **17.1 ms/token** (416.1 GMAC/s, ROW 193) — **4.02x under incumbent** (3.34x on kernel-only) | GPU streaming bandwidth ceiling never cleanly measured; per-shape numbers op-isolated, not batched |
 | BGE-small embedding (7-9 tok, 96 MatMuls, hidden=384/12 layers/12 heads/intermediate=1536) | AMX/Accelerate compute, measured at this lane's own shapes (62.2-88.0 GMAC/s, `perf/amx-width-tile` `a03b96d`); NEON 48.5 GMAC/s is the PORTABLE ceiling, not this box's; AI=1.283 MACs/byte is above the 0.642 ridge point vs the 69.95-81.21 GB/s candidate, so bandwidth is non-binding | **1.94-2.75 ms/sentence (AMX, binding)**; 3.515 ms/sentence (NEON, portable) | N/A (no composed self-limit derived this lane) | 11.47 ms/sentence best arm (arena+packing+Accelerate, no fusion); 18.01 on the sealed fusion-only path; 42.26 per-sentence cold | **4.2x-5.9x to AMX** (3.26x to the portable NEON ceiling) | no arm carries fusion AND packing together (`build_static_arena*` never calls `run_rewrite_worklist`); activation-bytes DERIVED not counter-measured; reduce class not split by MatMul shape; in-graph GEMM runs 13.0 GMAC/s vs 48.0-48.8 for the same kernel in isolation, 3.7x unattributed |
 
 **A roofline derived from one compute unit is not a machine roofline.** The

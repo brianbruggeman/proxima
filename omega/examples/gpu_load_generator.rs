@@ -1,7 +1,7 @@
 //! Contention generator for `proxima-model-interop::bind::real_openchat_file::
 //! decode_text_is_deterministic_across_repeated_runs` (race-brief ROW 317):
 //! streams a 2 GB buffer through the same `streaming_reduce` kernel
-//! `device_streaming_ceiling.rs` uses, one command buffer per iteration, in
+//! `omega/examples/device_streaming_ceiling.rs@86351f7bc` uses, one command buffer per iteration, in
 //! a loop for `PROXIMA_LOAD_SECONDS` (default 120) -- keeping the GPU busy
 //! long enough for a concurrent decode run to overlap with it. Its process
 //! name (`gpu_load_generat` under macOS's 15-character truncation) is an
@@ -67,7 +67,7 @@ kernel void streaming_reduce(
 "#;
 
     /// Test-local copy of `omega::metal::compile_pipeline` (private to that
-    /// module) -- same convention `device_streaming_ceiling.rs`'s own copy
+    /// module) -- same convention `omega/examples/device_streaming_ceiling.rs@86351f7bc`'s own copy
     /// documents: this bench compiles through the identical
     /// `MTLCompileOptions`/`MTLMathMode::Safe`/`newLibraryWithSource_options_error`
     /// sequence `execute` does, rather than a parallel one.
