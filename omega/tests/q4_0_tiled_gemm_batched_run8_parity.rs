@@ -379,9 +379,8 @@ fn check_real_tensor_at_token_count(tensor_name: &str, tokens: usize) {
 /// (`push_reduce_epilogue_write`'s own doc: the emitter is generic over the
 /// composed body, never a per-shape special case). Exercises
 /// `push_tiled_gemm_body`'s new epilogue write tail end to end on real Metal
-/// hardware, not just the no-device admission gate
-/// [`msl::tests::q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring`]
-/// drives in `omega`'s own unit tests.
+/// hardware, not just the no-device admission gate the shared lowering
+/// applies.
 fn check_real_tensor_epilogue_at_token_count(tensor_name: &str, tokens: usize) {
     let path_buf = real_q4_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);

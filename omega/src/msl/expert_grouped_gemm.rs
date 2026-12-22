@@ -1802,7 +1802,8 @@ pub(crate) fn route_prepass_active(_resolved: &BoundOp, _knobs: &EmitKnobs) -> b
 /// every op that has no prepass.
 #[cfg(all(
     feature = "metal-grouped-gemm",
-    any(test, all(feature = "metal", target_os = "macos"))
+    feature = "metal",
+    target_os = "macos"
 ))]
 pub(crate) fn route_compaction_key(
     resolved: &BoundOp,
@@ -1823,7 +1824,8 @@ pub(crate) fn route_compaction_key(
 
 #[cfg(all(
     not(feature = "metal-grouped-gemm"),
-    any(test, all(feature = "metal", target_os = "macos"))
+    feature = "metal",
+    target_os = "macos"
 ))]
 pub(crate) fn route_compaction_key(
     _resolved: &BoundOp,

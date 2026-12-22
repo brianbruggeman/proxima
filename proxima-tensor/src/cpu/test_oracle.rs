@@ -3,7 +3,7 @@
 //! Every library entry takes the stage binder as its trailing parameter (`*_with_binder`); a test
 //! that wants the tensor crate's own default bind calls the same-name wrapper here. No library
 //! build compiles this file: it exists under `cfg(any(test, feature = "test-support"))` only, and
-//! the live comparison against `omega`'s `cpu_step_binder` is `omega`'s `cpu_bind_differential`.
+//! the comparison against `omega`'s `cpu_step_binder` was `omega/src/cpu_bind_differential.rs@86351f7bc`.
 
 use core::num::NonZeroUsize;
 
@@ -255,7 +255,7 @@ pub fn finish_step_ops(
 }
 
 /// The CPU step's own bind, kept for tests as the comparison `omega`'s `cpu_step_binder` is held to
-/// (`omega`'s `cpu_bind_differential`): what a [`CpuStepPlan::new`] plan runs.
+/// (`omega/src/cpu_bind_differential.rs@86351f7bc`): what a [`CpuStepPlan::new`] plan runs.
 ///
 /// # Errors
 /// Whatever the bind rejects at these shapes.

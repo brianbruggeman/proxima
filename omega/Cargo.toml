@@ -742,10 +742,6 @@ name = "real_forward_emit_probe"
 required-features = ["alloc"]
 
 [[example]]
-name = "record_attn_goldens"
-required-features = ["test-support"]
-
-[[example]]
 name = "record_scaled_e3m2_fixtures"
 required-features = ["test-support"]
 

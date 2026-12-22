@@ -1,8 +1,4 @@
-#[cfg(any(
-    test,
-    feature = "test-support",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 use super::signature_tokens_prelude::resolve_preamble_splices;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
@@ -896,11 +892,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
 /// `u.splits == 1` this reduces to exactly the prior forced-`split = 0`
 /// copy-and-normalize, since the single live lane's rescale weight is
 /// always `1.0` (or `0.0` under the all-`-INFINITY`/empty-context corner).
-#[cfg(any(
-    test,
-    feature = "test-support",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(super) fn render_cached_attention_merge(
     resolved: &BoundOp,
     entry: &str,
@@ -962,11 +954,7 @@ pub(super) fn render_cached_attention_merge(
 /// dependent steps instead of `head_dim / 32 * splits`. The partial for
 /// `(row, dim4, split)` sits at float4 index `(row * head_dim/4 + dim4) *
 /// splits + split`, which the lane-contiguous read here coalesces.
-#[cfg(any(
-    test,
-    feature = "test-support",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 fn interleaved_merge_body(
     entry: &str,
     element_type: &str,
@@ -990,7 +978,6 @@ fn interleaved_merge_body(
 /// so the text changes with the kv capacity bucket only where 32 bits would
 /// overflow.
 #[cfg(any(
-    test,
     feature = "metal-attn-split-decode",
     all(feature = "metal", target_os = "macos")
 ))]
@@ -1036,35 +1023,7 @@ pub(super) fn decode_index_tokens(kind: &BoundOpKind) -> (&'static str, &'static
 /// kernel text identical to before it existed.
 const INTERLEAVED_SPLIT_SCRATCH: bool = cfg!(feature = "metal-attn-split-decode");
 
-/// Whether `resolved` needs a companion merge dispatch under `numeric_policy`
-/// and, if so, that dispatch's [`Kernel`] -- `None` for every op kind other
-/// than `CachedAttention` and for `CachedAttention` itself when
-/// [`cached_attention_merge_needed`] withholds `ContextSplitMerge` (the
-/// `bit_exact` lowering: single dispatch, byte-identical to before this
-/// redesign). This is [`emit`]'s own companion rather than a change to
-/// `emit`'s signature: every OTHER caller of `emit` (`cuda.rs`, `wgsl.rs`,
-/// the module doc's own example) keeps binding one `BoundOp` to one
-/// `Kernel`, and `CachedAttention`'s own two-dispatch shape is additive —
-/// `crate::metal`'s plan-resolution path calls this alongside `emit` for
-/// every position, exactly as it already calls `kernel_dispatch_shape`
-/// alongside `emit`.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn emit_cached_attention_merge(
-    resolved: &BoundOp,
-    numeric_policy: NumericPolicy,
-) -> Result<Option<Kernel>, EmitError> {
-    emit_cached_attention_merge_with_schedule(
-        &lowered(resolved, numeric_policy, &EmitKnobs::default()),
-        numeric_policy,
-        AttentionRowSchedule::legacy(),
-    )
-}
-
-#[cfg(any(
-    test,
-    feature = "test-support",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn emit_cached_attention_merge_with_schedule(
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
@@ -1101,11 +1060,7 @@ pub(crate) fn emit_cached_attention_merge_with_schedule(
 /// with a simdgroup per potential split (llama.cpp's `32 * nwg` threads,
 /// `ggml-metal-ops.cpp:3712`), a pinned width `flat_grid2d` launches exactly;
 /// the row-major reduce is one simdgroup per row at the driver's width.
-#[cfg(any(
-    test,
-    feature = "test-support",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 fn merge_grid(node: NodeId, total_elements: u64) -> Result<GridSpec, EmitError> {
     let threadgroup_width =
         INTERLEAVED_SPLIT_SCRATCH.then_some(SIMD_WIDTH * crate::sized::ATTENTION_SPLIT_MAX);

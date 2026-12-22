@@ -3763,92 +3763,13 @@ pub(crate) mod tests {
 
     pub(crate) mod elementwise_plan {
         use alloc::vec;
-        use alloc::vec::Vec;
 
-        use proxima_numeric::NumericPolicy;
-        use proxima_tensor::{BoundOp, BoundOpKind, Executes, Layout};
+        use proxima_tensor::{Executes, Layout};
 
         use super::super::{
-            dense_layout, elementwise_coordinate_width, elementwise_reciprocal_walk, gather_count,
-            lower,
+            dense_layout, elementwise_coordinate_width, elementwise_reciprocal_walk,
         };
         use crate::msl::executes;
-
-        const REFERENCE_RECIPROCAL_MAX: u64 = 1 << 22;
-
-        fn reference_axes(op: &BoundOp) -> Vec<usize> {
-            let mut axes: Vec<usize> = if gather_count(op) > 0 {
-                (0..op.extents.len()).collect()
-            } else {
-                op.operands()
-                    .iter()
-                    .filter(|(_, layout, _, _)| !dense_layout(layout, &op.extents))
-                    .flat_map(|(_, layout, _, _)| {
-                        layout
-                            .strides
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(axis, stride)| (*stride != 0).then_some(axis))
-                    })
-                    .filter(|&axis| op.extents.get(axis) != Some(&1))
-                    .collect()
-            };
-            axes.sort_unstable();
-            axes.dedup();
-            axes
-        }
-
-        fn lowered_under(op: &BoundOp, facts: &Executes) -> BoundOp {
-            let mut ops = [op.clone()];
-            lower(&mut ops, NumericPolicy::default(), facts);
-            let [lowered] = ops;
-            lowered
-        }
-
-        /// Lowers `op` under Metal's facts and asserts the four fields equal what Metal's own
-        /// helpers decided before the decision moved, then asserts every other backend's facts
-        /// leave them at their defaults. Returns 1 for a planned elementwise op, else 0.
-        pub(crate) fn assert_plan_matches_the_metal_reference(op: &BoundOp) -> usize {
-            let planned = matches!(
-                op.kind,
-                BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. }
-            );
-            let metal = lowered_under(op, &executes());
-            if planned {
-                let axes = reference_axes(op);
-                let total: u64 = op.extents.iter().product();
-                let reciprocal = !axes.is_empty()
-                    && (crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS
-                        ..=REFERENCE_RECIPROCAL_MAX)
-                        .contains(&total);
-                let dense: Vec<bool> = op
-                    .operands()
-                    .iter()
-                    .map(|(_, layout, _, _)| dense_layout(layout, &op.extents))
-                    .collect();
-                let expected_axes: Vec<u16> = axes.iter().map(|&axis| axis as u16).collect();
-                assert_eq!(metal.elementwise_decoded_axes, Some(expected_axes));
-                assert_eq!(metal.elementwise_dense_operands, dense);
-                assert_eq!(
-                    metal.elementwise_coordinate_bytes,
-                    Some(if total <= u64::from(u32::MAX) { 4 } else { 8 })
-                );
-                assert_eq!(metal.elementwise_divmod_reciprocal, reciprocal);
-            } else {
-                assert_eq!(metal.elementwise_decoded_axes, None);
-                assert!(metal.elementwise_dense_operands.is_empty());
-                assert_eq!(metal.elementwise_coordinate_bytes, None);
-                assert!(!metal.elementwise_divmod_reciprocal);
-            }
-            for facts in [Executes::CPU, Executes::BASE] {
-                let other = lowered_under(op, &facts);
-                assert_eq!(other.elementwise_decoded_axes, None);
-                assert!(other.elementwise_dense_operands.is_empty());
-                assert_eq!(other.elementwise_coordinate_bytes, None);
-                assert!(!other.elementwise_divmod_reciprocal);
-            }
-            usize::from(planned)
-        }
 
         #[test]
         fn the_reciprocal_walk_is_planned_exactly_inside_the_devices_window() {

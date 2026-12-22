@@ -1279,15 +1279,7 @@ pub fn lowers(format: &NumericFormat) -> bool {
 /// The packed format `block` carries when [`lowers`] renders it: the one answer every driver
 /// (Metal, CUDA) takes to "is this operand packed, and under which format". `None` for the
 /// dense carriers and for a format no dialect spells; no list of formats lives here.
-#[cfg(all(
-    test,
-    feature = "std",
-    any(
-        all(feature = "metal", target_os = "macos"),
-        feature = "wgpu-backend",
-        feature = "cuda-driver"
-    )
-))]
+#[cfg(all(test, feature = "std", feature = "cuda-driver"))]
 #[must_use]
 pub(crate) fn packed_format(block: &proxima_tensor::QuantizedBlock<'_>) -> Option<NumericFormat> {
     carried_format(block).filter(lowers)

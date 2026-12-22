@@ -179,23 +179,6 @@ pub(super) fn level_matvec_msl(
     render(layout, Some(codes), geometry, weight, other, other_stride_is_one, reduction_bound)
 }
 
-/// Level-table reads one lane issues per block step of [`level_matvec_msl`]: its rows times the
-/// elements it owns per row. The same `covered` the renderer unrolls, so a staging decision and the
-/// kernel it shapes read one number.
-///
-/// # Errors
-/// The property of `layout` or `geometry` the level matvec does not render.
-#[cfg(test)]
-#[must_use = "the refusal names why the format has no rendered matvec"]
-pub(super) fn level_reads_per_lane(
-    layout: &BlockLayout,
-    codes: &LevelCodes<'_>,
-    geometry: &SubBlockMatvecGeometry,
-) -> Result<usize, SubBlockMatvecRefusal> {
-    require(level_table_rendered(codes.table), "a level table the matvec renders")?;
-    Ok(geometry.rows_per_simdgroup * Assembled::of(layout, Some(codes), geometry)?.covered)
-}
-
 /// Where the thread's sub-block scales sit in the block, evaluated for every thread slot.
 enum SubScales {
     /// One signed byte per sub-block (`Q6_K`): the thread reads `scales[...]` off a shared base.

@@ -27,7 +27,7 @@ ac:
   - (i) C7, C8, C9 (SPEC.md:62-64): `device.pads_kv()` (C7 cell); registration is `device.map()` (C8 cell, expert_sources is in RunIn); `device.map()`, `device.release_names()` with names or byte ranges, `device.page_size()` and `device.weight_family()` (C9 cell); C7, C8, C9 cells on Metal and CUDA.
   - (j) C17 counters (SPEC.md:72): `device.counters()` returns `Counters`; C17 cell on Metal and CUDA.
   - (k) D11 (SPEC.md:270): the callers stay synchronous: store_f32 (generate/device_kv.rs:425-430) type-checks with block_on(device.write(buffer).call(..)) and git grep -c "block_on(device.write" -- proxima-model-interop/src/generate/device_kv.rs prints at least 1.
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?

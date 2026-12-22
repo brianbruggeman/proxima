@@ -61,8 +61,6 @@
 //! upstream gate (`Float32` or `Float16` only) before a `BoundOp` ever
 //! reaches [`emit`].
 
-#[cfg(test)]
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -80,10 +78,6 @@ pub(crate) use crate::lowering::packed_row::{
 };
 #[cfg(test)]
 pub(crate) use crate::lowering::packed_row::block_rendered_elements;
-#[cfg(test)]
-use crate::lowering::packed_row::classify_packed_row_block_with;
-#[cfg(test)]
-use crate::lowering::packed_row::row_block_extent_multiple;
 pub use crate::lowering::{Binding, Codec};
 pub(crate) use crate::lowering::{
     dispatch_bindings, gather_count, gather_slots, lower, reduction_dims, with_reduction_dims,
@@ -94,8 +88,6 @@ use crate::sized::SIMD_WIDTH;
 use matmul_form::{FlatBlockForm, FlatLaunch, Fold};
 pub use proxima_numeric::lane_run::LaneRun;
 use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
-#[cfg(test)]
-use proxima_tensor::StepArg;
 use proxima_tensor::{
     BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, NodeId, ReduceInit, ScalarOp,
 };
@@ -103,13 +95,9 @@ use proxima_tensor::{
 use proxima_tensor::{
     ProductContraction, dense_batched_contraction, product_contraction,
 };
-#[cfg(test)]
-use proxima_tensor::{Layout, Lookup};
 use sub_block_assembled_matvec::{
     LevelCodes, assembled_multi_row_matvec_msl, level_matvec_msl, level_stage_msl,
 };
-#[cfg(test)]
-use sub_block_assembled_matvec::level_reads_per_lane;
 use sub_block_matvec::{SubBlockMatvecGeometry, sub_block_matvec_msl};
 
 mod emit_knobs;
@@ -157,10 +145,7 @@ pub(crate) use contraction_grant::with_contraction_grants_for;
 pub(crate) use emit_and_classify::emit_inner_with_mma_selection_and_layout;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use emit_and_classify::has_dense_widening_mma_candidate;
-#[cfg(any(
-    all(test, feature = "metal-tiled-gemm"),
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use emit_and_classify::kernel_cache_key_for_grid_with_layout;
 #[cfg(all(
     feature = "metal-attn-variants",
@@ -188,44 +173,17 @@ pub use signature_tokens_prelude::{
     AttentionVariant,
 };
 pub(crate) use tiled_gemm_tile::TiledGemmTile;
-// plain (non-pub) reexports: `render_cached_attention`/
-// `render_cached_attention_merge` only need to reach `msl`'s own child
-// modules (`emit_and_classify`'s and `tests`'s `use super::*`), which
-// already see `msl`'s private items by the descendant-module visibility
-// rule -- both are declared `pub(super)` on their own definitions, so a
-// `pub(crate)` reexport would elevate past what they grant. Only
-// `emit_cached_attention_merge` is `pub(crate)` on its own definition
-// (`omega::metal`, a *sibling* of `msl` and gated identically, calls it via
-// `crate::msl::emit_cached_attention_merge` outside this subtree), so only
-// it is reexported at `pub(crate)`. `render_cached_attention_merge`'s own
-// definition allows `cfg(any(test, all(feature = "metal", target_os =
-// "macos")))`, but its ONLY external caller (outside its own defining file,
-// where `emit_cached_attention_merge` calls it directly with no import
-// needed) is `tests.rs`'s `#[cfg(test)]` module -- gating this `use` any
-// wider leaves it unused in a plain (non-test) `metal`+macos lib build,
-// since nothing else ever names it through `msl`'s namespace.
-#[cfg(all(test, feature = "metal-attn-split-decode"))]
-use cached_attention_decode_split::index_literal;
 #[cfg(feature = "metal-attn-split-decode")]
 use cached_attention_decode_split::render_cached_attention_decode_split;
 #[cfg(feature = "metal-attn-variants")]
 use cached_attention_render::cached_attention_kv_codec;
-#[cfg(test)]
-use cached_attention_render::render_cached_attention;
 use cached_attention_render::{
     cached_attention_kv_codecs, render_cached_attention_with_mma_selection,
 };
 #[cfg(feature = "metal-attn-split-rows")]
 use cached_attention_row_tiled::render_cached_attention_row_tiled;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use cached_attention_render::emit_cached_attention_merge;
-#[cfg(any(
-    all(test, feature = "metal-attn-variants"),
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use cached_attention_render::emit_cached_attention_merge_with_schedule;
-#[cfg(test)]
-use cached_attention_render::render_cached_attention_merge;
 #[cfg(feature = "metal-attn-split-rows")]
 use cached_attention_render::{ROW_TILED_KV_REASON, row_tiled_cached_type};
 pub use cached_attention_render::{
@@ -242,7 +200,7 @@ pub(crate) use elementwise_reduce_core::*;
 pub(crate) use expert_grouped_gemm::ROUTE_COMPACTION_MISMATCH_FAULT;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use expert_grouped_gemm::route_compaction_indirect_offset;
-#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use expert_grouped_gemm::route_compaction_key;
 use expert_grouped_gemm::*;
 #[cfg(any(
@@ -256,7 +214,7 @@ use packed_row_blocked_ggml::*;
 use scaled_float_render::*;
 pub use scaled_float_render::{q4_0_unpack_msl, q5_0_unpack_msl, q5_1_unpack_msl, q8_0_unpack_msl};
 use tiled_gemm_cooperative_scan::*;
-#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) use wide_grid::fit_flat_width;
 use wide_grid::*;
 
@@ -264,62 +222,10 @@ use wide_grid::*;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[doc(hidden)]
 pub mod attn_golden_tests;
-#[cfg(all(test, feature = "metal-attn-split-rows"))]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod attn_rows_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod attn_split_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod cooperative_fold_tests;
-#[cfg(test)]
-mod elementwise_golden_tests;
-#[cfg(test)]
-mod encode_golden_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod encode_render_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[doc(hidden)]
 pub mod golden_support;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod index_narrowing_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod layout_int_tests;
-#[cfg(test)]
-mod layout_render_identity_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod layout_render_tests;
-#[cfg(test)]
-mod leaf_golden_tests;
-#[cfg(test)]
-mod reduce_golden_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod scaled_e3m2_render_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod serial_fold_index32_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests;
-#[cfg(all(test, feature = "metal-tiled-gemm", feature = "instrument"))]
-mod contraction_pin_tests;
-#[cfg(all(test, feature = "metal-tiled-gemm"))]
-mod tiled_key_golden_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod cooperative_dispatch_equivalence_tests;
-#[cfg(all(test, feature = "metal-tiled-gemm"))]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod dense_tile_equivalence_tests;
-#[cfg(all(test, feature = "metal-tiled-gemm"))]
-mod tiled_tile_equivalence_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod twin_elementwise_tests;

@@ -15,7 +15,7 @@ ac:
   - (b) capability lines unchanged.
   - (w) R14 doc and comment cites: git grep -nE 'omega/(src|tests|examples|benches)/[A-Za-z0-9_./-]+' -- . ':!omega' ':!specs/omega-30k' ':!docs/omega' ':!docs/proxima-vs-x' names no file this card deleted or moved (every such cite in ai_docs/*.jsonl, proxima-tensor/docs/discipline.md, docs/model-interop, code doc comments, scripts and tools READMEs is repointed to the tip path or written as <path>@86351f7bc in the same commit, line for line, so O2 nets zero); the worker lists the deleted or moved paths and runs git grep -nF on each, exit 1.
   - (v) git grep -nE 'fixtures/coreml-lane/proto' -- proxima-mil prints only lines ending in @86351f7bc or naming a file that exists at HEAD.
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git ls-files omega/tests | grep -cE '\.(msl|proto)$'
@@ -39,7 +39,7 @@ base: the sha of the previous card landed on main; its omega/ line count is writ
 Slice S23 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPEC.md rev 8 (git blob 7d2fec9d1152ff10452119fc75faa87a979a92b8, the on-disk text TASKS.md was cut from). Trailer on every commit: Epic: PROXIMAOMEGA-88.
 
 ## Lines
-- removed: 35,767 (measured at base 86351f7bc unless TASKS marks it derived)
+- removed: 33,308 (35,767 at base 86351f7bc less the 2,459 int8_emit lines card 131 removes)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
 - omega/ lines after this slice: 55,876 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 451 outside omega/src/capability.rs and omega/tests (card 121 owns both)

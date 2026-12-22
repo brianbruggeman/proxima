@@ -15,8 +15,9 @@ ac:
   - (a) capability lines as S1 unchanged.
   - (b) git grep -c proxima_lower_front -- omega exits 1.
   - (c) the O4 4th count (cfg\((not\()?proxima_ in omega/*.rs) prints 2 (proxima_mlx in lib.rs and build.rs:42).
-  - (d) the O4 pattern A command prints 3,076 or less (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (d) the O4 pattern A command prints at least 80 less than at the base of this card (TASKS.md:22-23, 3,156 to 3,076) (the acceptance.sh:46 grep with ':!omega/src/capability.rs' ':!omega/tests/capability.rs' added: card 89's two files, whose gates card 121 removes, 121:16).
+  - (k) kernel text guard: specs/omega-30k/kernel-text.sh (card 132), run on granite, gemma4 and flint one at a time, prints the sorted unique "model entry msl_sha256" lines; diff of that output against grep -v "^#" specs/omega-30k/kernel-text-base.txt prints 0 lines, and the line count per model equals the base count, which is above 0. The C11 identity lines alone come from one 8-element Add.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -c proxima_lower_front -- omega

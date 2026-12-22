@@ -16,7 +16,7 @@ ac:
   - (b) a C14 cell registers two plans with different numeric_policy, exact_activations and config override and asserts each plan uses its own setting, not a shared Config value.
   - (c) git grep -nE 'dialect' -- omega/src/config.rs exits 1 (no dialect on Config); selects_hip in proxima-model-interop/src/cuda_async.rs reads the Request field.
   - (d) specs/omega-30k/surface-tip.txt line 5 unchanged; capability lines unchanged on both hosts.
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -nE 'dialect' -- omega/src/config.rs; [ $? -eq 1 ] && echo ok

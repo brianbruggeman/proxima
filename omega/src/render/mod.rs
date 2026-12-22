@@ -29,15 +29,7 @@ mod softmax_weights;
     any(all(feature = "metal", target_os = "macos"), feature = "cuda-driver")
 ))]
 pub(crate) use block::carried_format;
-#[cfg(all(
-    test,
-    feature = "std",
-    any(
-        all(feature = "metal", target_os = "macos"),
-        feature = "wgpu-backend",
-        feature = "cuda-driver"
-    )
-))]
+#[cfg(all(test, feature = "std", feature = "cuda-driver"))]
 pub(crate) use block::packed_format;
 pub use block::{
     RunLevelOutputs, element, lowers, read, run, run_admits, run_call, run_levels_call,

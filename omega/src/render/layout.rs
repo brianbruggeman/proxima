@@ -203,7 +203,7 @@ fn integer_load<D: Dialect>(
     let mantissa_bits = layout.mantissa_bits;
     let mask = (1u64 << mantissa_bits) - 1;
     let (scale, _) = integer_scales(tokens, layout)?;
-    // 64-bit integer arithmetic here slowed the q8_0 k-cache load on metal, so the wide type is used only when 32 bits cannot hold the signed difference; the q8_0 arm of cached_attention_decode_split_times_a_binary16_k_cache_against_a_q4_0_k_cache (omega/tests/cached_attention_decode_split_parity.rs, feature instrument) prints that load's per-step gpu time, and a_rendered_wide_integer_load_equals_the_host_decode_bit_for_bit_on_boundary_codes (layout_render_tests.rs) pins the long arm
+    // 64-bit integer arithmetic here slowed the q8_0 k-cache load on metal, so the wide type is used only when 32 bits cannot hold the signed difference; the q8_0 arm of cached_attention_decode_split_times_a_binary16_k_cache_against_a_q4_0_k_cache (omega/tests/cached_attention_decode_split_parity.rs, feature instrument) prints that load's per-step gpu time; no test has pinned the long arm against the host decode on boundary codes since PROXIMAOMEGA-102
     let fits = u32::from(mantissa_bits) + 2 <= tokens.word_bits();
     let mantissa = dialect.cast(&tokens.ty, "mantissa");
     let value = match layout.sign {

@@ -16,7 +16,7 @@ ac:
   - (b) for every non-delete row the named cell runs the value off and on in one process and asserts a differing Counters value or output hash, so turning the value on cannot silently select the default path; the worker lists the cell ids and the two observed values per row here.
   - (c) git grep -nE 'cfg\(.*feature *= *"(metal-[a-z0-9-]+|cached-attention-streaming|gated-delta-net-fusion|moe-stacked-experts|identity-copy-alias|kv-capacity-bucket)"' -- proxima-model-interop examples tools | wc -l prints 0.
   - (d) the forwards-resolve command of card 115 prints 0 and no tsv row has a consumer feature that still forwards to a name absent from omega/Cargo.toml.
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -nE 'cfg\(.*feature *= *"(metal-[a-z0-9-]+|cached-attention-streaming|gated-delta-net-fusion|moe-stacked-experts|identity-copy-alias|kv-capacity-bucket)"' -- proxima-model-interop examples tools | wc -l

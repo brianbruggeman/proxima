@@ -1,6 +1,6 @@
 //! Source scans over production text across the crates that consume `proxima-numeric`.
 //!
-//! Two rules are asserted from the text itself, the way `omega/src/msl/layout_render_tests.rs`
+//! Two rules are asserted from the text itself, the way `omega/src/msl/layout_render_tests.rs@86351f7bc`
 //! scans the emitter source for layout names: no crate outside this one defines a numeric format
 //! (PROXNUM-1 AC2), and the files the scalar codec card touched carry no `allow`, `panic!`,
 //! `todo!`, `unimplemented!`, `unwrap` or `expect` and justify every `unsafe` block on one line

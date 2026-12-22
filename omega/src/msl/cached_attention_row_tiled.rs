@@ -746,17 +746,8 @@ fn fold_step_mode(body: &str, cached_phase: bool) -> String {
     }
 }
 
-/// Renders the one step-loop body twice: a cached phase over steps
-/// `0..cached_blocks` and a new-rows phase over `cached_blocks..`, so no load
-/// site carries a runtime `mode == 0L` test. Same math and step order as one loop
-/// that derives `mode` per step.
-#[cfg(test)]
-pub(super) fn split_step_loop(node: NodeId, source: &str) -> Result<String, EmitError> {
-    split_step_loop_with(node, source, true)
-}
-
-/// [`split_step_loop`], with the cached phase left out when `cached_phase` is false: a bind with
-/// no cached range never runs it, so its text is not rendered.
+/// Splits the step loop into a cached and a new-rows phase. A false `cached_phase` leaves the first
+/// out: a bind with no cached range never runs it, so its text is not rendered.
 fn split_step_loop_with(
     node: NodeId,
     source: &str,

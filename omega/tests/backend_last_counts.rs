@@ -74,19 +74,15 @@ const KERNEL_BODY_EXCLUSIONS: [&str; 5] = [
     "omega/src/metal/pipeline_buffers_upload.rs",
 ];
 
-const INFER_FILE_EXCLUSIONS: [&str; 4] = [
-    "omega/src/cpu_bind_differential",
+const INFER_FILE_EXCLUSIONS: [&str; 2] = [
     "omega/src/msl/golden_support.rs",
-    "omega/src/int8_emit_snapshot.rs",
     "proxima-model-interop/src/inferred_profile.rs",
 ];
 
-const BIND_FILE_EXCLUSIONS: [&str; 5] = [
+const BIND_FILE_EXCLUSIONS: [&str; 3] = [
     "omega/src/bind_plan.rs",
     "proxima-tensor/src/bind/",
-    "omega/src/cpu_bind_differential",
     "omega/src/msl/golden_support.rs",
-    "omega/src/int8_emit_snapshot.rs",
 ];
 
 const BIND_CALLS: [&str; 14] = [

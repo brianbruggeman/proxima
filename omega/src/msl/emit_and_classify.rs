@@ -8,8 +8,6 @@ use super::*;
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 use crate::lowering::packed_row::packed_row_not_served;
-#[cfg(test)]
-use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
 #[cfg(any(feature = "instrument", all(feature = "metal", target_os = "macos")))]
 use crate::lowering::tiled_tile::dense_batched_contraction_tile_for;
 #[cfg(feature = "metal-tiled-gemm")]
@@ -2101,53 +2099,7 @@ pub(super) fn metal_specialization(
     })
 }
 
-#[cfg(test)]
-#[cfg_attr(
-    not(all(feature = "metal", target_os = "macos")),
-    allow(dead_code, reason = "sole caller is the macOS-only metal driver")
-)]
-pub(crate) fn kernel_cache_key(
-    resolved: &BoundOp,
-    numeric_policy: NumericPolicy,
-) -> Result<String, EmitError> {
-    kernel_cache_key_with_knobs(resolved, numeric_policy, &ambient_knobs())
-}
-
-#[cfg(test)]
-pub(crate) fn kernel_cache_key_with_knobs(
-    resolved: &BoundOp,
-    numeric_policy: NumericPolicy,
-    knobs: &EmitKnobs,
-) -> Result<String, EmitError> {
-    let resolved = &lowered(resolved, numeric_policy, knobs);
-    let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    let grid = grid_spec(resolved, &quantized, numeric_policy, false, knobs)?;
-    kernel_cache_key_for_grid(resolved, numeric_policy, knobs, &grid)
-}
-
-/// [`kernel_cache_key`] for a caller that already holds this op's
-/// [`GridSpec`] (the one [`kernel_dispatch_shape`] returns): the grid decision
-/// walks the op's reduction axes, so a caller that needs both the key and the
-/// shape asks for the shape first and hands it here instead of paying for the
-/// decision twice per encode.
-#[cfg(test)]
-pub(crate) fn kernel_cache_key_for_grid(
-    resolved: &BoundOp,
-    numeric_policy: NumericPolicy,
-    knobs: &EmitKnobs,
-    grid: &GridSpec,
-) -> Result<String, EmitError> {
-    kernel_cache_key_for_grid_with_layout(
-        resolved,
-        numeric_policy,
-        knobs,
-        grid,
-        default_dense_mma_input_layout(resolved, numeric_policy),
-        AttentionRowSchedule::legacy(),
-    )
-}
-
-#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn kernel_cache_key_for_grid_with_layout(
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
@@ -2253,41 +2205,6 @@ pub(crate) fn kernel_dispatch_shape_with_schedule(
     ))
 }
 
-/// The one grid decision for `resolved`: how many threads, at what pinned
-/// threadgroup width, how deep, and in which index form. [`emit_inner`] (the
-/// rendered kernel), [`kernel_dispatch_shape`] (the cache-hit launch that
-/// never renders) and [`kernel_cache_key_for_grid`] (the pipeline identity)
-/// all take this one value, so a caller computes it once per op -- it walks
-/// the op's reduction axes -- and the kernel form, the launch and the cache
-/// key cannot disagree.
-///
-/// `depth` is plan-resolved (`resolve_steps`'s own `ResolvedStep::grid`, the
-/// production `execute_plan_with_placements` path) and must agree with
-/// `emit_inner`'s: see `reduce_round_count`'s doc; a stale `1` would silently
-/// dispatch a spliced round-batched kernel with only round 0's own
-/// threadgroup, at the cache-HIT path only.
-///
-/// # Errors
-/// [`grid_threads`]' and [`grid2d_for`]'s: a grid no launch form can cover.
-#[cfg(any(test, feature = "metal-core"))]
-#[cfg(test)]
-pub(super) fn grid_spec(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    expert_source_mode: bool,
-    knobs: &EmitKnobs,
-) -> Result<GridSpec, EmitError> {
-    grid_spec_with_tile_height(
-        resolved,
-        quantized,
-        numeric_policy,
-        expert_source_mode,
-        AttentionRowSchedule::legacy(),
-        knobs,
-    )
-}
-
 pub(crate) fn grid_spec_with_tile_height(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -2330,17 +2247,6 @@ pub(crate) fn grid_spec_with_tile_height(
 
 // `SIMD_WIDTH` moved to `crate::sized::SIMD_WIDTH` (the build-time floor's
 // only configuration surface) -- imported at the top of this file.
-
-/// Whether `resolved` carries a broadcast-reduce epilogue (RMSNorm-shaped
-/// `x * inv_rms`) -- the one write tail only [`push_cooperative_reduce_tail`]
-/// renders (`render_reduce`'s own doc on `is_broadcast_epilogue`).
-#[cfg(all(test, feature = "metal"))]
-pub(super) fn reduce_has_broadcast_epilogue(resolved: &BoundOp) -> bool {
-    matches!(
-        &resolved.kind,
-        BoundOpKind::Reduce { epilogue_broadcast_axes, .. } if !epilogue_broadcast_axes.is_empty()
-    )
-}
 
 /// Whether this reduce takes the cooperative kernel structure, as `lower` decided it
 /// ([`BoundOp::cooperative_dispatch`], written by `lowering::cooperative_dispatch`): the
@@ -2691,11 +2597,7 @@ pub(super) fn split_bindings_with_scratch(resolved: &BoundOp) -> Vec<Binding> {
 /// output, and needs its own (smaller) `Uniforms` blob -- no operand inputs,
 /// no gather, no fault buffer, since the merge is pure scratch-to-output
 /// rescale-and-copy.
-#[cfg(any(
-    test,
-    feature = "test-support",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(super) fn merge_bindings(resolved: &BoundOp) -> Vec<Binding> {
     alloc::vec![
         Binding::Scratch,
@@ -2790,51 +2692,6 @@ pub(super) const TILE_DIM: usize = 8;
 /// themselves ARE the tunable axes (`crate::sized::TILED_GEMM_BLOCK_M`/
 /// `TILED_GEMM_BLOCK_N`) — this only fixes how many simdgroups split them.
 pub(super) const TILED_GEMM_NSG: usize = 4;
-
-/// The pre-lowering knob-reading decision, kept as the differential oracle for
-/// [`classify_packed_row_block_facts`].
-#[cfg(test)]
-pub(super) fn classify_packed_row_block(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-    let facts = executes();
-    let block = classify_packed_row_block_with(
-        resolved,
-        quantized,
-        cfg!(feature = "metal-gathered-packed-row"),
-        |codec| row_block_extent_multiple(codec, &facts),
-        facts.contraction,
-    )?;
-    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
-        && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
-            != layout_render::hardware_word().map(|word| word.scalar)
-    {
-        return Err(PackedRowBlockRejection::NarrowActivation);
-    }
-    if matches!(block.codec, Codec::Levels(_))
-        && packed_row_block_token_total(&block, &resolved.extents) > 1
-    {
-        return Err(PackedRowBlockRejection::MultiRowBodyMissing);
-    }
-    if matches!(block.codec, Codec::Levels(_)) && !level_row_body_rendered(resolved, &block, &facts)
-    {
-        return Err(PackedRowBlockRejection::LevelBodyNotRendered);
-    }
-    if block_rendered_elements(block.codec, &facts).is_some() {
-        if packed_row_block_token_total(&block, &resolved.extents) > 1 {
-            return Err(PackedRowBlockRejection::MultiRowBodyMissing);
-        }
-        if !block_row_body_rendered(resolved, &block, &facts) {
-            return Err(PackedRowBlockRejection::BlockBodyNotRendered);
-        }
-    }
-    if packed_row_codec_disabled(knobs, block.codec) {
-        return Err(PackedRowBlockRejection::RowBlockSwitchedOff);
-    }
-    Ok(block)
-}
 
 /// The codec table of the tiled and expert-grouped GEMM: the [`tiled_decode`]
 /// description's block, which is the reduce-extent multiple its K loop needs (no

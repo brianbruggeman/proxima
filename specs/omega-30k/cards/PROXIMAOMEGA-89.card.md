@@ -21,7 +21,7 @@ ac:
   - (e) sh specs/omega-30k/scan.sh --struct-literals specs/omega-30k/struct-literals-base.txt prints UNMAPPED=0 and grep -cE "has_output_placements|fuse_cached_attention" specs/omega-30k/struct-literals-base.txt is at least 2.
   - (f) D14 baseline: grep '^cache-hit ' specs/omega-30k/cells-mac.txt | sort > specs/omega-30k/cache-hits-base.txt; grep -c . specs/omega-30k/cache-hits-base.txt prints n >= 1 (zero is red) and the file records the base hits, lowers and renders per cell (the base renders value is whatever the leaf does today, not asserted); the count and the cell names are what card 93 compares, and card 93 asserts renders=0 on every hit at the tip (D14, SPEC.md:273).
   - (d) a row with zero cells on every host is red; no #[ignore], no Unimplemented; a missing fact is Refused(shape).
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2: git diff --numstat 86351f7bc HEAD -- . ':!omega' ':!specs/omega-30k' | awk '{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: OMEGA_CELLS_OUT=specs/omega-30k/cells-mac.txt git wt cargo val -p proxima-omega --profile gate --features std,cpu,metal,wgpu-backend,coreml-lane,mlx-gdn,instrument,train --test capability --output plain > specs/omega-30k/val-mac.log 2>&1; echo EXIT=$?

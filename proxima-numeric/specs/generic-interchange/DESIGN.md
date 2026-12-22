@@ -104,9 +104,9 @@ The 20 that matter most:
 15. run_block_quantize.rs:93,118,129, `reach -> f32`.
 16. omega/tests/word_load_run_decode_parity.rs:61,65, `encode_blocks`/`decode_blocks`.
 17. omega/tests/unnamed_scalar_render.rs:61, `FormatCodec::scalar` ("an unnamed scalar of at most 32 bits").
-18. omega/src/msl/layout_render_tests.rs:489, `decode_scalar`.
+18. omega/src/msl/layout_render_tests.rs@86351f7bc:489, `decode_scalar`.
 19. omega/tests/support/grouped_gemm_oracle.rs:14, `encode`/`decode`.
-20. omega/src/msl/tests.rs:47, `float_layout_codec::decode`.
+20. omega/src/msl/tests.rs@86351f7bc:47, `float_layout_codec::decode`.
 
 ### 1c. proxima-autograd numeric surface (training path)
 

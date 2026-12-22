@@ -1,5 +1,4 @@
 #[cfg(any(
-    test,
     all(
         feature = "metal-horizontal-merge",
         feature = "metal",
@@ -665,7 +664,6 @@ pub(super) struct SignatureTypes<'a> {
 }
 
 #[cfg(any(
-    test,
     all(
         feature = "metal-horizontal-merge",
         feature = "metal",
@@ -675,7 +673,6 @@ pub(super) struct SignatureTypes<'a> {
 ))]
 const STAGE_VECTOR_PARAMETERS: &str = "    uint3 stage_tid3 [[thread_position_in_threadgroup]],\n    uint3 stage_threads3 [[threads_per_threadgroup]]";
 #[cfg(any(
-    test,
     all(
         feature = "metal-horizontal-merge",
         feature = "metal",
@@ -691,7 +688,6 @@ const STAGE_FLATTEN: &str = "\n    uint stage_tid = stage_tid3.x + stage_threads
 /// scalar `stage_tid` / `stage_threads` the stage copy reads. A source with no stage attributes
 /// is left untouched. Call after the splice has rewritten `gid`.
 #[cfg(any(
-    test,
     all(
         feature = "metal-horizontal-merge",
         feature = "metal",
@@ -1376,54 +1372,6 @@ pub(crate) fn block_width_for(policy: NumericPolicy) -> u64 {
     } else {
         crate::sized::ATTENTION_BLOCK_WIDTH
     }
-}
-
-/// Whether `render_cached_attention`'s single-range dynamic path renders as
-/// TWO Metal dispatches (this function's `true`) or the single, unchanged
-/// dispatch (`false`) -- reads the split count `lower` wrote on the op
-/// (`BoundOp::attention_splits`), factored out so [`render_cached_attention`]'s own
-/// final-store branch, [`split_bindings_with_scratch`]'s caller, and
-/// [`emit_cached_attention_merge`] all key off one boolean rather than three
-/// independent derivations that could drift. A policy that admits
-/// `ContextSplitMerge` but whose live capacity lowers to one split (ROW 376's
-/// own 40-key scoreboard window) must still render the byte-identical single
-/// dispatch. ROW 385: a merge additionally
-/// requires `context_length >= ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE` --
-/// below that knee [`BoundOp::attention_per_query_head_grid`] takes over the
-/// short-context case with one threadgroup per query head instead, and
-/// the lowered small-divisor split count would otherwise still report
-/// `> 1` there, which [`crate::metal::pack_cached_attention_uniforms`] would
-/// then slice the live key range by with no second dispatch to merge the
-/// slices back -- an out-of-bounds-shaped undercount, not merely a missed
-/// optimization.
-///
-/// Takes `kind` (not a bare `context_length: u64`) because `ContextSplitMerge`
-/// is implemented ONLY inside [`render_cached_attention`]'s `single_range_
-/// dynamic` branch (`cached_key_rows == 0`, the nine-operand fused kind):
-/// that branch alone writes the `(max, sum, weighted)` scratch layout
-/// [`render_cached_attention_merge`] reads back. The `two_range_cached_bound`
-/// branch (nine operands, `cached_key_rows != 0`, `render_cached_attention`'s
-/// own two-range `context_chunks <= 1` / `> 1` arms) ALWAYS writes the
-/// complete, correctly-normalized attention output straight to `out[]` in one
-/// pass, regardless of `context_length` -- it has no split/merge protocol at
-/// all. A bare `context_length: u64` signature let three of this function's
-/// four call sites (`emit`, `kernel_dispatch_shape`,
-/// `emit_cached_attention_merge`) answer `true` for the two-range kind once
-/// `cached_key_rows + new_key_rows >= ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE`
-/// (measured: `cached_len=200`/`700`, `NumericPolicy::llama_relaxed()`,
-/// `qwen3_gqa_qk_norm_forward_fixture` -- max_diff 12.6 / 10.4 against the CPU
-/// oracle) -- `emit`/`kernel_dispatch_shape` then swapped the op's bindings to
-/// `split_bindings_with_scratch` (treating `out` as a raw per-split scratch
-/// table it was never written as) and `emit_cached_attention_merge` dispatched
-/// a companion merge kernel that reinterpreted the already-correct, already-
-/// normalized `out[]` bytes as `(max, sum, weighted[head_dim])` triples and
-/// overwrote them with garbage. `single_range_dynamic` here reproduces the
-/// SAME discriminator [`render_cached_attention`] (`:3414`) and `grid_threads`
-/// (`:2477`) already compute correctly, so all four call sites now agree by
-/// construction instead of by convention.
-#[cfg(all(test, feature = "metal-attn-split-decode"))]
-pub(crate) fn cached_attention_merge_needed(op: &BoundOp, policy: NumericPolicy) -> bool {
-    cached_attention_merge_needed_with_schedule(op, policy, AttentionRowSchedule::legacy())
 }
 
 pub(crate) fn cached_attention_merge_needed_with_schedule(
@@ -2530,21 +2478,6 @@ pub(crate) fn decode_splits_for(context_capacity: u64) -> u64 {
     geometry::decode_splits_for(&METAL_ATTENTION, context_capacity)
 }
 
-/// Simdgroups per decode-split threadgroup: the live keys one threadgroup's
-/// split holds at the bucket capacity (`ceil(capacity / splits)`) over
-/// `[attention_decode].keys_per_simdgroup`, capped by
-/// [`decode_simdgroup_cap`]. Each simdgroup strides the split's keys, so more
-/// of them shorten every simdgroup's serial K-then-V memory chain; llama.cpp's
-/// `nsg` doubling rule (`ggml-metal-ops.cpp:3602-3606`) only widens past
-/// `2 * nwg * nsg * C` keys, which at a ~1k context leaves one simdgroup
-/// walking 33 keys alone.
-#[cfg(feature = "metal-attn-split-decode")]
-#[must_use]
-#[cfg(test)]
-pub(crate) fn decode_chunks_for(context_capacity: u64, head_dim: u64) -> u64 {
-    geometry::decode_chunks_for(&METAL_ATTENTION, context_capacity, head_dim)
-}
-
 /// The most simdgroups one decode-split threadgroup may carry for `head_dim`:
 /// `[attention_decode].simdgroups_max`, clamped so the kernel's merge arrays
 /// (`shared_o`: `head_dim` floats per simdgroup, plus its max and sum) stay
@@ -2583,28 +2516,6 @@ pub(crate) fn row_tiled_threadgroups(
         return 0;
     };
     kv_heads * query_rows.div_ceil(rows_per_threadgroup) * splits
-}
-
-/// The smallest tile the row-tiled kernel forms, as `(query rows, 8x8 vector
-/// blocks)`. Query groups that fill whole 8-row MMA blocks put the eight heads
-/// of one query row in a block, so the unit is one row; any other group count
-/// puts eight consecutive rows of one head in a block, so the unit is eight rows
-/// of every head of the kv head.
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-#[cfg(test)]
-pub(crate) fn tile_unit(query_groups: u64) -> (u64, u64) {
-    geometry::tile_unit(query_groups)
-}
-
-/// Output fragments one simdgroup keeps in registers for one [`tile_unit`]:
-/// `head_dim / 8 / simdgroups` columns of 8x8 fragments per vector block, over
-/// the unit's vector blocks.
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-#[cfg(test)]
-pub(crate) fn tile_unit_fragments(query_groups: u64, head_dim: u64) -> u64 {
-    geometry::tile_unit_fragments_for(query_groups, head_dim, row_tiled_simdgroups(head_dim))
 }
 
 /// Threadgroup bytes of a row-tiled tile of `rows` query rows with a `block`-key
@@ -2653,30 +2564,6 @@ pub(crate) fn query_tile_staged(
 ) -> bool {
     let staged = query_stage_bytes(rows, query_groups, head_dim);
     row_tile_bytes(rows, query_groups, block) + staged <= budget && staged <= max_staged_bytes
-}
-
-/// Query rows one row-tiled threadgroup carries: a whole number of
-/// [`tile_unit`]s, at most `[attention_rows].vector_blocks_per_tile` vector
-/// blocks (the K and V fragment loads one tile shares), within the
-/// `[attention_rows].accumulator_fragments` registers and the
-/// `[cached_attention].threadgroup_memory_bytes` a tile may use, and at least
-/// one unit. A taller tile also halves the threadgroups, so it is taken only
-/// while `kv_heads * row tiles * splits` still reaches
-/// [`row_tiled_target_threadgroups`]: a verify of a few rows keeps one unit per
-/// tile, a prefill takes the full height.
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-#[cfg(test)]
-pub(crate) fn rows_per_threadgroup(kind: &BoundOpKind, context_capacity: u64) -> u64 {
-    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
-        return 1;
-    };
-    rows_per_threadgroup_for(
-        kind,
-        context_capacity,
-        row_tiled_simdgroups(*head_dim),
-        row_tiled_block(*head_dim),
-    )
 }
 
 /// The row tile the LEGACY schedule resolves for `kind`: the key-block grid a flash threadgroup
@@ -2761,26 +2648,6 @@ pub(crate) fn row_tiled_block_at(simdgroups: u64) -> u64 {
     geometry::row_tiled_block(&METAL_ATTENTION, crate::sized::SIMD_WIDTH, simdgroups)
 }
 
-/// [`row_tiled_block_at`] over the simdgroup count [`row_tiled_simdgroups`] gives `head_dim`.
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-#[cfg(test)]
-pub(crate) fn row_tiled_block(head_dim: u64) -> u64 {
-    row_tiled_block_at(row_tiled_simdgroups(head_dim))
-}
-
-/// Threadgroups the row-tiled kernel fills the GPU with:
-/// `[attention_rows].target_simdgroups` over the form's `simdgroups` per
-/// threadgroup, so a head dim of 512 (eight simdgroups) takes a quarter of the
-/// threadgroups head dim 64 (two) does. The unit is simdgroups because that is
-/// what the measured optimum held constant across head dims.
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-#[cfg(test)]
-pub(crate) fn row_tiled_target_threadgroups(simdgroups: u64) -> u64 {
-    geometry::row_tiled_target_threadgroups(&METAL_ATTENTION, simdgroups)
-}
-
 /// The live split count the merge kernel reads back: the decode and row-tiled
 /// forms' bind-time `splits`, otherwise the split count `lower` wrote on the
 /// op (`None` when a cached-attention op was never lowered). One source for
@@ -2828,7 +2695,6 @@ pub(crate) fn cached_attention_live_splits_with_schedule(
 /// # Errors
 /// [`EmitError::AttentionSplitsExceedSimdWidth`] when `max > SIMD_WIDTH`.
 #[cfg(any(
-    test,
     feature = "metal-attn-split-decode",
     all(feature = "metal", target_os = "macos")
 ))]

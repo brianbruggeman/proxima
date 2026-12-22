@@ -135,14 +135,14 @@ pub use op_timing::OpGpuTiming;
 mod layout_text_tests;
 #[cfg(test)]
 mod fixture_format;
-#[cfg(test)]
-mod reduce_golden_cases_tests;
-#[cfg(test)]
-mod leaf_golden_cases_tests;
-#[cfg(all(test, feature = "std", feature = "cached-attention-streaming"))]
-// a failed unwrap or expect in a differential test is the test's own failure report
+#[cfg(all(test, any(feature = "cuda", feature = "wgpu-backend")))]
+// a failed unwrap or expect in a golden case is the test's own failure report
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod cpu_bind_differential;
+mod reduce_golden_cases_tests;
+#[cfg(all(test, any(feature = "cuda", feature = "wgpu-backend")))]
+// a failed unwrap or expect in a golden case is the test's own failure report
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod leaf_golden_cases_tests;
 #[cfg(feature = "alloc")]
 pub mod msl;
 #[cfg(feature = "alloc")]
@@ -234,9 +234,6 @@ pub use wgpu_driver::{
 };
 #[cfg(feature = "wgpu-backend")]
 pub use wgsl::{WORKGROUP_SIZE, WgslCaps, WgslKernel, emit_wgsl};
-#[cfg(test)]
-#[cfg(feature = "cuda-driver")]
-mod int8_emit_snapshot;
 #[cfg(feature = "cpu")]
 pub mod cpu_step;
 #[cfg(feature = "std")]

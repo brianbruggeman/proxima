@@ -585,7 +585,7 @@ fn carried_step(
     blocks.push(("cache".to_owned(), block.clone()));
     let named = support::as_named_blocks(&blocks);
     let oracle = support::evaluate_gpu_oracle(program, symbols, &named, roots);
-    let upload = (step == 0).then_some(block).unwrap_or_default();
+    let upload = if step == 0 { block } else { Vec::new() };
     let blocks = vec![("cache".to_owned(), upload), ("row".to_owned(), row)];
     let named = support::as_named_blocks(&blocks);
     let evaluated = execute_plan_named(plan, &named).map_err(from_backend)?;
@@ -1067,6 +1067,11 @@ fn cached_plan(
 }
 
 fn cache_begin(label: &str) -> Result<CacheSnapshot, Outcome> {
+    // every other field is feature gated, so without those features the base fills nothing
+    #[cfg_attr(
+        not(any(feature = "wgpu-backend", feature = "cuda-driver")),
+        expect(clippy::needless_update)
+    )]
     let mut snapshot = CacheSnapshot {
         lowers: omega::bind_plan::BIND_AND_LOWER_CALLS.get(),
         ..CacheSnapshot::default()

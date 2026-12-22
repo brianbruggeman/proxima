@@ -15,7 +15,7 @@ ac:
   - (a) git grep -nE '(#\[path *= *"|include(_str|_bytes)?! *\( *")[^"]*omega/' -- . ':!omega' ':!specs' | wc -l equals the row count of path-refs.tsv (3 at base 86351f7bc), and every target path in path-refs.tsv exists: for file in $(cut -f2 path-refs.tsv); do test -f $file || echo missing; done prints nothing.
   - (b) git grep -nE 'omega/src/msl' -- proxima-model-interop examples tools prints 0 lines once cards 103 and 104 land.
   - (c) cargo check -p proxima-model-interop --all-targets with the gate's feature sets (scripts/feature-target-gate.sh:422-429) prints Finished for each, run by the worker.
-  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the after-line count under Lines, written into the card at land.
+  - (x) O1 running total: git ls-files omega | xargs cat | wc -l is within 300 of the base line count less removed plus added under Lines (the running totals in TASKS.md assume slice order; cards 98, 102 and 131 land first), written into the card at land.
   - (y) O2 over the epic's own commits (TASKS.md:188): git log --numstat --format= --grep='^Epic: PROXIMAOMEGA-88$' 86351f7bc..HEAD -- . ':!omega' ':!specs/omega-30k' | awk 'NF>=3{a+=$1; d+=$2; n+=1} END{print n+0, a-d}' prints a-d <= 0.
   - (z) every commit carries the trailer Epic: PROXIMAOMEGA-88; one green commit series, landed to main before the next card starts.
 acceptance_command: git grep -nE 'omega/src/msl' -- proxima-model-interop examples tools
