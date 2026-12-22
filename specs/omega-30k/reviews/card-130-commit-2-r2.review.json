@@ -1,0 +1,47 @@
+{
+  "verdict": "YES",
+  "prior_resolved": "Yes, in both commits. All 63 citation tokens that changed on the page (16 distinct old/new number sets) were compared against the matching kv_scoreboard.rs. For 12 sets the cited text at c154a7cb5, at HEAD 63da6abd1 and in the worktree is identical. The other 4 sets were wrong at the base and now point at the right code: 2077-2083, 3283 as the server timer, 3289-3291 as peak footprint, and 6556-6562. HEAD and worktree cite identical text in all 16. The citations left unchanged point at or below line 212, and lines 1-323 of kv_scoreboard.rs are byte-identical at base, HEAD and worktree. doc_citations passes 34/34 in the worktree. I did not run that test on the HEAD tree by itself; HEAD rests on the text comparison.",
+  "checks": [
+    {
+      "command": "git rev-parse --show-toplevel && git branch --show-current && git log -1 --format='%h %s'",
+      "exit": 0,
+      "printed": "/Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88; card/proximaomega-88; 63da6abd1 fix(model-interop): end the llama wait when the server exits. HEAD was still 63da6abd1 at the end. Departure from the brief: only the kv_scoreboard test run had the cd welded on. The other commands ran in the same worktree by default working directory."
+    },
+    {
+      "command": "git diff --numstat; cmp proxima-model-interop/examples/kv_scoreboard.rs /Users/brianbruggeman/repos/proximaomega-130-work/cites/c2.rs",
+      "exit": 0,
+      "printed": "22 48 proxima-model-interop/examples/kv_scoreboard.rs; 57 57 docs/proxima-vs-x/omega-vs-llama-cpp.md; cmp=0. Both commits together against c154a7cb5: 69 61 for kv_scoreboard.rs. git diff --check is clean."
+    },
+    {
+      "command": "page at c154a7cb5, HEAD and worktree, each digit run replaced by N with sed -E, then diff/cmp",
+      "exit": 1,
+      "printed": "HEAD and worktree have the same shape (cmp=0). Base differs from them only at page lines 353 and 366, where the range kv_scoreboard.rs:3289-3291 became a single line (:3326 at HEAD, :3305 in the worktree). So the change is digits plus one range hyphen dropped on each of those two lines, with no prose changed. I do not count this as a defect: the hyphen is part of the citation number, and the target is one line."
+    },
+    {
+      "command": "for each of the 16 changed citation sets, sed -n the cited lines from the base, HEAD and worktree kv_scoreboard.rs and cmp them; read the worktree text against the page row",
+      "exit": 0,
+      "printed": "All correct. Worktree targets: 685 decode_span_ms_per_token; 2068-2071 llama_gpu_layers_args; 2201 its use; 2204 Command::new; 2206 and 2206-2214 config.llama and its args; 2299 run_llama; 2409 run_inproc; 3282 PREFILL_MS; 3283 PREFILL_COLD_MS; 3284 DECODE_MS; 3282-3284 all three. Together these cover all 63 changed citations, including the bare forms at :17, :99, :277, :295, :313, :331 and :445."
+    },
+    {
+      "command": "citations that were wrong before this card: page lines 17, 277, 295, 313, 331, 353, 366, 445",
+      "exit": 0,
+      "printed": ":17 and :445 -> 2064-2070 (2081-2087 at HEAD), LLAMA_ALL_LAYERS through the -ngl expression of llama_gpu_layers_args; at base this range began inside another function. :445 test -> 6686-6692 (6712-6718 at HEAD), cpu_overlay_merges_zero_gpu_layers_and_llama_gets_ngl_zero through its -ngl 0 assert. :277, :295, :313, :331 -> 3284 (3305 at HEAD), DECODE_MS, whose text names the server timer; at base this was a closing brace. :353 and :366 -> 3305 (3326 at HEAD), FOOTPRINT_BYTES. This is right for 'peak footprint': the metric is peak_footprint_bytes, defined as /usr/bin/time -l 'peak memory footprint' of the engine process, while the old range covered the prefill and decode metrics."
+    },
+    {
+      "command": "timeout -k 30s 9m git wt cargo val -p proxima-numeric --test doc_citations --output plain > ~/.cache/proxima-onnx/proximaomega-130/review-7/doc-citations.log",
+      "exit": 0,
+      "printed": "SUMMARY  passed=34 failed=0 ignored=0 not_run=0  wall=2.270s"
+    },
+    {
+      "command": "timeout -k 30s 9m git wt cargo val -p proxima-model-interop --features std --profile gate --example kv_scoreboard --output plain -- --test-threads 1 > ~/.cache/proxima-onnx/proximaomega-130/review-7/kv-scoreboard.log",
+      "exit": 0,
+      "printed": "SUMMARY  passed=147 failed=0 ignored=0 not_run=0  wall=3.506s; 147 PASS lines. A first attempt was refused by the pipefail-guard hook before running, because my command contained a pipe; rerun without one."
+    },
+    {
+      "command": "diff of the p89-records PROXIMAOMEGA-130.card.md against specs/omega-30k/cards/PROXIMAOMEGA-130.card.md, read against the code",
+      "exit": 1,
+      "printed": "Only :16 differs. Its real_ms text, `times.wall_us.checked_mul(1_000).map(per_million)`, is the exact body in the diff. per_million (:532 in the worktree) takes u64 nanoseconds, and overflow still gives None. The new last sentence, that each commit repoints the page's kv_scoreboard.rs citations with net 0 lines, matches the page (57 57 for this commit, 502 lines in all three versions). I did not test the parenthetical about numeric-format-guard refusing a body that names a scalar type."
+    }
+  ],
+  "findings": []
+}

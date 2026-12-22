@@ -1,0 +1,19 @@
+{
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "Start state: the worktree path, branch card/proximaomega-88 and 63da6abd1 matched. record_sha was the same at the start and end of the pass. No cargo was run, so doc_citations and the land gate were checked by reading only.",
+    "Check 1: of the 7 files in p89-records, only PROXIMAOMEGA-130.card.md differs from live, and only at :16. The two differences are the real_ms clause and the added final sentence on repointing citations.",
+    "Check 2: every cite in the changed text lands. At c154a7cb5, real_ms is :3532-3535 and per_million is :540-542; scripts/feature-target-gate.sh:123 is the proxima-numeric doc_citations row, and gate :340-345 selects a @testrun row whenever any crate is selected. proxima-model-interop and docs are unchanged from 2d27e7edf to c154a7cb5.",
+    "Check 2, real_ms: the worktree body is `times.wall_us.checked_mul(1_000).map(per_million)`, as the card says. wall_us is u64, so the nanoseconds are the same and overflow still gives None. The guard's scalar-name class (~/.claude/hooks/numeric-format-guard:66-69) matches an identifier such as as_secs_f64, which supports the card's reason for dropping the earlier body.",
+    "Check 2, page citations: I resolved 117 kv_scoreboard.rs citations on omega-vs-llama-cpp.md against its own source at c154a7cb5, 63da6abd1 and the worktree. The cited first and last lines have the same text at 63da6abd1 and in the worktree. Compared with c154a7cb5, 9 citations now point to different text (page lines 17, 277, 295, 313, 331, 353, 366 and 445 twice). In each case the base citation was already off target and now names the intended item.",
+    "Check 3: the real_ms clause is a detail of the O2 offset (PROXIMAOMEGA-88.card.md:28). The repoint sentence maps to the AGENTS.md landing gate (:242-251) and O6 through ac (e), and to ac (z)'s two green commits; its net 0 claim keeps O2 intact.",
+    "Check 4, numbers: the page numstat is 54/54 in the first commit and 57/57 in the uncommitted second, net 0 each. kv_scoreboard.rs is 47/13 then 22/48, net +8 as the card states. The ac (d) sum prints `13 23` at 63da6abd1, which is -11 plus 34; the second commit's -26 takes it to -3.",
+    "Check 4, contradictions: none found. ac (c) limits only kv_scoreboard.rs, ac (d) counts the page at net 0, and ac (e) is the gate that reads the page. TASKS.md:190 describes the fix and offset without excluding the page edit. Trace rows X30-X32 still land at card :19, :14 and :21, and all 317 trace lines have 6 tab-separated fields.",
+    "Check 5: the diff against HEAD over the eight named owner files is empty.",
+    "Wording, card :29: why_right lists one function, two call sites and five simplifications in the same file, and does not mention the citation repoint on the docs page that :16 now requires. It makes no claim that only one file is edited, and I found no literal one-file statement in card 130, TASKS.md or the card 90 records. A clause such as `plus citation numbers on one docs page` would complete it.",
+    "Wording, card :16: `numbers only` is slightly loose. On page lines 353 and 366 the first commit also turned a range (:N-N) into a single line (:N). All other page changes are digits only.",
+    "specs/omega-30k/reviews/card-130-commit-2-r1.review.json is untracked with verdict NO, for the stale page citations. It reviewed the earlier first commit 28825cdab, before the repoint. The current tree addresses that finding by reading; a doc_citations run on each commit is still needed to confirm it."
+  ],
+  "record_sha": "14bee19c4ec65141a292cc613a8b421f29493470e2e72697062618ce5b9f9c51"
+}

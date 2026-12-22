@@ -1,0 +1,14 @@
+{
+  "unnecessary": [],
+  "insufficient": [],
+  "notes": [
+    "Preflight: toplevel, branch card/proximaomega-88 and HEAD 63da6abd1 matched the brief.",
+    "Check 1: the record hash printed 14bee19c4ec65141a292cc613a8b421f29493470e2e72697062618ce5b9f9c51, at the start and again after the other checks.",
+    "Check 2: acceptance.sh printed exactly six report lines, O1 to O6, and EXIT=1. All six read open: O1 312570; O2 n=40 added-minus-deleted=1522; O3 mac and versailles logs none; O4 A=3479 B=2527; O5 no O5-tip.tsv; O6 gate-rows=20 gate-ok=0.",
+    "Check 3: in owner-trace.tsv, 42 of 42 ids 89..130 appear in column 4 (130 on 3 rows). All 317 lines (1 header, 316 rows) have 6 tab-separated fields.",
+    "Check 4: 66 TASKS.md cite sites; 0 land outside TASKS.md's 190 lines. Only line existence was checked, not whether the cited text supports the cite.",
+    "The working tree also holds an untracked file, specs/omega-30k/reviews/card-130-commit-2-r1.review.json, which the brief's state does not mention. It is outside the hashed record.",
+    "No cargo was run and no repository file was edited."
+  ],
+  "record_sha": "14bee19c4ec65141a292cc613a8b421f29493470e2e72697062618ce5b9f9c51"
+}

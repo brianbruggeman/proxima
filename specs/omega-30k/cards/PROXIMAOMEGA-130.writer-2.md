@@ -8,7 +8,7 @@ Remove at least 26 net lines with no change to any row, record, TSV byte, exit c
 - Kv::proxima_env (base :324-343): one match yielding the (key, value) pair, then one `vec!` of the two env pairs. Both callers pass each pair to Command::env, so pair order is not observable.
 - tsv_line's twelve `checks[N].clone()` items (base :1574-1585): split the array around them and chain `checks` between the halves, keeping every field in its column.
 - input_id (base :2898-2901): delete it; the json! at base :2937 writes `row.input` directly.
-- real_ms (base :3532-3535): body `Some(Duration::from_micros(times.wall_us).as_secs_f64() * 1e3)`; keep its signature (a test passes it to `and_then`).
+- real_ms (base :3532-3535): body `times.wall_us.checked_mul(1_000).map(per_million)`; keep its signature (a test passes it to `and_then`).
 - kv_attribution_command (base :3869-3875): fold it into its one caller, kv_attribution (base :3887-3889).
 Nothing else changes. Changed lines within 100 columns; where `rustfmt --check` flags a changed line, format that range only with `rustfmt +nightly --edition 2024 --unstable-features --config skip_children=true --file-lines '[{"file":"proxima-model-interop/examples/kv_scoreboard.rs","range":[A,B]}]' proxima-model-interop/examples/kv_scoreboard.rs` and undo it if it reflows a line you did not change. Never format the whole file.
 

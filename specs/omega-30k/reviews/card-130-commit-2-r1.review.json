@@ -1,0 +1,54 @@
+{
+  "verdict": "NO",
+  "checks": [
+    {
+      "command": "git rev-parse --show-toplevel && git branch --show-current && git log -1 --format='%h %s'; git status --porcelain",
+      "exit": 0,
+      "printed": "/Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88; card/proximaomega-88; 28825cdab fix(model-interop): end the llama wait when the server exits; only ' M proxima-model-interop/examples/kv_scoreboard.rs' (same at the end of the review)"
+    },
+    {
+      "command": "ac (a): git wt cargo val -p proxima-model-interop --features std --profile gate --example kv_scoreboard --output plain -- --test-threads 1 > ~/.cache/proxima-onnx/proximaomega-130/review-2/val-all.log",
+      "exit": 0,
+      "printed": "SUMMARY  passed=147 failed=0 ignored=0 not_run=0  wall=2.040s (147 PASS lines, 0 FAIL lines)"
+    },
+    {
+      "command": "brief check 3: git wt cargo val -p proxima-model-interop --features std --profile gate --example kv_scoreboard -E 'test(tsv_line) or test(raw_records) or test(one_record_per_repeat) or test(process_times)' --output plain > review-2/val-sel.log",
+      "exit": 0,
+      "printed": "SUMMARY  passed=4 failed=0 ignored=0 not_run=0  wall=0.656s discovered=147 run=4 filtered=143 binaries=1"
+    },
+    {
+      "command": "ac (e) clippy: git wt cargo clippy -p proxima-model-interop --features std --examples -- -D warnings > review-2/clippy.log",
+      "exit": 0,
+      "printed": "Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.59s (cached: no 'Checking' line, so this replays the writer's result for the same source)"
+    },
+    {
+      "command": "ac (c)(1): git diff -U0 c154a7cb5 -- proxima-model-interop/examples/kv_scoreboard.rs | grep '^@@'",
+      "exit": 0,
+      "printed": "16 hunks, old ranges 325,18 1554 1574,12 1608,2 2257 2259 2262 2266 2303,4 2898,4 2937 3533,2 3817,5 3869,7 3888, and the pure insertion 6788,0 +6775,22 (the readiness test); all lie inside the ranges ac (c)(1) allows"
+    },
+    {
+      "command": "ac (c)(2) in /Users/brianbruggeman/repos/proximaomega-130-work/review-commit-2: base.rs from c154a7cb5, tip.rs from the worktree, each copy formatted whole by rustfmt, then cmp added.txt added.fmt.txt",
+      "exit": 0,
+      "printed": "both rustfmt runs exit 0; 69 added lines in each file; cmp=0; 0 added lines over 100 columns"
+    },
+    {
+      "command": "land gate row proxima-numeric:@testrun:doc_citations (scripts/feature-target-gate.sh:123), run as: git wt cargo val -p proxima-numeric --test doc_citations --output plain > review-2/doc-citations.log",
+      "exit": 1,
+      "printed": "FAIL every_comparison_page_citation_names_a_real_line: 7 stale citations, all in docs/proxima-vs-x/omega-vs-llama-cpp.md and all pointing at kv_scoreboard.rs; SUMMARY  passed=33 failed=1"
+    },
+    {
+      "command": "by reading (no command): the five sites, old against new, with every caller",
+      "exit": 0,
+      "printed": "No output difference found. proxima_env: F32, F16, Bf16 and Q4K (key q4_0, value f16) give the same pairs; both callers (:2365, :3846) only pass them to Command::env, so Q4K's changed order has no effect. tsv_line: 19 head + 12 checks (INVARIANT_COUNT, :200) + 21 tail = 52 fields in the old order, and TSV_HEADER has 52. input_id: Row.input is a String (:1185), so the value is never null before or after; json! takes to_value(&row.input), the same string. real_ms: per_million (:532) is unchanged and gets the same u64 nanoseconds, so the result is bit-equal; checked_mul gives None on the same overflow the old try_from did. This differs from the card's suggested body (Some(Duration::from_micros(..))), which would have dropped that None. kv_attribution: same proxima_command(.., None), then the same PROXIMA_RUNS and RUST_LOG overrides, then the same capture_command(..).ok(), so error text is still discarded. No CLI parsing or exit code line is touched."
+    }
+  ],
+  "numstat": "this diff (git diff --numstat HEAD): 22 48 (net -26); both commits together (git diff --numstat c154a7cb5 -- proxima-model-interop/examples/kv_scoreboard.rs): 69 61 (net +8, within the +10 limit)",
+  "findings": [
+    {
+      "where": "docs/proxima-vs-x/omega-vs-llama-cpp.md:82, :99, :206, :226, :227 (cause: line shifts from proxima-model-interop/examples/kv_scoreboard.rs:324-335 and :1546-1595 in this diff, and from the wait_ready change in 28825cdab)",
+      "defect": "The two commits move lines that the comparison page cites by number and do not update the page, so the land gate's doc_citations row is red and ac (e) cannot print ok. The runtime-output claim is not refuted; this is a missing part of the change.",
+      "evidence": "The doc_citations run exits 1 with '7 stale citations'. Comparing the cited lines at c154a7cb5, HEAD and the worktree: this diff breaks four (:99 cites 2223-2231, :206 cites 2085-2088, :226 and :227 cite 2218; all still correct at HEAD). 28825cdab already broke three (:82 cites 2412, :226 and :227 cite 3291; correct at c154a7cb5, wrong at HEAD). I did not run the test at c154a7cb5 or HEAD. The page also has shifted citations the test does not flag, for example :82 cites 693 for decode_span_ms_per_token, now at 685; :17 and :445 cite 2077-2083; :219 cites 2085-2088; and many table rows from :264 to :376 cite 3289, 3290 or 3291.",
+      "fix": "In this commit, renumber every kv_scoreboard.rs citation in docs/proxima-vs-x/omega-vs-llama-cpp.md that points past line 324, including the bare `:N` forms that continue such a citation, not only the seven the test names. New positions: decode_span_ms_per_token 693 -> 685; llama_gpu_layers_args 2085-2088 -> 2068-2071; its use 2218 -> 2201; Command::new 2221 -> 2204; config.llama 2223-2231 -> 2206-2214; 2077-2083 -> 2060-2066; run_inproc 2412 -> 2409; PREFILL_MS 3289 -> 3282; PREFILL_COLD_MS 3290 -> 3283; DECODE_MS 3291 -> 3284. Check the others (:3283, :2300, :6556-6562) against c154a7cb5. In-place number edits add no net lines, so O2 holds. Because 28825cdab alone also leaves this row red, its own three citations belong in that commit if each commit must be green. Then rerun the doc_citations test and expect failed=0."
+    }
+  ]
+}
