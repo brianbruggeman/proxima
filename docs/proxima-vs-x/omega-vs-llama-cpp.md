@@ -14,10 +14,10 @@ outcome questions point at the Measured table that will answer them.
 | question | omega | llama.cpp |
 |---|---|---|
 | what it is | one graph IR lowered per backend; Metal q2_K admission is decided by block geometry, not a format name (`omega/src/lowering.rs:1275-1281`) | per-format hand-written kernels, upstream docs, not verified here |
-| backends compared | Metal, CUDA, CPU through the same harness (`proxima-model-interop/examples/kv_scoreboard.rs:11-26`, `-ngl` mapping `:2081-2087`) | the same; CPU is `-ngl 0` |
+| backends compared | Metal, CUDA, CPU through the same harness (`proxima-model-interop/examples/kv_scoreboard.rs:11-26`, `-ngl` mapping `:2064-2070`) | the same; CPU is `-ngl 0` |
 | packed matvec kernel, CUDA | Measured, Packed matvec kernel | `test-backend-ops perf -o MUL_MAT`, outside this repo |
 | packed matvec kernel, Metal | Measured, Packed matvec kernel; omega's `--metal-op-timed` route is the kernel-only quantity (`omega/examples/packed_matvec_timing.rs:343`) | same binary with `-b Metal` |
-| MiniCPM prefill, TTFT and decode, Metal | Measured, one table per MiniCPM model | llama-server; decode is the server timer, which includes server overhead (`kv_scoreboard.rs:3305`) |
+| MiniCPM prefill, TTFT and decode, Metal | Measured, one table per MiniCPM model | llama-server; decode is the server timer, which includes server overhead (`kv_scoreboard.rs:3284`) |
 | flint MoE, Metal | Measured, flint | llama-server |
 | gemma4:e2b, granite, Llama-3.2-1B | Measured, one table each | llama-server; in-process arm for like-for-like decode (`kv_scoreboard.rs:35-48`) |
 | ggml kernels on CPU | Measured, ggml kernel benches; omega here means the `proxima-tensor` evaluator, not an omega backend (`proxima-tensor/benches/bench_q4k_matmul.rs:1-2`) | `ggml_mul_mat` on the same packed bytes |
@@ -79,7 +79,7 @@ Microbench: the proxima child in `kv_scoreboard` is `decode_gbps_baseline`, not 
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `generate_streaming` (`proxima-model-interop/examples/decode_gbps_baseline.rs:547`) / `llama_decode` (`tools/llama-arm/src/decode.rs:234`), in-process arm spawned by `run_inproc` (`proxima-model-interop/examples/kv_scoreboard.rs:2426`) | decode ms per token, greedy, same GGUF, same prompt token ids, token budget, KV types and context size; both reduced by `decode_span_ms_per_token` over per-step records (`proxima-model-interop/examples/kv_scoreboard.rs:693`); the in-process arm offloads every layer (`GPU_LAYERS`, `tools/llama-arm/src/decode.rs:69`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `generate_streaming` (`proxima-model-interop/examples/decode_gbps_baseline.rs:547`) / `llama_decode` (`tools/llama-arm/src/decode.rs:234`), in-process arm spawned by `run_inproc` (`proxima-model-interop/examples/kv_scoreboard.rs:2409`) | decode ms per token, greedy, same GGUF, same prompt token ids, token budget, KV types and context size; both reduced by `decode_span_ms_per_token` over per-step records (`proxima-model-interop/examples/kv_scoreboard.rs:685`); the in-process arm offloads every layer (`GPU_LAYERS`, `tools/llama-arm/src/decode.rs:69`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### Serve a model over HTTP
 
@@ -96,7 +96,7 @@ llama.cpp: the in-tree scoreboard harness starts `llama-server` itself. This is 
 .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-lv", "4"])
 ```
 
-Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2223-2231`; the `Command::new` line is `:2221` and the binary is `config.llama`, `:2223`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:569-570`), then the commands in Run it.
+Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2206-2214`; the `Command::new` line is `:2204` and the binary is `config.llama`, `:2206`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:569-570`), then the commands in Run it.
 
 proxima: `examples/openai_serve_gguf.rs` serves an OpenAI-compatible `POST /v1/chat/completions` (`CHAT_COMPLETIONS_PATH`, `examples/openai_serve_gguf.rs:85`) from a real GGUF checkpoint. The model is parsed and loaded once at startup into a `ChatCompletions` pipe (a `SendPipe`, `examples/openai_serve_gguf.rs:217-220`); `into_handle` wraps the pipe, a `PrimeRuntime` is built, and `serve_http` binds it.
 
@@ -203,7 +203,7 @@ fn llama_gpu_layers_args(gpu_layers: i32) -> [String; 2] {
 }
 ```
 
-Source: `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2085-2088`).
+Source: `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2068-2071`).
 
 proxima: the same number is `gpu_layers` in the `ServingConfig`. The example's `cpu` argument sets `gpu_layers = 0` and `gpu` sets `GPU_LAYERS_ALL` (`examples/gguf_generate.rs:46-47`):
 
@@ -216,15 +216,15 @@ Source: `supported_serving_config` (`examples/gguf_generate.rs:806-807`). Run as
 
 What proxima adds or lacks for this job:
 
-- Adds: the harness maps `gpu_layers = 0` to llama's `-ngl 0`, so one `ServingConfig` drives both arms (`proxima-model-interop/examples/kv_scoreboard.rs:2085-2088`).
+- Adds: the harness maps `gpu_layers = 0` to llama's `-ngl 0`, so one `ServingConfig` drives both arms (`proxima-model-interop/examples/kv_scoreboard.rs:2068-2071`).
 - Lacks: partial offload on the example's command line; its backend argument is `cpu` or `gpu` only (`examples/gguf_generate.rs:31-32`).
 
 Microbench: the offload is applied on the `llama-server` arm only; the in-process arm always loads with 99 layers (`GPU_LAYERS`, `tools/llama-arm/src/decode.rs:69`), so it has no CPU row here.
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `gpu_layers` (`proxima-model-interop/examples/decode_gbps_baseline.rs:369`) / `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2218`), `gpu_layers` 0 against `-ngl 0` | decode ms per token on CPU, same GGUF, same prompt token ids, greedy; incumbent is the `llama-server` timer, which includes server overhead, definition at `DECODE_MS` (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
-| `gpu_layers` (`proxima-model-interop/examples/decode_gbps_baseline.rs:369`) / `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2218`), `gpu_layers` below 0 against `-ngl all` | decode ms per token with every layer on the GPU (Metal or CUDA), same GGUF, same prompt token ids, greedy; incumbent is the `llama-server` timer, definition at `DECODE_MS` (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `gpu_layers` (`proxima-model-interop/examples/decode_gbps_baseline.rs:369`) / `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2201`), `gpu_layers` 0 against `-ngl 0` | decode ms per token on CPU, same GGUF, same prompt token ids, greedy; incumbent is the `llama-server` timer, which includes server overhead, definition at `DECODE_MS` (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `gpu_layers` (`proxima-model-interop/examples/decode_gbps_baseline.rs:369`) / `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2201`), `gpu_layers` below 0 against `-ngl all` | decode ms per token with every layer on the GPU (Metal or CUDA), same GGUF, same prompt token ids, greedy; incumbent is the `llama-server` timer, definition at `DECODE_MS` (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ## Measured
 
@@ -261,10 +261,10 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
 | parity: ids equal and I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| cold TTFT, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:3304`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| cold TTFT, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:3283`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | warm TTFT, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_warm_run2_ms`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| prefill ms per prompt token, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode ms per token, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| prefill ms per prompt token, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode ms per token, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint, stage prompt 4069 (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`) | UD-Q4_K_XL weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### MiniCPM-OCR-1.0, Q4_K_M, Metal
@@ -274,16 +274,16 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | parity: short cell, ids equal and invariants I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`, `:202`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | cold TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_cold_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | warm TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_warm_run2_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint and omega GPU peak, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`, `gpu_peak_bytes`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### MiniCPM-V-4.7-35B-A3B, Q4_K_M, Metal
 
@@ -292,16 +292,16 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | parity: short cell, ids equal and invariants I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`, `:202`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | cold TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_cold_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | warm TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_warm_run2_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint and omega GPU peak, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`, `gpu_peak_bytes`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### MiniCPM-o-4.5, Q4_K_M, Metal
 
@@ -310,16 +310,16 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | parity: short cell, ids equal and invariants I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`, `:202`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | cold TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_cold_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | warm TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_warm_run2_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint and omega GPU peak, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`, `gpu_peak_bytes`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### MiniCPM5-2B, Q4_K_M, Metal
 
@@ -328,16 +328,16 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | parity: short cell, ids equal and invariants I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`, `:202`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | cold TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_cold_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | warm TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `ttft_warm_run2_ms`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode tok/s, short prompt; incumbent is the server timer (`proxima-model-interop/examples/kv_scoreboard.rs:212` `tok_s_run1`; `:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint and omega GPU peak, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`, `gpu_peak_bytes`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3303`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 84: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 510: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 2024: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: prefill ms per prompt token (`proxima-model-interop/examples/kv_scoreboard.rs:3282`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| stage prompt 4069: decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | Q4_K_M weights, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### gemma4:e2b-it-qat, Metal
 
@@ -348,9 +348,9 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | warm TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | decode tok/s, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| warm TTFT, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3303-3305`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode tok/s, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3303-3305`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| peak footprint, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3326`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| warm TTFT, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3282-3284`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode tok/s, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3282-3284`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| peak footprint, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### granite-4.0-350m Q8_0, Metal
 
@@ -361,19 +361,19 @@ Shape: `[ROWS, DEPTH]` with `ROWS` 4096 (`omega/examples/packed_matvec_timing.rs
 | warm TTFT, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | decode tok/s, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | peak footprint, short prompt (`proxima-model-interop/examples/kv_scoreboard.rs:212`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| warm TTFT, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3303-3305`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode tok/s, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3303-3305`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| peak footprint, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3326`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| warm TTFT, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3282-3284`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode tok/s, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3282-3284`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| peak footprint, stage prompt 2024 (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | model's served quant, KV F32 | Metal | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### Llama-3.2-1B-Instruct, f16, CUDA and CPU
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
 | parity: ids equal and I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`) | f16 weights, KV F32 | CUDA | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | f16 weights, KV F32 | CUDA | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | f16 weights, KV F32 | CUDA | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | max RSS (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`; Linux reads GNU time `-v`, `:7-10`) | f16 weights, KV F32 | CUDA | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | parity: ids equal and I1-I12 valid (`proxima-model-interop/examples/kv_scoreboard.rs:27-34`) | f16 weights, KV F32 | CPU | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
-| decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3305`) | f16 weights, KV F32 | CPU | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| decode ms per token (`proxima-model-interop/examples/kv_scoreboard.rs:3284`) | f16 weights, KV F32 | CPU | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 | max RSS (`proxima-model-interop/examples/kv_scoreboard.rs:212` `footprint_bytes`; Linux reads GNU time `-v`, `:7-10`) | f16 weights, KV F32 | CPU | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ### ggml kernel benches, openchat-3.5-1210 tensors, CPU
@@ -442,7 +442,7 @@ In-process llama arm for like-for-like decode: build `tools/llama-arm` and add
 (`kv_scoreboard.rs:35-48`; arm arguments `--model --ids --n-ctx --n-predict
 --runs --type-k --type-v`, `tools/llama-arm/src/bin/inproc_arm.rs:50-56`).
 CPU rows: pass `--serving-config` with `gpu_layers = 0`, which the harness maps
-to llama's `-ngl 0` (`kv_scoreboard.rs:2081-2087`, test `:6712-6718`), and use
+to llama's `-ngl 0` (`kv_scoreboard.rs:2064-2070`, test `:6686-6692`), and use
 the `bench_local` child.
 
 Packed matvec table. `packed_matvec_timing` has an `[[example]]` entry in
@@ -491,7 +491,7 @@ Only arms, harness flags and installs that do not exist yet:
 | stage prompt files | `wp_84.txt` to `wp_4069.txt` are read from `DIR` (`kv_scoreboard.rs:49-50`) and not vendored; commit a generator or the files |
 | incumbent build that loads every MiniCPM GGUF | the harness pins b11671 for the in-process arm only; which llama.cpp commit loads each MiniCPM file is not recorded; the rerun's I12 row records the build used |
 | in-process llama arm on CUDA and CPU | `tools/llama-arm` pins a macOS dylib name (`tools/llama-arm/src/lib.rs:35`); a Linux library name and sha are not defined |
-| proxima HTTP serve arm | a client that sends the same token-id prompt to `openai_serve_gguf` (started through `serve_http`, `examples/openai_serve_gguf.rs:374`) and records time to first token and decode per token, beside the two `POST /completion` requests `run_llama` sends (`proxima-model-interop/examples/kv_scoreboard.rs:2316`); closes the Microbench of "Serve a model over HTTP" |
+| proxima HTTP serve arm | a client that sends the same token-id prompt to `openai_serve_gguf` (started through `serve_http`, `examples/openai_serve_gguf.rs:374`) and records time to first token and decode per token, beside the two `POST /completion` requests `run_llama` sends (`proxima-model-interop/examples/kv_scoreboard.rs:2299`); closes the Microbench of "Serve a model over HTTP" |
 | arms on other omega backends | no WGSL or HIP arm against llama.cpp |
 
 ## Where the designs differ

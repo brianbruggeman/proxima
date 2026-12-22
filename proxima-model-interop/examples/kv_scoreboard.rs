@@ -322,24 +322,16 @@ impl Kv {
     }
 
     fn proxima_env(self) -> Vec<(&'static str, &'static str)> {
-        match self {
-            Kv::F32 => vec![
-                ("PROXIMA_SERVING_KV_CACHE_KEY_QUANT", "f32"),
-                ("PROXIMA_SERVING_KV_CACHE_VALUE_QUANT", "f32"),
-            ],
-            Kv::F16 => vec![
-                ("PROXIMA_SERVING_KV_CACHE_KEY_QUANT", "f16"),
-                ("PROXIMA_SERVING_KV_CACHE_VALUE_QUANT", "f16"),
-            ],
-            Kv::Bf16 => vec![
-                ("PROXIMA_SERVING_KV_CACHE_KEY_QUANT", "bf16"),
-                ("PROXIMA_SERVING_KV_CACHE_VALUE_QUANT", "bf16"),
-            ],
-            Kv::Q4K => vec![
-                ("PROXIMA_SERVING_KV_CACHE_VALUE_QUANT", "f16"),
-                ("PROXIMA_SERVING_KV_CACHE_KEY_QUANT", "q4_0"),
-            ],
-        }
+        let (key, value) = match self {
+            Kv::F32 => ("f32", "f32"),
+            Kv::F16 => ("f16", "f16"),
+            Kv::Bf16 => ("bf16", "bf16"),
+            Kv::Q4K => ("q4_0", "f16"),
+        };
+        vec![
+            ("PROXIMA_SERVING_KV_CACHE_KEY_QUANT", key),
+            ("PROXIMA_SERVING_KV_CACHE_VALUE_QUANT", value),
+        ]
     }
 
     /// llama cache types as (K, V); `None` where llama flash attention has no such pair.
@@ -1551,7 +1543,7 @@ fn tsv_line(row: &Row, peer: Option<&Row>, facts: &Facts) -> String {
     let server_ms = llama_evidence(Some(row)).map(|evidence| evidence.warm.predicted_per_token_ms);
     let legacy = row.legacy.clone().unwrap_or_default();
     let checks: Vec<String> = row.parity.checks.iter().map(Check::text).collect();
-    let fields = [
+    let head = [
         row.round.to_string(),
         row.cell.engine_name().to_owned(),
         row.cell.label.clone(),
@@ -1571,18 +1563,8 @@ fn tsv_line(row: &Row, peer: Option<&Row>, facts: &Facts) -> String {
         llama_evidence(Some(row)).map_or_else(|| "-".to_owned(), |evidence| format!("{:.2}", evidence.log.kv_buffer_mib)),
         llama_n_ctx,
         row.capacity.to_string(),
-        checks[0].clone(),
-        checks[1].clone(),
-        checks[2].clone(),
-        checks[3].clone(),
-        checks[4].clone(),
-        checks[5].clone(),
-        checks[6].clone(),
-        checks[7].clone(),
-        checks[8].clone(),
-        checks[9].clone(),
-        checks[10].clone(),
-        checks[11].clone(),
+    ];
+    let tail = [
         if row.parity.valid() { "valid" } else { "INVALID" }.to_owned(),
         divergence_text(row, peer),
         gen_llama,
@@ -1605,8 +1587,9 @@ fn tsv_line(row: &Row, peer: Option<&Row>, facts: &Facts) -> String {
         row.thinking_honored.to_string(),
         row.note.clone(),
     ];
-    fields
-        .iter()
+    head.into_iter()
+        .chain(checks)
+        .chain(tail)
         .map(|field| field.replace(['\t', '\n'], " "))
         .collect::<Vec<_>>()
         .join("\t")
@@ -2909,10 +2892,6 @@ fn repeats_of(row: &Row) -> Vec<RepeatFacts> {
     }
 }
 
-fn input_id(row: &Row) -> String {
-    row.input.clone()
-}
-
 /// One record per repeat of the row, indices counted from `first_index`; every field of the contract's LLM record.
 fn run_records(row: &Row, context: &RecordContext, first_index: usize) -> Vec<Value> {
     let (arm, arm_version) = arm_of(row, context);
@@ -2948,7 +2927,7 @@ fn run_records(row: &Row, context: &RecordContext, first_index: usize) -> Vec<Va
                     "os_build": context.host.os_build,
                     "power_source": context.host.power_source,
                 },
-                "input": { "id": input_id(row) },
+                "input": { "id": row.input },
                 "thinking": row.thinking,
                 "thinking_honored": row.thinking_honored,
                 "prompt_tokens": facts.prompt_tokens,
@@ -3544,8 +3523,7 @@ fn parse_real_ms(text: &str) -> Option<f64> {
 }
 
 fn real_ms(times: ProcessTimes) -> Option<f64> {
-    let nanos = u64::try_from(Duration::from_micros(times.wall_us).as_nanos()).ok()?;
-    Some(per_million(nanos))
+    times.wall_us.checked_mul(1_000).map(per_million)
 }
 
 fn parse_rss_bytes(text: &str) -> Option<u64> {
@@ -3878,13 +3856,6 @@ fn capture_proxima(config: &Config, binary: &Path, text: &str, profile: Option<&
     capture_command(proxima_command(config, binary, text, profile), binary, log_path)
 }
 
-fn kv_attribution_command(config: &Config, binary: &Path, text: &str) -> Command {
-    let mut command = proxima_command(config, binary, text, None);
-    command.env("PROXIMA_RUNS", "1");
-    command.env("RUST_LOG", KV_ATTRIBUTION_FILTER);
-    command
-}
-
 fn capture_command(mut command: Command, binary: &Path, log_path: &Path) -> Result<String, HarnessError> {
     let output = command.output().map_err(|source| HarnessError::Server(format!("spawn failed: {source}")))?;
     let combined = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -3897,7 +3868,10 @@ fn capture_command(mut command: Command, binary: &Path, log_path: &Path) -> Resu
 }
 
 fn kv_attribution(config: &Config, binary: &Path, prompt: &StagePrompt, log_path: &Path) -> Option<String> {
-    capture_command(kv_attribution_command(config, binary, &prompt.text), binary, log_path).ok()
+    let mut command = proxima_command(config, binary, &prompt.text, None);
+    command.env("PROXIMA_RUNS", "1");
+    command.env("RUST_LOG", KV_ATTRIBUTION_FILTER);
+    capture_command(command, binary, log_path).ok()
 }
 
 fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &StagePrompt, logs: &Path, round: usize) -> Result<ProximaStage, HarnessError> {
