@@ -6,7 +6,7 @@ kind: task
 title: the test fixtures (msl, proto, other) are deleted
 goal: PROXIMAOMEGA-88 O1 (35,767 lines leave)
 criteria: O1
-requires: PROXIMAOMEGA-110
+requires: PROXIMAOMEGA-110, PROXIMAOMEGA-133 (it deletes msl_layout, attn_split_decode, index32, tiled_gemm_kernels, top_fraction_select and two scaled_e3m2 files first, 16,793 lines)
 artifacts:
   - omega/tests/fixtures 35,865 (msl_layout, attn_split_decode, index32, packed_row_codecs, tiled_gemm_kernels, int8_emit, coreml-lane 9,639, ...) to 100 retained (SPEC.md:139 estimate; the slice's measured retained count replaces it), and the loose rope.toml (2 lines). The coreml-lane probe pair: nothing outside the fixtures reads mil_ops_probe.pbtxt (78 lines; `git grep -c pbtxt 86351f7bc -- omega ':!omega/tests/fixtures'` exits 1), so it goes; mil_ops_probe.txt (65 lines) goes too if `git grep -c mil_ops_probe -- omega ':!omega/tests/fixtures'` exits 1 at this card's base (card 110 moved or deleted its one reader, omega/tests/mil_census.rs, 110:32), and otherwise stays within the retained count. The C21 cell reads neither: it builds its package from the lowered mlp (mlp_mil_package in omega/tests/capability.rs)
   - proxima-mil/src/wire.rs:8 and proxima-mil/src/writer/message.rs:5 name omega/tests/fixtures/coreml-lane/proto/coreml/ as the reference; both comments are repointed to omega/tests/fixtures/coreml-lane/proto/coreml@86351f7bc (comment-only edits, one for one)
@@ -39,7 +39,7 @@ base: the sha of the previous card landed on main; its omega/ line count is writ
 Slice S23 (card id = 88 + slice number) of specs/omega-30k/TASKS.md, cut from SPEC.md rev 8 (git blob 7d2fec9d1152ff10452119fc75faa87a979a92b8, the on-disk text TASKS.md was cut from). Trailer on every commit: Epic: PROXIMAOMEGA-88.
 
 ## Lines
-- removed: 33,308 (35,767 at base 86351f7bc less the 2,459 int8_emit lines card 131 removes)
+- removed: 16,515 (35,767 at base 86351f7bc less the 2,459 int8_emit lines card 131 removes and the 16,793 card 133 removes)
 - added: 0 (estimate; the slice's own count replaces it)
 - consumer call sites rewritten outside omega/ (one for one, O2 net <= 0): 0
 - omega/ lines after this slice: 55,876 (a measured value more than 300 above this re-sizes the next card); O4 pattern A after: 451 outside omega/src/capability.rs and omega/tests (card 121 owns both)

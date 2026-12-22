@@ -166,3 +166,10 @@ omega/tests/fixtures/int8_emit/q6_k_gemm.cu	C11
 omega/tests/fixtures/int8_emit/q6_k_matvec.cu	C11
 omega/tests/fixtures/int8_emit/q8_0_gemm.cu	C11
 omega/tests/fixtures/int8_emit/q8_0_matvec.cu	C11
+omega/tests/fixtures/msl_layout	C11
+omega/tests/fixtures/tiled_gemm_kernels	C11
+omega/tests/fixtures/index32	C11
+omega/tests/fixtures/attn_split_decode	C11
+omega/tests/fixtures/top_fraction_select	C11
+omega/tests/fixtures/scaled_e3m2_row_blocked_1024x512.msl	C11
+omega/tests/fixtures/scaled_e3m2_row_blocked_1536x6144.msl	C11

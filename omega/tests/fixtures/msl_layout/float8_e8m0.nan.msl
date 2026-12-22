@@ -1,5 +1,0 @@
-    uint bits = as_type<uint>(value);
-    uint sign = 0u;
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        return sign | 0xffu | 0x0u;
-    }
