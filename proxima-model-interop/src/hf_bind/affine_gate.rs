@@ -1,0 +1,402 @@
+//! Select the physical reader for each requested leaf before ordinary binding.
+use super::*;
+use proxima_numeric::block_layout::BlockLayout;
+use proxima_primitives::pipe::Pipe;
+
+const WEIGHT: &[u8] = b".weight";
+const SCALES: &[u8] = b".scales";
+const BIASES: &[u8] = b".biases";
+
+pub(super) struct ReadGate<'m, 'f, 's> {
+    pub manifest: &'m Manifest,
+    pub file_bytes: &'f [u8],
+    pub data_start: u64,
+    pub shards: &'s [HfShard<'f>],
+}
+
+pub(super) struct Request<'m, 's> {
+    pub leaf: &'s str,
+    pub shape: &'s [Extent],
+    pub role: Role,
+    pub entry: &'m TensorEntry,
+    pub part: Option<(u32, u32)>,
+}
+
+#[derive(Debug)]
+pub(super) struct Groups<'f> {
+    layout: BlockLayout,
+    scales: &'f [u8],
+    biases: &'f [u8],
+    width: usize,
+}
+
+impl<'m, 'f, 's> Pipe for ReadGate<'m, 'f, 's> {
+    type In = Request<'m, 's>;
+    type Out = SafetensorsTensorView<'m, 'f>;
+    type Err = InteropError;
+
+    fn call(
+        &self,
+        request: Self::In,
+    ) -> impl core::future::Future<Output = Result<Self::Out, Self::Err>> {
+        core::future::ready(self.read(request))
+    }
+}
+
+impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
+    fn read(
+        &self,
+        request: Request<'m, 's>,
+    ) -> Result<SafetensorsTensorView<'m, 'f>, InteropError> {
+        let Request {
+            leaf,
+            shape,
+            role,
+            entry,
+            part,
+        } = request;
+        if entry.dtype != DType::UINT32 || !entry.name.as_bytes().ends_with(WEIGHT) {
+            return validated_view(
+                self.file_bytes,
+                self.data_start,
+                leaf,
+                shape,
+                role,
+                entry,
+                part,
+            );
+        }
+        let invalid = |feature: &'static str| InteropError::SafetensorsBindingUnsupported {
+            leaf: leaf.into(),
+            feature: feature.into(),
+        };
+        let base = entry
+            .name
+            .as_bytes()
+            .strip_suffix(WEIGHT)
+            .ok_or_else(|| invalid("missing weight suffix"))?;
+        let plane = |suffix: &[u8]| {
+            let files = core::iter::once((self.manifest, self.file_bytes, self.data_start))
+                .filter(|_| self.shards.is_empty())
+                .chain(self.shards.iter().map(|(m, f, start)| (m, *f, *start)));
+            let mut entries = files
+                .flat_map(|(manifest, file, start)| {
+                    manifest.tensors.iter().map(move |t| (t, file, start))
+                })
+                .filter(|(t, _, _)| t.name.as_bytes().strip_prefix(base) == Some(suffix));
+            let (t, file, start) = entries
+                .next()
+                .ok_or_else(|| invalid("incomplete affine group planes"))?;
+            if entries.next().is_some() {
+                return Err(invalid("duplicate affine group plane"));
+            }
+            Ok((t, tensor_bytes(file, start, t)?))
+        };
+        let (_, codes) = plane(WEIGHT)?;
+        let (scale, scales) = plane(SCALES)?;
+        let (bias, biases) = plane(BIASES)?;
+        let [rows, words] = entry.shape.as_slice() else {
+            return Err(invalid("expected packed matrix"));
+        };
+        let [scale_rows, groups] = scale.shape.as_slice() else {
+            return Err(invalid("expected scale matrix"));
+        };
+        if *rows == 0
+            || *words == 0
+            || *groups == 0
+            || rows != scale_rows
+            || scale.shape != bias.shape
+            || scale.dtype != bias.dtype
+        {
+            return Err(invalid("inconsistent affine plane geometry"));
+        }
+        let DType::Layout(float) = scale.dtype else {
+            return Err(InteropError::AffineDTypeUnsupported { dtype: scale.dtype });
+        };
+        let axes = shape
+            .iter()
+            .map(|dim| match dim {
+                Extent::Static(n) => Ok(u64::from(*n)),
+                _ => Err(invalid("symbolic packed weight extent")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let split = part_axes(leaf, entry, part)?;
+        let elements = axes
+            .iter()
+            .try_fold(1u64, |n, axis| n.checked_mul(*axis))
+            .ok_or_else(|| invalid("packed matrix size overflow"))?;
+        let columns = elements / split[0];
+        let logical = [split[0], columns];
+        if columns == 0
+            || elements % split[0] != 0
+            || columns % groups != 0
+            || !match role {
+                Role::InOut => inout_view_matches(&logical, &axes),
+                Role::Native | Role::Pointwise => axes == logical,
+                Role::Gathered => false,
+            }
+        {
+            return Err(invalid("packed matrix does not match program axes"));
+        }
+        let row_bits = words
+            .checked_mul(u64::from(u32::BITS))
+            .ok_or_else(|| invalid("packed row overflow"))?;
+        if row_bits % columns != 0 {
+            return Err(invalid("non-integral affine width"));
+        }
+        let bits = u8::try_from(row_bits / columns).map_err(|_| invalid("invalid affine width"))?;
+        let group = u16::try_from(columns / groups).map_err(|_| invalid("invalid affine group"))?;
+        let layout = BlockLayout::group_affine(bits, group, float)
+            .map_err(|_| invalid("unsupported affine layout"))?;
+        let width = scale.dtype.size_bytes();
+        let size = |n: u64, w: usize| {
+            rows.checked_mul(n)
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|v| v.checked_mul(w))
+        };
+        if size(*words, size_of::<u32>()) != Some(codes.len())
+            || size(*groups, width) != Some(scales.len())
+            || scales.len() != biases.len()
+        {
+            return Err(invalid("affine plane length mismatch"));
+        }
+        let select =
+            |bytes: &'f [u8]| part.map_or(bytes, |(index, of)| part_range(bytes, index, of));
+        Ok(SafetensorsTensorView {
+            leaf: leaf.into(),
+            name: &entry.name,
+            dtype: entry.dtype,
+            shape: &entry.shape,
+            bytes: select(codes),
+            role,
+            program_axes: axes,
+            part,
+            affine: Some(Groups {
+                layout,
+                scales: select(scales),
+                biases: select(biases),
+                width,
+            }),
+        })
+    }
+}
+
+/// Dense descriptors already supply the logical matrix axes.
+pub(super) fn matrix(
+    (manifest, file_bytes, data_start): (&Manifest, &[u8], u64),
+    (name, leaf): (&str, &str),
+    [rows, columns]: [usize; 2],
+    interleave: Option<usize>,
+    weights: &mut BoundWeights<'_>,
+) -> Result<bool, InteropError> {
+    let entry = find_entry(manifest, name)?;
+    if entry.dtype != DType::UINT32 {
+        return Ok(false);
+    }
+    let axis = |n| {
+        u32::try_from(n).map(Extent::Static).map_err(|_| {
+            InteropError::SafetensorsBindingUnsupported {
+                leaf: leaf.into(),
+                feature: "packed extent exceeds u32".into(),
+            }
+        })
+    };
+    let shape = [axis(rows)?, axis(columns)?];
+    let gate = ReadGate {
+        manifest,
+        file_bytes,
+        data_start,
+        shards: &[],
+    };
+    let request = Request {
+        leaf,
+        shape: &shape,
+        role: Role::Native,
+        entry,
+        part: None,
+    };
+    let view = proxima_primitives::driver::block_on(gate.call(request))?;
+    let Some(groups) = &view.affine else {
+        return Ok(false);
+    };
+    groups.bind(&view, weights, interleave)?;
+    Ok(true)
+}
+
+impl Groups<'_> {
+    pub(super) fn bind(
+        &self,
+        view: &SafetensorsTensorView<'_, '_>,
+        weights: &mut BoundWeights<'_>,
+        interleave: Option<usize>,
+    ) -> Result<(), InteropError> {
+        let invalid = |feature: &'static str| InteropError::SafetensorsBindingUnsupported {
+            leaf: view.leaf.as_str().into(),
+            feature: feature.into(),
+        };
+        if weights
+            .precision
+            .iter()
+            .any(|rule| rule.matches(&view.leaf))
+        {
+            return Err(invalid("explicit recode of grouped affine weights"));
+        }
+        let payload = usize::from(self.layout.block_bytes) - self.width * 2;
+        let count = self.scales.len() / self.width;
+        let mut packed =
+            Vec::with_capacity(view.bytes.len() + self.scales.len() + self.biases.len());
+        let mut append = |index: usize| {
+            let header = index * self.width;
+            let code = index * payload;
+            packed.extend_from_slice(&self.scales[header..header + self.width]);
+            packed.extend_from_slice(&self.biases[header..header + self.width]);
+            packed.extend_from_slice(&view.bytes[code..code + payload]);
+        };
+        if let Some(dim) = interleave {
+            let rows = view.shape[0] as usize;
+            if dim == 0 || !dim.is_multiple_of(2) || !rows.is_multiple_of(dim) {
+                return Err(invalid("invalid rotary head geometry"));
+            }
+            let per_row = count / rows;
+            for head in (0..rows).step_by(dim) {
+                for pair in 0..dim / 2 {
+                    for row in [head + pair, head + pair + dim / 2] {
+                        (row * per_row..(row + 1) * per_row).for_each(&mut append);
+                    }
+                }
+            }
+        } else {
+            (0..count).for_each(append);
+        }
+        weights.resident_bytes += packed.len();
+        weights
+            .packed_owned
+            .push((view.leaf.as_str().into(), packed, Codec::Block(self.layout)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxima_primitives::pipe::sans_io::Outcome;
+    use proxima_safetensors::{SafetensorsModel, SafetensorsParser, TensorPayload, write_complete};
+
+    fn shard(bytes: &[u8]) -> HfShard<'_> {
+        let start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let mut parser = SafetensorsParser::new();
+        parser.feed(&bytes[..start as usize]);
+        let Outcome::Event(manifest) = parser.poll().unwrap() else {
+            panic!("complete header")
+        };
+        (manifest.clone(), bytes, start)
+    }
+
+    fn file(name: &str, dtype: DType, width: u64, data: &[u8]) -> Vec<u8> {
+        write_complete(&SafetensorsModel {
+            tensors: vec![TensorPayload {
+                name: name.into(),
+                dtype,
+                shape: vec![2, width],
+                data,
+            }],
+            metadata: Default::default(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn dense_gate_interleaves_six_bit_rotary_rows_without_unpacking() {
+        let codes = [0xff; 4 * 24];
+        let scales = [0u8; 8];
+        let biases = [128, 63, 0, 64, 64, 64, 128, 64];
+        let plane = |name: &str, dtype, columns, data| TensorPayload {
+            name: name.into(),
+            dtype,
+            shape: vec![4, columns],
+            data,
+        };
+        let bytes = write_complete(&SafetensorsModel {
+            tensors: vec![
+                plane("q.weight", DType::UINT32, 6, &codes),
+                plane("q.scales", DType::BFLOAT16, 1, &scales),
+                plane("q.biases", DType::BFLOAT16, 1, &biases),
+            ],
+            metadata: Default::default(),
+        })
+        .unwrap();
+        let (manifest, file, start) = shard(&bytes);
+        let mut weights = BoundWeights::new(&[]);
+        hf_bind_rope_weight(
+            &manifest,
+            file,
+            start,
+            "q.weight".into(),
+            "query".into(),
+            1,
+            4,
+            32,
+            true,
+            &mut weights,
+        )
+        .unwrap();
+        let [(name, packed, codec)] = weights.packed_owned() else {
+            panic!("one packed projection")
+        };
+        assert_eq!(name, "query");
+        assert_eq!(packed.len(), codes.len() + scales.len() + biases.len());
+        let mut decoded = [0.; 128];
+        proxima_numeric::decode::decode_blocks(codec, packed, &mut decoded).unwrap();
+        for (row, expected) in decoded.chunks_exact(32).zip([1., 3., 2., 4.]) {
+            assert_eq!(row, [expected; 32]);
+        }
+    }
+
+    #[test]
+    fn directory_gate_streams_split_affine_groups_and_plain_leaves() {
+        let codes = file("projection.weight", DType::UINT32, 8, &[0x21; 64]);
+        let scale = file(
+            "projection.scales",
+            DType::FLOAT16,
+            2,
+            &[0, 60, 0, 64, 0, 66, 0, 68],
+        );
+        let bias = file(
+            "projection.biases",
+            DType::FLOAT16,
+            2,
+            &[0, 188, 0, 0, 0, 60, 0, 64],
+        );
+        let plain = file("norm.weight", DType::BFLOAT16, 1, &[128, 63, 0, 64]);
+        let shards = [shard(&bias), shard(&plain), shard(&codes), shard(&scale)];
+        let input = |name: &str, columns| Op::Input {
+            dtype: DType::FLOAT32,
+            name: Some(name.into()),
+            shape: vec![Extent::Static(2), Extent::Static(columns)],
+        };
+        let program = [input("projection.weight", 64), input("norm.weight", 1)];
+        let bind = |files| bind_safetensors_shards(files, &program, &BindingProfile::default());
+        let weights = bind(&shards).unwrap();
+        assert_eq!(weights.owned()[0].1, [1., 2.]);
+        let [(name, bytes, codec)] = weights.packed_owned() else {
+            panic!("one packed matrix")
+        };
+        assert_eq!(name, "projection.weight");
+        assert_eq!(bytes.len(), 80);
+        let mut decoded = [0.; 128];
+        proxima_numeric::decode::decode_blocks(codec, bytes, &mut decoded).unwrap();
+        for (group, expected) in
+            decoded
+                .chunks_exact(32)
+                .zip([[0., 1.], [2., 4.], [4., 7.], [6., 10.]])
+        {
+            assert!(group.chunks_exact(2).all(|pair| pair == expected));
+        }
+        assert!(bind(&shards[..3]).is_err());
+        let shards = [shard(&bias), shard(&scale), shard(&codes), shard(&scale)];
+        assert!(matches!(
+            bind(&shards),
+            Err(InteropError::SafetensorsBindingUnsupported { .. })
+        ));
+    }
+}

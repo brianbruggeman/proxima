@@ -122,6 +122,7 @@ pub struct SafetensorsTensorView<'manifest, 'file> {
     pub shape: &'manifest [u64],
     /// Bytes borrowed from the caller's file buffer.
     pub bytes: &'file [u8],
+    affine: Option<affine_gate::Groups<'file>>,
     role: Role,
     /// Axes the lowered program declares for the leaf, e.g. `[1024, 16, 64]` for an
     /// attention query over a stored `[1024, 1024]` matrix.
@@ -148,13 +149,13 @@ pub fn bind_safetensors_program_views<'manifest, 'file>(
     binding: &BindingProfile,
     runtime_inputs: &[String],
 ) -> Result<Vec<SafetensorsTensorView<'manifest, 'file>>, InteropError> {
-    let (views, stacks) = collect_program_views(
-        manifest,
-        file_bytes,
-        data_start,
-        program,
-        binding,
-        runtime_inputs,
+    let mut views = Vec::new();
+    let stacks = visit_program_views(
+        &[], (manifest, file_bytes, data_start), program, binding, runtime_inputs,
+        |view| {
+            views.push(view);
+            Ok(())
+        },
     )?;
     match stacks.first() {
         None => Ok(views),
@@ -170,26 +171,18 @@ pub fn bind_safetensors_program_views<'manifest, 'file>(
 
 type ExpertStackLeaf = (String, Vec<Extent>);
 
-fn collect_program_views<'manifest, 'file>(
-    manifest: &'manifest Manifest,
-    file_bytes: &'file [u8],
-    data_start: u64,
+fn visit_program_views<'manifest, 'file>(
+    shards: &[HfShard<'file>],
+    (manifest, file_bytes, data_start): (&'manifest Manifest, &'file [u8], u64),
     program: &[Op],
     binding: &BindingProfile,
     runtime_inputs: &[String],
-) -> Result<
-    (
-        Vec<SafetensorsTensorView<'manifest, 'file>>,
-        Vec<ExpertStackLeaf>,
-    ),
-    InteropError,
-> {
-    refuse_mlx_quantized_header(manifest)?;
+    mut visit: impl FnMut(SafetensorsTensorView<'manifest, 'file>) -> Result<(), InteropError>,
+) -> Result<Vec<ExpertStackLeaf>, InteropError> {
     let mut stacks = Vec::new();
     let consumers = consumers_of(program);
     let runtime_inputs: BTreeSet<&str> = runtime_inputs.iter().map(String::as_str).collect();
     let mut bound = BTreeSet::new();
-    let mut views = Vec::new();
     let mut ranges_validated = false;
 
     for (index, operation) in program.iter().enumerate() {
@@ -221,9 +214,10 @@ fn collect_program_views<'manifest, 'file>(
         }
         let entry = safetensors_source(manifest, binding, leaf, shape)?;
         let part = dense_part(binding, leaf, entry);
-        views.push(validated_view(
-            file_bytes, data_start, leaf, shape, role, entry, part,
-        )?);
+        let gate = affine_gate::ReadGate { manifest, file_bytes, data_start, shards };
+        let request = affine_gate::Request { leaf, shape, role, entry, part };
+        use proxima_primitives::pipe::Pipe;
+        visit(proxima_primitives::driver::block_on(gate.call(request))?)?;
     }
 
     for name in &binding.extra {
@@ -245,7 +239,7 @@ fn collect_program_views<'manifest, 'file>(
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            views.push(validated_view(
+            visit(validated_view(
                 file_bytes,
                 data_start,
                 name,
@@ -253,10 +247,10 @@ fn collect_program_views<'manifest, 'file>(
                 Role::Native,
                 entry,
                 None,
-            )?);
+            )?)?;
         }
     }
-    Ok((views, stacks))
+    Ok(stacks)
 }
 
 /// Binds safetensors by walking the same lowered program leaves as the GGUF
@@ -279,7 +273,19 @@ pub fn bind_safetensors_program_leaves<'file>(
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
 ) -> Result<BoundWeights<'file>, InteropError> {
+    bind_sources(&[], (manifest, file_bytes, data_start), program, binding, runtime_inputs, weight_precision)
+}
+
+fn bind_sources<'file>(
+    shards: &[HfShard<'file>],
+    (manifest, file_bytes, data_start): (&Manifest, &'file [u8], u64),
+    program: &[Op],
+    binding: &BindingProfile,
+    runtime_inputs: &[String],
+    weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
+) -> Result<BoundWeights<'file>, InteropError> {
     let bound = bind_program_leaves_reusing(
+        shards,
         manifest,
         file_bytes,
         data_start,
@@ -304,6 +310,7 @@ pub fn bind_safetensors_program_leaves<'file>(
 /// materialized instead of building it again; see [`crate::ModelWeights`].
 #[allow(clippy::too_many_arguments)] // the public binder's seven plus the reuse store
 pub(crate) fn bind_program_leaves_reusing<'file>(
+    shards: &[HfShard<'file>],
     manifest: &Manifest,
     file_bytes: &'file [u8],
     data_start: u64,
@@ -315,37 +322,25 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
 ) -> Result<BoundWeights<'file>, InteropError> {
     let mut weights = BoundWeights::new(weight_precision);
     weights.resident_bytes = file_bytes.len();
-    let (views, stacks) = collect_program_views(
-        manifest,
-        file_bytes,
-        data_start,
-        program,
-        binding,
-        runtime_inputs,
-    )?;
     let started = std::time::Instant::now();
     let mut tally = RecodeTally::default();
     let filled = (|| {
-        for view in &views {
-            if reuse.adopt_into(view.leaf.as_str(), &mut weights) {
-                continue;
-            }
-            let (owned_from, packed_from) = (weights.owned.len(), weights.packed_owned.len());
-            bind_safetensors_leaf(
-                manifest,
-                file_bytes,
-                data_start,
-                binding,
-                view,
-                &mut weights,
-            )?;
-            tally.note_leaf(
-                view.leaf.as_str(),
-                view.bytes.len(),
-                &weights,
-                (owned_from, packed_from),
-            );
-        }
+        let stacks = visit_program_views(
+            shards,
+            (manifest, file_bytes, data_start),
+            program,
+            binding,
+            runtime_inputs,
+            |view| {
+                if reuse.adopt_into(view.leaf.as_str(), &mut weights) {
+                    return Ok(());
+                }
+                let before = (weights.owned.len(), weights.packed_owned.len());
+                bind_safetensors_leaf(manifest, file_bytes, data_start, binding, &view, &mut weights)?;
+                tally.note_leaf(view.leaf.as_str(), view.bytes.len(), &weights, before);
+                Ok(())
+            },
+        )?;
         for (leaf, shape) in &stacks {
             if reuse.adopt_into(leaf, &mut weights) {
                 continue;
@@ -756,6 +751,7 @@ fn validated_view<'manifest, 'file>(
         dtype: entry.dtype,
         shape: entry.shape.as_slice(),
         bytes,
+        affine: None,
         role,
         program_axes,
         part,
@@ -881,6 +877,9 @@ fn bind_safetensors_leaf<'file>(
     view: &SafetensorsTensorView<'_, 'file>,
     weights: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
+    if let Some(groups) = &view.affine {
+        return groups.bind(view, weights, None);
+    }
     let leaf = view.leaf.as_str();
     let role = view.role;
     let bytes = view.bytes;
@@ -1237,6 +1236,15 @@ fn hf_bind_rope_weight<'file>(
     permute_rows: bool,
     state: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
+    if affine_gate::matrix(
+        (manifest, file_bytes, data_start),
+        (&lookup_name, &store_name),
+        [head_count.saturating_mul(head_dim), in_dim],
+        permute_rows.then_some(head_dim),
+        state,
+    )? {
+        return Ok(());
+    }
     if let Ok(QuantizedBlock::Packed { codec, bytes }) =
         safetensors_tensor_as_packed_block(manifest, file_bytes, data_start, &lookup_name)
     {
@@ -1317,6 +1325,15 @@ fn hf_bind_matmul_weight<'file>(
     in_dim: usize,
     state: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
+    if affine_gate::matrix(
+        (manifest, file_bytes, data_start),
+        (&lookup_name, &store_name),
+        [out_dim, in_dim],
+        None,
+        state,
+    )? {
+        return Ok(());
+    }
     match safetensors_tensor_as_packed_block(manifest, file_bytes, data_start, &lookup_name) {
         Ok(QuantizedBlock::Float32(_)) | Err(_) => {
             let decoded =
@@ -1567,7 +1584,6 @@ fn bind_dense_decoder_weights<'file>(
     architecture: &ModelHparams,
     schedule: Option<&[LayerSchedule]>,
 ) -> Result<BoundWeights<'file>, InteropError> {
-    refuse_mlx_quantized_header(manifest)?;
     if architecture.expert_count != 0 {
         return Err(InteropError::HfMoeWeightsUnsupported {
             expert_count: architecture.expert_count,
@@ -1589,14 +1605,17 @@ fn bind_dense_decoder_weights<'file>(
     let vocab = architecture.vocab as usize;
     let permute_rope_rows = !safetensors_has_qk_norm(manifest);
 
-    hf_bind_gathered(
-        manifest,
-        file_bytes,
-        data_start,
-        names::embed_tokens(),
-        node_names::token_embd(),
+    let embed = names::embed_tokens();
+    let token = node_names::token_embd();
+    if !affine_gate::matrix(
+        (manifest, file_bytes, data_start),
+        (&embed, &token),
+        [vocab, embedding],
+        None,
         &mut state,
-    )?;
+    )? {
+        hf_bind_gathered(manifest, file_bytes, data_start, embed, token, &mut state)?;
+    }
 
     for layer in 0..architecture.block_count {
         let entry = schedule.and_then(|layers| layers.get(layer as usize));
@@ -1771,6 +1790,7 @@ fn bind_dense_decoder_weights<'file>(
     Ok(state)
 }
 
+mod affine_gate;
 mod mlx_refusal;
 
 mod shards;

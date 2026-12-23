@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use proxima_safetensors::Manifest;
 use proxima_tensor::op::Op;
 
-use super::bind_safetensors_program_leaves;
+use super::bind_sources;
 use crate::bind::BoundWeights;
 use crate::error::InteropError;
 use crate::profiles::{BindingProfile, TensorAlias};
@@ -92,6 +92,7 @@ fn contiguous_expert_stacks<'file>(weights: &mut BoundWeights<'file>) {
 }
 
 fn bind_one_shard<'file>(
+    shards: &[HfShard<'file>],
     shard: &HfShard<'file>,
     program: &[Op],
     binding: &BindingProfile,
@@ -102,7 +103,7 @@ fn bind_one_shard<'file>(
         .filter(|name| !stores(manifest, binding, name))
         .map(String::from)
         .collect();
-    bind_safetensors_program_leaves(manifest, bytes, *data_start, program, binding, &skipped, &[])
+    bind_sources(shards, (manifest, bytes, *data_start), program, binding, &skipped, &[])
 }
 
 /// Binds every weight leaf of `program` out of `shards`.
@@ -122,7 +123,7 @@ pub fn bind_safetensors_shards<'file>(
     };
     let mut merged = BoundWeights::new(&[]);
     for shard in shards {
-        absorb(&mut merged, bind_one_shard(shard, program, &own_binding)?);
+        absorb(&mut merged, bind_one_shard(shards, shard, program, &own_binding)?);
     }
     contiguous_expert_stacks(&mut merged);
     let bound = bound_names(&merged);

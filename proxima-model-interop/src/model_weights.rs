@@ -248,6 +248,7 @@ impl ModelWeights {
             core::mem::replace(&mut *held, Materialized::new())
         };
         let bound = bind_program_leaves_reusing(
+            &[],
             manifest,
             file_bytes,
             data_start,
