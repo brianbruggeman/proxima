@@ -244,9 +244,9 @@ fn upload_substitute_buffers(
 /// -- prefill keeps its existing `1` boundary count, same scoping as
 /// `command_buffer_chunk_count`'s own doc. A boundary at position `p` starts
 /// a new command buffer whose first op is `p`, reusing
-/// [`command_buffer_chunk_boundaries`]'s own convention.
-fn command_buffer_explicit_boundaries(diagnostics: &MetalDiagnostics) -> Option<Vec<usize>> {
-    diagnostics.command_buffer_boundaries.clone()
+/// [`crate::command_buffer_plan::ChunkPlan`]'s own convention.
+fn command_buffer_explicit_boundaries(diagnostics: &MetalDiagnostics) -> Option<&[usize]> {
+    diagnostics.command_buffer_boundaries.as_deref()
 }
 
 /// `PROXIMA_COMMAND_BUFFER_CHUNKS=K` (OWNER_BRIEF_structural_difference,
@@ -306,6 +306,7 @@ fn config_or_default_chunks(plan_chunks: u32) -> (usize, &'static str) {
 /// (`omega-runtime.toml`'s `[command_buffer]` doc has the measurements; the
 /// arithmetic is [`crate::command_buffer_plan::chunk_boundaries`]). Called once
 /// per plan execution, not per dispatch.
+#[cfg(test)]
 fn command_buffer_chunk_boundaries(total_ops: usize, chunk_count: usize) -> Vec<usize> {
     crate::command_buffer_plan::chunk_boundaries(
         total_ops,
@@ -883,46 +884,51 @@ pub(super) fn execute_plan_with_placements_inner(
     });
     #[cfg(not(feature = "instrument"))]
     let auto_capture_boundaries: Option<Vec<usize>> = None;
-    let explicit_boundaries = if let Some(boundaries) = auto_capture_boundaries {
-        Some(boundaries)
-    } else if plan.diagnostics.command_buffer_chunks.is_none() && boundaries_prefill_allowed {
-        command_buffer_explicit_boundaries(&plan.diagnostics)
-    } else {
-        None
-    };
-    let (chunk_boundaries, chunk_count, ignored_boundaries) =
-        if let Some(positions) = explicit_boundaries {
-            let mut boundaries: Vec<usize> = positions
-                .iter()
-                .copied()
-                .filter(|position| *position > 0 && *position < total_ops)
-                .collect();
-            boundaries.sort_unstable();
-            boundaries.dedup();
-            let ignored = positions.len().saturating_sub(boundaries.len());
-            let count = boundaries.len() + 1;
-            (boundaries, count, ignored)
+    let explicit = auto_capture_boundaries.as_deref().or_else(|| {
+        if plan.diagnostics.command_buffer_chunks.is_none() && boundaries_prefill_allowed {
+            command_buffer_explicit_boundaries(&plan.diagnostics)
         } else {
-            let count = command_buffer_chunk_count(
-                plan.command_buffer_chunks,
-                plan.command_buffer_chunks_decode_shaped,
-                &plan.diagnostics,
-            );
-            (command_buffer_chunk_boundaries(total_ops, count), count, 0)
-        };
-    let chunk_boundaries = if plan.prepared.level_starts.is_empty() {
-        chunk_boundaries
-    } else {
-        snap_to_level_starts(&chunk_boundaries, &plan.prepared.level_starts)
-            .into_iter()
-            .filter(|boundary| *boundary > 0)
-            .collect()
+            None
+        }
+    });
+    // Only an unordered diagnostic override needs sorting. Normal plans
+    // and already ordered overrides borrow their inputs throughout.
+    let mut sorted;
+    let positions = match explicit {
+        Some(values) if !values.is_sorted() => {
+            sorted = values.to_vec();
+            sorted.sort_unstable();
+            sorted.as_slice()
+        }
+        Some(values) => values,
+        None => &[],
     };
-    // read unconditionally so a non-`instrument` build (where the only
-    // consumers are the `chunk_record`/`chunk_summary` prints below) does not
-    // trip `unused_variables`, matching `command_buffer_chunk_count`'s own
-    // `source`.
-    let _ = (chunk_count, ignored_boundaries);
+    let requested = if explicit.is_some() {
+        positions.len() + 1
+    } else {
+        command_buffer_chunk_count(
+            plan.command_buffer_chunks,
+            plan.command_buffer_chunks_decode_shaped,
+            &plan.diagnostics,
+        )
+    };
+    let schedule = crate::command_buffer_plan::ChunkPlan::new(
+        total_ops,
+        if explicit.is_some() { 1 } else { requested },
+        crate::sized::COMMAND_BUFFER_FIRST_CHUNK_OPS as usize,
+        crate::sized::COMMAND_BUFFER_GROWTH_PERMILLE as u32,
+    );
+    let cuts = || {
+        let overrides = positions.iter().copied().filter(|&p| p < total_ops);
+        crate::command_buffer_plan::level_cuts(
+            overrides.chain(schedule.cuts()),
+            &plan.prepared.level_starts,
+        )
+    };
+    let chunk_count = cuts().count() + 1;
+    let ignored_boundaries = requested.saturating_sub(chunk_count);
+    let _ = ignored_boundaries;
+    let mut chunk_boundaries = cuts();
     // step-0 only: later steps reuse the same node ids at a smaller
     // dispatch shape, and blitting a step-0-sized buffer into that
     // destination is an out-of-bounds copy Metal does not always fault on.
@@ -941,7 +947,7 @@ pub(super) fn execute_plan_with_placements_inner(
     let substitute_blit_after_kernel = plan.diagnostics.substitute_blit_after_kernel();
     #[cfg(feature = "instrument")]
     let mut substitutions_applied: u64 = 0;
-    let mut next_boundary = 0usize;
+    let mut next_boundary = chunk_boundaries.next();
     // always-on (not `instrument`-gated) chunk bookkeeping for
     // `BufferDiagnostics` -- three `Copy` scalars, reset at every chunk
     // boundary. `chunk_op_count` counts `encode_op` invocations, per
@@ -1029,7 +1035,7 @@ pub(super) fn execute_plan_with_placements_inner(
     #[cfg(feature = "instrument")]
     let mut capture_chunk_index = 1usize;
     for (position, bound) in prepared.resolved.iter().enumerate() {
-        if next_boundary < chunk_boundaries.len() && chunk_boundaries[next_boundary] == position {
+        if next_boundary == Some(position) {
             let new_command_buffer =
                 new_labeled_command_buffer(&queue, &format!("omega.chunk.{chunk_label_sequence}"), &plan.diagnostics)
                     .ok_or_else(|| MetalError::CompileFailed {
@@ -1143,7 +1149,7 @@ pub(super) fn execute_plan_with_placements_inner(
                 );
                 post_first_commit_encode_started = Some(std::time::Instant::now());
             }
-            next_boundary += 1;
+            next_boundary = chunk_boundaries.next();
             #[cfg(feature = "instrument")]
             {
                 capture_chunk_index += 1;
