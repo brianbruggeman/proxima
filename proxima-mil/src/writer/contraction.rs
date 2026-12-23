@@ -228,6 +228,18 @@ fn dim_axis(
     }
 }
 
+/// A flat depth still needs unit pitch for a dense MIL matmul.
+///
+/// ```
+/// use proxima_tensor::bind::flat_coordinate;
+/// let pitch = |strides: [i64; 2]| {
+///     flat_coordinate(&[0, 1], &[4, 32], |i, _| strides[i])
+///         .map(|axis| strides[usize::from(axis)])
+/// };
+/// assert_eq!(pitch([32, 1]), Some(1));
+/// assert_eq!(pitch([64, 2]), Some(2));
+/// assert_eq!(pitch([33, 1]), None);
+/// ```
 fn merged_dim(
     host: NodeId,
     index: &AxisIndex,
@@ -245,19 +257,50 @@ fn merged_dim(
         .iter()
         .map(|(_, axis)| *axis)
         .eq(depth.iter().copied());
-    let nested = terms.as_slice().windows(2).all(|pair| {
-        extents
-            .get(usize::from(pair[1].1))
-            .and_then(|extent| i64::try_from(*extent).ok())
-            .is_some_and(|extent| extent * i64::from(pair[1].0) == i64::from(pair[0].0))
-    });
-    match (in_depth, nested) {
-        (true, true) => Ok(depth[0]),
-        _ => Err(not_emitted(
+    // MIL matmul consumes consecutive elements. A uniformly strided
+    // projection can pass the flattening proof and still need a gather.
+    let terms = terms.as_slice();
+    let contiguous = in_depth && !depth.is_empty() && {
+        let axis =
+            proxima_tensor::bind::flat_coordinate(depth, extents, |i, _| i64::from(terms[i].0));
+        match axis {
+            Some(inner) => terms
+                .iter()
+                .any(|&(coeff, axis)| axis == inner && coeff == 1),
+            None => depth
+                .iter()
+                .all(|&axis| extents.get(usize::from(axis)) == Some(&1)),
+        }
+    };
+    if contiguous {
+        Ok(depth[0])
+    } else {
+        Err(not_emitted(
             host,
             "merged contraction axis that is not the depth in row-major order",
-        )),
+        ))
     }
+}
+
+#[test]
+fn merged_depth_requires_unit_pitch_and_checked_strides() {
+    use proxima_tensor::AxisTerm;
+    let accepts = |outer, inner, extents: &[u64]| {
+        let index = AxisIndex {
+            terms: [AxisTerm::scaled(0, outer), AxisTerm::scaled(1, inner)]
+                .into_iter()
+                .collect(),
+            offset: 0,
+            len: None,
+        };
+        merged_dim(NodeId(0), &index, &[0, 1], extents).is_ok()
+    };
+    assert!(accepts(32, 1, &[4, 32]));
+    assert!(accepts(99, 1, &[1, 32]));
+    assert!(!accepts(64, 2, &[4, 32]));
+    assert!(!accepts(33, 1, &[4, 32]));
+    assert!(!accepts(4, 2, &[4, i64::MAX as u64]));
+    assert!(!accepts(32, 1, &[4]));
 }
 
 fn result_dims(node: NodeId, left: &Current, right: &Current) -> Result<Stack<u64>, MilError> {
