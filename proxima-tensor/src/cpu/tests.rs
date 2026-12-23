@@ -19222,3 +19222,37 @@ fn flat_scale_preserves_base_and_gaps() {
         assert_eq!(values, expected);
     }
 }
+
+#[test]
+fn packed_gather_reads_a_matrix_of_indices_without_expanding_the_table() {
+    let mut program = Vec::new();
+    let table = block(
+        &mut program,
+        DType::UINT8,
+        &[Extent::Static(2), Extent::Static(32)],
+    );
+    let indices = f32_block(&mut program, &[Extent::Static(2), Extent::Static(2)]);
+    let result = crate::spec::gather_computed(
+        &mut program,
+        table,
+        indices,
+        map::projection(3, &[0, 1]),
+        map::affine(3, &[(&[], 0), (&[AxisTerm::projection(2)], 0)]),
+        0,
+        DType::FLOAT32,
+    );
+    let shapes = shape::infer(&program, &[]).unwrap();
+    let bound = bind::bind(&program, &shapes, &[result], NumericPolicy::bit_exact()).unwrap();
+    let op = bound.iter().find(|op| op.node == result).unwrap();
+    let bytes = packed_gather_hand_bytes();
+    let weights = BTreeMap::from([(table, packed_block_over(&bytes))]);
+    assert!(packed_gather_read(op, Some(&weights)).is_some());
+    let mut buffers: Vec<Option<Cow<'_, [f32]>>> = vec![None; program.len()];
+    buffers[indices.0 as usize] = Some(Cow::Borrowed(&[1., 0., 0., 1.]));
+    let mut output = [0.; 128];
+    run_node_into(op, &buffers, Some(&weights), None, None, &mut output).unwrap();
+    let rows = packed_gather_hand_values();
+    for (row, index) in output.chunks_exact(32).zip([1, 0, 0, 1]) {
+        assert_eq!(row, &rows[index * 32..(index + 1) * 32]);
+    }
+}

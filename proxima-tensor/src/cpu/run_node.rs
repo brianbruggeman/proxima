@@ -212,11 +212,11 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                             .and_then(|(node, _)| sources.get(&node).copied())
                     }) {
                         run_embedding_gather_expert_source(
-                            resolved, buffers, exact, &lookup, source, output,
+                            resolved, buffers, exact, lookup, source, output,
                         )
                     } else {
                         run_embedding_gather_quantized(
-                            resolved, buffers, exact, &lookup, block, output,
+                            resolved, buffers, exact, lookup, block, output,
                         )
                     }
                 }
@@ -2365,7 +2365,7 @@ pub(super) fn fill_running_offsets(resolved: &BoundOp, coordinate: &[u64], runni
 ///
 /// Shape only: whether the source is actually packed is
 /// [`packed_gather_read`]'s question.
-pub(super) fn quantized_gather_operand(resolved: &BoundOp) -> Option<(NodeId, bind::Lookup)> {
+pub(super) fn quantized_gather_operand(resolved: &BoundOp) -> Option<(NodeId, &bind::Lookup)> {
     if !matches!(resolved.kind, BoundOpKind::Elementwise { .. }) {
         return None;
     }
@@ -2376,45 +2376,58 @@ pub(super) fn quantized_gather_operand(resolved: &BoundOp) -> Option<(NodeId, bi
     let [(source, layout, Some(lookup), _)] = resolved.operands() else {
         return None;
     };
-    let [_, slab_extents @ ..] = resolved.extents.as_slice() else {
-        return None;
-    };
-    let slab_width: u64 = slab_extents.iter().product();
-    if slab_extents.is_empty()
+    let axes = &lookup.index_layout.strides;
+    let rank = axes
+        .iter()
+        .rposition(|&stride| stride != 0)
+        .map_or(1, |last| last + 1);
+    if axes.len() != resolved.extents.len()
+        || rank >= axes.len()
+        || layout.strides.len() != axes.len()
         || layout.base != 0
-        || !is_row_major_slab(&layout.strides, slab_extents)
         || lookup.element_stride <= 0
-        || slab_width != lookup.element_stride as u64
-        || lookup.index_layout.strides.len() != resolved.extents.len()
-        || lookup.index_layout.strides[1..]
-            .iter()
-            .any(|stride| *stride != 0)
+        || layout.strides[..rank].iter().any(|&stride| stride != 0)
     {
         return None;
     }
-    Some((*source, lookup.clone()))
+    let (indices, slab) = resolved.extents.split_at(rank);
+    if contiguous_width(&layout.strides[rank..], slab)? != lookup.element_stride {
+        return None;
+    }
+    // Preserve strided and broadcast vector lookups. Multiple index axes
+    // collapse to one row number only if their storage is contiguous.
+    if rank > 1 {
+        contiguous_width(&axes[..rank], indices)?;
+    }
+    Some((*source, lookup))
 }
 
-/// Whether `strides` walks one outer index per contiguous, row-major slab of
-/// `slab_extents`: a zero outer stride (the lookup, not the layout, picks
-/// the slab) followed by the row-major strides of the trailing extents. A
-/// 2-D embedding table is the one-trailing-axis case; an expert stack
-/// gathered into `[tokens, out, in]` is the two-trailing-axis case.
-fn is_row_major_slab(strides: &[i64], slab_extents: &[u64]) -> bool {
-    let Some((outer_stride, slab_strides)) = strides.split_first() else {
-        return false;
-    };
-    let mut expected = 1i64;
-    let row_major = slab_extents
+fn contiguous_width(strides: &[i64], extents: &[u64]) -> Option<i64> {
+    strides
+        .iter()
+        .zip(extents)
+        .rev()
+        .try_fold(1i64, |width, (&stride, &extent)| {
+            (stride == width).then_some(())?;
+            width.checked_mul(i64::try_from(extent).ok()?)
+        })
+}
+
+fn packed_row_offset(lookup: &bind::Lookup, row: usize) -> Option<usize> {
+    let layout = &lookup.index_layout;
+    let stride = layout
+        .strides
         .iter()
         .rev()
-        .zip(slab_strides.iter().rev())
-        .all(|(extent, stride)| {
-            let matches = *stride == expected;
-            expected = expected.saturating_mul(*extent as i64);
-            matches
-        });
-    *outer_stride == 0 && slab_strides.len() == slab_extents.len() && row_major
+        .copied()
+        .find(|&s| s != 0)
+        .unwrap_or(0);
+    usize::try_from(
+        layout
+            .base
+            .checked_add(stride.checked_mul(i64::try_from(row).ok()?)?)?,
+    )
+    .ok()
 }
 
 /// Accepts a [`quantized_gather_operand`] consumer whose source is a packed
@@ -2426,13 +2439,13 @@ fn is_row_major_slab(strides: &[i64], slab_extents: &[u64]) -> bool {
 /// [`non_primary_operand_reads`], which leaves exactly these consumers'
 /// operands unmaterialized. Two definitions could disagree, leaving an
 /// operand neither read packed nor dequantized.
-pub(super) fn packed_gather_read<'weights, 'block>(
-    resolved: &BoundOp,
+pub(super) fn packed_gather_read<'op, 'weights, 'block>(
+    resolved: &'op BoundOp,
     quantized_weights: Option<&'weights BTreeMap<NodeId, QuantizedBlock<'block>>>,
-) -> Option<(bind::Lookup, &'weights QuantizedBlock<'block>)> {
+) -> Option<(&'op bind::Lookup, &'weights QuantizedBlock<'block>)> {
     let (source, lookup) = quantized_gather_operand(resolved)?;
     let block = quantized_weights?.get(&source)?;
-    quantized_gather_row_is_aligned(&lookup, block).then_some((lookup, block))
+    quantized_gather_row_is_aligned(lookup, block).then_some((lookup, block))
 }
 
 pub(super) fn quantized_gather_row_is_aligned(
@@ -2529,11 +2542,9 @@ pub(super) fn run_embedding_gather_quantized<B: Deref<Target = [f32]>>(
         output_len = output.len(),
         "quantized embedding gather addressing"
     );
-    let mut coordinate = vec![0u64; resolved.extents.len().max(1)];
     for (row, out_row) in output.chunks_exact_mut(dim).enumerate() {
-        coordinate[0] = row as u64;
-        let index_offset = usize::try_from(lookup.index_layout.offset_of(&coordinate))
-            .map_err(|_| shape_error())?;
+        let index_offset = packed_row_offset(lookup, row)
+            .ok_or_else(shape_error)?;
         let row_index = indices
             .gathered(index_offset, (resolved.node, resolved.node), lookup.extent)?
             .ok_or_else(shape_error)?;
@@ -2573,17 +2584,14 @@ pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
         });
     }
     let indices = index_source(buffers, exact, lookup.indices)?;
-    let coordinate_len = resolved.extents.len().max(1);
-    let mut coordinate = vec![0u64; coordinate_len];
     let source_node = resolved
         .operands()
         .iter()
         .find_map(|(node, _, gather, _)| gather.as_ref().map(|_| *node))
         .unwrap_or(resolved.node);
     for (row, output_row) in output.chunks_exact_mut(dim).enumerate() {
-        coordinate[0] = row as u64;
         let index_offset =
-            usize::try_from(lookup.index_layout.offset_of(&coordinate)).map_err(|_| {
+            packed_row_offset(lookup, row).ok_or( {
                 TensorError::NotLowerable {
                     node: resolved.node,
                     reason: "expert gather index offset does not fit host usize",
