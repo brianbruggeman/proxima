@@ -1039,6 +1039,8 @@ pub struct MoeLayerDiagnostics {
     pub router_logits: NodeId,
     pub routed_output: NodeId,
     pub shared_output: NodeId,
+    /// Unmixed output, including every stream required by a prediction layer.
+    pub stream_residual: NodeId,
     pub block_output: NodeId,
 }
 
@@ -1640,17 +1642,9 @@ fn hyper_connection_head(
     program: &mut Vec<Op>,
     residual: NodeId,
     geometry: &HyperConnectionGeometry,
+    names: (&str, &str, &str),
 ) -> Result<NodeId, TensorError> {
-    let (norm, down, up) = hyper_connection_weight_leaves(
-        program,
-        (
-            "output_hc_norm.weight",
-            "output_hc_down.weight",
-            "output_hc_up.weight",
-        ),
-        geometry,
-        0,
-    );
+    let (norm, down, up) = hyper_connection_weight_leaves(program, names, geometry, 0);
     let (mixed, _) = append_stream_major_mix(
         program,
         residual,
@@ -1693,6 +1687,134 @@ fn hyper_connection_head(
 pub(super) fn hybrid_routed_forward(
     descriptor: &ModelDescriptor,
 ) -> Result<ForwardProgram, TensorError> {
+    routed_program(descriptor, None)
+}
+
+/// Lower one appended prediction block using the trunk's last attention
+/// geometry. The caller supplies the unmixed residual in prediction_hidden.
+/// The draft owns a separate, zero-based cache and shares the vocabulary.
+///
+/// # Errors
+/// Refuses trunks without routed hyper-connections or an attention schedule.
+pub fn prediction_forward(trunk: &ModelDescriptor) -> Result<ForwardProgram, TensorError> {
+    let schedule = trunk
+        .layers
+        .iter()
+        .rev()
+        .find(|layer| layer.kind == LayerKind::Attention)
+        .ok_or(TensorError::UnsupportedInBuilder {
+            builder: "prediction_forward",
+            feature: "missing attention layer",
+        })?;
+    routed_program(trunk, Some(schedule))
+}
+
+fn prediction_entry(
+    program: &mut Vec<Op>,
+    tokens: NodeId,
+    descriptor: &ModelDescriptor,
+    extent: Extent,
+    eps: NodeId,
+    block: u32,
+) -> Result<NodeId, TensorError> {
+    let hc = descriptor
+        .hyper_connection
+        .ok_or(TensorError::UnsupportedInBuilder {
+            builder: "prediction_entry",
+            feature: "missing stream geometry",
+        })?;
+    let h = hc.streams as u32;
+    let d = descriptor.embedding;
+    let invalid = || TensorError::UnsupportedInBuilder {
+        builder: "prediction_entry",
+        feature: "invalid prediction width",
+    };
+    let flat = h.checked_mul(d).filter(|n| *n > 0).ok_or_else(invalid)?;
+    let joined_width = d.checked_mul(2).ok_or_else(invalid)?;
+    let dtype = descriptor.activation_dtype();
+    let hidden = input_leaf(
+        program,
+        dtype,
+        alloc::vec![extent, Extent::Static(flat)],
+        "prediction_hidden",
+    );
+    let norm = |program: &mut Vec<Op>, x, width, name: &str| {
+        let gamma = input_leaf(
+            program,
+            dtype,
+            alloc::vec![Extent::Static(width)],
+            &alloc::format!("blk.{block}.nextn.{name}.weight"),
+        );
+        let count = count_constant(program, width);
+        rmsnorm(program, x, gamma, count, eps)
+    };
+    let e = norm(program, tokens, d, "enorm")?;
+    let x = norm(program, hidden, flat, "hnorm")?;
+    let weight = input_leaf(
+        program,
+        dtype,
+        alloc::vec![Extent::Static(joined_width), Extent::Static(d)],
+        &alloc::format!("blk.{block}.nextn.eh_proj.weight"),
+    );
+    let ones = op::append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: alloc::vec![Extent::Static(h), Extent::Static(d)],
+            value: 1.0,
+        },
+    );
+    let split = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(x, &alloc::format!("s,{d}*h+i->shi")), (ones, "hi->shi")],
+    )?;
+    // [embedding, hidden] per stream. Fold both adjacent axes as one
+    // contraction so the packed operand is read at its full row stride.
+    let half = op::append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(2),
+        },
+    );
+    let joined = elementwise(
+        program,
+        dtype,
+        ScalarOp::Select,
+        &[(half, "k->shki"), (split, "shi->shki"), (e, "si->shki")],
+    )?;
+    let product = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[
+            (joined, "shki->shkij"),
+            (weight, &alloc::format!("{d}*k+i,j->shkij")),
+        ],
+    )?;
+    reduce(
+        program,
+        dtype,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        "shkij->shkij",
+        "shj->shkij",
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn routed_program(
+    descriptor: &ModelDescriptor,
+    prediction: Option<&LayerSchedule>,
+) -> Result<ForwardProgram, TensorError> {
+    let layers = prediction.map_or(descriptor.layers.as_slice(), core::slice::from_ref);
+    let stage = descriptor
+        .ngram_stage
+        .as_ref()
+        .filter(|_| prediction.is_none());
     const BUILDER: &str = "build_forward(hybrid routed)";
     refuse_when(
         descriptor.layers.len() != descriptor.block_count as usize,
@@ -1772,7 +1894,9 @@ pub(super) fn hybrid_routed_forward(
         "token_embd.weight",
     );
     let mut x = embedding_lookup(&mut program, table, ids);
-    if let Some(connection) = descriptor.hyper_connection {
+    if prediction.is_none()
+        && let Some(connection) = descriptor.hyper_connection
+    {
         x = hyper_connection_entry(
             &mut program,
             x,
@@ -1803,7 +1927,17 @@ pub(super) fn hybrid_routed_forward(
             dtype: descriptor.activation_dtype(),
         });
 
-    let ngram_emb = descriptor.ngram_stage.as_ref().map(|stage| {
+    if prediction.is_some() {
+        x = prediction_entry(
+            &mut program,
+            x,
+            descriptor,
+            x_extent,
+            eps,
+            descriptor.block_count,
+        )?;
+    }
+    let ngram_emb = stage.map(|stage| {
         let rows = input_leaf(
             &mut program,
             TOKEN_IDS,
@@ -1818,7 +1952,7 @@ pub(super) fn hybrid_routed_forward(
             descriptor.activation_dtype(),
         )
     });
-    let ngram_constants = match descriptor.ngram_stage.as_ref() {
+    let ngram_constants = match stage {
         Some(_) => {
             let embedding_scale = scalar_constant(&mut program, descriptor.embedding as _);
             let embedding_root = elementwise(
@@ -1879,14 +2013,13 @@ pub(super) fn hybrid_routed_forward(
     let (is_future, _neg_infinity) = causal_mask(&mut program)?;
     let cached_len = input_leaf(&mut program, DType::FLOAT32, Vec::new(), "cached_len");
 
-    let mut layer_roots: Vec<LayerCacheRoots> = Vec::with_capacity(descriptor.layers.len());
-    let mut moe_sites: Vec<MoeSite> = Vec::with_capacity(descriptor.layers.len());
-    let mut layer_diagnostics: Vec<MoeLayerDiagnostics> =
-        Vec::with_capacity(descriptor.layers.len());
+    let mut layer_roots: Vec<LayerCacheRoots> = Vec::with_capacity(layers.len());
+    let mut moe_sites: Vec<MoeSite> = Vec::with_capacity(layers.len());
+    let mut layer_diagnostics: Vec<MoeLayerDiagnostics> = Vec::with_capacity(layers.len());
 
-    for (layer, schedule) in descriptor.layers.iter().enumerate() {
+    for (cache_layer, schedule) in layers.iter().enumerate() {
         let kind = schedule.kind;
-        let layer = layer as u32;
+        let layer = prediction.map_or(cache_layer as u32, |_| descriptor.block_count);
 
         let (attn_norm_weight, post_attention_norm_weight) = match &hyper {
             Some(_) => (None, None),
@@ -1916,12 +2049,9 @@ pub(super) fn hybrid_routed_forward(
         );
 
         let mut stage_conv_input = None;
-        if let (Some(stage), Some(emb), Some(geometry), Some(constants)) = (
-            descriptor.ngram_stage.as_ref(),
-            ngram_emb,
-            hyper.as_ref(),
-            ngram_constants.as_ref(),
-        ) && stage.layers.contains(&layer)
+        if let (Some(stage), Some(emb), Some(geometry), Some(constants)) =
+            (stage, ngram_emb, hyper.as_ref(), ngram_constants.as_ref())
+            && stage.layers.contains(&layer)
         {
             let leaves = ngram_stage_leaves(&mut program, layer, stage, geometry);
             let (staged, conv_input) =
@@ -1975,12 +2105,9 @@ pub(super) fn hybrid_routed_forward(
                     ],
                     &alloc::format!("blk.{layer}.attn_q.weight"),
                 );
-                let attention_sink = descriptor.layers[layer as usize]
-                    .attention
-                    .attention_sinks
-                    .then(|| {
-                        declare_attention_sink_leaf(&mut program, layer, descriptor.query_heads)
-                    });
+                let attention_sink = schedule.attention.attention_sinks.then(|| {
+                    declare_attention_sink_leaf(&mut program, layer, descriptor.query_heads)
+                });
                 let qg_head_ones = op::append(
                     &mut program,
                     Op::Constant {
@@ -2136,7 +2263,7 @@ pub(super) fn hybrid_routed_forward(
                         Extent::Static(kv_heads),
                         Extent::Static(pairs),
                     ],
-                    &alloc::format!("kv_cache.{layer}.k_first"),
+                    &alloc::format!("kv_cache.{cache_layer}.k_first"),
                 );
                 let k_second_cache = input_leaf(
                     &mut program,
@@ -2146,7 +2273,7 @@ pub(super) fn hybrid_routed_forward(
                         Extent::Static(kv_heads),
                         Extent::Static(pairs),
                     ],
-                    &alloc::format!("kv_cache.{layer}.k_second"),
+                    &alloc::format!("kv_cache.{cache_layer}.k_second"),
                 );
                 let k_pass_cache = input_leaf(
                     &mut program,
@@ -2156,7 +2283,7 @@ pub(super) fn hybrid_routed_forward(
                         Extent::Static(kv_heads),
                         Extent::Static(pass_dim),
                     ],
-                    &alloc::format!("kv_cache.{layer}.k_pass"),
+                    &alloc::format!("kv_cache.{cache_layer}.k_pass"),
                 );
                 let v_cache = input_leaf(
                     &mut program,
@@ -2166,7 +2293,7 @@ pub(super) fn hybrid_routed_forward(
                         Extent::Static(kv_heads),
                         Extent::Static(attn_head_dim),
                     ],
-                    &alloc::format!("kv_cache.{layer}.v"),
+                    &alloc::format!("kv_cache.{cache_layer}.v"),
                 );
 
                 // `_with_taps` -- byte-identical program to
@@ -2535,6 +2662,7 @@ pub(super) fn hybrid_routed_forward(
             router_logits,
             routed_output,
             shared_output,
+            stream_residual: residual,
             block_output,
         });
         x = residual;
@@ -2542,7 +2670,29 @@ pub(super) fn hybrid_routed_forward(
     }
 
     let normed_final = match &hyper {
-        Some(geometry) => hyper_connection_head(&mut program, x, geometry)?,
+        Some(geometry) if prediction.is_some() => {
+            let block = descriptor.block_count;
+            hyper_connection_head(
+                &mut program,
+                x,
+                geometry,
+                (
+                    &alloc::format!("blk.{block}.nextn.hc_head_norm.weight"),
+                    &alloc::format!("blk.{block}.nextn.hc_head_down.weight"),
+                    &alloc::format!("blk.{block}.nextn.hc_head_up.weight"),
+                ),
+            )?
+        }
+        Some(geometry) => hyper_connection_head(
+            &mut program,
+            x,
+            geometry,
+            (
+                "output_hc_norm.weight",
+                "output_hc_down.weight",
+                "output_hc_up.weight",
+            ),
+        )?,
         None => {
             let output_norm_weight = input_leaf(
                 &mut program,
@@ -2554,7 +2704,11 @@ pub(super) fn hybrid_routed_forward(
         }
     };
 
-    let normed_last = gather_last_row(&mut program, normed_final, descriptor.last_row_only);
+    let normed_last = gather_last_row(
+        &mut program,
+        normed_final,
+        prediction.is_some() || descriptor.last_row_only,
+    );
 
     let lm_head = input_leaf(
         &mut program,

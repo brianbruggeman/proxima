@@ -111,7 +111,7 @@ pub use hadamard::*;
 pub use gguf_descriptor::*;
 pub use gqa_forward_cached::*;
 pub use gqa_layer_routed::*;
-pub use hybrid_forward::{MoeLayerDiagnostics, append_sigmoid_gated_shared_expert};
+pub use hybrid_forward::{MoeLayerDiagnostics, append_sigmoid_gated_shared_expert, prediction_forward};
 use hybrid_forward::{hybrid_dense_forward, hybrid_routed_forward};
 pub use primitives::*;
 #[cfg(feature = "config")]

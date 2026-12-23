@@ -22964,13 +22964,69 @@ pub(super) mod hybrid_routed_descriptor {
             }
             match program.get(current.0 as usize) {
                 Some(Op::Elementwise { operands, .. }) => {
-                    pending.extend(operands.iter().map(|(operand, _)| *operand))
+                    for (operand, map) in operands {
+                        pending.push(*operand);
+                        if let IndexMap::Computed { indices, .. } = map {
+                            pending.push(*indices);
+                        }
+                    }
                 }
                 Some(Op::Reduce(reduce)) => pending.push(reduce.operand),
                 Some(Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. }) | None => {}
             }
         }
         false
+    }
+
+    #[test]
+    fn prediction_uses_appended_weights_and_private_cache_with_both_inputs_live() {
+        let mut trunk = descriptor(&[LayerKind::Attention, LayerKind::Gdn]);
+        trunk.hyper_connection = Some(HyperConnection {
+            streams: 2,
+            rank: 3,
+        });
+        let draft = prediction_forward(&trunk).expect("one prediction layer");
+        assert_eq!(draft.layer_roots.len(), 1);
+        assert_eq!(draft.moe_sites.0.len(), 1);
+        let input = |key: &[u8]| {
+            draft
+                .program
+                .iter()
+                .enumerate()
+                .find_map(|(index, op)| match op {
+                    Op::Input {
+                        name: Some(name), ..
+                    } if name.as_bytes() == key => Some(NodeId(index as u32)),
+                    _ => None,
+                })
+        };
+        for name in [
+            b"ids".as_slice(),
+            b"prediction_hidden",
+            b"blk.2.nextn.eh_proj.weight",
+            b"blk.2.nextn.hc_head_norm.weight",
+            b"blk.2.attn_q.weight",
+            b"kv_cache.0.v",
+        ] {
+            assert!(
+                node_depends_on(&draft.program, draft.logits, input(name).expect("input")),
+                "{name:?}"
+            );
+        }
+        for name in [
+            b"blk.0.attn_q.weight".as_slice(),
+            b"kv_cache.2.v",
+            b"ple_rows",
+        ] {
+            assert!(input(name).is_none());
+        }
+        assert_eq!(build_forward(&trunk).unwrap().layer_roots.len(), 2);
+    }
+
+    #[test]
+    fn prediction_refuses_missing_attention_or_hidden_stream_geometry() {
+        assert!(prediction_forward(&descriptor(&[LayerKind::Gdn])).is_err());
+        assert!(prediction_forward(&descriptor(&[LayerKind::Attention])).is_err());
     }
 
     #[test]
