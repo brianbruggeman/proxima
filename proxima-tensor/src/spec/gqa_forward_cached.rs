@@ -1408,3 +1408,138 @@ fn hyper_connection_combine_weight(
         &[(inject_sigmoid, "sh->sh"), (two, "->sh")],
     )
 }
+
+/// Lower a stream-major hyper-connection whose down and injection projections
+/// are separate rank-three operands. Keep the two reduction axes explicit so
+/// the result preserves the source program's summation order.
+///
+/// # Errors
+/// Returns an error if the contraction maps cannot be represented.
+#[allow(clippy::too_many_arguments)]
+pub fn append_split_hyper_connection_mix(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    inv_hc: NodeId,
+    one: NodeId,
+    w_norm: NodeId,
+    w_down: NodeId,
+    w_up: NodeId,
+    w_inject: Option<NodeId>,
+    dtype: DType,
+) -> Result<(NodeId, Option<NodeId>), TensorError> {
+    let inv = hyper_connection_inverse_rms(program, x, inv_dim, eps, dtype)?;
+    let normalized = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(x, "shi->shi"), (inv, "sh->shi")],
+    )?;
+    let xn = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(normalized, "shi->shi"), (w_norm, "hi->shi")],
+    )?;
+    let project = |ops: &mut Vec<Op>, weight| {
+        let product = elementwise(
+            ops,
+            dtype,
+            ScalarOp::Multiply,
+            &[(xn, "shi->shir"), (weight, "hir->shir")],
+        )?;
+        let per_stream = reduce(
+            ops,
+            dtype,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "shir->shir",
+            "shr->shir",
+        )?;
+        reduce(
+            ops,
+            dtype,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            per_stream,
+            "shr->shr",
+            "sr->shr",
+        )
+    };
+    let down = project(program, w_down)?;
+    let hidden = hyper_connection_scaled_silu(program, down, inv_hc, one, dtype)?;
+    let product = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(hidden, "sr->srhi"), (w_up, "rhi->srhi")],
+    )?;
+    let up = reduce(
+        program,
+        dtype,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        "srhi->srhi",
+        "shi->srhi",
+    )?;
+    let gate = sigmoid(program, up, one, "shi->shi")?;
+    let mixed = hyper_connection_mean(program, xn, gate, inv_hc, dtype)?;
+    let inject = w_inject
+        .map(|weight| project(program, weight))
+        .transpose()?;
+    Ok((mixed, inject))
+}
+
+#[test]
+fn split_hyper_connection_preserves_stream_major_axes() {
+    let mut ops = Vec::new();
+    let dtype = DType::FLOAT32;
+    let mut leaf = |name, shape: &[u32]| {
+        input_leaf(
+            &mut ops,
+            dtype,
+            shape.iter().copied().map(Extent::Static).collect(),
+            name,
+        )
+    };
+    let x = leaf("x", &[1, 2, 3]);
+    let eps = leaf("eps", &[1]);
+    let half = leaf("half", &[]);
+    let one = leaf("one", &[]);
+    let norm = leaf("norm", &[2, 3]);
+    let down = leaf("down", &[2, 3, 1]);
+    let up = leaf("up", &[1, 2, 3]);
+    let inject = leaf("inject", &[2, 3, 2]);
+    let dim = count_constant(&mut ops, 3);
+    let (mixed, projection) = append_split_hyper_connection_mix(
+        &mut ops,
+        x,
+        dim,
+        eps,
+        half,
+        one,
+        norm,
+        down,
+        up,
+        Some(inject),
+        dtype,
+    )
+    .unwrap();
+    let projection = projection.unwrap();
+    let values: &[(&str, &[f32])] = &[
+        ("x", &[1.; 6]),
+        ("eps", &[0.]),
+        ("half", &[0.5]),
+        ("one", &[1.]),
+        ("norm", &[1., 2., 3., 4., 5., 6.]),
+        ("down", &[0.; 6]),
+        ("up", &[0.; 6]),
+        ("inject", &[1., 0., 1., 0., 1., 0., 0., 1., 0., 1., 0., 1.]),
+    ];
+    let result = crate::cpu::evaluate_named(&ops, &[], values, &[mixed, projection]).unwrap();
+    assert_eq!(result.get(mixed).unwrap().0, &[1.25, 1.75, 2.25]);
+    assert_eq!(result.get(projection).unwrap().0, &[6., 15.]);
+}
