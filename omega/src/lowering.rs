@@ -3644,6 +3644,27 @@ pub(crate) mod tests {
             lowered(op, NumericPolicy::llama_relaxed(), &facts).reduce_lane_run
         }
 
+        #[test]
+        fn packed_lane_run_requires_reassociation_and_an_enabled_width() {
+            let bytes = u32::BITS / u8::BITS;
+            let facts = crate::msl::executes()
+                .with_activation_rows_per_fold(Some(8))
+                .with_packed_lane_run_bytes(Some(bytes));
+            let schedule = |policy, facts: &Executes| {
+                let op = tiled_gemm_op(3, 256, 64);
+                let weight = op.operands()[0].0;
+                let packed = reading_packed(op, weight, Codec::Q8_0);
+                lowered(packed, policy, facts).packed_row_lane_run_bytes
+            };
+            let relaxed = NumericPolicy::llama_relaxed();
+            assert_eq!(schedule(relaxed, &facts), Some(bytes));
+            assert_eq!(schedule(NumericPolicy::bit_exact(), &facts), None);
+            assert_eq!(
+                schedule(relaxed, &facts.with_packed_lane_run_bytes(Some(0))),
+                None
+            );
+        }
+
         fn lowered_packed_row(format: Codec, k: u32, facts: &Executes) -> BoundOp {
             let weight = tiled_gemm_op(1, k, 4);
             let node = weight.operands()[0].0;

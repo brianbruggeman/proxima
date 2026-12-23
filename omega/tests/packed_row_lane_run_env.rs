@@ -258,7 +258,7 @@ fn env_eight_under_the_default_bit_exact_policy_is_refused_and_keeps_the_fixture
 }
 
 #[test]
-fn env_three_does_not_divide_the_plane_so_the_sized_default_keeps_the_lane_per_block_text() {
+fn invalid_lane_width_uses_the_compiled_default_and_zero_disables_it() {
     let unset = temp_env::with_var(LANE_RUN_ENV, None::<&str>, || {
         emit_op(
             Codec::Q8_0,
@@ -277,10 +277,13 @@ fn env_three_does_not_divide_the_plane_so_the_sized_default_keeps_the_lane_per_b
             NumericPolicy::llama_relaxed(),
         );
 
-        assert!(!emitted.key().contains("_lr"), "{}", emitted.key());
+        let width = omega::sized::PACKED_ROW_LANE_RUN_BYTES;
+        if width == core::mem::size_of::<u32>() {
+            assert!(emitted.key().contains(&format!("_lr{width}")), "{}", emitted.key());
+        }
         assert!(
             emitted.source == unset.source,
-            "env 3 is out of range and must read as the sized default (off)"
+            "env 3 is out of range and must read as the sized default"
         );
         assert!(
             emitted.key == unset.key,
@@ -288,6 +291,11 @@ fn env_three_does_not_divide_the_plane_so_the_sized_default_keeps_the_lane_per_b
             emitted.key,
             unset.key
         );
+    });
+    temp_env::with_var(LANE_RUN_ENV, Some("0"), || {
+        let disabled = emit_op(Codec::Q8_0, false, OUT_ROWS, IN_DIM, NumericPolicy::llama_relaxed());
+        assert!(!disabled.key().contains("_lr"), "{}", disabled.key());
+        assert_eq!(disabled.source, fixture("q8_0_plain.msl"));
     });
 }
 

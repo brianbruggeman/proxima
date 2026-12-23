@@ -84,13 +84,13 @@ level_stage_budget_bytes = 32768
 # (`msl::LaneRun::derive`, `msl::lane_run_bytes`): a lane takes that many
 # plane bytes and every element whose code sits in them, so a byte-code layout
 # (8 -> 8 elements) and a nibble layout (8 -> 16 elements) share one rule.
-# 0 (default) is off and nothing reads it yet; a power of two `<= 32`
-# otherwise. Raising it narrows each lane's share of a block and raises the
-# lanes a block spreads over (`plane bytes / run`); a layout whose plane bytes
-# do not divide into whole translate-equal runs derives no lane run.
+# Default to one four-byte word. Zero disables runs. Larger powers of two
+# (up to 32) give each lane more codes and spread each block across fewer
+# lanes. Lowering requires whole runs and numeric permission for both
+# scale factoring and tree reduction.
 # Overridable per-build via `OMEGA_PACKED_ROW_BLOCK_LANE_RUN_BYTES` and
 # per-process, 0 or a power of two `<= 32`, via `PROXIMA_PACKED_LANE_RUN_BYTES`.
-lane_run_bytes = 0
+lane_run_bytes = 4
 
 [contraction]
 # the CUDA tensor-core tiled path (`mma_gemm_plan`) runs once at least this many
