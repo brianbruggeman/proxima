@@ -1222,9 +1222,10 @@ pub(super) fn execute_plan_with_placements_inner(
         // position (`BufferArena::slot_is_recycled`), while an output-placed
         // buffer is a persistent identity the caller owns for the plan's
         // whole life.
+        let direct_placement = output_placed.get(&bound.node).copied();
         #[cfg(feature = "instrument")]
-        let placement_is_arena_sourced = !output_placed.contains_key(&bound.node);
-        let placement = match output_placed.get(&bound.node).copied() {
+        let placement_is_arena_sourced = direct_placement.is_none();
+        let placement = match direct_placement {
             Some(placement) => Some(placement),
             None => arena_placement(plan, position, |node| output_placed.contains_key(&node))?,
         };
@@ -1423,9 +1424,9 @@ pub(super) fn execute_plan_with_placements_inner(
         // bytes into the identical buffer for nothing. `output_placed`
         // excluded: a caller-owned output buffer is refreshed every call by
         // its own contract, not this plan's residency promise.
-        let resident_skip = plan.resident_nodes.contains(&bound.node)
-            && matches!(bound.kind, BoundOpKind::Iota | BoundOpKind::Constant { .. })
-            && !output_placed.contains_key(&bound.node)
+        let resident_skip = matches!(bound.kind, BoundOpKind::Iota | BoundOpKind::Constant { .. })
+            && plan.resident_nodes.contains(&bound.node)
+            && direct_placement.is_none()
             && device_buffers.contains_key(&bound.node);
 
         #[cfg(feature = "metal-horizontal-merge")]
@@ -2100,14 +2101,14 @@ pub(super) fn execute_plan_with_placements_inner(
             reason: "an encoded output's producing op did not run, so its rows were not stored",
         });
     }
-    let placed_output_nodes: BTreeSet<NodeId> = output_placed
-        .keys()
-        .chain(encode_targets.keys())
-        .copied()
-        .collect();
+    // The validated placements remain alive through readback. Query them
+    // directly and build only the placement set returned in Evaluated.
+    let is_placed = |node: &NodeId| {
+        output_placed.contains_key(node) || encode_targets.contains_key(node)
+    };
     #[cfg(feature = "instrument")]
     let finish_started = read_ticks();
-    let evaluated = finish(plan, &device_buffers, &placed_output_nodes, recycle.pop())?;
+    let evaluated = finish(plan, &device_buffers, is_placed, recycle.pop())?;
     #[cfg(feature = "instrument")]
     emit_step_host_timeline(
         plan.command_buffer_chunks_decode_shaped,
@@ -2674,7 +2675,7 @@ pub fn execute_plan_timed(
 
     check_pending_faults(pending_faults)?;
 
-    let evaluated = finish(plan, &device_buffers, &BTreeSet::new(), None)?;
+    let evaluated = finish(plan, &device_buffers, |_| false, None)?;
     Ok((evaluated, gpu_ns))
 }
 

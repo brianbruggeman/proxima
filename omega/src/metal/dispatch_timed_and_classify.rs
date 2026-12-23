@@ -499,7 +499,7 @@ pub(super) fn execute_plan_op_timed_inner(
         timings.push(timing);
     }
 
-    let evaluated = finish(plan, &device_buffers, &BTreeSet::new(), None)?;
+    let evaluated = finish(plan, &device_buffers, |_| false, None)?;
     Ok((evaluated, timings))
 }
 
@@ -673,8 +673,8 @@ pub fn execute_plan_with_placements_op_timed(
         timings.push(timing);
     }
 
-    let placed_output_nodes: BTreeSet<NodeId> = output_placed.keys().copied().collect();
-    let evaluated = finish(plan, &device_buffers, &placed_output_nodes, None)?;
+    let is_placed = |node: &NodeId| output_placed.contains_key(node);
+    let evaluated = finish(plan, &device_buffers, is_placed, None)?;
     Ok((evaluated, timings))
 }
 
@@ -1359,8 +1359,8 @@ pub fn execute_plan_with_placements_dispatch_timed(
         });
     }
 
-    let placed_output_nodes: BTreeSet<NodeId> = output_placed.keys().copied().collect();
-    let evaluated = finish(plan, &device_buffers, &placed_output_nodes, None)?;
+    let is_placed = |node: &NodeId| output_placed.contains_key(node);
+    let evaluated = finish(plan, &device_buffers, is_placed, None)?;
     let sampling_mode = if dispatch_boundary {
         "dispatch-boundary"
     } else {

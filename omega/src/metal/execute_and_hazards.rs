@@ -624,7 +624,7 @@ pub(super) fn execute_plan_inner(
         }
     }
 
-    let evaluated = finish(plan, &device_buffers, &BTreeSet::new(), None)?;
+    let evaluated = finish(plan, &device_buffers, |_| false, None)?;
 
     // `OUTPUT_POOL_MAX_PER_BUCKET`: a buffer beyond the cap for its
     // `(bucket, dtype)` slot is dropped here (ordinary `Retained` drop, same

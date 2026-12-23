@@ -4919,7 +4919,7 @@ pub(super) fn read_back_half(
 pub(super) fn finish(
     plan: &Plan,
     device_buffers: &BTreeMap<NodeId, DeviceBuffer>,
-    caller_owned: &BTreeSet<NodeId>,
+    caller_owned: impl Fn(&NodeId) -> bool,
     // A buffer popped from `execute_plan_with_placements`'s own recycle
     // pool, if one was available -- reused ONLY for `root`'s read-back (the
     // one output a caller always requests, `Evaluated::root`'s own doc) and
@@ -4952,7 +4952,7 @@ pub(super) fn finish(
         // `placed` records the skip explicitly so `Evaluated::is_placed`
         // can tell a caller "this was placed, not missing" — see
         // `Evaluated::from_parts_with_placed`'s own doc.
-        if *node != root && caller_owned.contains(node) {
+        if *node != root && caller_owned(node) {
             placed.insert(*node);
             continue;
         }
