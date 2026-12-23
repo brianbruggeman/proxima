@@ -134,17 +134,8 @@ pub(super) fn recent_plan<'a, Entry>(
     order: &[DecodePlanKey],
     wanted: DecodePlanKey<&[NodeId]>,
 ) -> Option<&'a mut Entry> {
-    let matches = |key: &DecodePlanKey| {
-        (key.0, key.1, key.2.as_slice(), key.3, key.4) == wanted
-    };
-    if wanted.0 == 1 {
-        let entry = cache.first_entry()?;
-        if matches(entry.key()) {
-            return Some(entry.into_mut());
-        }
-        return None;
-    }
-    cache.get_mut(order.last().filter(|key| matches(key))?)
+    let active = if wanted.0 == 1 { None } else { Some(order.last()?) };
+    super::residency_caches::active_plan(cache, active, wanted)
 }
 
 pub(super) fn probe<'a>(

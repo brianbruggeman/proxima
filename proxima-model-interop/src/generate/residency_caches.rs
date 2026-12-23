@@ -33,6 +33,50 @@ use proxima_tensor::bind::shapes_at;
 
 const KV_CACHE_INPUT_PREFIX: &str = "kv_cache.";
 
+#[cfg(feature = "gpu")]
+type PlanShape<Roots, Binding> = (usize, usize, Roots, bool, Binding);
+
+/// Compare the ordered roots in place. A multi-plan cache must supply its
+/// active key so a hit never bypasses a device state transition.
+#[cfg(feature = "gpu")]
+pub(super) fn active_plan<'a, Binding: Ord + Copy, Entry>(
+    cache: &'a mut alloc::collections::BTreeMap<PlanShape<Vec<NodeId>, Binding>, Entry>,
+    active: Option<&PlanShape<Vec<NodeId>, Binding>>,
+    wanted: PlanShape<&[NodeId], Binding>,
+) -> Option<&'a mut Entry> {
+    let matches = |key: &PlanShape<Vec<NodeId>, Binding>| {
+        (key.0, key.1, key.2.as_slice(), key.3, key.4) == wanted
+    };
+    if let Some(key) = active {
+        return matches(key).then(|| cache.get_mut(key)).flatten();
+    }
+    if cache.len() != 1 {
+        return None;
+    }
+    let entry = cache.first_entry()?;
+    matches(entry.key()).then(|| entry.into_mut())
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
+fn active_plan_requires_the_current_program_and_ordered_outputs() {
+    let roots = [NodeId(1), NodeId(2)];
+    let key = (3, 16, roots.to_vec(), false, 7_u64);
+    let mut cache = alloc::collections::BTreeMap::from([(key.clone(), 42)]);
+    let wanted = (3, 16, roots.as_slice(), false, 7_u64);
+    assert_eq!(active_plan(&mut cache, None, wanted).copied(), Some(42));
+    let mut other = key.clone();
+    other.4 += 1;
+    cache.insert(other.clone(), 43);
+    assert!(active_plan(&mut cache, None, wanted).is_none());
+    assert!(active_plan(&mut cache, Some(&other), wanted).is_none());
+    assert_eq!(active_plan(&mut cache, Some(&key), wanted).copied(), Some(42));
+    let reversed = [roots[1], roots[0]];
+    let mut changed = wanted;
+    changed.2 = &reversed;
+    assert!(active_plan(&mut cache, Some(&key), changed).is_none());
+}
+
 /// Keep short, ordered output lists inside the plan key. Budget one word per
 /// scalar key field. Larger programs retain every output in an owned slice.
 #[cfg(feature = "gpu")]
@@ -4615,125 +4659,138 @@ impl BackendRuntime {
     ) -> Result<Evaluated, InteropError> {
         self.settle_warm();
         trace!(rows = symbols[0], "backend evaluation");
-        let shape = (
+        let probe = (
             symbols[0] as usize,
             symbols[1] as usize,
-            outputs.to_vec(),
+            outputs,
             self.numeric_policy.epilogue_sources,
             program_hash,
         );
-        let exact_activations = self.exact_activations;
-        // prefill599 retarget: a genuine miss is about to clear `self.plans`
-        // (`resolve_cached_plan`'s own doc: it keeps exactly one entry), so
-        // the PRIOR miss's plan is only reachable right here, one line
-        // before that clear runs. `shape_footprint`/`kernel_keys` are both
-        // pure re-derivations off `self.prepared`/`self.numeric_policy`, so
-        // snapshotting them here costs nothing on a cache HIT (this branch
-        // is never taken then) and is `instrument`-gated off the default
-        // decode path either way.
-        #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
-        let previous_plan_snapshot = if !self.plans.contains_key(&shape) {
-            self.plans.values().next().and_then(|plan| {
-                let omega::backend::Plan::Metal(metal_plan) = plan else {
-                    return None;
-                };
-                metal_plan
-                    .kernel_keys()
-                    .ok()
-                    .map(|kernel_keys| (metal_plan.shape_footprint(), kernel_keys))
-            })
-        } else {
-            None
-        };
-        #[cfg(feature = "gpu")]
-        let near_plan = if self.plan_refit {
-            Self::take_near_plan(&mut self.plans, &shape, |key, wanted, plan| {
-                same_program_width(key, wanted)
-                    && (cfg!(all(feature = "metal", target_os = "macos"))
-                        || omega::backend::is_cpu_plan(plan))
-            })
-        } else {
-            None
-        };
-        #[cfg(feature = "cuda")]
-        Self::refit_near_cuda_plan(&mut self.plans, &shape, symbols, self.numeric_policy)?;
-        #[cfg(feature = "cuda")]
-        self.settle_cuda_plans(&shape);
-        #[cfg(not(feature = "cuda"))]
-        if !self.plans.contains_key(&shape) {
-            self.plans.clear();
-        }
         #[cfg(feature = "cuda")]
         let misses_before = self.plan_misses;
         #[cfg(feature = "cuda")]
         let resolve_started = std::time::Instant::now();
-        let plan = Self::resolve_kept_plan(
-            &mut self.plans,
-            &mut self.plan_hits,
-            &mut self.plan_misses,
-            shape,
-            || {
-                #[cfg(feature = "gpu")]
-                if let Some(mut near) = near_plan {
-                    if omega::backend::refit_cpu_symbols(&mut near, symbols) {
-                        self.plan_refits += 1;
-                        return Ok(near);
+        #[cfg(feature = "cuda")]
+        let recent = self.active_cuda_shape.as_ref().and_then(|active| {
+            active_plan(&mut self.plans, Some(active), probe)
+        });
+        #[cfg(not(feature = "cuda"))]
+        let recent = active_plan(&mut self.plans, None, probe);
+        let plan = if let Some(plan) = recent {
+            self.plan_hits += 1;
+            plan
+        } else {
+            let shape = (probe.0, probe.1, outputs.to_vec(), probe.3, program_hash);
+            let exact_activations = self.exact_activations;
+            // prefill599 retarget: a genuine miss is about to clear `self.plans`
+            // (`resolve_cached_plan`'s own doc: it keeps exactly one entry), so
+            // the PRIOR miss's plan is only reachable right here, one line
+            // before that clear runs. `shape_footprint`/`kernel_keys` are both
+            // pure re-derivations off `self.prepared`/`self.numeric_policy`, so
+            // snapshotting them here costs nothing on a cache HIT (this branch
+            // is never taken then) and is `instrument`-gated off the default
+            // decode path either way.
+            #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
+            let previous_plan_snapshot = if !self.plans.contains_key(&shape) {
+                self.plans.values().next().and_then(|plan| {
+                    let omega::backend::Plan::Metal(metal_plan) = plan else {
+                        return None;
+                    };
+                    metal_plan
+                        .kernel_keys()
+                        .ok()
+                        .map(|kernel_keys| (metal_plan.shape_footprint(), kernel_keys))
+                })
+            } else {
+                None
+            };
+            #[cfg(feature = "gpu")]
+            let near_plan = if self.plan_refit {
+                Self::take_near_plan(&mut self.plans, &shape, |key, wanted, plan| {
+                    same_program_width(key, wanted)
+                        && (cfg!(all(feature = "metal", target_os = "macos"))
+                            || omega::backend::is_cpu_plan(plan))
+                })
+            } else {
+                None
+            };
+            #[cfg(feature = "cuda")]
+            Self::refit_near_cuda_plan(&mut self.plans, &shape, symbols, self.numeric_policy)?;
+            #[cfg(feature = "cuda")]
+            self.settle_cuda_plans(&shape);
+            #[cfg(not(feature = "cuda"))]
+            if !self.plans.contains_key(&shape) {
+                self.plans.clear();
+            }
+            let plan = Self::resolve_kept_plan(
+                &mut self.plans,
+                &mut self.plan_hits,
+                &mut self.plan_misses,
+                shape,
+                || {
+                    #[cfg(feature = "gpu")]
+                    if let Some(mut near) = near_plan {
+                        if omega::backend::refit_cpu_symbols(&mut near, symbols) {
+                            self.plan_refits += 1;
+                            return Ok(near);
+                        }
+                        #[cfg(all(feature = "metal", target_os = "macos"))]
+                        if refit_symbols(&mut near, symbols)? {
+                            self.plan_refits += 1;
+                            return Ok(near);
+                        }
                     }
                     #[cfg(all(feature = "metal", target_os = "macos"))]
-                    if refit_symbols(&mut near, symbols)? {
-                        self.plan_refits += 1;
-                        return Ok(near);
+                    let submission =
+                        submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                    let submission = omega::backend::Submission::default();
+                    #[cfg(all(
+                        feature = "metal",
+                        feature = "metal-attn-variants",
+                        target_os = "macos"
+                    ))]
+                    let submission =
+                        with_attention_variant(submission, self.attention_variant, symbols);
+                    let mut plan = if let Some(config) = &self.omega_runtime {
+                        plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
+                    } else if exact_activations {
+                        plan_named_exact_submitted(
+                            self.engine,
+                            None,
+                            (program, symbols, named, outputs),
+                            self.numeric_policy,
+                            submission,
+                        )?
+                    } else {
+                        plan_named_submitted(
+                            self.engine,
+                            None,
+                            (program, symbols, named, outputs),
+                            self.numeric_policy,
+                            submission,
+                        )?
+                    };
+                    mark_resident(&mut plan, resident_names);
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    if self.plan_time_constants {
+                        mark_plan_time_constants_resident(&mut plan);
                     }
-                }
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                let submission =
-                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
-                #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                let submission = omega::backend::Submission::default();
-                #[cfg(all(
-                    feature = "metal",
-                    feature = "metal-attn-variants",
-                    target_os = "macos"
-                ))]
-                let submission =
-                    with_attention_variant(submission, self.attention_variant, symbols);
-                let mut plan = if let Some(config) = &self.omega_runtime {
-                    plan_with_omega_config(config, (program, symbols, named, outputs), submission)?
-                } else if exact_activations {
-                    plan_named_exact_submitted(
-                        self.engine,
-                        None,
-                        (program, symbols, named, outputs),
-                        self.numeric_policy,
-                        submission,
-                    )?
-                } else {
-                    plan_named_submitted(
-                        self.engine,
-                        None,
-                        (program, symbols, named, outputs),
-                        self.numeric_policy,
-                        submission,
-                    )?
-                };
-                mark_resident(&mut plan, resident_names);
-                #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                if self.plan_time_constants {
-                    mark_plan_time_constants_resident(&mut plan);
-                }
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                set_math_mode(&mut plan, self.math_mode)?;
-                Ok(plan)
-            },
-        )?;
-        #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
-        if let (
-            Some((previous_footprint, previous_kernel_keys)),
-            omega::backend::Plan::Metal(metal_plan),
-        ) = (previous_plan_snapshot, &*plan)
-        {
-            Self::emit_plan_footprint_diff(&previous_footprint, &previous_kernel_keys, metal_plan);
-        }
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    set_math_mode(&mut plan, self.math_mode)?;
+                    Ok(plan)
+                },
+            )?;
+            #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
+            if let (
+                Some((previous_footprint, previous_kernel_keys)),
+                omega::backend::Plan::Metal(metal_plan),
+            ) = (previous_plan_snapshot, &*plan)
+            {
+                Self::emit_plan_footprint_diff(&previous_footprint, &previous_kernel_keys, metal_plan);
+            }
+            plan
+        };
         #[cfg(feature = "gpu")]
         {
             let key = (program_hash, symbols[0] as usize);
