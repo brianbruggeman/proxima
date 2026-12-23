@@ -175,6 +175,20 @@ pub(crate) fn is_narrow(format: &NumericFormat) -> bool {
     kernel_codec(format).is_ok_and(|codec| codec.is_some())
 }
 
+/// A history match can extend far past the span tested for greedy parity. New
+/// rows stay at graph precision until commit, whereas ordinary decode rounds
+/// each preceding row through the cache. Bound that exposure for either codec.
+/// Two drafts passed the binary16 parity sweep, three already changed an id.
+#[cfg(feature = "std")]
+pub(crate) fn history_draft_limit(key: &NumericFormat, value: &NumericFormat) -> usize {
+    const NARROW_KV_DRAFT_TOKENS: usize = 2;
+    if stores_graph_output_format(key) && stores_graph_output_format(value) {
+        usize::MAX
+    } else {
+        NARROW_KV_DRAFT_TOKENS
+    }
+}
+
 /// Whether the row-tiled kernel (speculative verify, several query rows against the cached range)
 /// reads this cache: the K side and the V side each, for a head of `head_dim` elements.
 #[cfg(feature = "std")]
@@ -294,6 +308,17 @@ mod tests {
             .expect("a format other than the graph output exists");
         let message = admit_pair(refused, refused).expect_err("refused").to_string();
         assert!(message.contains("cuda") && message.contains(&format!("{refused:?}")), "{message}");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn history_drafts_account_for_both_cache_conversions() {
+        let full = graph_output_format();
+        let narrow = NumericFormat::Float16;
+        assert_eq!(history_draft_limit(&full, &full), usize::MAX);
+        assert_eq!(history_draft_limit(&narrow, &full), 2);
+        assert_eq!(history_draft_limit(&full, &narrow), 2);
+        assert_eq!(history_draft_limit(&narrow, &narrow), 2);
     }
 
     #[cfg(feature = "std")]

@@ -3330,6 +3330,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // allocation across the whole decode, per each drafter's own doc on
         // the reuse contract.
         let mut speculative_draft: Vec<u32> = Vec::new();
+        let history_limit = kv_cache_format::history_draft_limit(
+            &serving_config.kv_cache_key_quant,
+            &serving_config.kv_cache_value_quant,
+        );
         let position_plan = PositionPlan::new(
             self.architecture.head_dim,
             self.architecture.rope_freq_base,
@@ -3550,7 +3554,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         drafter_set.draft(
                             &token_history[..history_len],
                             sampled,
-                            step_draft_limit,
+                            step_draft_limit.min(history_limit),
                             &mut speculative_draft,
                         );
                         if speculative_draft.is_empty()
