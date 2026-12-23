@@ -414,6 +414,7 @@ pub fn partition_between_with_mapping_ancestor_closed(
     let first = if start == usize::MAX { 0 } else { start + 1 };
     require_covered(shapes, end + 1)?;
     let mut reachable = BTreeSet::new();
+    let mut ordered = true;
     let mut visit = vec![end_inclusive];
     let mut crossing = BTreeMap::new();
     while let Some(node) = visit.pop() {
@@ -429,6 +430,7 @@ pub fn partition_between_with_mapping_ancestor_closed(
             if reference.0 as usize > end {
                 return Err(TensorError::NodeOutOfRange(end_inclusive, reference));
             }
+            ordered &= reference < node;
             visit.push(reference);
         }
     }
@@ -454,31 +456,28 @@ pub fn partition_between_with_mapping_ancestor_closed(
             name: Some(name),
         });
     }
-    let mut pending: Vec<NodeId> = reachable
-        .iter()
-        .copied()
-        .filter(|node| {
-            let index = node.0 as usize;
-            index >= first && index <= end
-        })
-        .collect();
-    let mut ordered = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let position = pending.iter().position(|candidate| {
-            op_references(&program[candidate.0 as usize])
-                .into_iter()
-                .all(|reference| !pending.contains(&reference))
-        });
-        let Some(position) = position else {
-            return Err(TensorError::NodeOutOfRange(end_inclusive, pending[0]));
+    // Appended graphs already have topological IDs. Only a rewritten graph
+    // with forward edges needs to search for the next ready instruction.
+    for node in crossing.keys() {
+        reachable.remove(node);
+    }
+    while let Some(&first_pending) = reachable.first() {
+        let original = if ordered {
+            first_pending
+        } else {
+            reachable
+                .iter()
+                .copied()
+                .find(|candidate| {
+                    op_references(&program[candidate.0 as usize])
+                        .into_iter()
+                        .all(|reference| table.contains_key(&reference))
+                })
+                .ok_or(TensorError::NodeOutOfRange(end_inclusive, first_pending))?
         };
-        ordered.push(pending.remove(position));
-    }
-    for (offset, original) in ordered.iter().enumerate() {
-        table.insert(*original, NodeId((cut_inputs.len() + offset) as u32));
-    }
-    for original in &ordered {
-        segment.push(remap(&program[original.0 as usize], &table, *original)?);
+        reachable.remove(&original);
+        table.insert(original, NodeId(segment.len() as u32));
+        segment.push(remap(&program[original.0 as usize], &table, original)?);
     }
     Ok((segment, cut_inputs, table))
 }
@@ -792,6 +791,34 @@ mod tests {
         )
         .expect("segment evaluates with cut bindings");
         assert_eq!(evaluated.root(), &[5.0_f32; 4]);
+    }
+
+    #[test]
+    fn ancestor_closed_partition_orders_forward_edges_and_refuses_cycles() {
+        let mut program = linear_chain();
+        let shapes = crate::shape::infer(&program, &[]).unwrap();
+        program.swap(0, 2);
+        let set_edge = |op: &mut Op, source| {
+            let Op::Elementwise { operands, .. } = op else {
+                panic!("expected arithmetic");
+            };
+            operands[0].0 = source;
+        };
+        set_edge(&mut program[0], NodeId(2));
+        set_edge(&mut program[3], NodeId(0));
+        let partition = |ops: &[Op]| {
+            partition_between_with_mapping_ancestor_closed(ops, &shapes, None, NodeId(3))
+        };
+        let (segment, _, mapping) = partition(&program).unwrap();
+        assert_eq!(mapping[&NodeId(0)], NodeId(2));
+        assert_eq!(mapping[&NodeId(1)], NodeId(0));
+        assert_eq!(mapping[&NodeId(2)], NodeId(1));
+        crate::shape::infer(&segment, &[]).unwrap();
+        set_edge(&mut program[0], NodeId(3));
+        assert!(matches!(
+            partition(&program),
+            Err(TensorError::NodeOutOfRange(NodeId(3), NodeId(0)))
+        ));
     }
 
     #[test]

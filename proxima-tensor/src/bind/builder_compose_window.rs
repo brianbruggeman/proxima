@@ -548,7 +548,8 @@ impl BoundOpBuilder {
     fn materialize_node(&self, node: NodeId, shapes: &Shapes) -> Result<Vec<BoundOp>, TensorError> {
         let mut emitted = Vec::new();
         loop {
-            let Some(held) = self.held.borrow().get(&node).cloned() else {
+            let pending = self.held.borrow();
+            let Some(held) = pending.get(&node) else {
                 return Ok(emitted);
             };
             if self.preview_elementwise_buffer_count(node, shapes)? <= METAL_MAX_BUFFER_BINDINGS {
@@ -558,16 +559,13 @@ impl BoundOpBuilder {
             let candidate = held
                 .operands
                 .iter()
-                .filter(|(operand, map)| {
-                    is_identity_projection(map) && self.held.borrow().contains_key(operand)
-                })
+                .filter(|(operand, map)| is_identity_projection(map) && pending.contains_key(operand))
                 .filter_map(|(operand, _)| {
-                    let mut preview_held = self.held.borrow().clone();
-                    preview_held.remove(operand);
                     let count = preview_elementwise_buffer_count(
                         node,
                         shapes,
-                        &preview_held,
+                        &pending,
+                        Some(*operand),
                         &self.ones.borrow(),
                         &self.constant_value.borrow(),
                         self.numeric_policy,
@@ -582,6 +580,7 @@ impl BoundOpBuilder {
                     reason: "elementwise body exceeds Metal's 31-buffer ABI and has no composable child to materialize",
                 })?;
 
+            drop(pending);
             emitted.extend(self.materialize_node(candidate, shapes)?);
         }
 
@@ -615,6 +614,7 @@ impl BoundOpBuilder {
             node,
             shapes,
             &self.held.borrow(),
+            None,
             &self.ones.borrow(),
             &self.constant_value.borrow(),
             self.numeric_policy,
@@ -776,11 +776,12 @@ pub(super) fn build_elementwise_op(
 fn window_below(
     held: &BTreeMap<NodeId, HeldElementwise>,
     operands: &[(NodeId, IndexMap)],
+    excluded: Option<NodeId>,
 ) -> BTreeMap<NodeId, HeldElementwise> {
     let mut window = BTreeMap::new();
     let mut pending: Vec<NodeId> = operands.iter().map(|(node, _)| *node).collect();
     while let Some(node) = pending.pop() {
-        if window.contains_key(&node) {
+        if excluded == Some(node) || window.contains_key(&node) {
             continue;
         }
         if let Some(entry) = held.get(&node) {
@@ -795,15 +796,16 @@ pub(super) fn preview_elementwise_buffer_count(
     node: NodeId,
     shapes: &Shapes,
     held: &BTreeMap<NodeId, HeldElementwise>,
+    excluded: Option<NodeId>,
     ones: &[bool],
     values: &[Option<f32>],
     numeric_policy: NumericPolicy,
 ) -> Result<usize, TensorError> {
-    let entry = held.get(&node).cloned().ok_or(TensorError::NotLowerable {
+    let entry = held.get(&node).ok_or(TensorError::NotLowerable {
         node,
         reason: "elementwise ABI preview requires a held node",
     })?;
-    let held = RefCell::new(window_below(held, &entry.operands));
+    let held = RefCell::new(window_below(held, &entry.operands, excluded));
     let (_, operands) = compose(
         shapes,
         &held,
