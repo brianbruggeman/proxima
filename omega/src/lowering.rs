@@ -1809,6 +1809,17 @@ pub(crate) fn is_plain_product_reduce(
     is_product_of(resolved.element_body(), weight as u16, other as u16)
 }
 
+/// A single token tile writes complete rows in dispatch order. The input
+/// may still need separate feature and route coordinates. A split writes
+/// partial results, so its store is not covered by the output layout.
+pub(crate) fn flat_store_axis(op: &BoundOp) -> Option<u16> {
+    let block = op.packed_row_block.as_ref()?;
+    if op.packed_row_k_split.is_some() || packed_row_block_token_total(block, &op.extents) != 1 {
+        return None;
+    }
+    op.flat_reduce_axis()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};

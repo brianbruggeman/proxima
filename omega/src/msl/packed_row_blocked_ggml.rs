@@ -859,7 +859,7 @@ pub(super) fn push_packed_row_blocked_body(
             k_split,
             rank,
             output_axes,
-            packed_row_direct_output_axis(resolved, output_axes),
+            crate::lowering::flat_store_axis(resolved),
             element_type,
             epilogue_body,
             epilogue_operands,

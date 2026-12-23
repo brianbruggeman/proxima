@@ -2108,12 +2108,8 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
     dense_mma_input_layout: FloatLayout,
     row_schedule: AttentionRowSchedule,
 ) -> Result<String, EmitError> {
-    // Called for its unsupported-dtype rejection alone -- `kernel_identity`
-    // reads `resolved.dtype` directly for the actual half/wide classing (the
-    // same partition every renderer's own `type_token` match already makes),
-    // but `kernel_cache_key` has no `validate` call of its own upstream of
-    // it, so this stays the one place that fails fast on a dtype `emit`
-    // would also reject.
+    // Cache lookup skips emit's validation. Reject unsupported dtypes here
+    // before kernel_identity classifies the dtype as half or wide.
     type_token(resolved.node, resolved.dtype)?;
     require_packed_row_lowered(resolved)?;
     #[cfg(feature = "metal-attn-variants")]
@@ -2131,6 +2127,10 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
         )?,
         numeric_policy,
     );
+    // Dense and padded results can share input addressing but emit different stores.
+    if let Some(axis) = crate::lowering::flat_store_axis(resolved) {
+        identity.push_str(&format!("_flatstore{axis}"));
+    }
     // the flash QK operand changes the rendered source, so it keys the pipeline as it does the entry name
     #[cfg(feature = "metal-attn-split-rows")]
     if matches!(resolved.kind, BoundOpKind::CachedAttention { .. })

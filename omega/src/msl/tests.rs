@@ -31,6 +31,66 @@ pub(crate) fn bind(
     Ok(ops)
 }
 
+#[test]
+fn packed_store_folds_only_contiguous_output_axes() {
+    use crate::fixture_format::reading_packed;
+    let mut program = Vec::new();
+    let mut input = |shape: &[u32]| {
+        append(
+            &mut program,
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape: shape.iter().copied().map(Extent::Static).collect(),
+                name: None,
+            },
+        )
+    };
+    let weight = input(&[8, 64, 512]);
+    let activation = input(&[512]);
+    let product = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Multiply,
+            operands: vec![
+                (weight, IndexMap::Affine(map::projection(3, &[0, 1, 2]))),
+                (activation, IndexMap::Affine(map::projection(3, &[2]))),
+            ],
+            name: None,
+        },
+    );
+    let result = append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: product,
+            in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+            out_map: IndexMap::Affine(map::projection(3, &[0, 1])),
+            keep: Keep::Reduce,
+            name: None,
+        }),
+    );
+    let policy = NumericPolicy::llama_relaxed();
+    let shapes = infer(&program, &[]).expect("shapes");
+    let op = bind(&program, &shapes, &[result], policy)
+        .expect("bind")
+        .remove(0);
+    let codec = crate::lowering::Codec::Q4K;
+    let mut op = reading_packed(op, weight, codec);
+    lower(core::slice::from_mut(&mut op), policy, &executes());
+    assert_eq!(crate::lowering::flat_store_axis(&op), Some(1), "{op:?}");
+    let direct = "long out_offset = u.out_base + flat * u.out_strides[1]";
+    assert!(emit(&op, policy).expect("dense").source.contains(direct));
+    let BoundOpKind::Reduce { out_layout, .. } = &mut op.kind else {
+        unreachable!()
+    };
+    out_layout.strides[0] += 1;
+    assert_eq!(crate::lowering::flat_store_axis(&op), None);
+    assert!(!emit(&op, policy).expect("padded").source.contains(direct));
+}
+
 fn terminal(program: &[Op]) -> NodeId {
     NodeId((program.len() - 1) as u32)
 }
