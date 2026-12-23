@@ -100,14 +100,12 @@ pub(super) fn lay_out_packed(
             packable.push(index);
         }
     }
-    packable.sort_by_key(|index| core::cmp::Reverse(allocations[*index].bytes));
-    let mut placed: Vec<(usize, usize, usize)> = Vec::with_capacity(packable.len());
-    for index in packable {
-        let extent = footprint(allocations[index].bytes);
-        let offset = first_free_offset(&placed, &spans, spans[index], extent);
+    // Equal extents retain program order without a stable sort's scratch.
+    packable.sort_unstable_by_key(|&index| (core::cmp::Reverse(allocations[index].bytes), index));
+    let requests = packable.into_iter().map(|index| (index, footprint(allocations[index].bytes)));
+    for (index, offset, extent) in crate::bind_plan::lifetimes::pack(&spans, requests) {
         places[index] = (0, offset);
         slot_bytes[0] = slot_bytes[0].max(offset + extent);
-        placed.push((index, offset, extent));
     }
     Layout { places, slot_bytes }
 }
@@ -168,31 +166,6 @@ fn released_positions(count: usize, releases: &[Vec<usize>]) -> Vec<Option<usize
         }
     }
     released_at
-}
-
-fn first_free_offset(
-    placed: &[(usize, usize, usize)],
-    spans: &[(usize, usize)],
-    lifetime: (usize, usize),
-    extent: usize,
-) -> usize {
-    let mut occupied: Vec<(usize, usize)> = placed
-        .iter()
-        .filter(|(index, _, _)| {
-            let other = spans[*index];
-            other.0 <= lifetime.1 && lifetime.0 <= other.1
-        })
-        .map(|(_, offset, other_extent)| (*offset, *other_extent))
-        .collect();
-    occupied.sort_unstable();
-    let mut offset = 0usize;
-    for (other_offset, other_extent) in occupied {
-        if offset + extent <= other_offset {
-            break;
-        }
-        offset = offset.max(other_offset + other_extent);
-    }
-    offset
 }
 
 #[cfg(test)]

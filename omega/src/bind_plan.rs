@@ -3,8 +3,6 @@
 //! the post-bind passes the grant calls for run here. A backend differs only where it drops to
 //! kernel source and binary.
 
-pub mod aliases;
-pub mod node_mask;
 use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
@@ -568,6 +566,10 @@ pub fn bind_and_lower(
     crate::lowering::lower(&mut bound.resolved, bound.policy, facts);
     Ok(bound)
 }
+
+pub mod aliases;
+pub mod lifetimes;
+pub mod node_mask;
 
 #[cfg(all(test, feature = "cuda-driver"))]
 mod tests {
