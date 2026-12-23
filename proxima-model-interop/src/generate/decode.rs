@@ -5925,10 +5925,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 vocab: vocab_size,
                             });
                         }
-                        let rows: Vec<&[f32]> = logits.chunks_exact(vocab_size).collect();
-
-                        let mut emitted: Vec<u32> = Vec::with_capacity(rows.len());
-                        for (row_index, &row) in rows.iter().enumerate() {
+                        // The step clears this buffer before evaluation. Write the
+                        // verified prefix directly into the delivery queue.
+                        let emitted = &mut settled_tokens;
+                        for (row_index, row) in logits.chunks_exact(vocab_size).enumerate() {
                             let row = logits_without_suppressed(row, suppressed_ids);
                             let selected = select_decoded_token(
                                 step + row_index,
@@ -5958,7 +5958,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         };
                         let accepted = accept_rule.accepted_rows(
                             verified_draft,
-                            &emitted,
+                            emitted.as_slice(),
                             |drafted, chosen| if drafted == chosen { 1.0 } else { 0.0 },
                         );
                         let drafting_type = drafter_set.active_type().or_else(|| {
@@ -6154,7 +6154,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             seal_horizon_rows,
                             summarizer,
                         )?;
-                        settled_tokens.extend_from_slice(&emitted);
                         serving = Some(resumed);
                         break 'evaluate;
                     }
