@@ -32,6 +32,42 @@ use crate::host_rows::HostRewrite;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use proxima_core::ProximaError;
 
+type VerificationGraph = (ForwardProgram, u64);
+
+/// Request-local width lookup. A miss builds and hashes the graph once.
+/// Both paths borrow the entry directly through the end of the step.
+struct VerifyWidth<'a> {
+    descriptor: &'a ModelDescriptor,
+    width: usize,
+}
+
+impl<'a> Pipe for VerifyWidth<'a> {
+    type In = &'a mut BTreeMap<usize, VerificationGraph>;
+    type Out = &'a VerificationGraph;
+    type Err = InteropError;
+
+    async fn call(&self, graphs: Self::In) -> Result<Self::Out, Self::Err> {
+        use alloc::collections::btree_map::Entry;
+        match graphs.entry(self.width) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let verify = u32::try_from(self.width)
+                    .ok()
+                    .and_then(|width| self.descriptor.verify_at_width(width))
+                    .ok_or_else(|| {
+                        InteropError::UnsupportedServingConfig(alloc::format!(
+                            "the recurrent descriptor stopped arming verify at width {}",
+                            self.width
+                        ))
+                    })?;
+                let forward = build_forward(&verify)?;
+                let hash = program_hash(&forward.program);
+                Ok(entry.insert((forward, hash)))
+            }
+        }
+    }
+}
+
 /// One chunk width's program with its logits root, cache roots and content hash.
 type ChunkWidthProgram = (usize, Vec<Op>, NodeId, Vec<LayerCacheRoots>, u64);
 
@@ -3301,7 +3337,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             self.effective_rope_scaling(serving_config),
         );
         let mut inputs = PositionInputs::default();
-        let mut recurrent_verify_programs: BTreeMap<usize, (ForwardProgram, u64)> = BTreeMap::new();
+        let mut recurrent_verify_programs = BTreeMap::new();
         // the last verify step's evaluation, kept by ownership so a stop inside
         // its accepted span can resume each recurrent layer from an earlier row
         let mut retained_verify: Option<RetainedVerify<_>> = None;
@@ -3533,27 +3569,19 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 } else {
                     0
                 };
-                if speculative_step
-                    && let Some(decode_descriptor) = self.recurrent_speculative_verify.as_ref()
-                    && let alloc::collections::btree_map::Entry::Vacant(entry) =
-                        recurrent_verify_programs.entry(verify_width)
-                {
-                    let verify = decode_descriptor
-                        .verify_at_width(verify_width as u32)
-                        .ok_or_else(|| {
-                            InteropError::UnsupportedServingConfig(alloc::format!(
-                                "the recurrent descriptor stopped arming verify at width {}",
-                                verify_width
-                            ))
-                        })?;
-                    let forward = build_forward(&verify)?;
-                    let forward_hash = program_hash(&forward.program);
-                    entry.insert((forward, forward_hash));
-                }
-                let (recurrent_verify, recurrent_verify_hash) = recurrent_verify_programs
-                    .get(&verify_width)
-                    .filter(|_| speculative_step)
-                    .map_or((None, 0), |(forward, hash)| (Some(forward), *hash));
+                let verification = if !speculative_step {
+                    None
+                } else if let Some(descriptor) = self.recurrent_speculative_verify.as_ref() {
+                    let lookup = VerifyWidth {
+                        descriptor,
+                        width: verify_width,
+                    };
+                    Some(lookup.call(&mut recurrent_verify_programs).await?)
+                } else {
+                    None
+                };
+                let (recurrent_verify, recurrent_verify_hash) =
+                    verification.map_or((None, 0), |(forward, hash)| (Some(forward), *hash));
                 if speculative_step {
                     state = state.enter_verify(core::mem::take(&mut speculative_draft))?;
                 }
