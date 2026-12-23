@@ -31,10 +31,18 @@ pub fn sliding_rope_table(
     freq_base: f32,
     dimension_count: u32,
 ) -> (Vec<f32>, Vec<f32>) {
+    sliding_rope_rows(positions.iter().copied(), freq_base, dimension_count)
+}
+
+pub(crate) fn sliding_rope_rows(
+    positions: impl ExactSizeIterator<Item = usize>,
+    freq_base: f32,
+    dimension_count: u32,
+) -> (Vec<f32>, Vec<f32>) {
     let pairs = dimension_count as usize / 2;
     let mut cos = alloc::vec![0.0f32; positions.len() * pairs];
     let mut sin = alloc::vec![0.0f32; positions.len() * pairs];
-    for (offset, &position) in positions.iter().enumerate() {
+    for (offset, position) in positions.enumerate() {
         for pair in 0..pairs {
             let theta =
                 position as f32 * freq_base.powf(-((2 * pair) as f32) / dimension_count as f32);
@@ -50,6 +58,16 @@ pub fn sliding_rope_table(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sliding_rope_stream_matches_explicit_positions_at_nonzero_offsets() {
+        let positions = [17, 18, 19];
+        assert_eq!(
+            sliding_rope_rows(17..20, 1.0e4, 8),
+            sliding_rope_table(&positions, 1.0e4, 8)
+        );
+        assert_eq!(sliding_rope_rows(17..17, 1.0e4, 8), (Vec::new(), Vec::new()));
+    }
 
     #[test]
     fn gemma4_sliding_rope_table_produces_identity_angles_at_position_zero() {

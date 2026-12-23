@@ -1064,7 +1064,7 @@ impl<'file> LoadedModel<'file> {
         device_codec: (Option<Codec>, Option<Codec>),
         named_blocks: &mut Vec<(&'call str, QuantizedBlock<'call>)>,
         single_position_step: bool,
-    ) -> Result<Vec<u64>, InteropError> {
+    ) -> Result<crate::lowering::StepSymbols, InteropError> {
         named_blocks.push((
             "ids",
             QuantizedBlock::Int32(position_inputs.ids_i32.as_slice()),
@@ -1121,12 +1121,19 @@ impl<'file> LoadedModel<'file> {
             }
             named_blocks.push(step_input.as_named_block());
         }
-        let mut symbols = bind_symbols(
-            new_count,
-            kv_bound_extent,
-            step_input_scratch,
-            single_position_step,
-        )?;
+        use crate::lowering::{StepSymbols, symbols};
+        let mut symbols = if (!single_position_step || new_count == 1)
+            && step_input_scratch.iter().all(|input| input.symbol.is_none())
+        {
+            StepSymbols::Reserved(symbols::reserved(new_count, kv_bound_extent))
+        } else {
+            StepSymbols::Extended(bind_symbols(
+                new_count,
+                kv_bound_extent,
+                step_input_scratch,
+                single_position_step,
+            )?)
+        };
         if let Some(ring) = sliding_ring_geometry(layer_caches) {
             named_blocks.push((
                 proxima_tensor::spec::SLIDING_CACHED_LEN_INPUT,
@@ -4835,7 +4842,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         if pre_gather
                             && !monolithic_all_low
                             && moe_pre_gather_plan.as_ref().is_none_or(|plan| {
-                                plan.symbols != symbols
+                                plan.symbols.as_slice() != &*symbols
                                     || plan.gdn_backend != serving_config.gdn_prefill_backend
                                     || plan.persistent_cuts != serving_config.moe_persistent_cuts
                             })

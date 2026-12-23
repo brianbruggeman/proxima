@@ -58,6 +58,45 @@ pub mod symbols {
     pub const SLIDING_KV_BOUND: u16 = proxima_tensor::spec::SLIDING_KV_SYMBOL;
     /// The first slot number free for a [`super::StepInput`] to claim.
     pub const FIRST_FREE: u16 = 3;
+
+    /// Reserved extents for a step with no additional symbolic inputs.
+    /// The sliding window is empty until the caller binds a ring.
+    pub(crate) const fn reserved(new_count: usize, kv_bound: usize) -> [u64; FIRST_FREE as usize] {
+        let mut slots = [0; FIRST_FREE as usize];
+        slots[NEW_COUNT as usize] = new_count as u64;
+        slots[KV_BOUND as usize] = kv_bound as u64;
+        slots
+    }
+}
+
+/// A step normally binds just the compiler-reserved slots. Only a leaf
+/// with an extra symbolic extent needs a dynamically sized binding.
+#[cfg(feature = "std")]
+pub(crate) enum StepSymbols {
+    Reserved([u64; symbols::FIRST_FREE as usize]),
+    Extended(Vec<u64>),
+}
+
+#[cfg(feature = "std")]
+impl core::ops::Deref for StepSymbols {
+    type Target = [u64];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Reserved(slots) => slots,
+            Self::Extended(slots) => slots,
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl core::ops::DerefMut for StepSymbols {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Reserved(slots) => slots,
+            Self::Extended(slots) => slots,
+        }
+    }
 }
 
 /// Assembles the `symbols` slice [`proxima_tensor::infer`] and every
@@ -97,8 +136,8 @@ pub fn bind_symbols(
         }
     }
     let mut bound = vec![0u64; highest + 1];
-    bound[symbols::NEW_COUNT as usize] = new_count as u64;
-    bound[symbols::KV_BOUND as usize] = kv_bound_extent as u64;
+    bound[..symbols::FIRST_FREE as usize]
+        .copy_from_slice(&symbols::reserved(new_count, kv_bound_extent));
     for step_input in step_inputs {
         if let Some((slot, extent)) = step_input.symbol {
             bound[slot as usize] = extent as u64;
@@ -809,9 +848,8 @@ pub fn sliding_rope_inputs(
     let Some(rope) = architecture.sliding_rope else {
         return;
     };
-    let positions: Vec<usize> = (new_start..new_start + new_count).collect();
-    let (cos, sin) = crate::sliding_pattern::program::sliding_rope_table(
-        &positions,
+    let (cos, sin) = crate::sliding_pattern::program::sliding_rope_rows(
+        new_start..new_start + new_count,
         rope.freq_base,
         rope.dimension_count,
     );
