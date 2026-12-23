@@ -202,6 +202,53 @@ pub fn run_hoisted(
     hoisted
 }
 
+/// A complete packed reduction with narrow offsets relative to a wide row base.
+/// Each pass interleaves one wave from every cooperating group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffineSweep {
+    /// Number of iterations executed by each group.
+    pub passes: u32,
+    /// Logical elements covered by a single wave.
+    pub elements: u32,
+    /// Physical bytes between successive waves, including headers.
+    pub bytes: u32,
+}
+
+impl AffineSweep {
+    /// Require whole lane runs, whole blocks per wave, and equal work for
+    /// all groups. Both the activation and packed byte extent must fit.
+    #[must_use]
+    pub fn derive(
+        format: NumericFormat,
+        reduction: u64,
+        lanes: u32,
+        run: u32,
+        groups: u32,
+    ) -> Option<Self> {
+        let layout = AffineRun::layout(format)?;
+        let width = u32::from(layout.elements);
+        let reduction = u32::try_from(reduction).ok()?;
+        let elements = lanes.checked_mul(run)?;
+        let span = elements.checked_mul(groups)?;
+        if span == 0
+            || width == 0
+            || reduction == 0
+            || !width.is_multiple_of(run)
+            || !elements.is_multiple_of(width)
+            || !reduction.is_multiple_of(span)
+        {
+            return None;
+        }
+        let bytes = (elements / width).checked_mul(u32::from(layout.block_bytes))?;
+        bytes.checked_mul(reduction / elements)?;
+        Some(Self {
+            passes: reduction / span,
+            elements,
+            bytes,
+        })
+    }
+}
+
 /// One wave partitions a reduction into equal groups. Each lane owns
 /// consecutive codes in each round, sharing one affine header across rounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +427,42 @@ impl AffineRun {
 mod affine_run_tests {
     use super::*;
     use crate::{NumericPolicy, float_layout::FloatLayout};
+
+    #[test]
+    fn affine_sweep_checks_both_address_spaces_and_every_partition() {
+        for bits in [4, 6, 8] {
+            let layout = BlockLayout::group_affine(bits, 64, FloatLayout::BF16).unwrap();
+            let codec = NumericFormat::Block(layout);
+            for lanes in [8, 16, 32, 64] {
+                for groups in [1, 2, 4, 8] {
+                    let n = 4096;
+                    let plan = AffineSweep::derive(codec, n, lanes, 8, groups).unwrap();
+                    let waves = plan.passes * groups;
+                    assert_eq!(u64::from(waves * plan.elements), n);
+                    let blocks = u32::try_from(n).unwrap() / u32::from(layout.elements);
+                    assert_eq!(waves * plan.bytes, blocks * u32::from(layout.block_bytes));
+                    assert!(AffineSweep::derive(codec, n - 1, lanes, 8, groups).is_none());
+                }
+            }
+            for (n, lanes, run, groups) in [
+                (0, 32, 8, 1),
+                (64, 0, 8, 1),
+                (64, 32, 0, 1),
+                (64, 32, 8, 0),
+                (64, 4, 8, 1),
+                (256, 32, 8, 2),
+                (192, 64, 3, 1),
+                (1 << 32, 32, 8, 1),
+                (256, u32::MAX, 8, 1),
+                (256, 32, 8, u32::MAX),
+            ] {
+                assert!(AffineSweep::derive(codec, n, lanes, run, groups).is_none());
+            }
+            if bits == 8 {
+                assert!(AffineSweep::derive(codec, (1 << 32) - 256, 32, 8, 1).is_none());
+            }
+        }
+    }
 
     #[test]
     fn affine_stripes_cover_every_code_once() {
