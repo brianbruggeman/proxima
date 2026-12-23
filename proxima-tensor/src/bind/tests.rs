@@ -1926,6 +1926,30 @@ fn matmul_program() -> (Vec<Op>, NodeId, NodeId, NodeId) {
     (program, product, sum, lhs)
 }
 
+#[test]
+fn ready_batch_preserves_order_across_interpreter_chunks_and_reuses_storage() {
+    let program = [Op::Iota { dtype: DType::FLOAT32, extent: Extent::Static(1) }];
+    let shapes = shape::infer(&program, &[]).expect("iota infers");
+    let op = bind(&program, &shapes, &[NodeId(0)], NumericPolicy::bit_exact())
+        .expect("iota binds").remove(0);
+    let mut batch = ReadyBatch::new();
+    let count = READY_BATCH_CAPACITY + 1;
+    for pass in 0..2 {
+        let before = batch.capacity();
+        for index in 0..count {
+            let mut next = op.clone();
+            next.node = NodeId(index as u32);
+            push_ready(&mut batch, next.node, next).expect("emit the entire interval");
+        }
+        assert_eq!(batch.len(), count);
+        assert!(batch.iter().enumerate().all(|(index, item)| item.node.0 as usize == index));
+        if pass > 0 {
+            assert_eq!(batch.capacity(), before);
+        }
+        batch.clear();
+    }
+}
+
 /// An `Iota` binds directly to its own ready `BoundOp`, the same way a
 /// `Reduce` always does — never held pending fusion the way an
 /// `Elementwise` op is, since it has no operand to fuse with anything.

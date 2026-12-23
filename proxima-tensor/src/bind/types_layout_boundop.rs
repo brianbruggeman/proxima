@@ -105,21 +105,21 @@ pub(super) type BoundOperands = Vec<BoundOperand>;
 #[cfg(feature = "cached-attention-streaming")]
 pub(super) type AttentionScoreSources = (NodeId, NodeId, NodeId, NodeId, Option<(NodeId, NodeId)>);
 
-/// Capacity for one [`BoundOpBuilder::push`] call's ready batch. An
-/// elementwise push materializes at most one [`BoundOp`] per operand that
-/// fails to fuse, bounded by [`ScalarOp::arity`]'s current maximum
-/// (`Select`, 3); a reduce push materializes at most one held predecessor
-/// plus the reduce's own op (2). `push` and `materialize_if_held` return
-/// [`TensorError::NotLowerable`] rather than overflow this if a future
-/// higher-arity `ScalarOp` variant is ever added.
+/// Preferred interpreter chunk size. A single push may produce several chunks.
+///
+/// Consumers may split a resolved sequence with `chunks(READY_BATCH_CAPACITY)`
+/// as long as they preserve order across calls. A builder can release a
+/// whole chain of held predecessors when a fusion fails, even for an op
+/// with a single operand. Use the actual batch length when draining it.
+/// Truncating at this size would lose the tail of that chain.
 pub use crate::sized::READY_BATCH_CAPACITY;
 
 /// The batch [`BoundOpBuilder::push`] readies for one `Op`: [`Pipe::Out`]
 /// for [`BoundOpBuilder`] and, by the composition law, [`Pipe::In`] for
 /// [`crate::cpu::Interpreter`]. A `Vec`: 24 bytes move per join, where an
 /// inline array was over 100 KB and a debug build copies `Out` per await.
-/// `Vec::new` does not allocate, and `push_ready` holds the
-/// `READY_BATCH_CAPACITY` cap.
+/// Empty batches allocate nothing. Whole-program binding reuses the buffer.
+/// Growth failure propagates as [`TensorError::NotLowerable`].
 pub type ReadyBatch = Vec<BoundOp>;
 
 /// One argument to a [`BodyStep`]: a fresh read of one of the [`BoundOp`]'s

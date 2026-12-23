@@ -71,14 +71,8 @@
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub const MAX_INLINE_RANK: usize = 4;
 
-/// Capacity for one [`crate::bind::BoundOpBuilder::push`] call's ready
-/// batch ([`crate::bind::ReadyBatch`], a `Vec` held to this many items).
-/// Raised from 3 to 32: the multi-position recurrent-interval mixer at real dims
-/// (M=13/16, `omega/tests/qwen35_mixer_multi_position_metal_parity.rs`)
-/// readies more `BoundOp`s per push than 3 allows once a program carries
-/// several fused positions, and every write into the batch already returns
-/// `TensorError::NotLowerable` on overflow via `push_ready` rather than
-/// panicking -- this only widens the ceiling that error fires past.
+/// Preferred number of ready operations per interpreter chunk.
+/// A bind may emit more operations when a held subgraph materializes.
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub const READY_BATCH_CAPACITY: usize = 32;
 

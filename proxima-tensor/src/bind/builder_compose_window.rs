@@ -151,8 +151,7 @@ impl BoundOpBuilder {
     /// expression can read it, so a single push can ready both that
     /// standalone op and the current expression's own — and, for an
     /// elementwise expression, one materialization per operand that fails to
-    /// fuse, up to [`ScalarOp::arity`]'s current maximum
-    /// (`READY_BATCH_CAPACITY`).
+    /// fuse. Materializing a chain of held operands can also emit its predecessors.
     pub fn push(&self, expr: &Op, shapes: &Shapes) -> Result<ReadyBatch, TensorError> {
         let mut emitted = ReadyBatch::new();
         self.push_into(expr, shapes, &mut emitted)?;
@@ -705,19 +704,19 @@ impl BoundOpBuilder {
     }
 }
 
-/// Appends one ready [`BoundOp`] to a [`ReadyBatch`], turning an overflow
-/// into a [`TensorError`] instead of a panic -- the multi-position recurrent-interval
-/// mixer at real dims (M=13/16) did observe one at the old capacity of 3;
-/// see [`READY_BATCH_CAPACITY`]'s own doc.
+/// A recurrent interval can flush more operations than one interpreter chunk.
+/// Grow only when the reusable batch runs out of space.
 pub(super) fn push_ready(
     emitted: &mut ReadyBatch,
     node: NodeId,
     op: BoundOp,
 ) -> Result<(), TensorError> {
-    let reason = "one push readied more BoundOps than the batch capacity allows";
-    let room = emitted.len() < READY_BATCH_CAPACITY;
-    let pushed = room.then(|| emitted.push(op));
-    pushed.ok_or(TensorError::NotLowerable { node, reason })
+    emitted.try_reserve(1).map_err(|_| TensorError::NotLowerable {
+        node,
+        reason: "cannot reserve space for a ready operation",
+    })?;
+    emitted.push(op);
+    Ok(())
 }
 
 /// `In = (Op, Shapes)` matches [`shape::ShapeTable`]'s own `Pipe::Out`
