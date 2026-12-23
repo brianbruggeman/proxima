@@ -47,6 +47,7 @@ fn packed_store_folds_only_contiguous_output_axes() {
     };
     let weight = input(&[8, 64, 512]);
     let activation = input(&[512]);
+    let bias = input(&[8, 64]);
     let product = append(
         &mut program,
         Op::Elementwise {
@@ -89,6 +90,40 @@ fn packed_store_folds_only_contiguous_output_axes() {
     out_layout.strides[0] += 1;
     assert_eq!(crate::lowering::flat_store_axis(&op), None);
     assert!(!emit(&op, policy).expect("padded").source.contains(direct));
+
+    let fused = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            operands: vec![
+                (result, IndexMap::Affine(map::projection(2, &[0, 1]))),
+                (bias, IndexMap::Affine(map::projection(2, &[0, 1]))),
+            ],
+            name: None,
+        },
+    );
+    let shapes = infer(&program, &[]).expect("fused shapes");
+    let op = bind(&program, &shapes, &[fused], policy)
+        .expect("fused bind")
+        .remove(0);
+    let mut op = reading_packed(op, weight, codec);
+    lower(core::slice::from_mut(&mut op), policy, &executes());
+    let source = emit(&op, policy).expect("dense bias").source;
+    assert!(source.contains(direct));
+    assert!(source.contains("flat * u.epilogue_operand_strides[0][1]"));
+    assert!(!source.contains("long lane_coord["));
+    let BoundOpKind::Reduce {
+        epilogue_operands, ..
+    } = &mut op.kind
+    else {
+        unreachable!()
+    };
+    epilogue_operands[0].1.strides[0] += 1;
+    assert_eq!(crate::lowering::flat_store_axis(&op), None);
+    let source = emit(&op, policy).expect("padded bias").source;
+    assert!(source.contains("long lane_coord["));
+    assert!(!source.contains(direct));
 }
 
 fn terminal(program: &[Op]) -> NodeId {

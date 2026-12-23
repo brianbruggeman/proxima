@@ -1885,8 +1885,6 @@ fn push_packed_row_lane_parallel_tail(
     epilogue_operands: &[BoundOperand],
 ) -> Result<(), EmitError> {
     let rank_len = rank.max(1);
-    let plain_direct_axis =
-        direct_axis.filter(|_| reduce_epilogue_is_identity(epilogue_body, epilogue_operands));
     for row in 0..rows {
         source.push_str(&format!(
             "    {element_type} reduced_row{row} = {combine_fn}(sumf[{row}]);\n"
@@ -1900,11 +1898,25 @@ fn push_packed_row_lane_parallel_tail(
     ));
     source.push_str("        long flat = group_first + (long)lane;\n");
     source.push_str("        if (flat < u.output_total) {\n");
-    if let Some(axis) = plain_direct_axis {
+    if let Some(axis) = direct_axis {
         source.push_str(&format!(
             "            long out_offset = u.out_base + flat * u.out_strides[{axis}];\n"
         ));
-        source.push_str("            out[out_offset] = reduced;\n");
+        // Shared lowering proved a single coordinate advances every
+        // side input and the output, each with its own stride and base.
+        render::reduce_epilogue_write(
+            &Msl,
+            source,
+            epilogue_body,
+            epilogue_operands,
+            output_axes.len(),
+            element_type,
+            "            ",
+            |dim| String::from(if output_axes[dim] == axis { "flat" } else { "0L" }),
+            "reduced",
+            "out_offset",
+        )
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
         source.push_str("        }\n");
         source.push_str("    }\n");
         return Ok(());
