@@ -1057,7 +1057,7 @@ impl Model {
             &decoder.program,
             program_hash,
             &[new_count as u64, probe_extent],
-            || outputs.to_vec(),
+            || outputs,
         );
         cached_kv_extent(
             runtime.pads_cached_kv(program_hash, new_count),

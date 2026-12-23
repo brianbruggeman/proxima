@@ -4397,12 +4397,12 @@ impl BackendRuntime {
     /// no device is touched, so a HIP call never compiles a CUDA plan to answer this. A
     /// probe that cannot infer leaves the width to the configured pre-plan default.
     #[cfg(feature = "gpu")]
-    pub(crate) fn settle_kv_padding(
+    pub(crate) fn settle_kv_padding<Roots: AsRef<[NodeId]>>(
         &mut self,
         program: &[Op],
         program_hash: u64,
         symbols: &[u64],
-        outputs: impl FnOnce() -> Vec<NodeId>,
+        outputs: impl FnOnce() -> Roots,
     ) {
         let key = (program_hash, symbols[0] as usize);
         if self.kv_pad.contains_key(&key) {
@@ -4416,7 +4416,7 @@ impl BackendRuntime {
                     self.kv_padding,
                     program,
                     symbols,
-                    &outputs(),
+                    outputs().as_ref(),
                     self.numeric_policy,
                     is_kv_input,
                 ),
@@ -4429,7 +4429,7 @@ impl BackendRuntime {
                     proxima_tensor::cpu::probe_kv_padding_for(
                         program,
                         &shapes,
-                        &outputs(),
+                        outputs().as_ref(),
                         omega::bind_plan::binding_policy(self.numeric_policy, &grant),
                         &grant,
                         is_kv_input,
@@ -6949,19 +6949,19 @@ impl BackendRuntime {
 
     /// Decides the padding of `program` at `new_count` rows by binding at `symbols`
     /// without executing, so the first call of a class already binds its range padded.
-    pub(crate) fn settle_kv_padding(
+    pub(crate) fn settle_kv_padding<Roots: AsRef<[NodeId]>>(
         &mut self,
         program: &[Op],
         program_hash: u64,
         symbols: &[u64],
-        outputs: impl FnOnce() -> Vec<NodeId>,
+        outputs: impl FnOnce() -> Roots,
     ) {
         let key = (program_hash, symbols[0] as usize);
         if self.kv_pad.contains_key(&key) {
             return;
         }
         match shapes_at(program, symbols, None).and_then(|shapes| {
-            proxima_tensor::cpu::probe_kv_padding(program, &shapes, &outputs(), |name| {
+            proxima_tensor::cpu::probe_kv_padding(program, &shapes, outputs().as_ref(), |name| {
                 name.starts_with(KV_CACHE_INPUT_PREFIX)
             })
         }) {
