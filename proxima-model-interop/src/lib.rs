@@ -110,6 +110,8 @@ pub mod convert;
 #[cfg(feature = "std")]
 pub mod inferred_profile;
 #[cfg(feature = "std")]
+pub mod rows;
+#[cfg(feature = "std")]
 mod hf_descriptor;
 #[cfg(feature = "std")]
 pub mod hobbit;
