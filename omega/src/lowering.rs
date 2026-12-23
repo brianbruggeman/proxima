@@ -327,15 +327,14 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
             ..
         } => {
             let wave = executes.wave_width.filter(|_| admits)?;
-            let formats: Vec<Option<Codec>> = op.operand_formats().collect();
-            let cap = if broadcast_reduce_takes_block(op, &formats) {
+            let cap = if broadcast_reduce_takes_block(op) {
                 executes.reduce_broadcast_cap
             } else {
                 executes.reduce_wide_cap
             };
-            let total: u64 = reduction_dims(op, output_axes)
-                .iter()
-                .map(|dim| op.extents[usize::from(*dim)])
+            let total = (0..op.extents.len() as u16)
+                .filter(|dim| !output_axes.contains(dim))
+                .map(|dim| op.extents[usize::from(dim)])
                 .product();
             (wave, cap, total)
         }
@@ -736,10 +735,10 @@ fn write_elementwise_plan(op: &mut BoundOp, executes: &Executes) {
     op.elementwise_decoded_axes = Some(axes);
 }
 
+
 /// The weight slot and format of a two-operand `Reduce` with exactly one packed operand.
 pub(crate) fn lone_packed_weight(op: &BoundOp) -> Option<(usize, Codec)> {
-    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
-    match formats[..] {
+    match operand_pair(op)? {
         [Some(codec), None] => Some((0, codec)),
         [None, Some(codec)] => Some((1, codec)),
         _ => None,
@@ -840,10 +839,9 @@ fn packed_row_admission(
     if executes.activation_rows_per_fold.is_none() {
         return (None, None, None);
     }
-    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
-    if formats.iter().all(Option::is_none) {
+    let Some(formats) = packed_pair_for_admission(op) else {
         return (None, None, None);
-    }
+    };
     let missing_fit = match classify_packed_row_block_facts(op, &formats, executes) {
         Ok(block) => match packed_rows_for(&block.codec, executes) {
             Some(rows) => return (Some(rows), Some(block), None),
@@ -888,8 +886,8 @@ fn packed_row_level_stage_words(op: &BoundOp, executes: &Executes) -> Option<u32
     if op.packed_row_k_split.is_some() {
         return None;
     }
-    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
-    let block = classify_packed_row_block_facts(op, &formats, executes).ok()?;
+    // Admission already classified the block with this target's capabilities.
+    let block = op.packed_row_block.as_ref()?;
     let Codec::Levels(format) = block.codec else {
         return None;
     };
@@ -897,7 +895,7 @@ fn packed_row_level_stage_words(op: &BoundOp, executes: &Executes) -> Option<u32
         .codec
         .block_layout()
         .is_some_and(|layout| flat_byte_run_admitted(&layout, executes));
-    if flat_body || packed_row_block_token_total(&block, &op.extents) > 1 {
+    if flat_body || packed_row_block_token_total(block, &op.extents) > 1 {
         return None;
     }
     let reads = level_reads_per_lane(&format, rows, lanes)?;
@@ -1388,17 +1386,9 @@ fn packed_row_activation_rows(
     else {
         return None;
     };
-    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
-    let packed: Vec<usize> = formats
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, format)| format.map(|_| slot))
-        .collect();
-    let ([weight], 2) = (packed.as_slice(), formats.len()) else {
-        return None;
-    };
+    let (weight, _) = lone_packed_weight(op)?;
     let tokens =
-        token_split::packed_row_token_total(op, output_axes, out_layout, *weight, contraction);
+        token_split::packed_row_token_total(op, output_axes, out_layout, weight, contraction);
     Some(activation_rows_for(tokens, limit))
 }
 
@@ -1549,7 +1539,7 @@ fn staged_matvec_schedule(
     };
     let is_product = only_step.op == ScalarOp::Multiply
         && only_step.args == [StepArg::Operand(0), StepArg::Operand(1)];
-    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    let formats = operand_pair(op)?;
     let readable = |activation: &Codec| activation.block_layout().filter(is_int8_run_layout);
     let (weight_slot, activation_slot, codec, external) = match formats.as_slice() {
         [Some(codec), None] => (0, 1, *codec, None),
@@ -1807,6 +1797,27 @@ pub(crate) fn is_plain_product_reduce(
         return false;
     }
     is_product_of(resolved.element_body(), weight as u16, other as u16)
+}
+
+/// Read a binary operator's format tags directly from its borrowed inputs.
+fn operand_pair(op: &BoundOp) -> Option<[Option<Codec>; 2]> {
+    let [left, right] = op.operands() else {
+        return None;
+    };
+    Some([left.3, right.3])
+}
+
+fn packed_pair_for_admission(op: &BoundOp) -> Option<[Option<Codec>; 2]> {
+    match operand_pair(op) {
+        Some([None, None]) => None,
+        Some(pair) => Some(pair),
+        None => {
+            if op.operand_formats().any(|tag| tag.is_some()) {
+                debug_packed_row_block_decline(op.node, &PackedRowBlockRejection::OperandCountNotTwo);
+            }
+            None
+        }
+    }
 }
 
 /// Flatten a feature group only when every addressed view admits the same

@@ -21,9 +21,6 @@ use alloc::vec::Vec;
 
 use proxima_tensor::{BodyStep, BoundOperand, ComposedBody, ScalarOp, StepArg};
 use proxima_tensor::{BoundOp, BoundOpKind};
-
-use crate::lowering::Codec;
-
 /// Declares one step per [`ComposedBody`] entry, in order, returning the
 /// declared name of the body's own result (its last step). `operand_prefix`
 /// names the array a [`StepArg::Operand`] indexes into (`"scratch"` for an
@@ -121,6 +118,9 @@ pub(crate) fn declare_steps_partitioned(
 /// Lanes a cooperating block gives one reduction: a power of two sized so each lane folds
 /// about `elements_per_lane` elements serially, held between the backend's `simd_width` and
 /// its `cap`.
+///
+/// The caller selects the cap from the bound output and operand layouts.
+/// No per-operand format table is needed to size the block.
 pub(crate) fn reduce_block_width(
     total: u64,
     elements_per_lane: u64,
@@ -134,10 +134,7 @@ pub(crate) fn reduce_block_width(
 
 /// Whether a reduce with a broadcast epilogue (the decode-shaped norm) takes a whole block
 /// for its single row instead of one simd group: a single output row, no packed operands.
-pub(crate) fn broadcast_reduce_takes_block(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-) -> bool {
+pub(crate) fn broadcast_reduce_takes_block(resolved: &BoundOp) -> bool {
     let BoundOpKind::Reduce {
         output_axes,
         epilogue_broadcast_axes,
@@ -150,7 +147,9 @@ pub(crate) fn broadcast_reduce_takes_block(
         .iter()
         .map(|dim| resolved.extents[usize::from(*dim)])
         .product();
-    !epilogue_broadcast_axes.is_empty() && quantized.iter().all(Option::is_none) && rows == 1
+    !epilogue_broadcast_axes.is_empty()
+        && rows == 1
+        && resolved.operand_formats().all(|tag| tag.is_none())
 }
 
 /// True when the epilogue operand's layout never varies along any of `reduce_dims` and it is
