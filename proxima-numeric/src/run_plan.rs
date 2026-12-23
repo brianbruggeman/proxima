@@ -201,3 +201,324 @@ pub fn run_hoisted(
     }
     hoisted
 }
+
+/// One wave partitions a reduction into equal groups. Each lane owns
+/// consecutive codes in each round, sharing one affine header across rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffineStripes {
+    /// Lanes that jointly cover one group.
+    pub lanes_per_group: u32,
+    /// Groups covered simultaneously.
+    pub groups_per_wave: u32,
+    /// Number of waves for the full reduction.
+    pub waves: u32,
+    /// Consecutive codes consumed by one lane per round.
+    pub run: u32,
+    /// Number of rounds under the same scale and bias.
+    pub rounds: u32,
+}
+
+impl AffineStripes {
+    /// Resolve exact coverage from a canonical byte codec and target geometry.
+    /// Refuse partial groups, waves, or runs. The caller must separately
+    /// obtain permission for scale factoring before changing arithmetic order.
+    #[must_use]
+    pub fn derive(
+        format: NumericFormat,
+        reduction: u64,
+        lanes: u32,
+        run: u32,
+        rounds: u32,
+    ) -> Option<Self> {
+        let layout = AffineRun::layout(format)?;
+        let width = u32::from(layout.elements);
+        let span = run.checked_mul(rounds)?;
+        if layout.contiguous_byte_codes()?.code_bytes != 1
+            || lanes == 0
+            || span == 0
+            || width == 0
+            || !width.is_multiple_of(span)
+            || reduction == 0
+        {
+            return None;
+        }
+        let lanes_per_group = width / span;
+        if !lanes.is_multiple_of(lanes_per_group) {
+            return None;
+        }
+        let groups_per_wave = lanes / lanes_per_group;
+        let sweep = u64::from(groups_per_wave) * u64::from(width);
+        if !reduction.is_multiple_of(sweep) {
+            return None;
+        }
+        Some(Self {
+            lanes_per_group,
+            groups_per_wave,
+            waves: u32::try_from(reduction / sweep).ok()?,
+            run,
+            rounds,
+        })
+    }
+}
+
+/// Four contiguous unsigned codes with a single affine scale and bias.
+/// All addresses and shifts are derived from the same plane as the host decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffineRun {
+    /// First payload byte within a group.
+    pub payload: usize,
+    /// Aligned loads making up one four-code run.
+    pub unit: RunUnit,
+    /// Low bit of each code relative to the start of this run.
+    pub shifts: [u32; 4],
+    /// Unshifted code mask.
+    pub mask: u32,
+}
+
+impl AffineRun {
+    /// Require the complete canonical description, including both field offsets.
+    #[must_use]
+    pub fn layout(format: NumericFormat) -> Option<BlockLayout> {
+        let NumericFormat::Block(layout) = format else {
+            return None;
+        };
+        let bits = layout.element.low.bits;
+        if !run_admits(&format, 4) || !(4 * u32::from(bits)).is_multiple_of(BYTE_BITS) {
+            return None;
+        }
+        let canonical =
+            BlockLayout::group_affine(bits, layout.elements, layout.scale.layout).ok()?;
+        (canonical == layout).then_some(layout)
+    }
+
+    /// The widest in-bounds loads the target supports within a 32-bit word.
+    #[must_use]
+    pub fn derive(format: NumericFormat, widths: impl Fn(u8) -> bool) -> Option<Self> {
+        let layout = Self::layout(format)?;
+        let plane = layout.element.low;
+        let plan = run_plane(&layout, &plane, 4, |bytes| bytes <= 4 && widths(bytes))?;
+        let unit = plan.unit?;
+        if u32::from(unit.bytes) * unit.count * BYTE_BITS != 4 * plan.stride_bits {
+            return None;
+        }
+        Some(Self {
+            payload: plane.address(0) / 8,
+            unit,
+            shifts: [0, 1, 2, 3].map(|i| i * plan.stride_bits),
+            mask: (1u32 << plane.bits) - 1,
+        })
+    }
+
+    /// Split an aligned four-code word into two fields per halfword.
+    /// Each returned pair is a mask and the inverse power-of-two exponent
+    /// to apply to the corresponding activation before multiplication.
+    #[must_use]
+    pub fn halfword_fields(&self) -> Option<[(u16, u32); 4]> {
+        if self.unit.bytes != 4
+            || self.unit.count != 1
+            || self.mask != u32::from(u8::MAX)
+            || self.shifts != [0, 8, 16, 24]
+        {
+            return None;
+        }
+        Some(self.shifts.map(|bit| {
+            let shift = bit % u16::BITS;
+            ((self.mask << shift) as u16, shift)
+        }))
+    }
+
+    /// Two three-byte runs admit overlapping four-byte reads at offsets
+    /// zero and two. Neither read crosses the pair or requires padding.
+    #[must_use]
+    pub fn paired_word(&self, elements: u16, block_bytes: u16) -> bool {
+        self.unit.bytes == 1
+            && self.unit.count == 3
+            && elements.is_multiple_of(8)
+            && elements != 0
+            && self.payload.is_multiple_of(2)
+            && block_bytes.is_multiple_of(2)
+            && self.payload + usize::from(elements / 4) * 3 == usize::from(block_bytes)
+    }
+
+    /// Four 24-bit runs fill three aligned words without group padding.
+    #[must_use]
+    pub fn four_run_words(&self, elements: u16, block_bytes: u16) -> bool {
+        self.paired_word(elements, block_bytes)
+            && elements.is_multiple_of(16)
+            && self.payload.is_multiple_of(4)
+            && block_bytes.is_multiple_of(4)
+    }
+
+    /// Word index, source shift and activation compensation exponent for
+    /// each code in four aligned runs. Only straddling codes move to bit zero.
+    #[must_use]
+    pub fn word_masks(&self, elements: u16, block_bytes: u16) -> Option<[[(u32, u32, u32); 4]; 4]> {
+        if !self.four_run_words(elements, block_bytes)
+            || self.shifts != [0, 6, 12, 18]
+            || self.mask != 63
+        {
+            return None;
+        }
+        Some([0, 1, 2, 3].map(|run| {
+            self.shifts.map(|shift| {
+                let bit = run * 24 + shift;
+                let offset = bit % 32;
+                (bit / 32, offset, if offset + 6 > 32 { 0 } else { offset })
+            })
+        }))
+    }
+
+    /// Permission to replace sum(x * (code * scale + bias)) with
+    /// scale * sum(x * code) + bias * sum(x). Rounding can differ.
+    #[must_use]
+    pub fn permits_factoring(policy: crate::NumericPolicy) -> bool {
+        crate::admit(policy, crate::NumericRewrite::DequantScaleFactoring).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod affine_run_tests {
+    use super::*;
+    use crate::{NumericPolicy, float_layout::FloatLayout};
+
+    #[test]
+    fn affine_stripes_cover_every_code_once() {
+        for width in [32u16, 64, 128] {
+            let codec = NumericFormat::Block(
+                BlockLayout::group_affine(8, width, FloatLayout::BF16).unwrap(),
+            );
+            for lanes in [8u32, 16, 32, 64] {
+                for (run, rounds) in [(4, 4), (8, 2), (16, 1)] {
+                    let n = u32::from(width) * lanes;
+                    let plan = AffineStripes::derive(codec, n.into(), lanes, run, rounds).unwrap();
+                    let mut seen = alloc::vec![false; n as usize];
+                    for wave in 0..plan.waves {
+                        for lane in 0..lanes {
+                            let group = wave * plan.groups_per_wave + lane / plan.lanes_per_group;
+                            for part in 0..plan.rounds {
+                                let j = (part * plan.lanes_per_group + lane % plan.lanes_per_group)
+                                    * plan.run;
+                                assert!(j + plan.run <= u32::from(width));
+                                for offset in 0..plan.run {
+                                    let k = group * u32::from(width) + j + offset;
+                                    assert!(!core::mem::replace(&mut seen[k as usize], true));
+                                }
+                            }
+                        }
+                    }
+                    assert!(seen.iter().all(|v| *v));
+                    assert!(
+                        AffineStripes::derive(codec, u64::from(n - 1), lanes, run, rounds)
+                            .is_none()
+                    );
+                }
+            }
+            for (lanes, run, rounds) in [
+                (0, 8, 2),
+                (7, 8, 2),
+                (32, 0, 2),
+                (32, 8, 0),
+                (32, u32::MAX, 2),
+            ] {
+                assert!(AffineStripes::derive(codec, 2048, lanes, run, rounds).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn affine_runs_cover_exactly_the_payload() {
+        for scale in [FloatLayout::BF16, FloatLayout::BF32] {
+            for elements in [32, 64, 128] {
+                for bits in [2, 3, 4, 5, 6, 8] {
+                    let Ok(layout) = BlockLayout::group_affine(bits, elements, scale) else {
+                        panic!("valid affine geometry");
+                    };
+                    let format = NumericFormat::Block(layout);
+                    let planned = AffineRun::derive(format, |_| true);
+                    if matches!(bits, 3 | 5) {
+                        assert!(planned.is_none());
+                        continue;
+                    }
+                    let Some(run) = planned else {
+                        panic!("missing {bits}-bit run")
+                    };
+                    let bytes = usize::from(run.unit.bytes) * run.unit.count as usize;
+                    assert_eq!(
+                        run.payload + usize::from(elements / 4) * bytes,
+                        usize::from(layout.block_bytes)
+                    );
+                    assert_eq!(run.mask, (1u32 << bits) - 1);
+                    assert_eq!(run.paired_word(elements, layout.block_bytes), bits == 6);
+                    assert_eq!(run.four_run_words(elements, layout.block_bytes), bits == 6);
+                    let fields = run.halfword_fields();
+                    assert_eq!(fields.is_some(), bits == 8 && run.unit.bytes == 4);
+                    if let Some(fields) = fields {
+                        for (i, (mask, shift)) in fields.into_iter().enumerate() {
+                            for code in 0..=255u32 {
+                                let packed = !(255u32 << (8 * i)) | (code << (8 * i));
+                                let half = (packed >> (16 * (i / 2))) as u16;
+                                assert_eq!(u32::from(half & mask) >> shift, code);
+                            }
+                        }
+                    }
+                    let masks = run.word_masks(elements, layout.block_bytes);
+                    assert_eq!(masks.is_some(), bits == 6);
+                    if let Some(plan) = masks {
+                        for (i, (word, offset, exp)) in plan.into_iter().flatten().enumerate() {
+                            for code in 0..64u128 {
+                                // Set all neighboring bits to expose mask leakage.
+                                let packed = !(63u128 << (6 * i)) | (code << (6 * i));
+                                let window = packed >> (32 * word);
+                                let value = if exp == offset {
+                                    window as u32
+                                } else {
+                                    assert!(word < 2);
+                                    (window >> offset) as u32
+                                };
+                                let scaled = (value & (run.mask << exp)) as f32;
+                                assert_eq!(scaled * 2f32.powi(-(exp as i32)), code as f32);
+                            }
+                        }
+                    }
+                    if run.paired_word(elements, layout.block_bytes) {
+                        for lane in 0..usize::from(elements / 4) {
+                            let start = run.payload + 3 * lane - (lane & 1);
+                            assert!(
+                                start >= run.payload
+                                    && start + 4 <= usize::from(layout.block_bytes)
+                            );
+                            assert_eq!(start % 2, 0);
+                            for (code, shift) in run.shifts.iter().copied().enumerate() {
+                                assert_eq!(
+                                    (start + (lane & 1)) * 8 + shift as usize,
+                                    layout.element.low.address(lane * 4 + code)
+                                );
+                            }
+                        }
+                    }
+                    for i in 0..usize::from(elements) {
+                        let offset = (run.payload + (i / 4) * bytes) * 8;
+                        assert_eq!(
+                            offset + run.shifts[i % 4] as usize,
+                            layout.element.low.address(i)
+                        );
+                    }
+                    assert!(AffineRun::derive(format, |_| false).is_none());
+                    let mut changed = layout;
+                    changed.min_multiplier = -1;
+                    assert!(AffineRun::layout(NumericFormat::Block(changed)).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn factoring_obeys_the_numeric_rewrite_grant() {
+        let policy = NumericPolicy::llama_relaxed();
+        assert!(AffineRun::permits_factoring(policy));
+        assert!(!AffineRun::permits_factoring(
+            policy.with_reassociation(false)
+        ));
+        assert!(!AffineRun::permits_factoring(NumericPolicy::bit_exact()));
+    }
+}
