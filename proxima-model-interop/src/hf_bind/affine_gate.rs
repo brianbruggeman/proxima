@@ -428,10 +428,17 @@ mod tests {
             assert!(group.chunks_exact(2).all(|pair| pair == expected));
         }
         assert!(bind(&shards[..3]).is_err());
-        let shards = [shard(&bias), shard(&scale), shard(&codes), shard(&scale)];
+        let shards = [
+            shard(&bias),
+            shard(&plain),
+            shard(&codes),
+            shard(&scale),
+            shard(&scale),
+        ];
         assert!(matches!(
             bind(&shards),
-            Err(InteropError::SafetensorsBindingUnsupported { .. })
+            Err(InteropError::SafetensorsBindingUnsupported { feature, .. })
+                if feature == "duplicate affine group plane"
         ));
     }
 }

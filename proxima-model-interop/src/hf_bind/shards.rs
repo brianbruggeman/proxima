@@ -14,9 +14,8 @@
 //! input the decode loop supplies (`ids`, `rope_cos`, `kv_cache.*`); a
 //! `.weight` leaf no shard stores is a missing tensor and is reported.
 
-use alloc::collections::BTreeSet;
 use alloc::string::String;
-use alloc::vec::Vec;
+use proxima_primitives::pipe::Pipe;
 
 use proxima_safetensors::Manifest;
 use proxima_tensor::op::Op;
@@ -26,13 +25,13 @@ use crate::bind::BoundWeights;
 use crate::error::InteropError;
 use crate::profiles::{BindingProfile, TensorAlias};
 
-const WEIGHT_SUFFIX: &str = ".weight";
+const WEIGHT_SUFFIX: &[u8] = b".weight";
 
 /// One safetensors file of a directory: its parsed header, the whole file's
 /// bytes and the offset where tensor data begins (`8 + header length`).
 pub type HfShard<'file> = (Manifest, &'file [u8], u64);
 
-fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool {
+pub(super) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool {
     manifest.tensor(name).is_some()
         || binding
             .aliases_for(name)
@@ -44,34 +43,104 @@ fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool {
             })
 }
 
-fn named_inputs(program: &[Op]) -> BTreeSet<&str> {
-    program
-        .iter()
-        .filter_map(|operation| match operation {
-            Op::Input {
-                name: Some(name), ..
-            } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect()
+/// The reader records the source geometry without reading tensor payloads.
+struct ReadDirectory<'a, 'file>(&'a [HfShard<'file>]);
+
+struct SourceConfig<'a, 'file> {
+    shards: &'a [HfShard<'file>],
+    mapped_bytes: Option<usize>,
+    tensors: usize,
 }
 
-fn bound_names<'weights>(weights: &'weights BoundWeights<'_>) -> BTreeSet<&'weights str> {
-    let owned = weights.owned.iter().map(|(name, _)| name.as_str());
-    let packed = weights.packed.iter().map(|(name, _)| name.as_str());
-    let packed_owned = weights
-        .packed_owned
-        .iter()
-        .map(|(name, _, _)| name.as_str());
-    let ranges = weights
-        .expert_ranges
-        .iter()
-        .map(|(name, _, _)| name.as_str());
-    owned
-        .chain(packed)
-        .chain(packed_owned)
-        .chain(ranges)
-        .collect()
+impl<'a, 'file> Pipe for ReadDirectory<'a, 'file> {
+    type In = ();
+    type Out = SourceConfig<'a, 'file>;
+    type Err = InteropError;
+
+    fn call(&self, (): ()) -> impl core::future::Future<Output = Result<Self::Out, Self::Err>> {
+        core::future::ready(Ok(SourceConfig {
+            shards: self.0,
+            mapped_bytes: self
+                .0
+                .iter()
+                .try_fold(0usize, |n, (_, file, _)| n.checked_add(file.len())),
+            tensors: self
+                .0
+                .iter()
+                .map(|(manifest, _, _)| manifest.tensors.len())
+                .sum(),
+        }))
+    }
+}
+
+/// Only validation can issue this gate. Keep the exact program and profile
+/// with the immutable source so neither can change between the two passes.
+struct ValidatedSource<'a, 'file> {
+    shards: &'a [HfShard<'file>],
+    program: &'a [Op],
+    binding: &'a BindingProfile,
+    mapped_bytes: usize,
+}
+
+impl<'a, 'file> SourceConfig<'a, 'file> {
+    fn validate(
+        self,
+        program: &'a [Op],
+        binding: &'a BindingProfile,
+    ) -> Result<ValidatedSource<'a, 'file>, InteropError> {
+        let mapped_bytes =
+            self.mapped_bytes
+                .ok_or_else(|| InteropError::SafetensorsDataRangeInvalid {
+                    tensor: "<directory>".into(),
+                    reason: "mapped size exceeds address space",
+                })?;
+        for op in program {
+            let Op::Input {
+                name: Some(name), ..
+            } = op
+            else {
+                continue;
+            };
+            if !name.as_bytes().ends_with(WEIGHT_SUFFIX) {
+                continue;
+            }
+            let mut owners = self
+                .shards
+                .iter()
+                .filter(|(m, _, _)| stores(m, binding, name));
+            if self.tensors == 0 || owners.next().is_none() {
+                return Err(InteropError::UnknownTensor {
+                    name: String::from(name.as_str()),
+                });
+            }
+            if owners.next().is_some() {
+                return Err(InteropError::SafetensorsBindingUnsupported {
+                    leaf: name.as_str().into(),
+                    feature: "multiple shards supply the same leaf".into(),
+                });
+            }
+        }
+        for (manifest, bytes, start) in self.shards {
+            super::validate_safetensors_data_ranges(manifest, bytes, *start)?;
+            let stacks = super::visit_program_views(
+                self.shards,
+                (manifest, bytes, *start),
+                program,
+                binding,
+                &[],
+                |_| Ok(()),
+            )?;
+            for (leaf, shape) in stacks {
+                super::moe_stack_source(manifest, binding, &leaf, &shape)?;
+            }
+        }
+        Ok(ValidatedSource {
+            shards: self.shards,
+            program,
+            binding,
+            mapped_bytes,
+        })
+    }
 }
 
 fn absorb<'file>(into: &mut BoundWeights<'file>, from: BoundWeights<'file>) {
@@ -91,19 +160,28 @@ fn contiguous_expert_stacks<'file>(weights: &mut BoundWeights<'file>) {
     }
 }
 
-fn bind_one_shard<'file>(
-    shards: &[HfShard<'file>],
-    shard: &HfShard<'file>,
-    program: &[Op],
-    binding: &BindingProfile,
-) -> Result<BoundWeights<'file>, InteropError> {
-    let (manifest, bytes, data_start) = shard;
-    let skipped: Vec<String> = named_inputs(program)
-        .into_iter()
-        .filter(|name| !stores(manifest, binding, name))
-        .map(String::from)
-        .collect();
-    bind_sources(shards, (manifest, bytes, *data_start), program, binding, &skipped, &[])
+impl<'file> Pipe for ValidatedSource<'_, 'file> {
+    type In = ();
+    type Out = BoundWeights<'file>;
+    type Err = InteropError;
+
+    async fn call(&self, (): ()) -> Result<Self::Out, Self::Err> {
+        let mut merged = BoundWeights::new(&[]);
+        for (manifest, bytes, start) in self.shards {
+            let bound = bind_sources(
+                self.shards,
+                (manifest, bytes, *start),
+                self.program,
+                self.binding,
+                &[],
+                &[],
+            )?;
+            absorb(&mut merged, bound);
+        }
+        debug_assert!(merged.resident_bytes >= self.mapped_bytes);
+        contiguous_expert_stacks(&mut merged);
+        Ok(merged)
+    }
 }
 
 /// Binds every weight leaf of `program` out of `shards`.
@@ -117,25 +195,11 @@ pub fn bind_safetensors_shards<'file>(
     program: &[Op],
     binding: &BindingProfile,
 ) -> Result<BoundWeights<'file>, InteropError> {
-    let own_binding = BindingProfile {
-        extra: Vec::new(),
-        ..binding.clone()
-    };
-    let mut merged = BoundWeights::new(&[]);
-    for shard in shards {
-        absorb(&mut merged, bind_one_shard(shards, shard, program, &own_binding)?);
-    }
-    contiguous_expert_stacks(&mut merged);
-    let bound = bound_names(&merged);
-    match named_inputs(program)
-        .into_iter()
-        .find(|name| name.ends_with(WEIGHT_SUFFIX) && !bound.contains(name))
-    {
-        Some(missing) => Err(InteropError::UnknownTensor {
-            name: String::from(missing),
-        }),
-        None => Ok(merged),
-    }
+    proxima_primitives::driver::block_on(async {
+        let config = ReadDirectory(shards).call(()).await?;
+        let source = config.validate(program, binding)?;
+        source.call(()).await
+    })
 }
 
 #[cfg(test)]
@@ -144,9 +208,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    use proxima_numeric::DType;
     use proxima_primitives::pipe::sans_io::Outcome;
     use proxima_safetensors::{SafetensorsModel, SafetensorsParser, TensorPayload, write_complete};
-    use proxima_numeric::DType;
     use proxima_tensor::op::Extent;
 
     use super::*;
@@ -197,6 +261,34 @@ mod tests {
         leaf(&mut program, "token_embd.weight", &[256, 1536]);
         leaf(&mut program, "output_norm.weight", &[1536]);
         program
+    }
+
+    #[test]
+    fn config_gates_all_shards_before_any_binding() {
+        use proxima_primitives::driver::block_on;
+        let (first, one, start) = shard_file("first.weight", &[1], &[128, 63]);
+        let (last, two, end) = shard_file("last.weight", &[1], &[0, 64]);
+        let mut program = Vec::new();
+        leaf(&mut program, "first.weight", &[1]);
+        leaf(&mut program, "last.weight", &[1]);
+        let binding = BindingProfile::default();
+        let mut shards = [(one, first.as_slice(), start), (two, last.as_slice(), end)];
+        let config = block_on(ReadDirectory(&shards).call(())).unwrap();
+        assert_eq!(config.tensors, 2);
+        assert_eq!(config.mapped_bytes, Some(first.len() + last.len()));
+        let validated = config.validate(&program, &binding).unwrap();
+        let bound = block_on(validated.call(())).unwrap();
+        assert_eq!(bound.owned().len(), 2);
+        shards[1].1 = &last[..last.len() - 1];
+        let config = block_on(ReadDirectory(&shards).call(())).unwrap();
+        assert!(matches!(
+            config.validate(&program, &binding),
+            Err(InteropError::SafetensorsDataRangeInvalid { .. })
+        ));
+        assert!(matches!(
+            bind_safetensors_shards(&shards, &program, &binding),
+            Err(InteropError::SafetensorsDataRangeInvalid { .. })
+        ));
     }
 
     #[test]

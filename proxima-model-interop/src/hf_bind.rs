@@ -183,7 +183,7 @@ fn visit_program_views<'manifest, 'file>(
     let consumers = consumers_of(program);
     let runtime_inputs: BTreeSet<&str> = runtime_inputs.iter().map(String::as_str).collect();
     let mut bound = BTreeSet::new();
-    let mut ranges_validated = false;
+    let mut ranges_validated = !shards.is_empty();
 
     for (index, operation) in program.iter().enumerate() {
         let Op::Input {
@@ -194,7 +194,8 @@ fn visit_program_views<'manifest, 'file>(
         else {
             continue;
         };
-        if runtime_inputs.contains(leaf.as_str()) || !bound.insert(leaf.as_str()) {
+        if (!shards.is_empty() && !shards::stores(manifest, binding, leaf))
+            || runtime_inputs.contains(leaf.as_str()) || !bound.insert(leaf.as_str()) {
             continue;
         }
         let role = role_of(program, &consumers, index, leaf, shape)?;
@@ -223,6 +224,10 @@ fn visit_program_views<'manifest, 'file>(
         visit(proxima_primitives::driver::block_on(gate.call(request))?)?;
     }
 
+    // Directory extras are supplied by the model header.
+    if !shards.is_empty() {
+        return Ok(stacks);
+    }
     for name in &binding.extra {
         if bound.insert(name.as_str()) {
             if !ranges_validated {
