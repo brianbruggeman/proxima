@@ -165,6 +165,121 @@ impl FlatBlockForm {
         }
     }
 
+    /// One lane reads consecutive codes from a block. Each decoded run serves
+    /// all activation rows, and each activation run serves all output features.
+    pub(super) fn multi_run_msl(
+        &self,
+        launch: &FlatLaunch,
+        cap: usize,
+        bound: &str,
+    ) -> Result<String, SubBlockMatvecRefusal> {
+        let CodeRead::ByteRun { codes, signed } = self.read else {
+            return Err(SubBlockMatvecRefusal("a run requires whole-byte codes"));
+        };
+        let run = launch
+            .lane_run
+            .ok_or(SubBlockMatvecRefusal("missing lane run"))?;
+        let per = run.lanes_per_block;
+        let n = run.elements;
+        let width = self.elements;
+        require(
+            per > 0
+                && launch.lanes.is_multiple_of(per)
+                && n * per == width
+                && run.lane_stride == n
+                && run.run_bytes == n
+                && launch.simdgroups > 0,
+            "consecutive lane runs covering a flat block",
+        )?;
+        let sweep = launch.lanes / per;
+        let step = sweep * launch.simdgroups;
+        let start = if launch.simdgroups > 1 {
+            format!(" + sgitg * {sweep}u")
+        } else {
+            String::new()
+        };
+        let rows = launch.rows;
+        let w = launch.weight;
+        let x = launch.other;
+        let stride = if launch.other_stride_is_one {
+            ""
+        } else {
+            " * other_stride"
+        };
+        let cast = if signed { "char" } else { "uchar" };
+        let bytes = self.block_bytes;
+        let offset = codes.base_byte;
+        let scale = &self.scale_read;
+        let mut source = format!("    int il = (int)(lane % {per}u) * {n};\n");
+        // Compute the block-aligned bases once. Keep the original long
+        // offsets even when the row starts beyond the 32-bit address range.
+        for q in 0..rows {
+            source.push_str(&format!(
+                "    device const uchar *blocks{q} = in{w} + weight_base[{q}] / {width}L * {bytes}L;\n"
+            ));
+        }
+        for s in 0..cap {
+            source.push_str(&format!(
+                "    device const float *acts{s} = in{x} + other_base[{s}] + (long)il{stride};\n"
+            ));
+        }
+        source.push_str(&format!(
+            "    for (int ib = (int)(lane / {per}u{start}); ib < (int){bound} / {width}; ib += {step}) {{\n"
+        ));
+        // Literal row indices keep the accumulator and the reused activations
+        // in registers. A dynamically indexed array can spill to private memory.
+        // Packed vectors require only scalar alignment. In particular the
+        // code plane may follow a two-byte scale in a 34-byte block.
+        let vectors = launch.other_stride_is_one && n.is_multiple_of(4);
+        for s in 0..cap {
+            if vectors {
+                for j in (0..n).step_by(4) {
+                    source.push_str(&format!(
+                        "        float4 a{s}_{j} = float4(*(device const packed_float4 *)(acts{s} + (long)(ib * {width} + {j})));\n"
+                    ));
+                }
+                continue;
+            }
+            for j in 0..n {
+                source.push_str(&format!(
+                    "        float a{s}_{j} = acts{s}[(long)(ib * {width} + {j}){stride}];\n"
+                ));
+            }
+        }
+        for q in 0..rows {
+            source.push_str(&format!(
+                "        {{\n            device const uchar *blk = blocks{q} + ib * {bytes}L;\n            float d = {scale};\n"
+            ));
+            for j in (0..n).step_by(if vectors { 4 } else { 1 }) {
+                if vectors {
+                    source.push_str(&format!(
+                        "            float4 v{j} = float4(*(device const packed_{cast}4 *)(blk + {offset} + il + {j}));\n"
+                    ));
+                    continue;
+                }
+                source.push_str(&format!(
+                    "            float v{j} = (float)(({cast})blk[{offset} + il + {j}]);\n"
+                ));
+            }
+            for s in 0..cap {
+                source.push_str("            {\n                float sumq = 0.0f;\n");
+                for j in (0..n).step_by(if vectors { 4 } else { 1 }) {
+                    if vectors {
+                        source.push_str(&format!("                sumq += dot(v{j}, a{s}_{j});\n"));
+                    } else {
+                        source.push_str(&format!("                sumq += v{j} * a{s}_{j};\n"));
+                    }
+                }
+                source.push_str(&format!(
+                    "                sumf[{s}][{q}] += sumq * d;\n            }}\n"
+                ));
+            }
+            source.push_str("        }\n");
+        }
+        source.push_str("    }\n");
+        Ok(source)
+    }
+
     fn run_msl(&self, launch: &FlatLaunch, reduction_bound: &str, element_type: &str, codes: ByteCodes, signed: bool) -> Result<String, SubBlockMatvecRefusal> {
         let FlatLaunch { rows, lanes, simdgroups, weight, other, other_stride_is_one, lane_run } = *launch;
         let run = lane_run.ok_or(SubBlockMatvecRefusal("a run fold needs a lane run"))?;

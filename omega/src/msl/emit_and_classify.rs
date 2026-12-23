@@ -1518,7 +1518,9 @@ fn multi_row_generic_arm_current(
         return None;
     }
     let block = resolved.packed_row_block.clone()?;
-    if packed_row_block_token_total(&block, &resolved.extents) <= 1 {
+    if packed_row_block_token_total(&block, &resolved.extents) <= 1
+        || flat_lane_run(resolved, &block).is_some()
+    {
         return None;
     }
     let element_type = type_token(resolved.node, resolved.dtype).ok()?;
@@ -3655,7 +3657,7 @@ pub(super) fn lowered_level_stage_words(resolved: &BoundOp) -> Option<usize> {
 /// ([`metal_specialization`]'s `_lr` token) both read, so the key and the text cannot disagree.
 ///
 /// `Some` only when `lower` wrote `packed_row_lane_run_bytes` (the knob, both numeric grants, no K
-/// split, one activation row) and the body `lower` wrote on the op is the flat byte-run one the
+/// split, aligned rows) and the body `lower` wrote on the op is the flat byte-run one the
 /// run renders in.
 pub(super) fn flat_lane_run(resolved: &BoundOp, block: &PackedRowBlock) -> Option<LaneRun> {
     let flat = resolved.packed_row_body == Some(PackedRowBody::FlatByteRun);

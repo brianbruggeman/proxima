@@ -330,8 +330,8 @@ pub struct BoundOp {
     /// `staged_matvec_rows`. Written by `lower`; stale if `extents` change after `lower` ran.
     pub staged_matvec_operands: Option<StagedMatvecOperands>,
     /// Activation (token) rows one fold of the packed-row matvec reads against a single streamed
-    /// weight row, e.g. `Some(2)` for a two-row verify step: the smallest power of two holding the
-    /// op's token rows, capped at the device's `activation_rows_per_fold`. `None` when the op is
+    /// weight row, e.g. `Some(3)` for three verification rows. The live row count is
+    /// capped at the device's `activation_rows_per_fold`. `None` when the op is
     /// not a two-operand reduce with one packed operand, or the device states no limit (or
     /// `lower` has not run). Written by `lower`; stale if `extents` change after `lower` ran.
     pub activation_rows_per_fold: Option<u32>,

@@ -931,7 +931,33 @@ pub(super) fn push_packed_row_multi_row_body(
     // can never disagree about which body renders.
     let fast_q4_0 = fast_q4_0_active(resolved, expert_source_mode);
     let fast_q6k = fast_q6k_active(resolved, quantized, block, reduce_op, expert_source_mode);
-    if pair_lane_active {
+    if let Some(run) = flat_lane_run(resolved, block) {
+        let layout = block
+            .codec
+            .block_layout()
+            .ok_or(EmitError::PackedCodecNotSupported {
+                node: resolved.node,
+                codec: "missing flat layout",
+            })?;
+        let launch = FlatLaunch {
+            rows,
+            lanes: SIMD_WIDTH as usize,
+            simdgroups: 1,
+            weight,
+            other,
+            other_stride_is_one: resolved.operands()[other].1.stride(reduce_dim as u16) == 1,
+            lane_run: Some(run),
+        };
+        let body = FlatBlockForm::plan(&layout)
+            .and_then(|form| {
+                form.multi_run_msl(&launch, cap, &packed_row_reduction_bound_token(metal))
+            })
+            .map_err(|refusal| EmitError::PackedCodecNotSupported {
+                node: resolved.node,
+                codec: refusal.0,
+            })?;
+        source.push_str(&body);
+    } else if pair_lane_active {
         push_packed_row_multi_row_q4_0_pair_lane_body(
             source,
             other,

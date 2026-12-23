@@ -189,7 +189,21 @@ pub(crate) fn classify_packed_row_block_facts(
         resolved,
         quantized,
         executes.forms.contains(Form::GatheredPackedRows),
-        |codec| row_block_extent_multiple(codec, executes),
+        |codec| {
+            let multiple = row_block_extent_multiple(codec, executes)?;
+            // A dense lane run walks complete physical blocks. Its schedule
+            // has already proved alignment for all weight row addresses.
+            if resolved.packed_row_lane_run_bytes.is_some()
+                && resolved.activation_rows_per_fold.is_some_and(|n| n > 1)
+                && reference_for(codec, executes).is_none()
+                && let Some(layout) = codec.block_layout()
+                && one_byte_codes(&layout).is_ok()
+                && typed_field_planned(&layout.scale, executes)
+            {
+                return Some(usize::from(layout.elements));
+            }
+            Some(multiple)
+        },
         executes.contraction,
     )?;
     if crate::bind_plan::routed_product_activation(resolved).is_some()

@@ -312,3 +312,72 @@ fn a_layout_without_a_whole_byte_code_read_takes_no_lane_run_even_when_the_polic
         }
     });
 }
+
+#[test]
+fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
+    let codec = Codec::Q8_0;
+    let layout = codec.block_layout().unwrap();
+    let stride = usize::from(layout.block_bytes);
+    let width = usize::from(layout.elements);
+    let columns = IN_DIM as usize;
+    // Integer products small enough for an exact f32 oracle in either reduction order.
+    let code = |row: usize, k: usize| (row + k % width) as i8 - width as i8;
+    let input = |token: usize, k: usize| ((token + k) % (width + 1)) as f32;
+    let mut weights = vec![0; OUT_ROWS as usize * (columns / width) * stride];
+    for (index, block) in weights.chunks_exact_mut(stride).enumerate() {
+        let scale = 0x3c00u16.to_le_bytes(); // binary16 unity
+        let (header, codes) = block.split_at_mut(scale.len());
+        header.copy_from_slice(&scale);
+        let row = index / (columns / width);
+        for (k, byte) in codes.iter_mut().enumerate() {
+            *byte = code(row, index * width + k) as u8;
+        }
+    }
+    for count in [2, 3, 5] {
+        let (mut program, output) = matvec_program(false, OUT_ROWS, IN_DIM);
+        let Op::Input { shape, .. } = &mut program[1] else {
+            unreachable!()
+        };
+        shape[0] = Extent::Static(count);
+        let activation: Vec<_> = (0..count as usize)
+            .flat_map(|token| (0..columns).map(move |k| input(token, k)))
+            .collect();
+        let blocks = [
+            QuantizedBlock::Packed {
+                codec,
+                bytes: &weights,
+            },
+            QuantizedBlock::Float32(&activation),
+        ];
+        for setting in ["0", "8"] {
+            temp_env::with_var(LANE_RUN_ENV, Some(setting), || {
+                let plan = omega::plan(
+                    &program,
+                    &[],
+                    &blocks,
+                    &[output],
+                    NumericPolicy::llama_relaxed(),
+                )
+                .unwrap();
+                let keys = plan.kernel_keys().unwrap();
+                let tile = format!("_ac{count}");
+                assert!(keys.iter().any(|k| k.contains(&tile)), "{keys:?}");
+                assert_eq!(
+                    keys.iter().any(|k| k.contains("_lr8")),
+                    setting == "8",
+                    "{keys:?}"
+                );
+                let evaluated = omega::execute_plan(&plan, &blocks).unwrap();
+                assert_eq!(evaluated.root().len(), count as usize * OUT_ROWS as usize);
+                for (index, &value) in evaluated.root().iter().enumerate() {
+                    let row = index % OUT_ROWS as usize;
+                    let token = index / OUT_ROWS as usize;
+                    let expected: f32 = (0..columns)
+                        .map(|k| f32::from(code(row, k)) * input(token, k))
+                        .sum();
+                    assert_eq!(value, expected);
+                }
+            });
+        }
+    }
+}

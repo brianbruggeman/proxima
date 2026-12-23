@@ -815,8 +815,30 @@ fn packed_row_schedule(
     );
     let plain = is_full_width_float(op.dtype, executes)
         && is_plain_product_reduce(op, *reduce_op, weight, 1 - weight);
-    if tokens > 1 || !plain {
+    if !plain {
         return (None, None, None);
+    }
+    if tokens > 1 {
+        // Only share codes across a single dense tile. Routes may read
+        // different weights per activation, even with identical strides.
+        let run = packed_row_lane_run(&codec, policy, executes).filter(|_| {
+            let Some(layout) = codec.block_layout() else {
+                return false;
+            };
+            let width = i64::from(layout.elements);
+            let address = &op.operands()[weight].1;
+            gather_count(op) == 0
+                && executes
+                    .activation_rows_per_fold
+                    .is_some_and(|cap| tokens < u64::from(cap))
+                && op.activation_rows_per_fold.map(u64::from) == Some(tokens)
+                && width > 0
+                && address.base % width == 0
+                && output_axes
+                    .iter()
+                    .all(|&axis| address.stride(axis) % width == 0)
+        });
+        return (None, None, run);
     }
     if let Some((split, rows)) = packed_row_k_split(op, output_axes, &codec, executes) {
         return (Some(split), Some(rows), None);
@@ -1360,12 +1382,10 @@ fn write_contraction_tile(op: &mut BoundOp, policy: NumericPolicy, grant: &Execu
         .or_else(|| contraction_tile_for(op, policy, grant, ContractionForm::Grouped, stage));
 }
 
-/// Activation rows one fold of a packed-row matvec reads against a streamed weight row: the
-/// smallest power of two that holds `token_total`, capped at the device's `limit`. A fixed cap
-/// makes a 2-row verify forward compute and load the full group's 8 rows, six of them clamped
-/// duplicates -- the E2B checkpoint width 2 measured 97.8 ms/step at cap 8 against 61.5 at cap 2.
+/// Fold only live activation rows up to the target's limit. This counts
+/// accumulator rows, independently of the execution group's lane count.
 pub(crate) fn activation_rows_for(token_total: u64, limit: u32) -> u32 {
-    let rows = token_total.max(1).next_power_of_two().min(u64::from(limit));
+    let rows = token_total.max(1).min(u64::from(limit));
     u32::try_from(rows).unwrap_or(limit)
 }
 
