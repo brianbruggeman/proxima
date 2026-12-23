@@ -323,6 +323,10 @@ fn byte_window_streams_without_allocations() {
         Err(WindowError::Draft)
     );
     assert_eq!(find(&[99], &[], &mut scratch), Err(WindowError::History));
+    // A candidate seven bytes from the end is admitted, eight is outside.
+    assert_eq!(find(&[2, 0, 0, 0, 3], &[2], &mut scratch[..1]), Ok(Some(0)));
+    assert_eq!(find(&[2, 0, 0, 0, 0], &[2], &mut scratch[..1]), Ok(None));
+    assert_eq!(find(&[99, 0, 0, 0, 0], &[2], &mut scratch[..1]), Ok(None));
     let before = allocations();
     for i in 0..ITERATIONS {
         let history: &[u32] = if i % 2 == 0 {

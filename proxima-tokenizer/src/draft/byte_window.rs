@@ -71,35 +71,49 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
         // inside a token, but must end immediately before the proposed ID.
         let mut remaining = WINDOWS;
         let mut proposal = None;
+        let mut candidate = None;
         let mut history = self.history;
         while let Some((&id, prior)) = history.split_last() {
             let bytes = self.vocab.token_bytes(id).ok_or(WindowError::History)?;
             if bytes.is_empty() {
                 return Ok(None);
             }
+            // The piece preceding a candidate becomes the next candidate.
+            // Charge its bytes only after testing the boundary on its right.
+            if let Some(next) = candidate
+                && bytes.last() == query.last()
+            {
+                let mut unmatched = &*query;
+                let mut piece = bytes;
+                let mut earlier = prior;
+                loop {
+                    let count = piece.len().min(unmatched.len());
+                    let Some(rest) = unmatched.strip_suffix(&piece[piece.len() - count..]) else {
+                        break;
+                    };
+                    if rest.is_empty() {
+                        if proposal.is_some_and(|old| old != next) {
+                            return Ok(None);
+                        }
+                        proposal = Some(next);
+                        break;
+                    }
+                    let Some((&prev, tail)) = earlier.split_last() else {
+                        break;
+                    };
+                    piece = self.vocab.token_bytes(prev).ok_or(WindowError::History)?;
+                    if piece.is_empty() {
+                        return Ok(None);
+                    }
+                    unmatched = rest;
+                    earlier = tail;
+                }
+            }
             if bytes.len() >= remaining {
                 break;
             }
             remaining -= bytes.len();
-            let mut unmatched = &*query;
-            for &prev in prior.iter().rev() {
-                let piece = self.vocab.token_bytes(prev).ok_or(WindowError::History)?;
-                if piece.is_empty() {
-                    return Ok(None);
-                }
-                let count = piece.len().min(unmatched.len());
-                let Some(rest) = unmatched.strip_suffix(&piece[piece.len() - count..]) else {
-                    break;
-                };
-                if rest.is_empty() {
-                    if proposal.is_some_and(|old| old != id) {
-                        return Ok(None);
-                    }
-                    proposal = Some(id);
-                    break;
-                }
-                unmatched = rest;
-            }
+            candidate = Some(id);
             history = prior;
         }
         Ok(proposal)
