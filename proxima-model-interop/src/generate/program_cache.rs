@@ -30,29 +30,29 @@ const DIRECT_KV_PROGRAMS_KEPT: usize = 8;
 
 /// Everything [`with_greedy_argmax`] and the logits buffer's size read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct GreedyKey {
+pub(super) struct GreedyKey<'a> {
     /// the program the argmax ops extend, by [`program_hash`]
     program_hash: u64,
     logits_root: NodeId,
     vocab: u32,
-    suppressed_ids: Vec<u32>,
+    suppressed_ids: alloc::borrow::Cow<'a, [u32]>,
     /// whether the extended program is the prefill cut, which the loop alternates with decode
     from_prefill_cut: bool,
 }
 
-impl GreedyKey {
+impl<'a> GreedyKey<'a> {
     pub(super) fn new(
         program_hash: u64,
         logits_root: NodeId,
         vocab: u32,
-        suppressed_ids: &[u32],
+        suppressed_ids: &'a [u32],
         from_prefill_cut: bool,
     ) -> Self {
         Self {
             program_hash,
             logits_root,
             vocab,
-            suppressed_ids: suppressed_ids.to_vec(),
+            suppressed_ids: alloc::borrow::Cow::Borrowed(suppressed_ids),
             from_prefill_cut,
         }
     }
@@ -64,7 +64,7 @@ impl GreedyKey {
 
 /// A greedy program with the placed logits row its device step writes.
 pub(super) struct GreedyProgram {
-    key: GreedyKey,
+    key: GreedyKey<'static>,
     pub(super) program: Vec<Op>,
     pub(super) token: NodeId,
     pub(super) finite: NodeId,
@@ -75,7 +75,7 @@ pub(super) struct GreedyProgram {
 }
 
 impl GreedyProgram {
-    pub(super) fn key(&self) -> &GreedyKey {
+    pub(super) fn key(&self) -> &GreedyKey<'_> {
         &self.key
     }
 
@@ -85,7 +85,7 @@ impl GreedyProgram {
 
     /// `None` when the program does not accept the argmax ops.
     fn build(
-        key: GreedyKey,
+        key: GreedyKey<'_>,
         program: &[Op],
         shapes: &Shapes,
     ) -> Result<Option<Self>, InteropError> {
@@ -101,7 +101,14 @@ impl GreedyProgram {
         let logits = allocate_placed_buffer(key.vocab as usize * core::mem::size_of::<f32>())?;
         let hash = program_hash(&extended);
         Ok(Some(Self {
-            key,
+            // Only a successfully built program outlives the request.
+            key: GreedyKey {
+                program_hash: key.program_hash,
+                logits_root: key.logits_root,
+                vocab: key.vocab,
+                suppressed_ids: alloc::borrow::Cow::Owned(key.suppressed_ids.into_owned()),
+                from_prefill_cut: key.from_prefill_cut,
+            },
             program: extended,
             token,
             finite,
@@ -185,7 +192,7 @@ pub(super) struct ProgramFootprint {
 /// The programs one model keeps between requests.
 #[derive(Default)]
 pub(super) struct ProgramCache {
-    greedy: Vec<GreedyProgram>,
+    greedy: [Option<GreedyProgram>; GREEDY_PROGRAMS_KEPT],
     direct_kv: Option<DirectKvPrograms>,
     #[cfg(test)]
     greedy_builds: usize,
@@ -193,7 +200,7 @@ pub(super) struct ProgramCache {
 
 impl ProgramCache {
     pub(super) fn is_empty(&self) -> bool {
-        self.greedy.is_empty()
+        self.greedy.iter().all(Option::is_none)
             && self
                 .direct_kv
                 .as_ref()
@@ -206,12 +213,14 @@ impl ProgramCache {
     /// because the appended ops are shaped by `[rows, vocab]` with `rows` symbolic.
     pub(super) fn greedy_for(
         &mut self,
-        key: GreedyKey,
+        key: GreedyKey<'_>,
         program: &[Op],
         symbols: &[u64],
     ) -> Result<Option<GreedyProgram>, InteropError> {
-        if let Some(position) = self.greedy.iter().position(|held| held.key == key) {
-            return Ok(Some(self.greedy.remove(position)));
+        for slot in &mut self.greedy {
+            if slot.as_ref().is_some_and(|held| held.key == key) {
+                return Ok(slot.take());
+            }
         }
         #[cfg(test)]
         {
@@ -224,11 +233,16 @@ impl ProgramCache {
     /// Keeps `program` for the next request, replacing an entry with its key and evicting the
     /// oldest past [`GREEDY_PROGRAMS_KEPT`].
     pub(super) fn keep_greedy(&mut self, program: GreedyProgram) {
-        self.greedy.retain(|held| held.key != program.key);
-        self.greedy.push(program);
-        if self.greedy.len() > GREEDY_PROGRAMS_KEPT {
-            drop(self.greedy.remove(0));
-        }
+        // Newest first. A checked-out entry leaves a hole, so prefer
+        // replacement by key, then a vacant slot, then the oldest entry.
+        let end = self
+            .greedy
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|held| held.key == program.key))
+            .or_else(|| self.greedy.iter().position(Option::is_none))
+            .unwrap_or(GREEDY_PROGRAMS_KEPT - 1);
+        self.greedy[..=end].rotate_right(1);
+        self.greedy[0] = Some(program);
     }
 
     /// The held direct rows when they were built for `formats`; otherwise an empty set, which
@@ -267,15 +281,26 @@ impl ProgramCache {
     /// bound it.
     pub(super) fn footprint(&self) -> ProgramFootprint {
         let direct = self.direct_kv.iter().flat_map(|held| held.entries.values());
+        let mut greedy_entries = 0;
+        let mut greedy_ops = 0;
+        let mut greedy_logits_bytes = 0;
+        for held in self.greedy.iter().flatten() {
+            greedy_entries += 1;
+            greedy_ops += held.program.len();
+            greedy_logits_bytes += held.logits_bytes();
+        }
+        let mut direct_kv_entries = 0;
+        let mut direct_kv_ops = 0;
+        for (_, rows) in direct.filter_map(|entry| entry.built.as_ref()) {
+            direct_kv_entries += 1;
+            direct_kv_ops += rows.program.len();
+        }
         ProgramFootprint {
-            greedy_entries: self.greedy.len(),
-            greedy_ops: self.greedy.iter().map(|held| held.program.len()).sum(),
-            greedy_logits_bytes: self.greedy.iter().map(|held| held.logits_bytes()).sum(),
-            direct_kv_entries: direct.clone().filter(|entry| entry.built.is_some()).count(),
-            direct_kv_ops: direct
-                .filter_map(|entry| entry.built.as_ref())
-                .map(|(_, rows)| rows.program.len())
-                .sum(),
+            greedy_entries,
+            greedy_ops,
+            greedy_logits_bytes,
+            direct_kv_entries,
+            direct_kv_ops,
         }
     }
 
@@ -288,4 +313,35 @@ impl ProgramCache {
     pub(super) fn direct_kv_builds(&self) -> usize {
         self.direct_kv.as_ref().map_or(0, |held| held.builds)
     }
+}
+
+#[test]
+fn greedy_slots_reuse_borrowed_keys_and_evict_the_oldest() -> Result<(), InteropError> {
+    let mut cache = ProgramCache::default();
+    let key = |hash| GreedyKey::new(hash, NodeId(0), 4, &[1], false);
+    let program = |hash| -> Result<_, InteropError> {
+        Ok(GreedyProgram {
+            key: key(hash),
+            program: Vec::new(),
+            token: NodeId(1),
+            finite: NodeId(2),
+            logits: allocate_placed_buffer(4 * size_of::<f32>())?,
+            hash,
+        })
+    };
+    cache.keep_greedy(program(1)?);
+    cache.keep_greedy(program(2)?);
+    let ids = [1];
+    let lookup = GreedyKey::new(1, NodeId(0), 4, &ids, false);
+    assert_eq!(lookup.suppressed_ids.as_ptr(), ids.as_ptr());
+    let hit = cache.greedy_for(lookup, &[], &[])?.expect("cached program");
+    assert_eq!(cache.greedy_builds(), 0);
+    cache.keep_greedy(hit);
+    cache.keep_greedy(program(3)?);
+    cache.keep_greedy(program(3)?);
+    assert_eq!(cache.footprint().greedy_entries, GREEDY_PROGRAMS_KEPT);
+    assert!(cache.greedy_for(key(1), &[], &[])?.is_some());
+    assert!(cache.greedy_for(key(3), &[], &[])?.is_some());
+    assert!(cache.is_empty());
+    Ok(())
 }
