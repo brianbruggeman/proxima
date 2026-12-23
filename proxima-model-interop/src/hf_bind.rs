@@ -150,36 +150,42 @@ pub fn bind_safetensors_program_views<'manifest, 'file>(
     runtime_inputs: &[String],
 ) -> Result<Vec<SafetensorsTensorView<'manifest, 'file>>, InteropError> {
     let mut views = Vec::new();
-    let stacks = visit_program_views(
+    visit_program_views(
         &[], (manifest, file_bytes, data_start), program, binding, runtime_inputs,
-        |view| {
-            views.push(view);
-            Ok(())
+        |item| match item {
+            ProgramView::Tensor(view) => {
+                views.push(view);
+                Ok(())
+            }
+            ProgramView::Stack(leaf, shape) => {
+                moe_stack_source(manifest, binding, leaf, shape)?;
+                Err(InteropError::SafetensorsBindingUnsupported {
+                    leaf: leaf.into(),
+                    feature: "gathered role".into(),
+                })
+            }
         },
     )?;
-    match stacks.first() {
-        None => Ok(views),
-        Some((leaf, shape)) => {
-            moe_stack_source(manifest, binding, leaf, shape)?;
-            Err(InteropError::SafetensorsBindingUnsupported {
-                leaf: leaf.clone(),
-                feature: "gathered role".into(),
-            })
-        }
-    }
+    Ok(views)
 }
 
-type ExpertStackLeaf = (String, Vec<Extent>);
+/// Deliver expert metadata in program order while its source remains borrowed.
+// Each event is consumed synchronously and never queued. Boxing the inline
+// view would add a heap allocation for every ordinary tensor.
+#[allow(clippy::large_enum_variant)]
+enum ProgramView<'manifest, 'file, 'program> {
+    Tensor(SafetensorsTensorView<'manifest, 'file>),
+    Stack(&'program str, &'program [Extent]),
+}
 
-fn visit_program_views<'manifest, 'file>(
+fn visit_program_views<'manifest, 'file, 'program>(
     shards: &[HfShard<'file>],
     (manifest, file_bytes, data_start): (&'manifest Manifest, &'file [u8], u64),
-    program: &[Op],
+    program: &'program [Op],
     binding: &BindingProfile,
     runtime_inputs: &[String],
-    mut visit: impl FnMut(SafetensorsTensorView<'manifest, 'file>) -> Result<(), InteropError>,
-) -> Result<Vec<ExpertStackLeaf>, InteropError> {
-    let mut stacks = Vec::new();
+    mut visit: impl FnMut(ProgramView<'manifest, 'file, 'program>) -> Result<(), InteropError>,
+) -> Result<(), InteropError> {
     let consumers = consumers_of(program);
     let runtime_inputs: BTreeSet<&str> = runtime_inputs.iter().map(String::as_str).collect();
     let mut bound = BTreeSet::new();
@@ -209,7 +215,7 @@ fn visit_program_views<'manifest, 'file>(
                     feature: "gathered role".into(),
                 });
             }
-            stacks.push((leaf.clone(), shape.clone()));
+            visit(ProgramView::Stack(leaf, shape))?;
             continue;
         }
         if !ranges_validated {
@@ -221,12 +227,13 @@ fn visit_program_views<'manifest, 'file>(
         let gate = affine_gate::ReadGate { manifest, file_bytes, data_start, shards };
         let request = affine_gate::Request { leaf, shape, role, entry, part };
         use proxima_primitives::pipe::Pipe;
-        visit(proxima_primitives::driver::block_on(gate.call(request))?)?;
+        let view = proxima_primitives::driver::block_on(gate.call(request))?;
+        visit(ProgramView::Tensor(view))?;
     }
 
     // Directory extras are supplied by the model header.
     if !shards.is_empty() {
-        return Ok(stacks);
+        return Ok(());
     }
     for name in &binding.extra {
         if bound.insert(name.as_str()) {
@@ -247,7 +254,7 @@ fn visit_program_views<'manifest, 'file>(
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            visit(validated_view(
+            visit(ProgramView::Tensor(validated_view(
                 file_bytes,
                 data_start,
                 name,
@@ -255,10 +262,10 @@ fn visit_program_views<'manifest, 'file>(
                 Role::Native,
                 entry,
                 None,
-            )?)?;
+            )?))?;
         }
     }
-    Ok(stacks)
+    Ok(())
 }
 
 /// Binds safetensors by walking the same lowered program leaves as the GGUF
@@ -332,14 +339,14 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
     weights.resident_bytes = file_bytes.len();
     let started = std::time::Instant::now();
     let mut tally = RecodeTally::default();
-    let filled = (|| {
-        let stacks = visit_program_views(
-            shards,
-            (manifest, file_bytes, data_start),
-            program,
-            binding,
-            runtime_inputs,
-            |view| {
+    let filled = visit_program_views(
+        shards,
+        (manifest, file_bytes, data_start),
+        program,
+        binding,
+        runtime_inputs,
+        |item| match item {
+            ProgramView::Tensor(view) => {
                 if reuse.adopt_into(view.leaf.as_str(), &mut weights) {
                     return Ok(());
                 }
@@ -347,24 +354,17 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
                 bind_safetensors_leaf(manifest, file_bytes, data_start, binding, &view, &mut weights)?;
                 tally.note_leaf(view.leaf.as_str(), view.bytes.len(), &weights, before);
                 Ok(())
-            },
-        )?;
-        for (leaf, shape) in &stacks {
-            if reuse.adopt_into(leaf, &mut weights) {
-                continue;
             }
-            bind_safetensors_expert_stack(
-                manifest,
-                file_bytes,
-                data_start,
-                binding,
-                leaf,
-                shape,
-                &mut weights,
-            )?;
-        }
-        Ok(())
-    })();
+            ProgramView::Stack(leaf, shape) => {
+                if reuse.adopt_into(leaf, &mut weights) {
+                    return Ok(());
+                }
+                bind_safetensors_expert_stack(
+                    manifest, file_bytes, data_start, binding, leaf, shape, &mut weights,
+                )
+            }
+        },
+    );
     match filled {
         Ok(()) => {
             emit_bind_materialized(&tally, started.elapsed().as_micros());
@@ -448,7 +448,7 @@ fn routed_expert_count(leaf: &str, shape: &[Extent]) -> Option<u32> {
     }
 }
 
-/// `(stored name, part, of)` of the first alias of `binding` whose source the
+/// `(stored entry, part, of)` of the first alias of `binding` whose source the
 /// checkpoint's `manifest` stores, for a routed leaf: a rename is part 0 of 1,
 /// a part alias cuts `part` of `of` row groups. A profile none of whose
 /// sources the checkpoint stores (every dense profile) refuses with

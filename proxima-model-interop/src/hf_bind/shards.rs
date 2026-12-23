@@ -129,17 +129,19 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
         }
         for (manifest, bytes, start) in self.shards {
             super::validate_safetensors_data_ranges(manifest, bytes, *start)?;
-            let stacks = super::visit_program_views(
+            super::visit_program_views(
                 self.shards,
                 (manifest, bytes, *start),
                 program,
                 binding,
                 &[],
-                |_| Ok(()),
+                |item| {
+                    if let super::ProgramView::Stack(leaf, shape) = item {
+                        super::moe_stack_source(manifest, binding, leaf, shape)?;
+                    }
+                    Ok(())
+                },
             )?;
-            for (leaf, shape) in stacks {
-                super::moe_stack_source(manifest, binding, &leaf, &shape)?;
-            }
         }
         Ok((
             ValidatedConfig {
