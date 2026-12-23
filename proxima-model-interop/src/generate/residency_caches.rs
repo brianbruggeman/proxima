@@ -3253,6 +3253,7 @@ pub(super) fn push_kv_named_blocks<'call>(
 /// angle (`start_position`, not 0 -- a generated token's position is
 /// `cached_len`, never the start of the sequence), plus the
 /// reduce-broadcast `eps` vector sized to match.
+#[derive(Default)]
 pub(crate) struct PositionInputs {
     pub(super) ids_i32: Vec<i32>,
     pub(crate) epsilon: Vec<f32>,
@@ -3297,44 +3298,132 @@ pub(crate) fn build_position_inputs(
     rope_freqs: Option<&[f32]>,
     scaling: RopeScaling,
 ) -> PositionInputs {
-    let new_count = new_ids.len();
-    let pairs = head_dim as usize / 2;
-    let ids_i32: Vec<i32> = new_ids.iter().map(|&id| id as i32).collect();
-    let epsilon = alloc::vec![rms_epsilon; new_count];
-    let inv_frequencies = scaling.inv_frequencies(head_dim, rope_freq_base);
-    let attention_factor = scaling.attention_factor();
+    let plan = PositionPlan::new(head_dim, rope_freq_base, rms_epsilon, scaling);
+    let mut inputs = PositionInputs::default();
+    plan.batch(new_ids, &[], start_position, rope_freqs)
+        .fill(&mut inputs);
+    inputs
+}
 
-    let mut cos = alloc::vec![1.0f32; new_count * pairs];
-    let mut sin = alloc::vec![0.0f32; new_count * pairs];
-    let theta_scale = rope_freq_base.powf(-2.0f32 / f32_from_u32(head_dim));
-    for offset in 0..new_count {
-        let position = (start_position + offset) as f32;
-        let mut iterated_theta = position;
-        for pair_index in 0..head_dim / 2 {
-            // Qwen3.6 text positions use three MRoPE sections (11, 11, 10
-            // pairs). Each section restarts its local frequency index; the
-            // graph still consumes one flat table, so only angle generation
-            // changes here.
-            let pair = pair_index as usize;
-            let mut theta = match &inv_frequencies {
-                Some(frequencies) => position * frequencies[pair],
-                None => iterated_theta,
-            };
-            if let Some(factor) = rope_freqs.and_then(|freqs| freqs.get(pair)) {
-                theta /= factor;
-            }
-            let (cos_value, sin_value) = rope_cos_sin(theta, attention_factor);
-            cos[offset * pairs + pair] = cos_value;
-            sin[offset * pairs + pair] = sin_value;
-            iterated_theta *= theta_scale;
+/// Invariants shared across prefill, verification and single-row decode.
+pub(super) struct PositionPlan {
+    pairs: usize,
+    theta_scale: f32,
+    rms_epsilon: f32,
+    inv_frequencies: Option<Vec<f32>>,
+    attention_factor: f32,
+}
+
+impl PositionPlan {
+    pub(super) fn new(head_dim: u32, base: f32, rms_epsilon: f32, scaling: RopeScaling) -> Self {
+        Self {
+            pairs: head_dim as usize / 2,
+            theta_scale: base.powf(-2.0f32 / f32_from_u32(head_dim)),
+            rms_epsilon,
+            inv_frequencies: scaling.inv_frequencies(head_dim, base),
+            attention_factor: scaling.attention_factor(),
         }
     }
 
-    PositionInputs {
-        ids_i32,
-        epsilon,
-        cos,
-        sin,
+    pub(super) fn batch<'a>(
+        &'a self,
+        ids: &'a [u32],
+        draft: &'a [u32],
+        start: usize,
+        factors: Option<&'a [f32]>,
+    ) -> PositionBatch<'a> {
+        PositionBatch {
+            plan: self,
+            ids,
+            draft,
+            start,
+            factors,
+        }
+    }
+}
+
+pub(super) struct PositionBatch<'a> {
+    plan: &'a PositionPlan,
+    ids: &'a [u32],
+    draft: &'a [u32],
+    start: usize,
+    factors: Option<&'a [f32]>,
+}
+
+impl<'a> Pipe for PositionBatch<'a> {
+    type In = &'a mut PositionInputs;
+    type Out = ();
+    type Err = core::convert::Infallible;
+
+    fn call(&self, inputs: Self::In) -> impl core::future::Future<Output = Result<(), Self::Err>> {
+        self.fill(inputs);
+        core::future::ready(Ok(()))
+    }
+}
+
+#[test]
+fn position_inputs_reuse_storage_across_split_and_shortened_batches() {
+    let plan = PositionPlan::new(4, 100., 0.125, RopeScaling::Linear { factor: 2. });
+    let mut inputs = PositionInputs::default();
+    let storage = |v: &PositionInputs| {
+        (
+            v.ids_i32.as_ptr(),
+            v.epsilon.as_ptr(),
+            v.cos.as_ptr(),
+            v.sin.as_ptr(),
+        )
+    };
+    let Ok(()) =
+        proxima_primitives::block_on(plan.batch(&[7], &[8, 9], 4, Some(&[2.])).call(&mut inputs));
+    let original = storage(&inputs);
+    assert_eq!(inputs.ids_i32, [7, 8, 9]);
+    assert_eq!(inputs.epsilon, [0.125; 3]);
+    assert_eq!(inputs.cos.len(), 6);
+    assert_eq!((inputs.cos[0], inputs.sin[0]), rope_cos_sin(1., 1.));
+    assert_eq!((inputs.cos[4], inputs.sin[4]), rope_cos_sin(1.5, 1.));
+    let Ok(()) = proxima_primitives::block_on(plan.batch(&[42], &[], 0, None).call(&mut inputs));
+    assert_eq!(storage(&inputs), original);
+    assert_eq!(inputs.ids_i32, [42]);
+    assert_eq!(inputs.epsilon, [0.125]);
+    assert_eq!(inputs.cos, [1., 1.]);
+    assert_eq!(inputs.sin, [0., 0.]);
+}
+
+impl PositionBatch<'_> {
+    fn fill(&self, inputs: &mut PositionInputs) {
+        let PositionInputs {
+            ids_i32,
+            epsilon,
+            cos,
+            sin,
+        } = inputs;
+        let rows = self.ids.len() + self.draft.len();
+        ids_i32.clear();
+        ids_i32.reserve(rows);
+        ids_i32.extend(self.ids.iter().chain(self.draft).map(|&id| id as i32));
+        epsilon.clear();
+        epsilon.resize(rows, self.plan.rms_epsilon);
+        cos.clear();
+        sin.clear();
+        cos.reserve(rows * self.plan.pairs);
+        sin.reserve(rows * self.plan.pairs);
+        for offset in 0..rows {
+            let position = (self.start + offset) as f32;
+            let mut iterated_theta = position;
+            for pair in 0..self.plan.pairs {
+                let mut theta = match &self.plan.inv_frequencies {
+                    Some(frequencies) => position * frequencies[pair],
+                    None => iterated_theta,
+                };
+                if let Some(factor) = self.factors.and_then(|freqs| freqs.get(pair)) {
+                    theta /= factor;
+                }
+                let (c, s) = rope_cos_sin(theta, self.plan.attention_factor);
+                cos.push(c);
+                sin.push(s);
+                iterated_theta *= self.plan.theta_scale;
+            }
+        }
     }
 }
 

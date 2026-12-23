@@ -3294,9 +3294,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // allocation across the whole decode, per each drafter's own doc on
         // the reuse contract.
         let mut speculative_draft: Vec<u32> = Vec::new();
-        // The verifier needs one contiguous input including the sampled ID.
-        // Keep its capacity across both accepted and rejected drafts.
-        let mut speculative_ids = Vec::new();
+        let position_plan = PositionPlan::new(
+            self.architecture.head_dim,
+            self.architecture.rope_freq_base,
+            self.architecture.rms_epsilon,
+            self.effective_rope_scaling(serving_config),
+        );
+        let mut inputs = PositionInputs::default();
         let mut recurrent_verify_programs: BTreeMap<usize, (ForwardProgram, u64)> = BTreeMap::new();
         // the last verify step's evaluation, kept by ownership so a stop inside
         // its accepted span can resume each recurrent layer from an earlier row
@@ -3524,22 +3528,22 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     speculative_draft.clear();
                 }
                 let speculative_step = !speculative_draft.is_empty();
-                speculative_ids.clear();
-                if let Some(sampled) = decoding_from.filter(|_| speculative_step) {
-                    speculative_ids.push(sampled);
-                    speculative_ids.extend_from_slice(&speculative_draft);
-                }
+                let verify_width = if speculative_step {
+                    1 + speculative_draft.len()
+                } else {
+                    0
+                };
                 if speculative_step
                     && let Some(decode_descriptor) = self.recurrent_speculative_verify.as_ref()
                     && let alloc::collections::btree_map::Entry::Vacant(entry) =
-                        recurrent_verify_programs.entry(speculative_ids.len())
+                        recurrent_verify_programs.entry(verify_width)
                 {
                     let verify = decode_descriptor
-                        .verify_at_width(speculative_ids.len() as u32)
+                        .verify_at_width(verify_width as u32)
                         .ok_or_else(|| {
                             InteropError::UnsupportedServingConfig(alloc::format!(
                                 "the recurrent descriptor stopped arming verify at width {}",
-                                speculative_ids.len()
+                                verify_width
                             ))
                         })?;
                     let forward = build_forward(&verify)?;
@@ -3547,7 +3551,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     entry.insert((forward, forward_hash));
                 }
                 let (recurrent_verify, recurrent_verify_hash) = recurrent_verify_programs
-                    .get(&speculative_ids.len())
+                    .get(&verify_width)
                     .filter(|_| speculative_step)
                     .map_or((None, 0), |(forward, hash)| (Some(forward), *hash));
                 if speculative_step {
@@ -3633,7 +3637,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 let mut token_id: u32 = 0;
                 for batch_index in 0..batch_count {
                     let ids_for_step: &[u32] = if speculative_step {
-                        speculative_ids.as_slice()
+                        decoding_from.as_slice()
                     } else if one_evaluation_prefill {
                         let (offset, width) = one_evaluation_chunks[batch_index];
                         &next_ids[offset..offset + width]
@@ -3647,6 +3651,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     } else {
                         next_ids
                     };
+                    let new_count = ids_for_step.len() + verified_draft.len();
                     // A SHARED borrow of the precomputed alt program(s)
                     // (`one_evaluation_prefill_programs`, built once before
                     // this closure, one per distinct chunk width -- never
@@ -3699,7 +3704,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     } else if let Some((program, _logits_root, layer_roots)) = self
                         .prefill_row_cut_program
                         .as_ref()
-                        .filter(|_| ids_for_step.len() > 1)
+                        .filter(|_| new_count > 1)
                     {
                         // a multi-row call computes one row after the last
                         // cache-writing layer; decode (one row) never takes
@@ -3780,7 +3785,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     } else if let Some((_program, logits_root, _layer_roots)) = self
                         .prefill_row_cut_program
                         .as_ref()
-                        .filter(|_| ids_for_step.len() > 1)
+                        .filter(|_| new_count > 1)
                     {
                         *logits_root
                     } else {
@@ -3792,7 +3797,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(feature = "instrument")]
                     let step_started = read_ticks();
 
-                    let new_count = ids_for_step.len();
                     let host_timing = std::env::var_os("PROXIMA_CUDA_HOST_TIMING").is_some();
                     let step_prep_started = std::time::Instant::now();
                     let post_eval_gap_ms = previous_eval_done.map_or(0.0, |done| {
@@ -3806,15 +3810,15 @@ not read this cache format; only the single-row decode kernel reads it from the 
 
                     #[cfg(feature = "instrument")]
                     let build_position_inputs_started = read_ticks();
-                    let inputs = build_position_inputs(
-                        ids_for_step,
-                        cached_len,
-                        self.architecture.head_dim,
-                        self.architecture.rope_freq_base,
-                        self.architecture.rms_epsilon,
-                        rope_freq_factors(&self.weights),
-                        self.effective_rope_scaling(serving_config),
-                    );
+                    let Ok(()) = position_plan
+                        .batch(
+                            ids_for_step,
+                            verified_draft,
+                            cached_len,
+                            rope_freq_factors(&self.weights),
+                        )
+                        .call(&mut inputs)
+                        .await;
                     #[cfg(feature = "instrument")]
                     let build_position_inputs_ticks = elapsed_ticks(build_position_inputs_started);
 
