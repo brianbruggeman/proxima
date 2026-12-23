@@ -2094,28 +2094,25 @@ impl Plan {
     }
 }
 
-/// [`arena_placement`]'s own `retires` argument, filtered so a
-/// [`Plan::resident_nodes`] member (a checkpoint weight OR a
-/// [`Plan::mark_plan_time_constants_resident`] leaf) never has its
-/// `BufferArena` slot handed back to a later position -- [`build_buffer_arena`]
-/// is built exactly once, before `mark_resident`/`mark_plan_time_constants_resident`
-/// ever narrow which nodes must outlive the call that wrote them, so this
-/// filter is the one point downstream of both that actually enforces it. A
-/// plan with no resident node (today's default) allocates nothing extra: the
-/// filter still walks `retires`, but every `contains` check is a `BTreeSet`
-/// miss and the resulting `Vec` is byte-identical to the input.
-pub(super) fn resident_pinned_retires(plan: &Plan) -> Vec<Vec<NodeId>> {
-    plan.prepared
-        .retires
-        .iter()
-        .map(|retired| {
-            retired
-                .iter()
-                .copied()
-                .filter(|node| !plan.resident_nodes.contains(node))
-                .collect()
-        })
-        .collect()
+/// Stream a position's releases while keeping resident slots live for the plan.
+#[cfg(feature = "metal-plan-stable-buffers")]
+pub(super) fn resident_pinned_retires<'a>(
+    retired: &'a [NodeId],
+    resident: &'a BTreeSet<NodeId>,
+) -> impl Iterator<Item = &'a NodeId> {
+    retired.iter().filter(move |node| !resident.contains(*node))
+}
+
+#[cfg(all(test, feature = "metal-plan-stable-buffers"))]
+#[test]
+fn retirement_keeps_residents_and_borrows_the_remaining_ids_in_order() {
+    let row = [NodeId(9), NodeId(1), NodeId(7), NodeId(4)];
+    let pinned = BTreeSet::from([row[1], row[3]]);
+    let mut released = resident_pinned_retires(&row, &pinned);
+    assert!(released.next().is_some_and(|id| core::ptr::eq(id, &row[0])));
+    assert!(released.next().is_some_and(|id| core::ptr::eq(id, &row[2])));
+    assert!(released.next().is_none());
+    assert!(resident_pinned_retires(&row, &BTreeSet::new()).eq(row.iter()));
 }
 
 /// The name [`Plan::mark_resident`] proved this node's block input is bound

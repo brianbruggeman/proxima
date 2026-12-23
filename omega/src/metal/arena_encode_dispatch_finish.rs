@@ -260,7 +260,7 @@ pub(super) fn arena_allocations(
         });
         found.scratch.push(scratch);
         released.extend(scratch);
-        for retired in &retires[position] {
+        for retired in resident_pinned_retires(&retires[position], resident_nodes) {
             debug_assert!(
                 !outputs.contains(retired),
                 "node_retirement must never retire an effective output"
@@ -370,7 +370,6 @@ fn group_starts(group_of: &[usize]) -> Vec<bool> {
 pub(super) fn build_buffer_arena(
     device: &ProtocolObject<dyn MTLDevice>,
     plan: &Plan,
-    retires: &[Vec<NodeId>],
     is_placed: impl Fn(NodeId) -> bool,
 ) -> Result<BufferArena, MetalError> {
     let resolved = plan.prepared.resolved.as_slice();
@@ -402,7 +401,7 @@ pub(super) fn build_buffer_arena(
         .map_or(0, |limits| limits.splits_max);
     let mut found = arena_allocations(
         resolved,
-        retires,
+        &plan.prepared.retires,
         &outputs,
         &plan.resident_nodes,
         is_placed,
@@ -699,8 +698,7 @@ pub(super) fn arena_placement(
 ) -> Result<Option<(&MetalBuffer, usize)>, MetalError> {
     if plan.arena.get().is_none() {
         let (device, _queue) = device_and_queue()?;
-        let pinned_retires = resident_pinned_retires(plan);
-        let arena = build_buffer_arena(&device, plan, &pinned_retires, is_placed)?;
+        let arena = build_buffer_arena(&device, plan, is_placed)?;
         // a fresh, still-empty `OnceCell` can only fail to accept this set
         // if another call already raced it in -- impossible here since
         // `plan` is `&Plan`, never shared across a concurrent write.
