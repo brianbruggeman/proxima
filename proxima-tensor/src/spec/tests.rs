@@ -23411,6 +23411,15 @@ mod hyper_connection_descriptor {
         });
 
         let lowered = build_forward(&descriptor).expect("the routed engine lowers streams");
+        let norm = lowered.program.iter().find_map(|op| match op {
+            Op::Input { name: Some(name), shape, .. }
+                if name.as_bytes() == b"output_hc_norm.weight" => Some(shape.as_slice()),
+            _ => None,
+        });
+        assert_eq!(
+            norm,
+            Some([Extent::Static(4), Extent::Static(descriptor.embedding)].as_slice())
+        );
 
         assert!(
             lowered.hidden.is_some(),

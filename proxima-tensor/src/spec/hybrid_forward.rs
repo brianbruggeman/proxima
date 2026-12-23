@@ -1155,7 +1155,7 @@ fn hyper_connection_weight_leaves(
     let norm = input_leaf(
         program,
         geometry.dtype,
-        alloc::vec![Extent::Static(embedding), Extent::Static(streams)],
+        alloc::vec![Extent::Static(streams), Extent::Static(embedding)],
         names.0,
     );
     let down = input_leaf(
@@ -1198,7 +1198,7 @@ fn hyper_connection_layer_mix(
         geometry,
         geometry.streams,
     );
-    let (mixed, inject) = append_hyper_connection_mix(
+    let (mixed, inject) = append_stream_major_mix(
         program,
         residual,
         geometry.inv_dim,
@@ -1291,7 +1291,7 @@ fn ngram_stage_leaves(
         weight(
             program,
             name,
-            alloc::vec![Extent::Static(embedding), Extent::Static(streams)],
+            alloc::vec![Extent::Static(streams), Extent::Static(embedding)],
         )
     };
     NgramStageLeaves {
@@ -1651,7 +1651,7 @@ fn hyper_connection_head(
         geometry,
         0,
     );
-    let (mixed, _) = append_hyper_connection_mix(
+    let (mixed, _) = append_stream_major_mix(
         program,
         residual,
         geometry.inv_dim,

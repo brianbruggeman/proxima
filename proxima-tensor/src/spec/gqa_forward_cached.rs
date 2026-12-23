@@ -1119,6 +1119,44 @@ pub fn append_hyper_connection_mix(
     inject_rows: u32,
     dtype: DType,
 ) -> Result<(NodeId, Option<NodeId>), TensorError> {
+    // Keep the public builder's [embedding, streams] argument order.
+    // Pointwise checkpoint leaves already have contiguous embedding lanes.
+    let native = elementwise(program, dtype, ScalarOp::Identity, &[(w_norm, "ih->hi")])?;
+    append_stream_major_mix(
+        program,
+        x,
+        inv_dim,
+        eps,
+        inv_hc,
+        one,
+        native,
+        w_down_inject,
+        w_up,
+        streams,
+        embedding,
+        rank,
+        inject_rows,
+        dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_stream_major_mix(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    inv_hc: NodeId,
+    one: NodeId,
+    w_norm: NodeId,
+    w_down_inject: NodeId,
+    w_up: NodeId,
+    streams: u32,
+    embedding: u32,
+    rank: u32,
+    inject_rows: u32,
+    dtype: DType,
+) -> Result<(NodeId, Option<NodeId>), TensorError> {
     let xn = hyper_connection_norm(program, x, inv_dim, eps, w_norm, dtype)?;
     let product = hyper_connection_down(program, xn, w_down_inject, streams, embedding, dtype)?;
     let fused = hyper_connection_stream_contract(program, product, dtype)?;
@@ -1173,7 +1211,7 @@ pub(super) fn hyper_connection_norm(
         program,
         dtype,
         ScalarOp::Multiply,
-        &[(normed, "shi->shi"), (w_norm, "ih->shi")],
+        &[(normed, "shi->shi"), (w_norm, "hi->shi")],
     )
 }
 

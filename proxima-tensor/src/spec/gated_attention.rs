@@ -610,9 +610,7 @@ pub(super) mod hyper_connection_tests {
         let hidden = lowered.hidden.expect("the head mix is the hidden root");
         let logits = lowered.logits;
 
-        // every leaf gets seeded data in the program's row-major order; a
-        // stream weight keeps its flat ggml order for the reference beside the
-        // transposed copy the program binds.
+        // Projection matrices transpose for the program. Norms already have contiguous embedding lanes.
         let mut state = 0x9e37_79b9_7f4a_7c15;
         let mut named = Vec::new();
         let mut reference_weights = Vec::new();
@@ -640,7 +638,12 @@ pub(super) mod hyper_connection_tests {
                 if swap_layer0_inject && name == "blk.0.hc_attn_down_inject.weight" {
                     swap_inject_block(&mut data, rows, rank, streams);
                 }
-                named.push((name.clone(), transposed(&data, rows, columns)));
+                let bound = if name.ends_with("_norm.weight") {
+                    data
+                } else {
+                    transposed(&data, rows, columns)
+                };
+                named.push((name.clone(), bound));
             } else {
                 named.push((name.clone(), data));
             }
@@ -1066,9 +1069,6 @@ pub(super) mod hyper_connection_tests {
         let lowered = build_forward(&descriptor).expect("the staged routed hybrid lowers");
         let hidden = lowered.hidden.expect("the head mix is the hidden root");
 
-        // every leaf gets seeded data in the program's row-major order; a
-        // stream weight keeps its flat ggml order for the reference beside the
-        // transposed copy the program binds.
         let mut state = 0x9e37_79b9_7f4a_7c15;
         let mut named = Vec::new();
         let mut reference_weights = Vec::new();
@@ -1102,7 +1102,12 @@ pub(super) mod hyper_connection_tests {
                 reference_weights.push((name.clone(), data.clone()));
                 let rows = leaf_len(&shape[..1], &symbols);
                 let columns = leaf_len(&shape[1..], &symbols);
-                named.push((name.clone(), transposed(&data, rows, columns)));
+                let bound = if name.ends_with("_norm.weight") {
+                    data
+                } else {
+                    transposed(&data, rows, columns)
+                };
+                named.push((name.clone(), bound));
             } else {
                 named.push((name.clone(), data));
             }
@@ -1166,15 +1171,15 @@ pub(super) mod hyper_connection_tests {
                 .iter()
                 .map(|value| (*value).into())
                 .collect(),
-            norm_key: leaf("blk.1.ple_norm_key.weight")
+            norm_key: transposed(leaf("blk.1.ple_norm_key.weight"), embedding, streams)
                 .iter()
                 .map(|value| (*value).into())
                 .collect(),
-            norm_query: leaf("blk.1.ple_norm_query.weight")
+            norm_query: transposed(leaf("blk.1.ple_norm_query.weight"), embedding, streams)
                 .iter()
                 .map(|value| (*value).into())
                 .collect(),
-            norm_conv: leaf("blk.1.ple_norm_conv.weight")
+            norm_conv: transposed(leaf("blk.1.ple_norm_conv.weight"), embedding, streams)
                 .iter()
                 .map(|value| (*value).into())
                 .collect(),
