@@ -5812,7 +5812,6 @@ impl BackendRuntime {
             drop(released);
             Vec::new()
         };
-        let retained_key = shape.clone();
         let cache = if decode_shaped {
             &mut self.decode_plans
         } else {
@@ -5913,13 +5912,12 @@ impl BackendRuntime {
             }
             // the plan just run has built its arena, so its bytes are known
             // only now; it stays, whatever it costs, and older plans pay
-            drop(resident_plans::evict_to(
+            resident_plans::trim_after_use(
                 &mut self.placed_plans,
                 &mut self.placed_order,
                 budget,
-                Some(&retained_key),
                 resident_plans::plan_bytes,
-            ));
+            );
         }
         Ok(executed?)
     }

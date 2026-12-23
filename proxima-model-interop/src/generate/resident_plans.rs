@@ -556,24 +556,61 @@ pub(super) fn keep_kv_buffers(
 
 /// Marks `key` as the most recently used wide plan.
 pub(super) fn touch(order: &mut Vec<DecodePlanKey>, key: &DecodePlanKey) {
-    order.retain(|ordered| ordered != key);
-    order.push(key.clone());
+    if order.last() == Some(key) {
+        return;
+    }
+    if let Some(index) = order.iter().position(|ordered| ordered == key) {
+        order[index..].rotate_left(1);
+    } else {
+        order.push(key.clone());
+    }
 }
 
-/// The key to evict next: a plan with no recorded use first (it was inserted
-/// by a path that does not track recency), then the least recently used.
-/// `keep` is never chosen.
-fn least_recent<Entry>(
-    plans: &BTreeMap<DecodePlanKey, Entry>,
-    order: &[DecodePlanKey],
+/// Stream untracked plans first, then tracked plans in least-recent order.
+/// Only callers deferring destruction need storage for the released plans.
+fn release_to<Entry>(
+    plans: &mut BTreeMap<DecodePlanKey, Entry>,
+    order: &mut Vec<DecodePlanKey>,
+    budget: usize,
     keep: Option<&DecodePlanKey>,
-) -> Option<DecodePlanKey> {
-    let unordered = plans
-        .keys()
-        .find(|key| Some(*key) != keep && !order.contains(key));
-    unordered
-        .or_else(|| order.iter().find(|key| Some(*key) != keep))
-        .cloned()
+    bytes_of: impl Fn(&Entry) -> usize,
+    mut release: impl FnMut(Entry),
+) {
+    order.retain(|key| plans.contains_key(key));
+    let mut retained: usize = plans.values().map(&bytes_of).sum();
+    if retained <= budget {
+        return;
+    }
+    for (_, plan) in plans.extract_if(.., |key, _| Some(key) != keep && !order.contains(key)) {
+        retained = retained.saturating_sub(bytes_of(&plan));
+        release(plan);
+        if retained <= budget {
+            return;
+        }
+    }
+    while retained > budget {
+        let Some(index) = order.iter().position(|key| Some(key) != keep) else {
+            break;
+        };
+        if let Some(plan) = plans.remove(&order.remove(index)) {
+            retained = retained.saturating_sub(bytes_of(&plan));
+            release(plan);
+        }
+    }
+}
+
+/// Called after a successful retained lookup, which touched the current plan.
+/// Temporarily move its key out of the eviction queue without copying its roots.
+pub(super) fn trim_after_use<Entry>(
+    plans: &mut BTreeMap<DecodePlanKey, Entry>,
+    order: &mut Vec<DecodePlanKey>,
+    budget: usize,
+    bytes_of: impl Fn(&Entry) -> usize,
+) {
+    if let Some(current) = order.pop() {
+        release_to(plans, order, budget, Some(&current), bytes_of, drop);
+        order.push(current);
+    }
 }
 
 /// Removes plans, least recently used first, until what is left holds at most
@@ -586,20 +623,8 @@ pub(super) fn evict_to<Entry>(
     keep: Option<&DecodePlanKey>,
     bytes_of: impl Fn(&Entry) -> usize,
 ) -> Vec<Entry> {
-    order.retain(|key| plans.contains_key(key));
-    let mut retained: usize = plans.values().map(&bytes_of).sum();
     let mut evicted = Vec::new();
-    while retained > budget {
-        let Some(victim) = least_recent(plans, order, keep) else {
-            break;
-        };
-        let Some(plan) = plans.remove(&victim) else {
-            break;
-        };
-        retained = retained.saturating_sub(bytes_of(&plan));
-        order.retain(|key| key != &victim);
-        evicted.push(plan);
-    }
+    release_to(plans, order, budget, keep, bytes_of, |plan| evicted.push(plan));
     evicted
 }
 
@@ -796,6 +821,22 @@ mod tests {
             order,
             vec![key(512, 1024), key(64, 1024), key(970, 1024), key(8, 1024)]
         );
+    }
+
+    #[test]
+    fn promotion_and_trimming_preserve_the_current_root_storage() {
+        let current = key_with_codecs((None, None));
+        let older = key(8, 1024);
+        let mut plans = plans_of(&[(current.clone(), 512), (older.clone(), 128), (key(9, 1024), 64)]);
+        let mut order = vec![current.clone(), older];
+        let roots = order[0].2.as_ptr();
+        touch(&mut order, &current);
+        touch(&mut order, &current);
+        trim_after_use(&mut plans, &mut order, 0, bytes);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].2.as_ptr(), roots);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans.get(&current), Some(&512));
     }
 
     #[test]
