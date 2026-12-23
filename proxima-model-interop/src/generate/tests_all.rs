@@ -404,7 +404,7 @@ pub(super) mod tests {
                 &mut segment_cache,
                 &mut hits,
                 &mut misses,
-                (17, 1, 64, roots.clone(), epilogue_sources),
+                (17, 1, 64, roots.as_slice().into(), epilogue_sources),
                 || Ok::<_, super::InteropError>(expected),
             )
             .expect("segment plan resolves per switch value");
@@ -423,7 +423,7 @@ pub(super) mod tests {
             &mut cache,
             &mut hits,
             &mut misses,
-            (17, 1, 64, vec![NodeId(3)], false),
+            (17, 1, 64, [NodeId(3)].as_slice().into(), false),
             || Ok::<_, super::InteropError>(11_u32),
         )
         .expect("first segment shape resolves");
@@ -432,7 +432,7 @@ pub(super) mod tests {
             &mut cache,
             &mut hits,
             &mut misses,
-            (17, 1, 128, vec![NodeId(3)], false),
+            (17, 1, 128, [NodeId(3)].as_slice().into(), false),
             || Ok::<_, super::InteropError>(22_u32),
         )
         .expect("new KV bucket resolves independently");

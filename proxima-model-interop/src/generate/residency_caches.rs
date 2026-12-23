@@ -33,6 +33,48 @@ use proxima_tensor::bind::shapes_at;
 
 const KV_CACHE_INPUT_PREFIX: &str = "kv_cache.";
 
+/// Keep short, ordered output lists inside the plan key. Budget one word per
+/// scalar key field. Larger programs retain every output in an owned slice.
+#[cfg(feature = "gpu")]
+const INLINE_ROOTS: usize =
+    core::mem::size_of::<(usize, usize, usize, bool)>() / core::mem::size_of::<NodeId>();
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SegmentRoots {
+    Inline(arrayvec::ArrayVec<NodeId, INLINE_ROOTS>),
+    Wide(alloc::boxed::Box<[NodeId]>),
+}
+
+#[cfg(feature = "gpu")]
+impl From<&[NodeId]> for SegmentRoots {
+    fn from(roots: &[NodeId]) -> Self {
+        let mut inline = arrayvec::ArrayVec::new();
+        if inline.try_extend_from_slice(roots).is_ok() {
+            Self::Inline(inline)
+        } else {
+            Self::Wide(roots.into())
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
+fn segment_plan_cache_preserves_root_order_and_overflow() {
+    let mut roots = [NodeId(0); INLINE_ROOTS + 1];
+    let full = SegmentRoots::from(&roots[..INLINE_ROOTS]);
+    assert!(matches!(full, SegmentRoots::Inline(_)));
+    assert_ne!(full, SegmentRoots::from(&roots[..0]));
+    let wide = SegmentRoots::from(roots.as_slice());
+    assert!(matches!(wide, SegmentRoots::Wide(_)));
+    roots[INLINE_ROOTS] = NodeId(1);
+    assert_ne!(wide, SegmentRoots::from(roots.as_slice()));
+    roots.swap(0, INLINE_ROOTS);
+    let first = SegmentRoots::from(&roots[..INLINE_ROOTS]);
+    roots.swap(0, 1);
+    assert_ne!(first, SegmentRoots::from(&roots[..INLINE_ROOTS]));
+}
+
 /// Whether two plan keys differ at most in the KV length: same new-token count,
 /// outputs, epilogue sources and program.
 #[cfg(feature = "gpu")]
@@ -3870,7 +3912,7 @@ pub struct BackendRuntime {
     /// programs reuse node IDs across layers, so this cache is keyed by the
     /// partition's address and shape rather than the ordinary decode key.
     pub(super) segment_plans:
-        alloc::collections::BTreeMap<(usize, usize, usize, Vec<NodeId>, bool), Plan>,
+        alloc::collections::BTreeMap<(usize, usize, usize, SegmentRoots, bool), Plan>,
     /// `ServingConfig::math_mode`, read once at construction and narrowed
     /// into every freshly-built [`Plan`] below (`set_math_mode`'s own call
     /// sites) -- a plan-cache hit reuses a `Plan` already carrying it, same
@@ -3918,7 +3960,7 @@ pub struct BackendRuntime {
     pub(super) placed_plans: resident_plans::DecodePlans,
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(super) placed_segment_plans:
-        alloc::collections::BTreeMap<(usize, usize, usize, Vec<NodeId>, bool), omega::metal::Plan>,
+        alloc::collections::BTreeMap<(usize, usize, usize, SegmentRoots, bool), omega::metal::Plan>,
     /// The keys of [`Self::placed_plans`] in the order they were last used,
     /// least recent first; [`resident_plans::evict_to`] reads it to decide
     /// which prompt-width plan leaves when the byte budget is passed. A key
@@ -5199,7 +5241,7 @@ impl BackendRuntime {
             program_key,
             new_count,
             kv_bound_extent,
-            outputs.to_vec(),
+            outputs.into(),
             self.numeric_policy.epilogue_sources,
         );
         #[cfg(feature = "cuda")]
@@ -5408,7 +5450,7 @@ impl BackendRuntime {
                 program_key,
                 new_count,
                 kv_bound_extent,
-                profile_outputs.clone(),
+                profile_outputs.as_slice().into(),
                 self.numeric_policy.epilogue_sources,
             ),
             || {
@@ -5554,7 +5596,7 @@ impl BackendRuntime {
                 program_key,
                 new_count,
                 kv_bound_extent,
-                outputs.to_vec(),
+                outputs.into(),
                 self.numeric_policy.epilogue_sources,
             ),
             || {
@@ -5633,7 +5675,7 @@ impl BackendRuntime {
             program.as_ptr() as usize,
             symbols.first().copied().unwrap_or_default() as usize,
             symbols.get(1).copied().unwrap_or_default() as usize,
-            outputs.to_vec(),
+            outputs.into(),
             self.numeric_policy.epilogue_sources,
         );
         let numerics = PlanNumerics {
@@ -6527,12 +6569,12 @@ impl BackendRuntime {
 
     pub(super) fn resolve_segment_plan<'cache, PlanType>(
         cache: &'cache mut alloc::collections::BTreeMap<
-            (usize, usize, usize, Vec<NodeId>, bool),
+            (usize, usize, usize, SegmentRoots, bool),
             PlanType,
         >,
         plan_hits: &mut usize,
         plan_misses: &mut usize,
-        shape: (usize, usize, usize, Vec<NodeId>, bool),
+        shape: (usize, usize, usize, SegmentRoots, bool),
         build: impl FnOnce() -> Result<PlanType, InteropError>,
     ) -> Result<&'cache mut PlanType, InteropError> {
         use alloc::collections::btree_map::Entry;
