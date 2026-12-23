@@ -2127,9 +2127,11 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
         )?,
         numeric_policy,
     );
-    // Dense and padded results can share input addressing but emit different stores.
-    if let Some(axis) = crate::lowering::flat_store_axis(resolved) {
-        identity.push_str(&format!("_flatstore{axis}"));
+    use core::fmt::Write as _;
+    if let Some(axis) = crate::lowering::flat_feature_axis(resolved) {
+        let _ = write!(identity, "_flat_feature{axis}");
+    } else if let Some(axis) = crate::lowering::flat_store_axis(resolved) {
+        let _ = write!(identity, "_flatstore{axis}");
     }
     // the flash QK operand changes the rendered source, so it keys the pipeline as it does the entry name
     #[cfg(feature = "metal-attn-split-rows")]

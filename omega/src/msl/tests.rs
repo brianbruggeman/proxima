@@ -126,6 +126,99 @@ fn packed_store_folds_only_contiguous_output_axes() {
     assert!(!source.contains(direct));
 }
 
+#[test]
+fn packed_features_preserve_token_axes_and_padded_fallback() {
+    use crate::fixture_format::reading_packed;
+    let mut program = Vec::new();
+    let mut input = |shape: &[u32]| {
+        append(
+            &mut program,
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape: shape.iter().copied().map(Extent::Static).collect(),
+                name: None,
+            },
+        )
+    };
+    let weight = input(&[8, 64, 512]);
+    let activation = input(&[3, 512]);
+    let bias = input(&[3, 8, 64]);
+    let product = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Multiply,
+            operands: vec![
+                (weight, IndexMap::Affine(map::projection(4, &[1, 2, 3]))),
+                (activation, IndexMap::Affine(map::projection(4, &[0, 3]))),
+            ],
+            name: None,
+        },
+    );
+    let result = append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: product,
+            in_map: IndexMap::Affine(map::projection(4, &[0, 1, 2, 3])),
+            out_map: IndexMap::Affine(map::projection(4, &[0, 1, 2])),
+            keep: Keep::Reduce,
+            name: None,
+        }),
+    );
+    let policy = NumericPolicy::llama_relaxed();
+    let shapes = infer(&program, &[]).expect("shapes");
+    let op = bind(&program, &shapes, &[result], policy)
+        .expect("bind")
+        .remove(0);
+    let codec = crate::lowering::Codec::Q4K;
+    let mut op = reading_packed(op, weight, codec);
+    lower(core::slice::from_mut(&mut op), policy, &executes());
+    assert_eq!(crate::lowering::flat_feature_axis(&op), Some(2), "{op:?}");
+    let direct = "feature_coord[q][2] = remaining;";
+    let knobs = EmitKnobs::default().with_tiled_gemm_disable(vec![codec]);
+    let kernel = emit_with_knobs(&op, policy, &knobs).expect("multi-row");
+    assert!(kernel.source.contains(direct), "{}", kernel.source);
+    let BoundOpKind::Reduce { out_layout, .. } = &mut op.kind else {
+        unreachable!()
+    };
+    out_layout.strides[1] += 1;
+    assert_eq!(crate::lowering::flat_feature_axis(&op), None);
+    let padded = emit_with_knobs(&op, policy, &knobs).expect("padded multi-row");
+    assert!(!padded.source.contains(direct));
+
+    let fused = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            operands: vec![
+                (result, IndexMap::Affine(map::projection(3, &[0, 1, 2]))),
+                (bias, IndexMap::Affine(map::projection(3, &[0, 1, 2]))),
+            ],
+            name: None,
+        },
+    );
+    let shapes = infer(&program, &[]).expect("fused shapes");
+    let op = bind(&program, &shapes, &[fused], policy)
+        .expect("fused bind")
+        .remove(0);
+    let mut op = reading_packed(op, weight, codec);
+    lower(core::slice::from_mut(&mut op), policy, &executes());
+    assert_eq!(crate::lowering::flat_feature_axis(&op), Some(2));
+    let kernel = emit_with_knobs(&op, policy, &knobs).expect("dense bias");
+    assert!(kernel.source.contains(direct));
+    let BoundOpKind::Reduce { epilogue_operands, .. } = &mut op.kind else {
+        unreachable!()
+    };
+    epilogue_operands[0].1.strides[1] += 1;
+    assert_eq!(crate::lowering::flat_feature_axis(&op), None);
+    let fallback = emit_with_knobs(&op, policy, &knobs).expect("padded bias");
+    assert!(!fallback.source.contains(direct));
+}
+
 fn terminal(program: &[Op]) -> NodeId {
     NodeId((program.len() - 1) as u32)
 }

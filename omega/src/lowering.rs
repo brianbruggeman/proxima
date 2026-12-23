@@ -1809,6 +1809,48 @@ pub(crate) fn is_plain_product_reduce(
     is_product_of(resolved.element_body(), weight as u16, other as u16)
 }
 
+/// Flatten a feature group only when every addressed view admits the same
+/// linear coordinate. Token coordinates keep their independent pitches.
+pub(crate) fn flat_feature_axis(op: &BoundOp) -> Option<u16> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        out_layout,
+        epilogue_operands,
+        epilogue_broadcast_axes,
+        out_scatter: None,
+        ..
+    } = &op.kind else {
+        return None;
+    };
+    let block = op.packed_row_block.as_ref()?;
+    let features = block.feature_axes.as_slice();
+    let start = block.token_axes.len();
+    if features.len() < 2
+        || packed_row_block_token_total(block, &op.extents) <= 1
+        || !epilogue_broadcast_axes.is_empty()
+        || output_axes.get(start..) != Some(features)
+    {
+        return None;
+    }
+    let axis = out_layout.flat_axis(features, &op.extents)?;
+    if op.operands().get(block.weight)?.1.flat_axis(features, &op.extents) != Some(axis) {
+        return None;
+    }
+    for (_, layout, lookup, _) in epilogue_operands {
+        if lookup.is_some() || layout.strides.len() != output_axes.len() {
+            return None;
+        }
+        let folded = proxima_tensor::bind::flat_coordinate(features, &op.extents, |i, _| {
+            layout.strides[start + i]
+        });
+        if folded != Some(axis) {
+            return None;
+        }
+    }
+    Some(axis)
+}
+
 /// A single token tile writes complete rows in dispatch order. The input
 /// may still need separate feature and route coordinates. A split writes
 /// partial results, so its store is not covered by the output layout.

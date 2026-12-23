@@ -846,7 +846,13 @@ pub(super) fn push_packed_row_multi_row_body(
     for dim in 0..rank {
         source.push_str(&format!("        feature_coord[q][{dim}] = 0;\n"));
     }
-    for (index_from_end, &dim) in feature_axes.iter().enumerate().rev() {
+    let flat_axis = crate::lowering::flat_feature_axis(resolved);
+    let addressed_features = flat_axis.as_ref().map_or(feature_axes.as_slice(), core::slice::from_ref);
+    for (index_from_end, &dim) in addressed_features.iter().enumerate().rev() {
+        if flat_axis.is_some() {
+            source.push_str(&format!("        feature_coord[q][{dim}] = remaining;\n"));
+            break;
+        }
         let full_index = token_axes.len() + index_from_end;
         source.push_str(&format!(
             "        feature_coord[q][{dim}] = remaining % u.output_extents[{full_index}]; remaining /= u.output_extents[{full_index}];\n"
@@ -860,7 +866,7 @@ pub(super) fn push_packed_row_multi_row_body(
             format!("u.operand_base[{weight}]")
         }
     ));
-    for &dim in feature_axes {
+    for &dim in addressed_features {
         source.push_str(&format!(
             "        wb += feature_coord[q][{dim}] * u.operand_strides[{weight}][{dim}];\n"
         ));
@@ -1552,19 +1558,14 @@ pub(super) fn packed_row_direct_grouped_axes(
     resolved: &BoundOp,
     output_axes: &[u16],
 ) -> Option<(usize, u16, usize, u16)> {
-    let mut found: Vec<(usize, u16)> = Vec::new();
-    for (index, &axis) in output_axes.iter().enumerate().rev() {
-        if resolved.extents[axis as usize] > 1 {
-            found.push((index, axis));
-            if found.len() > 2 {
-                return None;
-            }
-        }
-    }
-    let [(out_index, out_axis), (selected_index, selected_axis)] = found[..] else {
-        return None;
-    };
-    Some((selected_index, selected_axis, out_index, out_axis))
+    let mut varying = output_axes
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, axis)| resolved.extents[usize::from(axis)] > 1);
+    let (selected_index, selected_axis) = varying.next()?;
+    let (out_index, out_axis) = varying.next()?;
+    varying.next().is_none().then_some((selected_index, selected_axis, out_index, out_axis))
 }
 
 /// Renders `weight_base[q]`/`other_base[q]`/`coord_q_cache[q]` for one
