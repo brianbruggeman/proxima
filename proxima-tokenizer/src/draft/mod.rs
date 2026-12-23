@@ -41,6 +41,7 @@ use alloc::vec::Vec;
 
 use fastrand::Rng;
 
+pub mod byte_window;
 pub mod ngram_cache;
 pub mod ngram_map;
 pub mod ngram_mod;

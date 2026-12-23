@@ -282,3 +282,56 @@ fn drafter_zero_alloc_control_detects_a_deliberate_allocation() {
     );
     drop(boxed);
 }
+
+#[test]
+fn byte_window_streams_without_allocations() {
+    use proxima_primitives::{block_on, pipe::Pipe};
+    use proxima_tokenizer::{
+        Vocab,
+        draft::byte_window::{ByteWindow, WindowError},
+    };
+    let vocab = Vocab::new(
+        ["ab", "c", "!", "a", "bc", "?", "<0xF0>", "<0x90>"]
+            .map(String::from)
+            .into(),
+        &[],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let find = |history: &[u32], suffix: &[u32], scratch: &mut [u8]| {
+        block_on(
+            ByteWindow::<8> {
+                vocab: &vocab,
+                history,
+                suffix,
+            }
+            .call(scratch),
+        )
+    };
+    let mut scratch = [0; 3];
+    assert_eq!(find(&[0, 1, 2, 3], &[4], &mut scratch), Ok(Some(2)));
+    assert_eq!(find(&[0, 1, 2, 3, 4, 5, 3], &[4], &mut scratch), Ok(None));
+    assert_eq!(find(&[6, 7, 2, 6], &[7], &mut scratch[..2]), Ok(Some(2)));
+    assert_eq!(find(&[3], &[4], &mut [0; 4]), Ok(None));
+    assert_eq!(find(&[0, 1, 2], &[4], &mut scratch[..2]), Ok(Some(2)));
+    assert_eq!(find(&[0, 1, 2], &[3], &mut scratch[..1]), Ok(None));
+    assert_eq!(find(&[0, 1, 2], &[1], &mut []), Err(WindowError::Shape));
+    assert_eq!(
+        find(&[0, 1, 2], &[99], &mut scratch),
+        Err(WindowError::Draft)
+    );
+    assert_eq!(find(&[99], &[], &mut scratch), Err(WindowError::History));
+    let before = allocations();
+    for i in 0..ITERATIONS {
+        let history: &[u32] = if i % 2 == 0 {
+            &[0, 1, 2, 3]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 3]
+        };
+        let result = find(core::hint::black_box(history), &[4], &mut scratch);
+        assert_eq!(result, Ok((i % 2 == 0).then_some(2)));
+    }
+    assert_eq!(allocations(), before);
+}
