@@ -5766,7 +5766,7 @@ impl BackendRuntime {
             input_placements,
             output_placements,
         )?;
-        let shape = resident_plans::decode_plan_key(
+        let probe = resident_plans::probe(
             symbols,
             outputs,
             self.numeric_policy.epilogue_sources,
@@ -5785,7 +5785,7 @@ impl BackendRuntime {
             wavefront_schedule: self.wavefront_schedule,
             omega_runtime: self.omega_runtime.as_ref(),
         };
-        let decode_shaped = shape.0 == 1;
+        let decode_shaped = probe.0 == 1;
         let budget = self.resident_prefill_plan_bytes;
         // a decode lookup is the signal prefill is over: a prompt-width
         // plan's arena scales with the prompt (402 MB at 970 tokens), so only
@@ -5817,71 +5817,89 @@ impl BackendRuntime {
         } else {
             &mut self.placed_plans
         };
-        let near_plan = if self.plan_refit {
-            Self::take_widest_near_plan(cache, &shape, |key, wanted, _| {
-                resident_plans::admits_near_plan(key, wanted)
-            })
-        } else {
-            None
-        };
-        #[cfg(feature = "instrument")]
-        debug!(
-            new_count = shape.0 as u64,
-            kv_bound_extent = shape.1 as u64,
-            decode_shaped,
-            resident = cache.contains_key(&shape),
-            epilogue_sources = shape.3,
-            kv_binding = ?shape.4,
-            near_plan = near_plan.is_some(),
-            "decode_plan_lookup: a resident key hits, a near plan refits, anything else builds"
-        );
         let mut declined = None;
-        let build = || {
-            if let Some((near_key, mut near)) = near_plan {
-                match resident_plans::refit_near_plan(&mut near, &near_key, symbols)? {
-                    None => {
-                        self.plan_refits += 1;
-                        resident_plans::PLAN_REFITS.add(1, &[]);
-                        return Ok(near);
-                    }
-                    Some(standing) => declined = Some((standing, near)),
-                }
-            }
-            resident_plans::PLAN_BUILDS.add(1, &[]);
-            let plan = Self::build_placed_plan(
-                program,
-                symbols,
-                named,
-                outputs,
-                resident_names,
-                PlacedIo {
-                    input: input_placements,
-                    output: output_placements,
-                    encoded: &self.encoded_outputs,
-                },
-                &numerics,
-            )?;
-            refuse_narrow_cache_without_fused_reader(&plan, kv_codecs)?;
-            Ok(plan)
-        };
-        let plan = if decode_shaped {
-            Self::resolve_cached_plan(
-                &mut self.decode_plans,
-                &mut self.plan_hits,
-                &mut self.plan_misses,
-                shape,
-                build,
-            )?
+        let recent = resident_plans::recent_plan(cache, &self.placed_order, probe);
+        let plan = if let Some(plan) = recent {
+            #[cfg(feature = "instrument")]
+            debug!(
+                new_count = probe.0 as u64,
+                kv_bound_extent = probe.1 as u64,
+                decode_shaped,
+                resident = true,
+                epilogue_sources = probe.3,
+                kv_binding = ?probe.4,
+                near_plan = false,
+                "decode_plan_lookup: reused the last resident plan"
+            );
+            self.plan_hits += 1;
+            plan
         } else {
-            Self::resolve_retained_plan(
-                &mut self.placed_plans,
-                &mut self.placed_order,
-                &mut self.plan_hits,
-                &mut self.plan_misses,
-                shape,
-                budget,
-                build,
-            )?
+            let shape = resident_plans::own_key(probe);
+            let near_plan = if self.plan_refit {
+                Self::take_widest_near_plan(cache, &shape, |key, wanted, _| {
+                    resident_plans::admits_near_plan(key, wanted)
+                })
+            } else {
+                None
+            };
+            #[cfg(feature = "instrument")]
+            debug!(
+                new_count = shape.0 as u64,
+                kv_bound_extent = shape.1 as u64,
+                decode_shaped,
+                resident = cache.contains_key(&shape),
+                epilogue_sources = shape.3,
+                kv_binding = ?shape.4,
+                near_plan = near_plan.is_some(),
+                "decode_plan_lookup: a resident key hits, a near plan refits, anything else builds"
+            );
+            let build = || {
+                if let Some((near_key, mut near)) = near_plan {
+                    match resident_plans::refit_near_plan(&mut near, &near_key, symbols)? {
+                        None => {
+                            self.plan_refits += 1;
+                            resident_plans::PLAN_REFITS.add(1, &[]);
+                            return Ok(near);
+                        }
+                        Some(standing) => declined = Some((standing, near)),
+                    }
+                }
+                resident_plans::PLAN_BUILDS.add(1, &[]);
+                let plan = Self::build_placed_plan(
+                    program,
+                    symbols,
+                    named,
+                    outputs,
+                    resident_names,
+                    PlacedIo {
+                        input: input_placements,
+                        output: output_placements,
+                        encoded: &self.encoded_outputs,
+                    },
+                    &numerics,
+                )?;
+                refuse_narrow_cache_without_fused_reader(&plan, kv_codecs)?;
+                Ok(plan)
+            };
+            if decode_shaped {
+                Self::resolve_cached_plan(
+                    &mut self.decode_plans,
+                    &mut self.plan_hits,
+                    &mut self.plan_misses,
+                    shape,
+                    build,
+                )?
+            } else {
+                Self::resolve_retained_plan(
+                    &mut self.placed_plans,
+                    &mut self.placed_order,
+                    &mut self.plan_hits,
+                    &mut self.plan_misses,
+                    shape,
+                    budget,
+                    build,
+                )?
+            }
         };
         let executed = if let Some(expert_sources) = expert_sources {
             execute_plan_named_with_placements_and_expert_sources(

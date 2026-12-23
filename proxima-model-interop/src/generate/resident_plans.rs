@@ -104,19 +104,55 @@ pub(super) fn admits_near_plan(cached: &DecodePlanKey, wanted: &DecodePlanKey) -
 /// binding is part of the key because a plan built against f32 cached K/V and
 /// one built against binary16 bytes are different programs over the same
 /// shape: found by each other's key, the first would read binary16 as f32.
-pub(super) type DecodePlanKey = (usize, usize, Vec<NodeId>, bool, KvBinding);
+pub(super) type DecodePlanKey<Roots = Vec<NodeId>> = (usize, usize, Roots, bool, KvBinding);
 
 /// The key of the plan that `symbols`, `outputs`, the epilogue switch and the
 /// cached K/V `codecs` select.
 ///
 /// # Errors
 /// A codec outside the wire set has no tag, so no key can name its plan.
+#[cfg(any(test, feature = "instrument"))]
 pub(super) fn decode_plan_key(
     symbols: &[u64],
     outputs: &[NodeId],
     epilogue_sources: bool,
     codecs: (Option<crate::bind::Codec>, Option<crate::bind::Codec>),
 ) -> Result<DecodePlanKey, crate::error::InteropError> {
+    probe(symbols, outputs, epilogue_sources, codecs).map(own_key)
+}
+
+pub(super) fn own_key(
+    (rows, extent, outputs, epilogue, kv): DecodePlanKey<&[NodeId]>,
+) -> DecodePlanKey {
+    (rows, extent, outputs.to_vec(), epilogue, kv)
+}
+
+/// Probe the single decode entry or the most recently touched wide plan.
+/// A stale recency record falls through to ordinary resolution.
+pub(super) fn recent_plan<'a, Entry>(
+    cache: &'a mut BTreeMap<DecodePlanKey, Entry>,
+    order: &[DecodePlanKey],
+    wanted: DecodePlanKey<&[NodeId]>,
+) -> Option<&'a mut Entry> {
+    let matches = |key: &DecodePlanKey| {
+        (key.0, key.1, key.2.as_slice(), key.3, key.4) == wanted
+    };
+    if wanted.0 == 1 {
+        let entry = cache.first_entry()?;
+        if matches(entry.key()) {
+            return Some(entry.into_mut());
+        }
+        return None;
+    }
+    cache.get_mut(order.last().filter(|key| matches(key))?)
+}
+
+pub(super) fn probe<'a>(
+    symbols: &[u64],
+    outputs: &'a [NodeId],
+    epilogue_sources: bool,
+    codecs: (Option<crate::bind::Codec>, Option<crate::bind::Codec>),
+) -> Result<DecodePlanKey<&'a [NodeId]>, crate::error::InteropError> {
     let tag = |codec: Option<crate::bind::Codec>| {
         codec
             .map(|codec| {
@@ -131,7 +167,7 @@ pub(super) fn decode_plan_key(
     Ok((
         symbols[0] as usize,
         symbols[1] as usize,
-        outputs.to_vec(),
+        outputs,
         epilogue_sources,
         (tag(codecs.0)?, tag(codecs.1)?),
     ))
@@ -821,6 +857,26 @@ mod tests {
             order,
             vec![key(512, 1024), key(64, 1024), key(970, 1024), key(8, 1024)]
         );
+    }
+
+    #[test]
+    fn borrowed_lookup_requires_the_entire_key_and_a_live_entry() {
+        let roots = [NodeId(2), NodeId(3)];
+        for rows in [1, 8] {
+            let wanted = probe(&[rows, 512], &roots, false, (None, None)).unwrap();
+            let mut plans = plans_of(&[(own_key(wanted), 42)]);
+            let order = [own_key(wanted)];
+            assert_eq!(recent_plan(&mut plans, &order, wanted).copied(), Some(42));
+            let reversed = [roots[1], roots[0]];
+            let mut changed = wanted;
+            changed.2 = &reversed;
+            assert!(recent_plan(&mut plans, &order, changed).is_none());
+            changed = wanted;
+            changed.3 = true;
+            assert!(recent_plan(&mut plans, &order, changed).is_none());
+            plans.clear();
+            assert!(recent_plan(&mut plans, &order, wanted).is_none());
+        }
     }
 
     #[test]
