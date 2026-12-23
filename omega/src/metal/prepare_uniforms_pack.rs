@@ -9,6 +9,8 @@ use crate::sized::SIMD_WIDTH;
 pub(super) struct Prepared {
     pub(super) root: NodeId,
     pub(super) source_aliases: core::cell::OnceCell<crate::bind_plan::aliases::AliasIndex>,
+    #[cfg(feature = "metal-output-placement")]
+    pub(super) retirement_pins: core::cell::RefCell<crate::bind_plan::node_mask::NodeMask>,
     pub(super) shapes: Shapes,
     pub(super) effective_outputs: Vec<NodeId>,
     pub(super) block_nodes: Vec<NodeId>,
@@ -372,6 +374,8 @@ pub(crate) fn prepare_lowered(
     Prepared {
         root,
         source_aliases: core::cell::OnceCell::new(),
+        #[cfg(feature = "metal-output-placement")]
+        retirement_pins: core::cell::RefCell::new(crate::bind_plan::node_mask::NodeMask::new(program.len())),
         shapes,
         effective_outputs,
         block_nodes,

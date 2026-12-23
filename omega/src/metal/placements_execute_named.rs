@@ -631,6 +631,15 @@ pub(super) fn execute_plan_with_placements_inner(
     // still written fresh every call exactly as before, only the map's own
     // heap nodes now outlive one call instead of being dropped with it.
     let mut device_buffers = plan.device_buffers.borrow_mut();
+    // The arena's ownership is per plan, but the caller can rebind placements
+    // on each execution. Encoded destinations still retire their source rows.
+    let mut pins = prepared.retirement_pins.borrow_mut();
+    pins.reset(
+        input_placed.keys()
+            .chain(output_placed.keys())
+            .chain(plan.resident_nodes.iter())
+            .copied(),
+    );
     for (node, buffers) in effective_expert_buffers.entries() {
         device_buffers.insert(*node, (buffers.payloads.clone(), buffers.payload_offset));
     }
@@ -1805,10 +1814,11 @@ pub(super) fn execute_plan_with_placements_inner(
         #[cfg(feature = "instrument")]
         let retire_scan_started = read_ticks();
         for retired in &prepared.retires[position] {
-            if input_placed.contains_key(retired)
-                || output_placed.contains_key(retired)
-                || plan.resident_nodes.contains(retired)
-            {
+            if pins.contains_or(*retired, |node| {
+                input_placed.contains_key(&node)
+                    || output_placed.contains_key(&node)
+                    || plan.resident_nodes.contains(&node)
+            }) {
                 continue;
             }
             // Keep the identity in this command buffer's hazard sets after
