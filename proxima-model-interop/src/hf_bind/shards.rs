@@ -75,11 +75,18 @@ impl<'a, 'file> Pipe for ReadDirectory<'a, 'file> {
 
 /// Only validation can issue this gate. Keep the exact program and profile
 /// with the immutable source so neither can change between the two passes.
-struct ValidatedSource<'a, 'file> {
+struct ValidatedConfig {
+    mapped_bytes: usize,
+    shard_count: usize,
+}
+
+/// The consumer owns this cursor. No task, queue or lock is needed to
+/// pause between requests. The checkpoint bytes remain borrowed.
+struct ShardPipe<'a, 'file> {
     shards: &'a [HfShard<'file>],
+    remaining: core::cell::Cell<&'a [HfShard<'file>]>,
     program: &'a [Op],
     binding: &'a BindingProfile,
-    mapped_bytes: usize,
 }
 
 impl<'a, 'file> SourceConfig<'a, 'file> {
@@ -87,7 +94,7 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
         self,
         program: &'a [Op],
         binding: &'a BindingProfile,
-    ) -> Result<ValidatedSource<'a, 'file>, InteropError> {
+    ) -> Result<(ValidatedConfig, ShardPipe<'a, 'file>), InteropError> {
         let mapped_bytes =
             self.mapped_bytes
                 .ok_or_else(|| InteropError::SafetensorsDataRangeInvalid {
@@ -134,12 +141,18 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 super::moe_stack_source(manifest, binding, &leaf, &shape)?;
             }
         }
-        Ok(ValidatedSource {
-            shards: self.shards,
-            program,
-            binding,
-            mapped_bytes,
-        })
+        Ok((
+            ValidatedConfig {
+                mapped_bytes,
+                shard_count: self.shards.len(),
+            },
+            ShardPipe {
+                shards: self.shards,
+                remaining: core::cell::Cell::new(self.shards),
+                program,
+                binding,
+            },
+        ))
     }
 }
 
@@ -160,27 +173,27 @@ fn contiguous_expert_stacks<'file>(weights: &mut BoundWeights<'file>) {
     }
 }
 
-impl<'file> Pipe for ValidatedSource<'_, 'file> {
+impl<'file> Pipe for ShardPipe<'_, 'file> {
     type In = ();
-    type Out = BoundWeights<'file>;
+    type Out = Option<BoundWeights<'file>>;
     type Err = InteropError;
 
     async fn call(&self, (): ()) -> Result<Self::Out, Self::Err> {
-        let mut merged = BoundWeights::new(&[]);
-        for (manifest, bytes, start) in self.shards {
-            let bound = bind_sources(
-                self.shards,
-                (manifest, bytes, *start),
-                self.program,
-                self.binding,
-                &[],
-                &[],
-            )?;
-            absorb(&mut merged, bound);
-        }
-        debug_assert!(merged.resident_bytes >= self.mapped_bytes);
-        contiguous_expert_stacks(&mut merged);
-        Ok(merged)
+        let Some(((manifest, bytes, start), rest)) = self.remaining.get().split_first() else {
+            return Ok(None);
+        };
+        // Stop on a bind error. Never skip a failed shard on the next pull.
+        self.remaining.set(&[]);
+        let bound = bind_sources(
+            self.shards,
+            (manifest, bytes, *start),
+            self.program,
+            self.binding,
+            &[],
+            &[],
+        )?;
+        self.remaining.set(rest);
+        Ok(Some(bound))
     }
 }
 
@@ -197,8 +210,17 @@ pub fn bind_safetensors_shards<'file>(
 ) -> Result<BoundWeights<'file>, InteropError> {
     proxima_primitives::driver::block_on(async {
         let config = ReadDirectory(shards).call(()).await?;
-        let source = config.validate(program, binding)?;
-        source.call(()).await
+        let (validated, pipe) = config.validate(program, binding)?;
+        let mut merged = BoundWeights::new(&[]);
+        let mut consumed = 0;
+        while let Some(weights) = pipe.call(()).await? {
+            absorb(&mut merged, weights);
+            consumed += 1;
+        }
+        debug_assert_eq!(consumed, validated.shard_count);
+        debug_assert!(merged.resident_bytes >= validated.mapped_bytes);
+        contiguous_expert_stacks(&mut merged);
+        Ok(merged)
     })
 }
 
@@ -276,9 +298,15 @@ mod tests {
         let config = block_on(ReadDirectory(&shards).call(())).unwrap();
         assert_eq!(config.tensors, 2);
         assert_eq!(config.mapped_bytes, Some(first.len() + last.len()));
-        let validated = config.validate(&program, &binding).unwrap();
-        let bound = block_on(validated.call(())).unwrap();
-        assert_eq!(bound.owned().len(), 2);
+        let (validated, pipe) = config.validate(&program, &binding).unwrap();
+        assert_eq!(validated.shard_count, 2);
+        for name in ["first.weight", "last.weight"] {
+            let bound = block_on(pipe.call(())).unwrap().unwrap();
+            assert_eq!(bound.owned().len(), 1);
+            assert_eq!(bound.owned()[0].0, name);
+        }
+        assert!(block_on(pipe.call(())).unwrap().is_none());
+        assert!(block_on(pipe.call(())).unwrap().is_none());
         shards[1].1 = &last[..last.len() - 1];
         let config = block_on(ReadDirectory(&shards).call(())).unwrap();
         assert!(matches!(
