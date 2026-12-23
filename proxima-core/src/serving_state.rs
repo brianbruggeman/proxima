@@ -164,7 +164,13 @@ impl<Entry: PartialEq + Clone, Cache> ServingState<Entry, Cache> {
                     .zip(row_tokens.iter())
                     .take_while(|(drafted, predicted)| drafted == predicted)
                     .count();
-                Self::settle(draft, accepted, row_tokens, row_caches, "accept")
+                Self::settle(
+                    &draft,
+                    accepted,
+                    row_tokens,
+                    row_caches.into_iter(),
+                    "accept",
+                )
             }
             _ => Err(ServingFsmError::IllegalTransition {
                 attempted: "accept",
@@ -184,21 +190,42 @@ impl<Entry: PartialEq + Clone, Cache> ServingState<Entry, Cache> {
         row_tokens: &[Entry],
         row_caches: Vec<Cache>,
     ) -> Result<Self, ServingFsmError> {
-        match self {
-            Self::Verify { draft, .. } => {
-                Self::settle(draft, accepted, row_tokens, row_caches, "accept_rows")
-            }
-            _ => Err(ServingFsmError::IllegalTransition {
+        self.accept_rows_reuse(accepted, row_tokens, row_caches.into_iter())
+            .map(|(state, _)| state)
+    }
+
+    /// Settle a verification and return the original draft storage. Only the
+    /// selected cache placement is needed, so callers can derive it lazily.
+    ///
+    /// ```
+    /// use proxima_core::ServingState;
+    /// let state = ServingState::start(vec![0], 0)
+    ///     .advance_prefill(1, 10).unwrap()
+    ///     .enter_verify(vec![2, 3]).unwrap();
+    /// let (next, storage) = state.accept_rows_reuse(1, &[2, 9], 11..13).unwrap();
+    /// assert_eq!(next, ServingState::Rollback { snapshot: 12, to: 9 });
+    /// assert_eq!(storage, [2, 3]);
+    /// ```
+    pub fn accept_rows_reuse(
+        self,
+        accepted: usize,
+        row_tokens: &[Entry],
+        row_caches: impl ExactSizeIterator<Item = Cache>,
+    ) -> Result<(Self, Vec<Entry>), ServingFsmError> {
+        let Self::Verify { draft, .. } = self else {
+            return Err(ServingFsmError::IllegalTransition {
                 attempted: "accept_rows",
-            }),
-        }
+            });
+        };
+        let next = Self::settle(&draft, accepted, row_tokens, row_caches, "accept_rows")?;
+        Ok((next, draft))
     }
 
     fn settle(
-        draft: Vec<Entry>,
+        draft: &[Entry],
         accepted: usize,
         row_tokens: &[Entry],
-        row_caches: Vec<Cache>,
+        mut row_caches: impl ExactSizeIterator<Item = Cache>,
         attempted: &'static str,
     ) -> Result<Self, ServingFsmError> {
         if draft.is_empty()
@@ -213,7 +240,7 @@ impl<Entry: PartialEq + Clone, Cache> ServingState<Entry, Cache> {
         } else {
             accepted
         };
-        let Some(cache) = row_caches.into_iter().nth(placement_index) else {
+        let Some(cache) = row_caches.nth(placement_index) else {
             return Err(ServingFsmError::IllegalTransition { attempted });
         };
         if accepted == draft.len() {
@@ -655,6 +682,42 @@ mod tests {
         );
         assert!(matches!(plain_state.finish(), ServingState::Done { .. }));
         assert!(matches!(spec_state.finish(), ServingState::Done { .. }));
+    }
+
+    #[test]
+    fn verify_returns_draft_storage_and_selects_the_correct_position() {
+        for accepted in 0..=3 {
+            let draft = alloc::vec![2, 3, 4];
+            let start = draft.as_ptr();
+            let state = ServingState::start(alloc::vec![0], 0)
+                .advance_prefill(1, 10)
+                .unwrap()
+                .enter_verify(draft)
+                .unwrap();
+            let (settled, returned) = state
+                .accept_rows_reuse(accepted, &[5, 6, 7], 11..14)
+                .unwrap();
+            assert_eq!(returned.as_ptr(), start);
+            assert_eq!(returned, [2, 3, 4]);
+            if accepted == 3 {
+                assert_eq!(
+                    settled,
+                    ServingState::Accept {
+                        n: 3,
+                        next: 4,
+                        cache: 13
+                    }
+                );
+            } else {
+                assert_eq!(
+                    settled,
+                    ServingState::Rollback {
+                        snapshot: 11 + accepted,
+                        to: 5 + accepted
+                    }
+                );
+            }
+        }
     }
 
     #[test]

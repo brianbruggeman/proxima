@@ -3294,6 +3294,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // allocation across the whole decode, per each drafter's own doc on
         // the reuse contract.
         let mut speculative_draft: Vec<u32> = Vec::new();
+        // The verifier needs one contiguous input including the sampled ID.
+        // Keep its capacity across both accepted and rejected drafts.
+        let mut speculative_ids = Vec::new();
         let mut recurrent_verify_programs: BTreeMap<usize, (ForwardProgram, u64)> = BTreeMap::new();
         // the last verify step's evaluation, kept by ownership so a stop inside
         // its accepted span can resume each recurrent layer from an earlier row
@@ -3521,15 +3524,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     speculative_draft.clear();
                 }
                 let speculative_step = !speculative_draft.is_empty();
-                let speculative_ids: Vec<u32> = match decoding_from {
-                    Some(sampled) if speculative_step => {
-                        let mut ids = Vec::with_capacity(1 + speculative_draft.len());
-                        ids.push(sampled);
-                        ids.extend_from_slice(&speculative_draft);
-                        ids
-                    }
-                    _ => Vec::new(),
-                };
+                speculative_ids.clear();
+                if let Some(sampled) = decoding_from.filter(|_| speculative_step) {
+                    speculative_ids.push(sampled);
+                    speculative_ids.extend_from_slice(&speculative_draft);
+                }
                 if speculative_step
                     && let Some(decode_descriptor) = self.recurrent_speculative_verify.as_ref()
                     && let alloc::collections::btree_map::Entry::Vacant(entry) =
@@ -3552,8 +3551,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     .filter(|_| speculative_step)
                     .map_or((None, 0), |(forward, hash)| (Some(forward), *hash));
                 if speculative_step {
-                    state = state.enter_verify(speculative_draft.clone())?;
+                    state = state.enter_verify(core::mem::take(&mut speculative_draft))?;
                 }
+                let verified_draft: &[u32] = match &state {
+                    ServingState::Verify { draft, .. } => draft,
+                    _ => &[],
+                };
                 speculative_stats.record_state(&state);
                 let next_ids: &[u32] = match &state {
                     ServingState::Prefill { positions, .. } => positions,
@@ -5934,7 +5937,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             )?;
                             emitted.push(selected);
                             token_history.push(selected);
-                            if speculative_draft.get(row_index) != Some(&selected) {
+                            if verified_draft.get(row_index) != Some(&selected) {
                                 break;
                             }
                         }
@@ -5946,11 +5949,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // correction (a mismatch) or the bonus token (every
                         // draft matched).
                         let accept_rule = AcceptRule {
-                            max_rows: u16::try_from(speculative_draft.len()).unwrap_or(u16::MAX),
+                            max_rows: u16::try_from(verified_draft.len()).unwrap_or(u16::MAX),
                             ..AcceptRule::default()
                         };
                         let accepted = accept_rule.accepted_rows(
-                            &speculative_draft,
+                            verified_draft,
                             &emitted,
                             |drafted, chosen| if drafted == chosen { 1.0 } else { 0.0 },
                         );
@@ -5959,17 +5962,17 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         });
                         debug!(
                             step = step as u64,
-                            draft_len = speculative_draft.len() as u64,
+                            draft_len = verified_draft.len() as u64,
                             accepted = accepted as u64,
                             emitted = emitted.len() as u64,
                             drafter = ?drafting_type,
                             "speculative_verify"
                         );
-                        speculative_stats.record_verify_step(speculative_draft.len(), accepted);
+                        speculative_stats.record_verify_step(verified_draft.len(), accepted);
                         if let Some(type_id) = drafting_type {
                             speculative_stats.record_per_type(
                                 type_id,
-                                speculative_draft.len(),
+                                verified_draft.len(),
                                 accepted,
                             );
                         }
@@ -5980,15 +5983,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // ports today.
                         drafter_set.accept(accepted as u16);
 
-                        let draft_rows = speculative_draft.len();
-                        let row_caches: Vec<usize> = (1..=draft_rows)
-                            .map(|row| cached_len_before_step + row)
-                            .collect();
-                        let settled = state.accept_rows(
+                        let draft_rows = verified_draft.len();
+                        let (settled, storage) = state.accept_rows_reuse(
                             accepted,
                             &emitted[..emitted.len().min(draft_rows)],
-                            row_caches,
+                            (0..draft_rows).map(|offset| cached_len_before_step + offset + 1),
                         )?;
+                        speculative_draft = storage;
                         speculative_stats.record_state(&settled);
                         // A recurrent target's caches advanced by exactly the
                         // forwarded rows (`emitted.len()`: the sampled token and
