@@ -342,7 +342,7 @@ impl NumericFormat {
         if !elements.is_multiple_of(unit_elements) {
             return None;
         }
-        Some(elements / unit_elements * self.packed_bytes() as usize)
+        (elements / unit_elements).checked_mul(self.packed_bytes() as usize)
     }
 
     /// Elements `byte_len` packed bytes hold, `None` unless `byte_len` is a whole number of
@@ -1114,6 +1114,7 @@ mod tests {
     #[test]
     fn packed_len_is_whole_blocks_of_bytes_or_none() {
         assert_eq!(NumericFormat::Float16.packed_len(512), Some(1024));
+        assert_eq!(NumericFormat::Float16.packed_len(usize::MAX), None);
         assert_eq!(NumericFormat::Q4_0.packed_len(64), Some(36));
         assert_eq!(NumericFormat::Q4_0.packed_len(17), None);
     }

@@ -332,12 +332,12 @@ impl FormatCodec {
     #[inline]
     pub fn packed_len(&self, elements: usize) -> Option<usize> {
         if self.elements == 1 {
-            return Some(elements * self.block_bytes);
+            return elements.checked_mul(self.block_bytes);
         }
         if !elements.is_multiple_of(self.elements) {
             return None;
         }
-        Some(elements / self.elements * self.block_bytes)
+        (elements / self.elements).checked_mul(self.block_bytes)
     }
 
     /// Encodes `values` into the front of `out`, little-endian, and returns the packed byte count.
@@ -903,6 +903,7 @@ mod tests {
 
         assert_eq!((scalar.elements(), scalar.block_bytes()), (1, 2));
         assert_eq!(scalar.packed_len(7), Some(14));
+        assert_eq!(scalar.packed_len(usize::MAX), None);
         assert_eq!((block.elements(), block.block_bytes()), (32, 18));
         assert_eq!(block.packed_len(64), Some(36));
         assert_eq!(block.packed_len(33), None);
