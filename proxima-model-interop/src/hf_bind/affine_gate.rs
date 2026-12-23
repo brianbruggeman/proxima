@@ -95,16 +95,21 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
         let (_, codes) = plane(WEIGHT)?;
         let (scale, scales) = plane(SCALES)?;
         let (bias, biases) = plane(BIASES)?;
-        let [rows, words] = entry.shape.as_slice() else {
-            return Err(invalid("expected packed matrix"));
+        let Some((words, outer)) = entry.shape.split_last() else {
+            return Err(invalid("missing packed axis"));
         };
-        let [scale_rows, groups] = scale.shape.as_slice() else {
-            return Err(invalid("expected scale matrix"));
+        let Some((groups, scale_outer)) = scale.shape.split_last() else {
+            return Err(invalid("missing group axis"));
         };
-        if *rows == 0
+        let rows = outer
+            .iter()
+            .try_fold(1u64, |n, d| n.checked_mul(*d))
+            .ok_or_else(|| invalid("packed row count overflow"))?;
+        if outer.is_empty()
+            || rows == 0
             || *words == 0
             || *groups == 0
-            || rows != scale_rows
+            || outer != scale_outer
             || scale.shape != bias.shape
             || scale.dtype != bias.dtype
         {
@@ -113,28 +118,32 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
         let DType::Layout(float) = scale.dtype else {
             return Err(InteropError::AffineDTypeUnsupported { dtype: scale.dtype });
         };
-        let axes = shape
-            .iter()
-            .map(|dim| match dim {
-                Extent::Static(n) => Ok(u64::from(*n)),
-                _ => Err(invalid("symbolic packed weight extent")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let split = part_axes(leaf, entry, part)?;
-        let elements = axes
-            .iter()
-            .try_fold(1u64, |n, axis| n.checked_mul(*axis))
-            .ok_or_else(|| invalid("packed matrix size overflow"))?;
-        let columns = elements / split[0];
-        let logical = [split[0], columns];
+        let mut axes = Vec::with_capacity(shape.len());
+        let mut elements = 1u64;
+        for extent in shape {
+            let Extent::Static(axis) = extent else {
+                return Err(invalid("symbolic packed weight extent"));
+            };
+            elements = elements
+                .checked_mul(u64::from(*axis))
+                .ok_or_else(|| invalid("packed matrix size overflow"))?;
+            axes.push(u64::from(*axis));
+        }
+        let selected = match part {
+            Some(_) => part_axes(leaf, entry, part)?[0],
+            None => rows,
+        };
+        let columns = elements / selected;
+        let logical = [selected, columns];
+        let ordered = match role {
+            Role::InOut => outer.len() == 1 && inout_view_matches(&logical, &axes),
+            Role::Native | Role::Pointwise | Role::Gathered if part.is_some() => axes == logical,
+            _ => axes.split_last() == Some((&columns, outer)),
+        };
         if columns == 0
-            || elements % split[0] != 0
-            || columns % groups != 0
-            || !match role {
-                Role::InOut => inout_view_matches(&logical, &axes),
-                Role::Native | Role::Pointwise => axes == logical,
-                Role::Gathered => false,
-            }
+            || !elements.is_multiple_of(selected)
+            || !columns.is_multiple_of(*groups)
+            || !ordered
         {
             return Err(invalid("packed matrix does not match program axes"));
         }
@@ -303,6 +312,32 @@ mod tests {
             metadata: Default::default(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn packed_stacks_keep_all_leading_axes() {
+        let codes = file("stack.weight", DType::UINT32, 6, &[255; 48]);
+        let scales = file("stack.scales", DType::FLOAT16, 1, &[0, 60, 0, 64]);
+        let biases = file("stack.biases", DType::FLOAT16, 1, &[0; 4]);
+        let mut files = [shard(&codes), shard(&scales), shard(&biases)];
+        for (manifest, _, _) in &mut files {
+            manifest.tensors[0].shape.insert(1, 1);
+        }
+        let bind = |axes: [u32; 3]| {
+            let input = Op::Input {
+                dtype: DType::FLOAT32,
+                name: Some("stack.weight".into()),
+                shape: axes.map(Extent::Static).into(),
+            };
+            bind_safetensors_shards(&files, &[input], &BindingProfile::default())
+        };
+        let weights = bind([2, 1, 32]).unwrap();
+        let (_, packed, codec) = &weights.packed_owned()[0];
+        let mut decoded = [0.; 64];
+        proxima_numeric::decode::decode_blocks(codec, packed, &mut decoded).unwrap();
+        assert_eq!(decoded[..32], [63.; 32]);
+        assert_eq!(decoded[32..], [126.; 32]);
+        assert!(bind([1, 2, 32]).is_err());
     }
 
     #[test]

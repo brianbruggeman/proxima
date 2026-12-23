@@ -198,7 +198,10 @@ fn visit_program_views<'manifest, 'file>(
             continue;
         }
         let role = role_of(program, &consumers, index, leaf, shape)?;
-        if role == Role::Gathered {
+        if role == Role::Gathered
+            && !safetensors_source(manifest, binding, leaf, shape)
+                .is_ok_and(|entry| entry.dtype == DType::UINT32)
+        {
             if routed_expert_count(leaf, shape).is_none() {
                 return Err(InteropError::SafetensorsBindingUnsupported {
                     leaf: leaf.clone(),
