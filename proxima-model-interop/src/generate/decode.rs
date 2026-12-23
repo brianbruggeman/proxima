@@ -22,7 +22,7 @@ use crate::kv_cache_format;
 use crate::memory_reclaim::monotonic_now;
 use crate::serving::{admit_selection_bound, clamp_native_to_selection_bound};
 use proxima_tensor::partition::Hoisted;
-use proxima_tensor::{DeviceMemory, Executes};
+use proxima_tensor::Executes;
 
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use crate::cuda_async::CudaGpuService;
@@ -608,7 +608,7 @@ impl<'file> LoadedModel<'file> {
             Some((program, logits_root, layer_roots)) => (program, *logits_root, layer_roots),
             None => (&self.program, self.logits_root, &self.layer_roots),
         };
-        let executes = Executes::BASE.with_memory(DeviceMemory::Separate);
+        let executes = Executes::BASE.with_memory(proxima_tensor::DeviceMemory::Separate);
         let rewrite = self.host_rewrite_for(&executes, program, new_count as u64)?;
         let (device_program, hoisted): (&[Op], &[Hoisted]) = match &rewrite {
             Some((device, _hash, hoisted)) => (device.as_slice(), hoisted.as_slice()),
@@ -3131,26 +3131,18 @@ impl<'file> LoadedModel<'file> {
         // "same name, same bytes" apart from "same name, new bytes" without
         // ever keying on name itself (`omega::metal::Plan::mark_resident`'s
         // own doc). Computed once, not per token: these names never change.
-        // A separate-memory backend (CUDA, the only one today) keeps each
-        // gather-only table on the host: `host_rewrites` holds, per program
-        // the loop runs, the device program, its hash and the hoisted
-        // producers; `host_runtime` is the CPU runtime that runs them.
-        let host_rows_executes = cfg!(all(
-            feature = "cuda",
-            not(all(feature = "metal-output-placement", target_os = "macos"))
-        ))
-        .then(|| Executes::BASE.with_memory(DeviceMemory::Separate))
-        .filter(|_| runtime.uses_gpu());
+        // Ask the target for its index range and memory policy. Only start
+        // the host producer when a step actually needs selected rows.
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        let host_rows_executes = runtime.uses_gpu().then(omega::msl::executes);
+        #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
+        let host_rows_executes = (cfg!(feature = "cuda") && runtime.uses_gpu())
+            .then(|| Executes::BASE.with_memory(proxima_tensor::DeviceMemory::Separate));
         let host_rows_max_new = ids.len() as u64;
         // keyed by the source program's `program_hash` (load_model.rs:1675),
         // its content: an address can be reused by a different program
         let mut host_rewrites: BTreeMap<u64, Option<HostRewrite>> = BTreeMap::new();
-        let mut host_runtime = host_rows_executes.as_ref().map(|_| {
-            BackendRuntime::new(&ServingConfig {
-                gpu_layers: 0,
-                ..*serving_config
-            })
-        });
+        let mut host_runtime = None;
         if let Some(executes) = &host_rows_executes {
             host_rows::rewrite_cached(&mut host_rewrites, self.program_hash, || {
                 self.host_rewrite_for(executes, &self.program, host_rows_max_new)
@@ -4239,7 +4231,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         ms = ticks_to_nanos(elapsed_ticks(push_named_blocks_started)) as f64 / 1e6,
                         "named_blocks_phase"
                     );
-                    if let Some(host) = host_runtime.as_mut() {
+                    if !step_hoisted.is_empty() {
+                        let host = host_runtime.get_or_insert_with(|| {
+                            BackendRuntime::new(&ServingConfig {
+                                gpu_layers: 0,
+                                ..*serving_config
+                            })
+                        });
                         for hoisted in step_hoisted {
                             host_row_results.push(self.evaluate_host_rows(
                                 host,

@@ -112,14 +112,12 @@ pub(crate) fn weight_block<'weights>(
 
 /// The device program and the host producers for `program` on `executes`.
 ///
-/// `None` when nothing moves: the backend shares host memory (so Metal and
-/// CPU programs and plan keys stay byte-identical), or no table qualifies.
+/// A unified target keeps all gathers except those beyond its exact index
+/// range. A separate target also moves tables that save transfer bandwidth.
 /// A table qualifies when only a row gather reads it
 /// ([`row_gathers`]), no other leaf shares its bytes (a tied head keeps it
-/// on the device), and a step reads fewer bytes than the table holds:
-/// `max_new_count * row_f32_bytes < table_bytes`.
-///
-/// Pre-flight against the device limit (design step 4) is slice C.
+/// on the device), and either exact indexing requires it or a separate
+/// device would transfer fewer bytes by receiving rows.
 ///
 /// # Errors
 /// [`InteropError::Tensor`] when a gather the scan found cannot be rewritten.
@@ -130,7 +128,10 @@ pub(crate) fn host_rows(
     weights: &BoundWeights<'_>,
     max_new_count: u64,
 ) -> Result<Option<HostRows>, InteropError> {
-    if executes.memory() != DeviceMemory::Separate {
+    let separate = executes.memory() == DeviceMemory::Separate;
+    let wide = |shape: &[Extent]| matches!(shape.first(), Some(Extent::Static(rows))
+        if executes.word_layout.is_some_and(|word| u128::from(*rows) > word.exact_integer_limit()));
+    if !separate && !program.iter().any(|op| matches!(op, Op::Input { shape, .. } if wide(shape))) {
         return Ok(None);
     }
     let gathers = row_gathers(program);
@@ -153,10 +154,27 @@ pub(crate) fn host_rows(
             continue;
         };
         let step_bytes = max_new_count.saturating_mul(row_bytes as u64);
-        if shared_sources.contains(&source) || step_bytes >= source.1 as u64 {
+        if shared_sources.contains(&source) || (!wide(shape) && (!separate || step_bytes >= source.1 as u64)) {
             continue;
         }
         hoisted.push(hoist_row_gather(&mut device_program, gather)?);
+        // Preserve node IDs for cache roots. A host-only index must no longer
+        // require a device input, but another gather may still share it.
+        let id = gather.indices;
+        let used = device_program.iter().any(|op| match op {
+            Op::Elementwise { operands, .. } => operands.iter().any(|(source, map)| {
+                *source == id || matches!(map, proxima_tensor::IndexMap::Computed { indices, .. } if *indices == id)
+            }),
+            Op::Reduce(reduce) => reduce.operand == id,
+            _ => false,
+        });
+        if !used {
+            device_program[id.0 as usize] = Op::Constant {
+                dtype: device_program[gather.gather.0 as usize].dtype(),
+                shape: Vec::new(),
+                value: 0.0,
+            };
+        }
     }
     Ok((!hoisted.is_empty()).then_some(HostRows { device_program, hoisted }))
 }
@@ -262,6 +280,31 @@ mod tests {
             .expect("a unified backend needs no rewrite");
 
         assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn unified_narrow_word_hoists_even_when_transfer_would_cost_more() {
+        use proxima_numeric::float_layout::FloatLayout;
+        let (per_layer, tied) = (q6k_table(0x313_0001), q6k_table(0x313_0002));
+        let weights = bound(&per_layer, &tied);
+        let target = Executes::BASE.with_word_layout(Some(FloatLayout::BF8));
+        let rows = host_rows(&gemma4_shaped_program(), &target, &weights, u64::from(VOCAB))
+            .expect("rewrite succeeds")
+            .expect("target cannot index the entire table");
+        assert_eq!(rows.hoisted.len(), 1);
+        assert_eq!(table_name(&rows.hoisted[0]), PER_LAYER);
+        assert_eq!(rows.device_program[0].name(), Some("ids"));
+
+        let mut program = Vec::new();
+        let ids = input_leaf(&mut program, DType::INT32, vec![Extent::Static(SEQ)], "ids");
+        let table = input_leaf(&mut program, DType::UINT8, table_shape(), PER_LAYER);
+        let gathered = embedding_lookup(&mut program, table, ids);
+        let rows = host_rows(&program, &target, &weights, u64::from(VOCAB))
+            .expect("rewrite succeeds")
+            .expect("index input moves with the table");
+        assert!(matches!(rows.device_program[ids.0 as usize], Op::Constant { .. }));
+        assert_eq!(rows.hoisted[0].producer[0].name(), Some("ids"));
+        assert_eq!(rows.device_program[gathered.0 as usize].dtype(), DType::FLOAT32);
     }
 
     #[test]
