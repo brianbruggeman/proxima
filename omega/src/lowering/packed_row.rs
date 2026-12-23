@@ -544,46 +544,37 @@ pub(crate) fn classify_packed_row_block_with(
     else {
         return Err(PackedRowBlockRejection::NotReduceKeepReduce);
     };
-    if quantized.len() != 2 {
-        return Err(PackedRowBlockRejection::OperandCountNotTwo);
-    }
-    let packed: Vec<(usize, Codec)> = quantized
-        .iter()
-        .enumerate()
-        .filter_map(|(index, codec)| codec.map(|codec| (index, codec)))
-        .collect();
-    let [(weight, codec)] = packed[..] else {
-        return Err(PackedRowBlockRejection::NotExactlyOnePackedOperand);
+    let (weight, codec) = match quantized {
+        [Some(codec), None] => (0, *codec),
+        [None, Some(codec)] => (1, *codec),
+        [_, _] => return Err(PackedRowBlockRejection::NotExactlyOnePackedOperand),
+        _ => return Err(PackedRowBlockRejection::OperandCountNotTwo),
     };
     let Some(block_multiple) = extent_multiple(codec) else {
         return Err(PackedRowBlockRejection::NotKQuantCodec);
     };
     let other = 1 - weight;
-    let reduce_dims: Vec<u16> = (0..resolved.extents.len() as u16)
-        .filter(|dim| !output_axes.contains(dim))
-        .collect();
-    let Some(&innermost) = reduce_dims.last() else {
-        return Err(PackedRowBlockRejection::NotExactlyOneReduceDim { reduce_dims });
+    let axes = || (0..resolved.extents.len() as u16).filter(|dim| !output_axes.contains(dim));
+    let mut dims = axes();
+    let Some(mut innermost) = dims.next() else {
+        return Err(PackedRowBlockRejection::NotExactlyOneReduceDim {
+            reduce_dims: Vec::new(),
+        });
     };
-    // MULTIPLE reduce dims are only a single logical reduction if they are
-    // CONTIGUOUS in memory for BOTH operands: `attn_output`'s own reduce
-    // folds three axes (kv-head-group x query-group x head-dim) that are
-    // exactly the row-major decomposition of one 4096-wide embedding axis
-    // (`docs/discipline.md`'s "print the gate, don't infer it" table: weight
-    // strides `[512, 128, 1]` against extents `[8, 4, 128]` — each outer
-    // dim's stride equals the product of every dim nested inside it). The
-    // row-blocked kernel body walks the flattened `reduction_total` range
-    // with ONE stride per operand (`crate::metal::pack_reduce_uniforms`
-    // already packs `reduction_total` as the product across every reduce
-    // dim, generic in dim count), so folding is sound exactly when this
-    // check passes — never a special case for three dims specifically.
-    for operand in [weight, other] {
-        let layout = &resolved.operands()[operand].1;
-        if !axes_fold_contiguously(&reduce_dims, &resolved.extents, layout) {
-            return Err(PackedRowBlockRejection::ReduceDimsNotContiguous {
-                reduce_dims: reduce_dims.clone(),
-            });
+    // The kernel advances both operands with one stride each. Prove the
+    // adjacent pitches as we walk, retaining axes only for a diagnostic.
+    let mut extent = resolved.extents[usize::from(innermost)];
+    for inner in dims {
+        let pair = [innermost, inner];
+        if ![weight, other].into_iter().all(|slot| {
+            axes_fold_contiguously(&pair, &resolved.extents, &resolved.operands()[slot].1)
+        }) {
+            let mut reduce_dims = Vec::new();
+            reduce_dims.extend(axes());
+            return Err(PackedRowBlockRejection::ReduceDimsNotContiguous { reduce_dims });
         }
+        extent *= resolved.extents[usize::from(inner)];
+        innermost = inner;
     }
     // the packed operand must be contiguous along the INNERMOST (fastest)
     // reduce dim (its super-blocks run along `k`), and the flattened extent
@@ -592,10 +583,7 @@ pub(crate) fn classify_packed_row_block_with(
     if stride != 1 {
         return Err(PackedRowBlockRejection::NonUnitWeightStride { stride });
     }
-    let extent: u64 = reduce_dims
-        .iter()
-        .map(|&dim| resolved.extents[dim as usize])
-        .product();
+
     if !(extent as usize).is_multiple_of(block_multiple) {
         return Err(PackedRowBlockRejection::ExtentNotBlockMultiple { extent });
     }
@@ -618,7 +606,7 @@ pub(crate) fn classify_packed_row_block_with(
             output_axes,
             contraction,
         ),
-        None => (Vec::new(), output_axes.to_vec()),
+        None => output_axes.split_at(0),
     };
     let gathered_token_total = candidate_token_axes
         .iter()
@@ -636,7 +624,10 @@ pub(crate) fn classify_packed_row_block_with(
     // (and `sequence`) as the token axis, `d_out` as the feature axis. Each
     // token still reads its own expert's slab exactly once -- no row is
     // shared, none is re-fetched per output element.
-    let (token_axes, feature_axes) = (candidate_token_axes, candidate_feature_axes);
+    let (token_axes, feature_axes) = (
+        candidate_token_axes.to_vec(),
+        candidate_feature_axes.to_vec(),
+    );
     Ok(PackedRowBlock {
         weight,
         other,

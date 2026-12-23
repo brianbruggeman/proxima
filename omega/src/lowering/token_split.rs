@@ -1,3 +1,4 @@
+#[cfg(test)]
 use alloc::vec::Vec;
 
 use proxima_tensor::{BoundOp, ContractionLimits, Layout};
@@ -10,44 +11,31 @@ use super::gather_count;
 /// each nesting contiguously in every layout that reads it. `None` when any of those conditions
 /// fails -- a decline: the fold reads one token row per streamed weight row, so the caller
 /// does not ask this split which axes are features.
-pub(crate) fn split_token_feature_axes(
-    output_axes: &[u16],
+pub(crate) fn split_token_feature_axes<'a>(
+    output_axes: &'a [u16],
     weight_layout: &Layout,
     other_layout: &Layout,
     out_layout: &Layout,
     extents: &[u64],
-) -> Option<(Vec<u16>, Vec<u16>)> {
-    let mut token_axes: Vec<u16> = Vec::new();
-    let mut feature_axes: Vec<u16> = Vec::new();
-    for &axis in output_axes {
+) -> Option<(&'a [u16], &'a [u16])> {
+    let mut tokens = 0;
+    for (index, &axis) in output_axes.iter().enumerate() {
         match (
             weight_layout.stride(axis) == 0,
             other_layout.stride(axis) == 0,
         ) {
-            (true, false) => token_axes.push(axis),
-            (false, true) => feature_axes.push(axis),
+            (true, false) if tokens == index => tokens += 1,
+            (false, true) => {}
             _ => return None,
         }
     }
-    if feature_axes.is_empty() {
-        return None;
-    }
-    let reassembled: Vec<u16> = token_axes
-        .iter()
-        .chain(feature_axes.iter())
-        .copied()
-        .collect();
-    if reassembled != output_axes {
-        return None;
-    }
-    let groups_contiguous = axes_fold_contiguously(&token_axes, extents, other_layout)
-        && axes_fold_contiguously(&feature_axes, extents, weight_layout)
-        && axes_fold_contiguously(&token_axes, extents, out_layout)
-        && axes_fold_contiguously(&feature_axes, extents, out_layout);
-    if !groups_contiguous {
-        return None;
-    }
-    Some((token_axes, feature_axes))
+    let (token_axes, feature_axes) = output_axes.split_at(tokens);
+    (!feature_axes.is_empty()
+        && axes_fold_contiguously(token_axes, extents, other_layout)
+        && axes_fold_contiguously(feature_axes, extents, weight_layout)
+        && axes_fold_contiguously(token_axes, extents, out_layout)
+        && axes_fold_contiguously(feature_axes, extents, out_layout))
+    .then_some((token_axes, feature_axes))
 }
 
 /// Whether `dims` (given OUTERMOST-first, i.e. `dims.last()` is the
@@ -67,8 +55,10 @@ pub(crate) fn axes_fold_contiguously(dims: &[u16], extents: &[u64], layout: &Lay
         let [outer, inner] = window else {
             return false;
         };
-        let inner_extent = extents[*inner as usize] as i64;
-        layout.stride(*outer) == inner_extent * layout.stride(*inner)
+        i64::try_from(extents[usize::from(*inner)])
+            .ok()
+            .and_then(|n| n.checked_mul(layout.stride(*inner)))
+            == Some(layout.stride(*outer))
     })
 }
 
@@ -84,41 +74,34 @@ pub(crate) fn axes_fold_contiguously(dims: &[u16], extents: &[u64], layout: &Lay
 /// packed-row identity here would replace it. The floor is the device's grouped
 /// minimum from `Executes::contraction`, the one the gathered form uses, read against the
 /// expected tokens per expert; a device with none has no tiled path, so nothing collapses.
-pub(crate) fn routed_axes_leave_one_token_row(
+pub(crate) fn routed_axes_leave_one_token_row<'a>(
     resolved: &BoundOp,
     weight: usize,
-    token_axes: Vec<u16>,
-    feature_axes: Vec<u16>,
-    output_axes: &[u16],
+    token_axes: &'a [u16],
+    feature_axes: &'a [u16],
+    output_axes: &'a [u16],
     contraction: Option<ContractionLimits>,
-) -> (Vec<u16>, Vec<u16>) {
-    let token_total = |axes: &[u16]| -> u64 {
-        axes.iter()
-            .map(|&axis| resolved.extents[axis as usize])
-            .product()
+) -> (&'a [u16], &'a [u16]) {
+    let Some(limits) = contraction else {
+        return (token_axes, feature_axes);
     };
-    let weight_layout = &resolved.operands()[weight].1;
-    let routed_rows: Vec<u16> = output_axes
-        .iter()
-        .copied()
-        .filter(|&axis| weight_layout.stride(axis) == 0)
-        .collect();
-    let experts = weight_expert_count(resolved, weight);
-    if gather_count(resolved) == 0
-        || token_total(&token_axes) <= 1
-        || !contraction.is_some_and(|limits| {
-            token_total(&routed_rows).div_ceil(experts) < limits.grouped_min_tokens
-        })
-    {
+    if gather_count(resolved) == 0 {
         return (token_axes, feature_axes);
     }
-    let unrouted: Vec<u16> = token_axes
+    // The split already proved that exactly the token prefix has zero weight stride.
+    let rows = token_axes
         .iter()
-        .copied()
-        .filter(|&axis| expert_route_stride(resolved, weight, axis) == 0)
-        .collect();
-    if token_total(&unrouted) == 1 {
-        (Vec::new(), output_axes.to_vec())
+        .map(|&axis| resolved.extents[usize::from(axis)])
+        .product::<u64>();
+    let experts = weight_expert_count(resolved, weight);
+    if rows <= 1 || rows.div_ceil(experts) >= limits.grouped_min_tokens {
+        return (token_axes, feature_axes);
+    }
+    let single_row = token_axes.iter().all(|&axis| {
+        resolved.extents[usize::from(axis)] == 1 || expert_route_stride(resolved, weight, axis) != 0
+    });
+    if single_row {
+        output_axes.split_at(0)
     } else {
         (token_axes, feature_axes)
     }
@@ -187,13 +170,46 @@ mod tests {
 
     const DECODE_ROUTED_ROWS: u32 = 8;
 
+    #[test]
+    fn split_borrows_ordered_axes_and_declines_interleaving_and_overflow() {
+        let axes = [0, 1, 2];
+        let layout = |steps: [i64; 3]| Layout {
+            base: 0,
+            strides: steps.as_slice().into(),
+        };
+        let weight = layout([0, 4, 1]);
+        let activation = layout([1, 0, 0]);
+        let output = layout([12, 4, 1]);
+        let split =
+            |axes| split_token_feature_axes(axes, &weight, &activation, &output, &[2, 3, 4]);
+        let Some((tokens, features)) = split(&axes) else {
+            panic!("contiguous split")
+        };
+        assert!(core::ptr::eq(tokens, &axes[..1]));
+        assert!(core::ptr::eq(features, &axes[1..]));
+        assert!(split(&[1, 0, 2]).is_none());
+        assert!(split(&[0]).is_none());
+        assert!(!axes_fold_contiguously(
+            &[0, 1],
+            &[1, u64::MAX],
+            &layout([-1, 1, 0])
+        ));
+        assert!(!axes_fold_contiguously(
+            &[0, 1],
+            &[1, 2],
+            &layout([-2, i64::MAX, 0])
+        ));
+    }
+
     fn limits(tiled_min_tokens: u64, grouped_min_tokens: u64) -> Option<ContractionLimits> {
         Some(ContractionLimits::new(tiled_min_tokens, grouped_min_tokens))
     }
 
-    fn split_decode_down_exps(contraction: Option<ContractionLimits>) -> (Vec<u16>, Vec<u16>) {
+    fn split_decode_down_exps(
+        contraction: Option<ContractionLimits>,
+    ) -> (&'static [u16], &'static [u16]) {
         let bound = gathered_matmul_op(DECODE_ROUTED_ROWS, 4, 512, 2048);
-        routed_axes_leave_one_token_row(&bound, 0, vec![0], vec![1], &[0, 1], contraction)
+        routed_axes_leave_one_token_row(&bound, 0, &[0], &[1], &[0, 1], contraction)
     }
 
     #[test]
@@ -224,7 +240,7 @@ mod tests {
      {
         let bound = gathered_matmul_op(DECODE_ROUTED_ROWS, 32, 512, 2048);
         let (token_axes, feature_axes) =
-            routed_axes_leave_one_token_row(&bound, 0, vec![0], vec![1], &[0, 1], limits(64, 2));
+            routed_axes_leave_one_token_row(&bound, 0, &[0], &[1], &[0, 1], limits(64, 2));
 
         assert_eq!(token_axes, Vec::<u16>::new());
         assert_eq!(feature_axes, vec![0, 1]);
