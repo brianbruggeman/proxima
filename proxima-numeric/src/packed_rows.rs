@@ -27,12 +27,48 @@ const fn lcm(left: usize, right: usize) -> usize {
 }
 
 /// Values stored as the packed bytes of one format.
-#[derive(Clone)]
 pub struct PackedRows {
+    revision: Arc<()>,
     // shared and heap-held: a `NumericFormat` is hundreds of bytes and would bloat every plane
     format: Arc<NumericFormat>,
     bytes: Vec<u8>,
+    // Encoded zeros available for bucketed reads, never committed rows.
+    padding: usize,
     elements: usize,
+}
+
+/// An append-only prefix witness. Holds no row data. A different run,
+/// including a clone, must establish its own witness before reusing a decode.
+pub struct PackedPrefix {
+    revision: Arc<()>,
+    elements: usize,
+}
+
+impl PackedPrefix {
+    /// Number of values present when the witness was issued.
+    #[must_use]
+    pub fn elements(&self) -> usize {
+        self.elements
+    }
+
+    /// Exact identity survives reallocation and appends. Mutating an existing
+    /// element detaches the row store from all outstanding witnesses.
+    #[must_use]
+    pub fn matches(&self, rows: &PackedRows) -> bool {
+        self.elements <= rows.elements && Arc::ptr_eq(&self.revision, &rows.revision)
+    }
+}
+
+impl Clone for PackedRows {
+    fn clone(&self) -> Self {
+        Self {
+            revision: Arc::new(()),
+            format: Arc::clone(&self.format),
+            bytes: self.as_bytes().to_vec(),
+            padding: 0,
+            elements: self.elements,
+        }
+    }
 }
 
 impl core::fmt::Debug for PackedRows {
@@ -47,11 +83,22 @@ impl core::fmt::Debug for PackedRows {
 
 impl PartialEq for PackedRows {
     fn eq(&self, other: &Self) -> bool {
-        self.format == other.format && self.elements == other.elements && self.bytes == other.bytes
+        self.format == other.format
+            && self.elements == other.elements
+            && self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PackedRows {
+    /// Record the current prefix without copying or hashing packed bytes.
+    #[must_use]
+    pub fn prefix(&self) -> PackedPrefix {
+        PackedPrefix {
+            revision: Arc::clone(&self.revision),
+            elements: self.elements,
+        }
+    }
+
     /// An empty run of `format`.
     ///
     /// # Errors
@@ -60,7 +107,9 @@ impl PackedRows {
         Self::resolve(format)?;
         Ok(Self {
             format: Arc::new(*format),
+            revision: Arc::new(()),
             bytes: Vec::new(),
+            padding: 0,
             elements: 0,
         })
     }
@@ -131,7 +180,7 @@ impl PackedRows {
     /// The packed bytes, exactly as the format's encoder wrote them.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes[..self.bytes.len() - self.padding]
     }
 
     /// Bytes the allocation reserves.
@@ -148,10 +197,25 @@ impl PackedRows {
         }
     }
 
-    fn range_bytes(&self, start: usize, len: usize) -> Result<core::ops::Range<usize>, NumericError> {
+    fn range_bytes(
+        &self,
+        start: usize,
+        len: usize,
+    ) -> Result<core::ops::Range<usize>, NumericError> {
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= self.elements)
+            .ok_or_else(|| NumericError::OutputSizeMismatch {
+                found: start.saturating_add(len),
+                expected: self.elements,
+            })?;
         let codec = self.codec()?;
-        let from = codec.packed_len(start).ok_or_else(|| Self::not_whole_blocks(&codec, start))?;
-        let upto = codec.packed_len(start + len).ok_or_else(|| Self::not_whole_blocks(&codec, len))?;
+        let from = codec
+            .packed_len(start)
+            .ok_or_else(|| Self::not_whole_blocks(&codec, start))?;
+        let upto = codec
+            .packed_len(end)
+            .ok_or_else(|| Self::not_whole_blocks(&codec, len))?;
         Ok(from..upto)
     }
 
@@ -162,13 +226,17 @@ impl PackedRows {
     /// own error otherwise. The run is unchanged on error.
     pub fn extend(&mut self, values: &[f32]) -> Result<(), NumericError> {
         let codec = self.codec()?;
-        let at = self.bytes.len();
+        let at = self.as_bytes().len();
         let added = codec
             .packed_len(values.len())
             .ok_or_else(|| Self::not_whole_blocks(&codec, values.len()))?;
-        self.bytes.resize(at + added, 0);
-        if let Err(error) = codec.encode(values, &mut self.bytes[at..]) {
+        if added > self.padding {
+            self.bytes.resize(at + added, 0);
+        }
+        self.padding = self.padding.saturating_sub(added);
+        if let Err(error) = codec.encode(values, &mut self.bytes[at..at + added]) {
             self.bytes.truncate(at);
+            self.padding = 0;
             return Err(error);
         }
         self.elements += values.len();
@@ -181,13 +249,8 @@ impl PackedRows {
     /// [`NumericError::OutputSizeMismatch`] when the range runs past what is held; the encoder's
     /// own error otherwise.
     pub fn overwrite(&mut self, start: usize, values: &[f32]) -> Result<(), NumericError> {
-        if start + values.len() > self.elements {
-            return Err(NumericError::OutputSizeMismatch {
-                found: start + values.len(),
-                expected: self.elements,
-            });
-        }
         let range = self.range_bytes(start, values.len())?;
+        Arc::make_mut(&mut self.revision);
         self.codec()?.encode(values, &mut self.bytes[range])?;
         Ok(())
     }
@@ -198,9 +261,20 @@ impl PackedRows {
     /// # Errors
     /// [`NumericError::OutputSizeMismatch`] when `source` is another format or the range runs past
     /// what it holds; [`NumericError::InputNotElementMultiple`] when it is not whole blocks.
-    pub fn extend_from(&mut self, source: &Self, start: usize, len: usize) -> Result<(), NumericError> {
+    pub fn extend_from(
+        &mut self,
+        source: &Self,
+        start: usize,
+        len: usize,
+    ) -> Result<(), NumericError> {
         let range = self.same_format_range(source, start, len)?;
-        self.bytes.extend_from_slice(&source.bytes[range]);
+        let at = self.as_bytes().len();
+        let end = at + range.len();
+        if end > self.bytes.len() {
+            self.bytes.resize(end, 0);
+        }
+        self.padding = self.bytes.len() - end;
+        self.bytes[at..end].copy_from_slice(&source.bytes[range]);
         self.elements += len;
         Ok(())
     }
@@ -218,13 +292,9 @@ impl PackedRows {
         len: usize,
     ) -> Result<(), NumericError> {
         let from = self.same_format_range(source, source_start, len)?;
-        if start + len > self.elements {
-            return Err(NumericError::OutputSizeMismatch {
-                found: start + len,
-                expected: self.elements,
-            });
-        }
+
         let to = self.range_bytes(start, len)?;
+        Arc::make_mut(&mut self.revision);
         self.bytes[to].copy_from_slice(&source.bytes[from]);
         Ok(())
     }
@@ -235,13 +305,43 @@ impl PackedRows {
         start: usize,
         len: usize,
     ) -> Result<core::ops::Range<usize>, NumericError> {
-        if source.format != self.format || start + len > source.elements {
+        if source.format != self.format {
             return Err(NumericError::OutputSizeMismatch {
-                found: start + len,
+                found: start.saturating_add(len),
                 expected: source.elements,
             });
         }
         source.range_bytes(start, len)
+    }
+
+    /// Expose an initialized bucket without advancing the logical sequence.
+    /// Subsequent appends consume the padding. Rollback drops the entire tail.
+    ///
+    /// # Errors
+    /// Rejects a shorter bucket, partial blocks or an unsupported encoding.
+    pub fn padded_bytes(&mut self, elements: usize) -> Result<&[u8], NumericError> {
+        if elements < self.elements {
+            return Err(NumericError::OutputSizeMismatch {
+                found: self.elements,
+                expected: elements,
+            });
+        }
+        let codec = self.codec()?;
+        let end = codec
+            .packed_len(elements)
+            .ok_or_else(|| Self::not_whole_blocks(&codec, elements))?;
+        if end > self.bytes.len() {
+            // A block of encoded zeroes can have nonzero storage bits.
+            let mut zero = alloc::vec![0; codec.block_bytes()];
+            codec.encode(&alloc::vec![0.; codec.elements()], &mut zero)?;
+            let old = self.bytes.len();
+            self.bytes.resize(end, 0);
+            for block in self.bytes[old..].chunks_exact_mut(zero.len()) {
+                block.copy_from_slice(&zero);
+            }
+            self.padding += end - old;
+        }
+        Ok(&self.bytes[..end])
     }
 
     /// Grows to `elements` with encoded zeros; never shrinks.
@@ -265,8 +365,12 @@ impl PackedRows {
             return Ok(());
         }
         let codec = self.codec()?;
-        let keep = codec.packed_len(elements).ok_or_else(|| Self::not_whole_blocks(&codec, elements))?;
+        let keep = codec
+            .packed_len(elements)
+            .ok_or_else(|| Self::not_whole_blocks(&codec, elements))?;
+        Arc::make_mut(&mut self.revision);
         self.bytes.truncate(keep);
+        self.padding = 0;
         self.elements = elements;
         Ok(())
     }
@@ -289,18 +393,24 @@ impl PackedRows {
 
     /// Gives back the allocation's unused tail, so [`Self::capacity_bytes`] is the packed length.
     pub fn shrink_to_fit(&mut self) {
+        self.bytes.truncate(self.as_bytes().len());
+        self.padding = 0;
         self.bytes.shrink_to_fit();
     }
 
     /// Empties the run, keeping the allocation.
     pub fn clear(&mut self) {
+        Arc::make_mut(&mut self.revision);
         self.bytes.clear();
+        self.padding = 0;
         self.elements = 0;
     }
 
     /// Empties the run and frees the allocation, so a later fill sizes to what it holds.
     pub fn release(&mut self) {
+        Arc::make_mut(&mut self.revision);
         self.bytes = Vec::new();
+        self.padding = 0;
         self.elements = 0;
     }
 
@@ -310,12 +420,6 @@ impl PackedRows {
     /// [`NumericError::OutputSizeMismatch`] when the range runs past what is held; the decoder's
     /// own error otherwise.
     pub fn decode_range(&self, start: usize, out: &mut [f32]) -> Result<(), NumericError> {
-        if start + out.len() > self.elements {
-            return Err(NumericError::OutputSizeMismatch {
-                found: start + out.len(),
-                expected: self.elements,
-            });
-        }
         let range = self.range_bytes(start, out.len())?;
         decode_blocks(&self.format, &self.bytes[range], out)?;
         Ok(())
@@ -366,7 +470,9 @@ impl PackedRows {
         if *self.format == *target || self.format.is_identity_of(target) {
             return Ok(Self {
                 format: Arc::new(*target),
-                bytes: self.bytes.clone(),
+                revision: Arc::new(()),
+                bytes: self.as_bytes().to_vec(),
+                padding: 0,
                 elements: self.elements,
             });
         }
@@ -401,7 +507,9 @@ impl PackedRows {
         }
         Ok(Self {
             format: Arc::new(*target),
+            revision: Arc::new(()),
             bytes,
+            padding: 0,
             elements: self.elements,
         })
     }
@@ -432,9 +540,100 @@ mod tests {
     }
 
     #[test]
+    fn packed_ranges_reject_overflow_before_mutation() -> Result<(), NumericError> {
+        let mut rows = PackedRows::from_values(&NumericFormat::Float16, &[1.0, 2.0])?;
+        let original = rows.clone();
+        let prefix = rows.prefix();
+        rows.padded_bytes(8)?;
+        assert!(rows.decode_range(usize::MAX, &mut [0.0]).is_err());
+        assert!(rows.overwrite(usize::MAX, &[0.0]).is_err());
+        assert!(rows.extend_from(&original, usize::MAX, 1).is_err());
+        assert_eq!(rows, original);
+        assert!(prefix.matches(&rows));
+        Ok(())
+    }
+
+    #[test]
+    fn padded_reads_preserve_history_and_reuse_the_tail() -> Result<(), NumericError> {
+        for format in [
+            NumericFormat::Float16,
+            NumericFormat::BFloat16,
+            NumericFormat::Q4_0,
+        ] {
+            let mut rows = PackedRows::from_values(&format, &[1.; 32])?;
+            let original = rows.clone();
+            let witness = rows.prefix();
+            let mut expected = original.clone();
+            expected.grow_zeroed(128)?;
+            let padded = rows.padded_bytes(128)?;
+            assert_eq!(padded, expected.as_bytes());
+            let ptr = padded.as_ptr();
+            assert_eq!(rows.as_bytes().as_ptr(), ptr);
+            assert_eq!(rows, original);
+            assert_eq!(rows.clone(), original);
+            assert!(rows.padded_bytes(31).is_err());
+            assert!(rows.padded_bytes(usize::MAX).is_err());
+            rows.extend(&[2.; 32])?;
+            rows.extend_from(&original, 0, 32)?;
+            assert!(witness.matches(&rows));
+            assert_eq!(rows.elements(), 96);
+            assert_eq!(rows.padded_bytes(128)?.as_ptr(), ptr);
+            rows.truncate(32)?;
+            assert!(!witness.matches(&rows));
+            assert_eq!(rows.padded_bytes(128)?, expected.as_bytes());
+            rows.shrink_to_fit();
+            assert_eq!(rows.capacity_bytes(), original.as_bytes().len());
+            rows.padded_bytes(128)?;
+            rows.clear();
+            assert!(rows.as_bytes().is_empty());
+            rows.padded_bytes(64)?;
+            rows.release();
+            assert_eq!(rows.capacity_bytes(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_prefix_tracks_only_unmodified_history() -> Result<(), NumericError> {
+        for format in [
+            NumericFormat::Float32,
+            NumericFormat::Float16,
+            NumericFormat::Q8_0,
+        ] {
+            let data = activations(64);
+            let mut rows = PackedRows::from_values(&format, &data)?;
+            let fork = rows.clone();
+            let before = rows.prefix();
+            assert!(!before.matches(&fork));
+            rows.extend(&data)?;
+            rows.extend_from(&fork, 0, 64)?;
+            rows.shrink_to_fit();
+            assert!(before.matches(&rows));
+            assert_eq!(before.elements(), 64);
+            rows.truncate(32)?;
+            rows.extend_from(&fork, 0, 32)?;
+            assert!(!before.matches(&rows));
+            let before = rows.prefix();
+            rows.overwrite(0, &data)?;
+            assert!(!before.matches(&rows));
+            let before = rows.prefix();
+            rows.overwrite_from(0, &fork, 0, 64)?;
+            assert!(!before.matches(&rows));
+            for reset in [PackedRows::clear, PackedRows::release] {
+                let before = rows.prefix();
+                reset(&mut rows);
+                rows.extend(&data)?;
+                assert!(!before.matches(&rows));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_binary32_run_is_four_bytes_a_value_and_reads_back_exactly() {
         let values = activations(64);
-        let rows = PackedRows::from_values(&NumericFormat::Float32, &values).expect("binary32 encodes");
+        let rows =
+            PackedRows::from_values(&NumericFormat::Float32, &values).expect("binary32 encodes");
         let mut back = Vec::new();
         rows.decode_all(&mut back).expect("binary32 decodes");
 
@@ -445,7 +644,8 @@ mod tests {
     #[test]
     fn release_frees_the_allocation_where_clear_keeps_it_and_the_run_refills() {
         let values = activations(4096);
-        let mut cleared = PackedRows::from_values(&NumericFormat::Float16, &values).expect("binary16 encodes");
+        let mut cleared =
+            PackedRows::from_values(&NumericFormat::Float16, &values).expect("binary16 encodes");
         let mut released = cleared.clone();
         let held = cleared.capacity_bytes();
 
@@ -494,7 +694,8 @@ mod tests {
         let mut rows = PackedRows::from_values(&format, &activations(128)).expect("encodes");
         let donor = PackedRows::from_values(&format, &activations(64)).expect("encodes");
 
-        rows.overwrite_from(32, &donor, 0, 32).expect("a whole block moves");
+        rows.overwrite_from(32, &donor, 0, 32)
+            .expect("a whole block moves");
         let mut block = alloc::vec![0.0f32; 32];
         let mut expected = alloc::vec![0.0f32; 32];
         rows.decode_range(32, &mut block).expect("decodes");
@@ -502,9 +703,13 @@ mod tests {
         assert_eq!(block, expected);
 
         rows.truncate(64).expect("a block boundary");
-        rows.extend_from(&donor, 32, 32).expect("a whole block appends");
+        rows.extend_from(&donor, 32, 32)
+            .expect("a whole block appends");
         assert_eq!(rows.elements(), 96);
-        assert!(rows.truncate(40).is_err(), "40 elements is not whole blocks");
+        assert!(
+            rows.truncate(40).is_err(),
+            "40 elements is not whole blocks"
+        );
     }
 
     #[test]
@@ -521,7 +726,8 @@ mod tests {
 
     #[test]
     fn bytes_of_another_format_are_not_a_run_of_this_one() {
-        let donor = PackedRows::from_values(&NumericFormat::Float16, &activations(32)).expect("encodes");
+        let donor =
+            PackedRows::from_values(&NumericFormat::Float16, &activations(32)).expect("encodes");
         let mut rows = PackedRows::new(&NumericFormat::Float32).expect("encodes");
 
         assert!(rows.extend_from(&donor, 0, 32).is_err());
