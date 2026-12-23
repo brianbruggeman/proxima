@@ -13,6 +13,38 @@ fn dims(values: &[u64]) -> arrayvec::ArrayVec<u64, { proxima_gguf::tensor::MAX_D
 
 #[cfg(feature = "std")]
 #[test]
+fn iq4_tables_borrow_the_original_blocks_in_both_dense_binders() {
+    use proxima_tensor::cpu::QuantizedBlock;
+    for wire in [WireType::Iq4Nl, WireType::Iq4Xs] {
+        let layout = wire.wire_shape();
+        let data = vec![0u8; layout.block_bytes as usize * 2];
+        let (file, name) = one_tensor_gguf(wire, &data, 2, layout.block_elements);
+        let parsed = proxima_gguf::pipe::parse_complete(&file).expect("parse IQ4 table");
+        let source = gguf_tensor_as_packed_block(&parsed, &file, &name).expect("packed source");
+        let QuantizedBlock::Packed { codec, bytes } = source else {
+            panic!("expected packed IQ4");
+        };
+        for gathered in [false, true] {
+            let mut state = BoundWeights::new(&[]);
+            if gathered {
+                bind_gathered_as(&parsed, &file, &name, name.clone(), &mut state)
+            } else {
+                bind_dense(&parsed, &file, name.clone(), &mut state)
+            }
+            .expect("bind IQ4 table");
+            assert!(state.owned.is_empty() && state.packed_owned.is_empty());
+            assert_eq!(state.resident_bytes, data.len());
+            let [(_, QuantizedBlock::Packed { codec: bound, bytes: rows })] = state.packed.as_slice() else {
+                panic!("IQ4 table widened");
+            };
+            assert_eq!(*bound, codec);
+            assert!(core::ptr::eq(*rows, bytes));
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
 fn bf8_has_no_ggml_wire_type_but_its_own_byte_length() {
     let codec = Codec::BFloat8;
     assert!(as_block(codec, &[0x3c]).is_none());

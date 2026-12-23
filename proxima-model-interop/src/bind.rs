@@ -1613,6 +1613,14 @@ fn bind_dense_with<'file>(
                 bytes,
             }
             | proxima_tensor::cpu::QuantizedBlock::Packed {
+                codec: Codec::Iq4Nl,
+                bytes,
+            }
+            | proxima_tensor::cpu::QuantizedBlock::Packed {
+                codec: Codec::Iq4Xs,
+                bytes,
+            }
+            | proxima_tensor::cpu::QuantizedBlock::Packed {
                 codec: Codec::Q1_0,
                 bytes,
             }
