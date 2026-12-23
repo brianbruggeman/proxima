@@ -208,12 +208,31 @@ pub fn bind_safetensors_shards<'file>(
     program: &[Op],
     binding: &BindingProfile,
 ) -> Result<BoundWeights<'file>, InteropError> {
+    bind_with_advice(shards, program, binding, |_| {})
+}
+
+/// Queue a read only when consuming a validated shard with program inputs.
+/// Pure bind callers supply a no-op. The serving loader supplies OS advice.
+pub(crate) fn bind_with_advice<'file>(
+    shards: &[HfShard<'file>],
+    program: &[Op],
+    binding: &BindingProfile,
+    mut advise: impl FnMut(&[u8]),
+) -> Result<BoundWeights<'file>, InteropError> {
     proxima_primitives::driver::block_on(async {
         let config = ReadDirectory(shards).call(()).await?;
         let (validated, pipe) = config.validate(program, binding)?;
         let mut merged = BoundWeights::new(&[]);
         let mut consumed = 0;
-        while let Some(weights) = pipe.call(()).await? {
+        while let Some((manifest, bytes, _)) = pipe.remaining.get().first() {
+            if program.iter().any(|op| {
+                matches!(op, Op::Input { name: Some(name), .. } if stores(manifest, binding, name))
+            }) {
+                advise(bytes);
+            }
+            let Some(weights) = pipe.call(()).await? else {
+                break;
+            };
             absorb(&mut merged, weights);
             consumed += 1;
         }
@@ -294,7 +313,7 @@ mod tests {
         leaf(&mut program, "first.weight", &[1]);
         leaf(&mut program, "last.weight", &[1]);
         let binding = BindingProfile::default();
-        let mut shards = [(one, first.as_slice(), start), (two, last.as_slice(), end)];
+        let shards = [(one, first.as_slice(), start), (two, last.as_slice(), end)];
         let config = block_on(ReadDirectory(&shards).call(())).unwrap();
         assert_eq!(config.tensors, 2);
         assert_eq!(config.mapped_bytes, Some(first.len() + last.len()));
@@ -307,7 +326,18 @@ mod tests {
         }
         assert!(block_on(pipe.call(())).unwrap().is_none());
         assert!(block_on(pipe.call(())).unwrap().is_none());
-        shards[1].1 = &last[..last.len() - 1];
+        let (unrelated, other, offset) = shard_file("unused.weight", &[1], &[0, 0]);
+        let mut reads = Vec::new();
+        let [a, b] = shards;
+        let mut shards = [a, (other, unrelated.as_slice(), offset), b];
+        bind_with_advice(&shards, &program, &binding, |bytes| {
+            reads.push(bytes.as_ptr())
+        })
+        .unwrap();
+        assert_eq!(reads, [first.as_ptr(), last.as_ptr()]);
+        shards[2].1 = &last[..last.len() - 1];
+        let result = bind_with_advice(&shards, &program, &binding, |_| panic!("premature advice"));
+        assert!(result.is_err());
         let config = block_on(ReadDirectory(&shards).call(())).unwrap();
         assert!(matches!(
             config.validate(&program, &binding),

@@ -129,18 +129,6 @@ impl<'file> WeightSource<'_, 'file> {
         }
     }
 
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub(super) fn advise_other_shards(&self, registered: &[u8]) {
-        let others: &[HfShard<'file>] = match self {
-            Self::Gguf => &[],
-            Self::Directory { shards, .. } => shards,
-        };
-        others
-            .iter()
-            .filter(|shard| !core::ptr::eq(shard.1, registered))
-            .for_each(|shard| crate::mapping_residency::advise_will_need(shard.1));
-    }
-
     pub(super) fn checkpoint_bytes(&self, file_bytes: &[u8]) -> usize {
         match self {
             Self::Gguf => file_bytes.len(),

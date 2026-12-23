@@ -82,9 +82,9 @@ impl<'file> LoadedModel<'file> {
                 });
                 crate::memory_fit::fit_mapping_bytes(mapped_bytes, limit)?;
             }
-            crate::mapping_residency::advise_will_need(file_bytes);
-            if let Some(weights) = source {
-                weights.advise_other_shards(file_bytes);
+            // Directory pages are requested by the validated shard stream.
+            if !matches!(source, Some(WeightSource::Directory { .. })) {
+                crate::mapping_residency::advise_will_need(file_bytes);
             }
         }
         #[cfg(not(all(feature = "metal", target_os = "macos")))]

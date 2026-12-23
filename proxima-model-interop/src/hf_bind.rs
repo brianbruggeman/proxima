@@ -1801,7 +1801,7 @@ fn bind_dense_decoder_weights<'file>(
 mod affine_gate;
 mod mlx_refusal;
 
-mod shards;
+pub(crate) mod shards;
 
 pub use shards::{HfShard, bind_safetensors_shards};
 

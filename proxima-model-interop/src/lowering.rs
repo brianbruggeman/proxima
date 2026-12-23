@@ -28,7 +28,7 @@ use proxima_tensor::spec::{
 use crate::bind::{BoundWeights, ModelHparams, bind_native_f32, metadata_str};
 use crate::bind_leaves::{bind_census, bind_missing_leaves, bind_program_leaves};
 use crate::error::InteropError;
-use crate::hf_bind::{HfShard, bind_safetensors_shards};
+use crate::hf_bind::{HfShard, shards::bind_with_advice};
 use crate::inferred_profile::resolved_profile;
 use crate::key_inference::with_inferred_keys;
 use crate::profiles::{BindingProfile, binding_profile};
@@ -619,7 +619,11 @@ pub fn bind_hf_checkpoint<'file>(
     let (descriptor, architecture) = header(header_source, layout)?;
     let forward = build_forward(&descriptor)?;
     let binding = binding_profile(&architecture.family)?;
-    let mut weights = bind_safetensors_shards(shards, &forward.program, &binding)?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let advise = crate::mapping_residency::advise_will_need;
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    let advise = |_: &[u8]| {};
+    let mut weights = bind_with_advice(shards, &forward.program, &binding, advise)?;
     let carried_optional = binding.optional.iter().filter(|name| {
         header_source
             .tensors
