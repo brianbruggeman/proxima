@@ -572,12 +572,14 @@ impl<'a> Bound<'a> {
     ) -> Result<Vec<Vec<f32>>> {
         #[cfg(feature = "instrument")]
         let run_started = Instant::now();
-        let named: Vec<(&str, QuantizedBlock<'_>)> = self
-            .named
-            .iter()
-            .map(|(name, data)| (name.as_str(), QuantizedBlock::from(data.as_slice())))
-            .chain(self.weights.blocks()?)
-            .collect();
+        let bindings = self.weights.iter_blocks();
+        let mut named = Vec::with_capacity(self.named.len() + bindings.size_hint().0);
+        named.extend(self.named.iter().map(|(name, data)| {
+            (name.as_str(), QuantizedBlock::from(data.as_slice()))
+        }));
+        for binding in bindings {
+            named.push(binding?);
+        }
         let mut resident: BTreeSet<&str> = self.weights.names();
         resident.extend(self.call_resident.iter().map(String::as_str));
         #[cfg(feature = "instrument")]

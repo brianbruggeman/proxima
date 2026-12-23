@@ -663,12 +663,13 @@ impl<'file> LoadedModel<'file> {
                 .iter()
                 .any(|rows| host_rows::table_name(rows) == name)
         };
-        for (name, block) in self
-            .weights
-            .blocks()?
-            .into_iter()
-            .filter(|(name, _)| kept(name))
-        {
+        let bindings = self.weights.iter_blocks();
+        named_blocks.reserve(bindings.size_hint().0);
+        for binding in bindings {
+            let (name, block) = binding?;
+            if !kept(name) {
+                continue;
+            }
             let block = match self.hobbit_low_stacks.get(name) {
                 Some((low_bytes, low_kind)) => crate::bind::as_block(*low_kind, low_bytes).ok_or(
                     InteropError::UnsupportedCodec {

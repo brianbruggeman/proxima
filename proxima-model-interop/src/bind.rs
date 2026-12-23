@@ -1206,6 +1206,14 @@ impl<'file> BoundWeights<'file> {
     pub fn blocks(
         &self,
     ) -> Result<Vec<(&str, proxima_tensor::cpu::QuantizedBlock<'_>)>, InteropError> {
+        self.iter_blocks().collect()
+    }
+
+    /// Borrow each binding in storage order. Consumers with their own input
+    /// buffer can append directly and stop on the first unsupported codec.
+    pub(crate) fn iter_blocks(
+        &self,
+    ) -> impl Iterator<Item = Result<(&str, proxima_tensor::cpu::QuantizedBlock<'_>), InteropError>> {
         let owned = self.owned.iter().map(|(name, data)| {
             Ok((
                 name.as_str(),
@@ -1220,7 +1228,7 @@ impl<'file> BoundWeights<'file> {
                     codec: crate::error::codec_name(*kind),
                 })
         });
-        owned.chain(packed).chain(rewrapped).collect()
+        owned.chain(packed).chain(rewrapped)
     }
 
     /// Adds one owned packed entry, `bytes` encoded in `codec`, for a caller
