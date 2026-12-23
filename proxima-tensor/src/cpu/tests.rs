@@ -19187,3 +19187,38 @@ fn a_materialized_packed_product_evaluates_as_the_fused_one_at_every_token_count
         "some packed format evaluated at both token counts"
     );
 }
+
+#[test]
+fn flat_scale_preserves_base_and_gaps() {
+    let (program, _, out) = row_sum_exp_program(DType::FLOAT32);
+    let shapes = shape::infer(&program, &[]).unwrap();
+    let mut ops = bind(&program, &shapes, &[out], NumericPolicy::default()).unwrap();
+    let op = ops
+        .iter_mut()
+        .find(|op| matches!(op.kind, BoundOpKind::Reduce { .. }))
+        .unwrap();
+    for pitch in [5, 7] {
+        let BoundOpKind::Reduce {
+            out_layout,
+            output_axes,
+            ..
+        } = &mut op.kind
+        else {
+            unreachable!()
+        };
+        out_layout.base = 2;
+        out_layout.strides[0] = pitch;
+        assert_eq!(
+            out_layout.flat_axis(output_axes, &op.extents),
+            (pitch == 5).then_some(1)
+        );
+        let mut values = [1.0f32; 24];
+        scale_output(op, 3.0, &mut values);
+        let mut expected = [1.0f32; 24];
+        for row in 0..3 {
+            let start = 2 + row * pitch as usize;
+            expected[start..start + 5].fill(3.0);
+        }
+        assert_eq!(values, expected);
+    }
+}

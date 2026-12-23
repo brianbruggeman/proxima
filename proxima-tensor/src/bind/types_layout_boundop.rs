@@ -1897,6 +1897,10 @@ pub const fn partial_rotary_fits(rotary_dim: u64, head_dim: u64) -> bool {
         && head_dim.is_multiple_of(16)
 }
 
+#[path = "flat_coordinate.rs"]
+mod coordinate;
+pub use coordinate::flat_coordinate;
+
 #[cfg(test)]
 mod output_len_tests {
     use alloc::vec;

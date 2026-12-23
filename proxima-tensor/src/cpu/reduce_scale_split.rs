@@ -162,15 +162,13 @@ pub(super) fn scale_output<Element: Copy + MulAssign>(
         .map(|&axis| resolved.extents[axis as usize])
         .collect();
     let total = odometer_len(&extents) as usize;
-    let mut expected = 1i64;
-    let dense = output_axes.iter().rev().all(|&axis| {
-        let matches = out_layout.stride(axis) == expected;
-        expected = expected.saturating_mul(resolved.extents[axis as usize] as i64);
-        matches
-    });
+    let dense = total == 1
+        || out_layout
+            .flat_axis(output_axes, &resolved.extents)
+            .is_some_and(|axis| out_layout.stride(axis) == 1);
     let span = usize::try_from(out_layout.base)
         .ok()
-        .and_then(|start| output.get_mut(start..start + total));
+        .and_then(|start| output.get_mut(start..start.checked_add(total)?));
     if let (true, Some(span)) = (dense, span) {
         span.iter_mut().for_each(|value| *value *= scale);
         return;
