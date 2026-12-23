@@ -4,6 +4,7 @@
 //! kernel source and binary.
 
 pub mod aliases;
+pub mod node_mask;
 use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
