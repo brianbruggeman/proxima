@@ -581,8 +581,8 @@ pub(super) fn execute_plan_with_placements_inner(
     while_gpu_runs: impl FnOnce(),
 ) -> Result<Evaluated, MetalError> {
     plan.validate_configured_inputs(blocks)?;
-    validate_input_placements(plan, input_placements)?;
-    validate_output_placements(plan, output_placements)?;
+    let input_placed = validate_input_placements(plan, input_placements)?;
+    let (output_placed, encode_targets) = validate_output_placements(plan, output_placements)?;
     if plan.has_constraints() {
         if !input_placements.is_empty() || !output_placements.is_empty() || !recycle.is_empty() {
             return Err(MetalError::UnsupportedConstraint {
@@ -614,27 +614,11 @@ pub(super) fn execute_plan_with_placements_inner(
             }
         }
     }
-    let input_placed: BTreeMap<NodeId, (&PlacedBuffer, usize)> = input_placements
-        .iter()
-        .map(|(node, buffer, offset)| (*node, (*buffer, *offset)))
-        .collect();
     debug!(
-        inputs = ?input_placed.keys().collect::<Vec<_>>(),
+        inputs = ?input_placed.keys(),
         blocks = ?prepared.block_nodes,
         "metal placement keys for this execution"
     );
-    // an encoded output's producer writes its binary32 rows where an unplaced node's go, so only
-    // the plain placements steer the producing ops; the encoded ones are the encode dispatch's targets
-    let output_placed: BTreeMap<NodeId, (&PlacedBuffer, usize)> = output_placements
-        .iter()
-        .filter(|(node, _, _)| !plan.is_encoded_output(*node))
-        .map(|(node, buffer, offset)| (*node, (*buffer, *offset)))
-        .collect();
-    let encode_targets: BTreeMap<NodeId, (&PlacedBuffer, usize)> = output_placements
-        .iter()
-        .filter(|(node, _, _)| plan.is_encoded_output(*node))
-        .map(|(node, buffer, offset)| (*node, (*buffer, *offset)))
-        .collect();
     let (device, queue) = device_and_queue()?;
     super::encoded_outputs::resolve_encode_pipelines(&device, plan)?;
     let encode_pipelines = plan.encode_pipelines.borrow();
@@ -2150,13 +2134,16 @@ pub(super) fn execute_plan_with_placements_inner(
 }
 
 #[cfg(feature = "metal-output-placement")]
-fn validate_input_placements(
+type PlacementMap<'a> = BTreeMap<NodeId, (&'a PlacedBuffer, usize)>;
+
+#[cfg(feature = "metal-output-placement")]
+fn validate_input_placements<'a>(
     plan: &Plan,
-    input_placements: &[(NodeId, &PlacedBuffer, usize)],
-) -> Result<(), MetalError> {
-    let mut seen = BTreeSet::new();
+    input_placements: &[(NodeId, &'a PlacedBuffer, usize)],
+) -> Result<PlacementMap<'a>, MetalError> {
+    let mut inputs = PlacementMap::new();
     for (node, buffer, offset) in input_placements {
-        if !seen.insert(*node) || !plan.prepared.block_nodes.contains(node) {
+        if inputs.insert(*node, (*buffer, *offset)).is_some() {
             return Err(MetalError::InputContractChanged {
                 node: *node,
                 reason: "placed input node is duplicated or is not a program input",
@@ -2169,7 +2156,7 @@ fn validate_input_placements(
             .position(|candidate| candidate == node)
             .ok_or(MetalError::InputContractChanged {
                 node: *node,
-                reason: "placed input node has no block position",
+                reason: "placed input node is duplicated or is not a program input",
             })?;
         let element_count = plan
             .prepared
@@ -2216,18 +2203,19 @@ fn validate_input_placements(
             });
         }
     }
-    Ok(())
+    Ok(inputs)
 }
 
 #[cfg(feature = "metal-output-placement")]
-fn validate_output_placements(
+fn validate_output_placements<'a>(
     plan: &Plan,
-    output_placements: &[(NodeId, &PlacedBuffer, usize)],
-) -> Result<(), MetalError> {
-    let mut seen = BTreeSet::new();
+    output_placements: &[(NodeId, &'a PlacedBuffer, usize)],
+) -> Result<(PlacementMap<'a>, PlacementMap<'a>), MetalError> {
+    let mut plain = PlacementMap::new();
+    let mut encoded = PlacementMap::new();
     for (node, buffer, offset) in output_placements {
         let is_program_node = plan.program.get(node.0 as usize).is_some();
-        let is_resolved_node = plan
+        let is_resolved_node = !is_program_node && plan
             .prepared
             .resolved
             .iter()
@@ -2238,7 +2226,11 @@ fn validate_output_placements(
                 reason: "placed output node is not in the bound program",
             });
         }
-        if !seen.insert(*node) {
+        // A node's format is fixed for the plan, so duplicates always
+        // collide in the same map. Only plain targets steer producers.
+        let is_encoded = plan.is_encoded_output(*node);
+        let targets = if is_encoded { &mut encoded } else { &mut plain };
+        if targets.insert(*node, (*buffer, *offset)).is_some() {
             return Err(MetalError::InputContractChanged {
                 node: *node,
                 reason: "placed output node is duplicated",
@@ -2259,7 +2251,7 @@ fn validate_output_placements(
             &plan.prepared.resolved,
             *node,
         );
-        let required_bytes = if plan.is_encoded_output(*node) {
+        let required_bytes = if is_encoded {
             super::encoded_outputs::encoded_bytes(plan, *node, element_count)?
         } else {
             usize::try_from(element_count)
@@ -2283,7 +2275,7 @@ fn validate_output_placements(
             });
         }
     }
-    Ok(())
+    Ok((plain, encoded))
 }
 
 /// [`plan`] against a name-keyed block set — the shape a model binds its
