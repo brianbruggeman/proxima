@@ -404,19 +404,11 @@ pub(super) fn execute_plan_op_timed_inner(
         return Err(MetalError::CpuBoundComparisonNodeNotFound { node });
     }
 
-    let mut effective_expert_buffers = expert_buffers.clone();
-    for (source_node, buffers) in expert_buffers {
-        let Some(source_name) = plan.program[source_node.0 as usize].name() else {
-            continue;
-        };
-        for (position, operation) in plan.program.iter().enumerate() {
-            if operation.name() == Some(source_name) {
-                effective_expert_buffers
-                    .entry(NodeId(position as u32))
-                    .or_insert_with(|| buffers.clone());
-            }
-        }
-    }
+    let effective_expert_buffers = crate::bind_plan::aliases::AliasIndex::bind_cached(
+        &prepared.source_aliases,
+        &plan.program,
+        expert_buffers,
+    );
 
     let (device, queue) = device_and_queue()?;
 

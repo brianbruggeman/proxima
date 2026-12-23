@@ -8,6 +8,7 @@ use crate::sized::SIMD_WIDTH;
 /// here over the public API since that one is private to `cpu.rs`.
 pub(super) struct Prepared {
     pub(super) root: NodeId,
+    pub(super) source_aliases: core::cell::OnceCell<crate::bind_plan::aliases::AliasIndex>,
     pub(super) shapes: Shapes,
     pub(super) effective_outputs: Vec<NodeId>,
     pub(super) block_nodes: Vec<NodeId>,
@@ -370,6 +371,7 @@ pub(crate) fn prepare_lowered(
     counter!(PREPARE_RETIRE_TICKS, elapsed_ticks(retire_started));
     Prepared {
         root,
+        source_aliases: core::cell::OnceCell::new(),
         shapes,
         effective_outputs,
         block_nodes,

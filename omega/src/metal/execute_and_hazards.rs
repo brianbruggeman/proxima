@@ -267,21 +267,13 @@ pub(super) fn execute_plan_inner(
     // more than one dense position. Alias the staged descriptor by name at
     // the prepared-plan boundary so renumbering cannot leave the gather
     // reading an ordinary (unbound) input.
-    let mut effective_expert_buffers = expert_buffers.clone();
-    for (source_node, buffers) in expert_buffers {
-        let Some(source_name) = plan.program[source_node.0 as usize].name() else {
-            continue;
-        };
-        for (position, operation) in plan.program.iter().enumerate() {
-            if operation.name() == Some(source_name) {
-                effective_expert_buffers
-                    .entry(NodeId(position as u32))
-                    .or_insert_with(|| buffers.clone());
-            }
-        }
-    }
+    let effective_expert_buffers = crate::bind_plan::aliases::AliasIndex::bind_cached(
+        &prepared.source_aliases,
+        &plan.program,
+        expert_buffers,
+    );
     debug!(
-        expert_source_nodes = ?effective_expert_buffers.keys().collect::<Vec<_>>(),
+        expert_source_nodes = ?expert_buffers.keys(),
         "effective_expert_source_nodes"
     );
     for (index, operation) in plan.program.iter().enumerate().take(24) {
@@ -302,7 +294,7 @@ pub(super) fn execute_plan_inner(
         &prepared.live_block_inputs,
         blocks,
         &plan.block_dtypes,
-        |node| effective_expert_buffers.contains_key(&node),
+        |node| effective_expert_buffers.get(&node).is_some(),
     ) {
         let resident_name = resident_name(plan, node);
         if let Some((buffer, offset)) = cross_plan_block_reuse(resident_name, &block)? {
@@ -672,39 +664,14 @@ where
 
 pub(super) fn expert_buffers_for<'a>(
     bound: &BoundOp,
-    expert_buffers: &'a BTreeMap<NodeId, ExpertSourceBuffers>,
+    expert_buffers: &crate::bind_plan::aliases::Bindings<'a, ExpertSourceBuffers>,
 ) -> Result<Option<&'a ExpertSourceBuffers>, MetalError> {
-    let mut matched = expert_buffers.iter().filter_map(|(node, buffers)| {
-        bound
-            .operands()
-            .iter()
-            .any(|(operand, _, _lookup, _)| *operand == *node)
-            .then_some((*node, buffers))
-    });
-    let Some((first_node, first_buffers)) = matched.next() else {
-        debug!(
-            bound = ?bound.node,
-            kind = bound.kind.name(),
-            source_nodes = ?expert_buffers.keys().collect::<Vec<_>>(),
-            "expert_source_not_matched"
-        );
-        debug!(
-            bound_operands = ?bound
-                .operands()
-                .iter()
-                .map(|(node, _, lookup, _)| (*node, lookup.is_some()))
-                .collect::<Vec<_>>(),
-            "expert_source_bound_operands"
-        );
-        return Ok(None);
-    };
-    if matched.next().is_some() {
-        return Err(MetalError::ExpertSourceUnsupported {
-            node: first_node,
+    expert_buffers
+        .unique(bound.operands().iter().map(|operand| operand.0))
+        .map_err(|node| MetalError::ExpertSourceUnsupported {
+            node,
             reason: "one gathered operation cannot bind more than one expert source table",
-        });
-    }
-    Ok(Some(first_buffers))
+        })
 }
 
 pub(super) fn stage_expert_source_reusing(

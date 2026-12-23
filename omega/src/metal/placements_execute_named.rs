@@ -601,19 +601,11 @@ pub(super) fn execute_plan_with_placements_inner(
     #[cfg(feature = "instrument")]
     let pre_encode_started = read_ticks();
     let prepared = &plan.prepared;
-    let mut effective_expert_buffers = expert_buffers.clone();
-    for (source_node, buffers) in expert_buffers {
-        let Some(source_name) = plan.program[source_node.0 as usize].name() else {
-            continue;
-        };
-        for (position, operation) in plan.program.iter().enumerate() {
-            if operation.name() == Some(source_name) {
-                effective_expert_buffers
-                    .entry(NodeId(position as u32))
-                    .or_insert_with(|| buffers.clone());
-            }
-        }
-    }
+    let effective_expert_buffers = crate::bind_plan::aliases::AliasIndex::bind_cached(
+        &prepared.source_aliases,
+        &plan.program,
+        expert_buffers,
+    );
     debug!(
         inputs = ?input_placed.keys(),
         blocks = ?prepared.block_nodes,
@@ -639,7 +631,7 @@ pub(super) fn execute_plan_with_placements_inner(
     // still written fresh every call exactly as before, only the map's own
     // heap nodes now outlive one call instead of being dropped with it.
     let mut device_buffers = plan.device_buffers.borrow_mut();
-    for (node, buffers) in &effective_expert_buffers {
+    for (node, buffers) in effective_expert_buffers.entries() {
         device_buffers.insert(*node, (buffers.payloads.clone(), buffers.payload_offset));
     }
     let mut block_identity = plan.block_identity.borrow_mut();
@@ -657,7 +649,7 @@ pub(super) fn execute_plan_with_placements_inner(
             block_identity[index] = None;
             continue;
         }
-        if effective_expert_buffers.contains_key(node) {
+        if effective_expert_buffers.get(node).is_some() {
             block_identity[index] = None;
             continue;
         }
@@ -2127,7 +2119,7 @@ pub(super) fn execute_plan_with_placements_inner(
     drop(device_buffers);
     {
         let mut plan_buffers = plan.device_buffers.borrow_mut();
-        for node in effective_expert_buffers.keys() {
+        for (node, _) in effective_expert_buffers.entries() {
             plan_buffers.remove(node);
         }
     }
