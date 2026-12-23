@@ -2152,9 +2152,8 @@ fn validate_input_placements<'a>(
         let position = plan
             .prepared
             .block_nodes
-            .iter()
-            .position(|candidate| candidate == node)
-            .ok_or(MetalError::InputContractChanged {
+            .binary_search(node)
+            .map_err(|_| MetalError::InputContractChanged {
                 node: *node,
                 reason: "placed input node is duplicated or is not a program input",
             })?;

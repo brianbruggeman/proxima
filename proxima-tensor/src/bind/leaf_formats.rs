@@ -30,8 +30,7 @@ impl LeafFormats {
     #[cfg(feature = "std")]
     #[must_use]
     pub fn from_blocks(program: &[Op], blocks: &[QuantizedBlock<'_>]) -> Self {
-        let formats = block_node_ids(program)
-            .into_iter()
+        let formats = iter_block_node_ids(program)
             .zip(blocks)
             .filter_map(|(node, block)| block.format().map(|format| (node, format)))
             .collect();

@@ -1169,12 +1169,17 @@ pub(super) fn bind_plain_with_fusion_packed(
 /// module exists to avoid).
 #[must_use]
 pub fn block_node_ids(program: &[Op]) -> Vec<NodeId> {
+    iter_block_node_ids(program).collect()
+}
+
+/// Stream input IDs in ascending program order. Plans retaining the
+/// result of [`block_node_ids`] can binary-search it without a side table.
+pub fn iter_block_node_ids(program: &[Op]) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
     program
         .iter()
         .enumerate()
         .filter(|(_, expr)| matches!(expr, Op::Input { .. }))
         .map(|(position, _)| NodeId(position as u32))
-        .collect()
 }
 
 /// Every node referenced as a gather's `indices` anywhere in `program` — the

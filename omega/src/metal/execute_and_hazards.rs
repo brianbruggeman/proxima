@@ -1057,9 +1057,8 @@ pub(super) fn stage_expert_sources(
         let block_position = plan
             .prepared
             .block_nodes
-            .iter()
-            .position(|candidate| candidate == node)
-            .ok_or(MetalError::ExpertSourceUnsupported {
+            .binary_search(node)
+            .map_err(|_| MetalError::ExpertSourceUnsupported {
                 node: *node,
                 reason: "node is not a bound block input",
             })?;
@@ -1068,12 +1067,7 @@ pub(super) fn stage_expert_sources(
     let (device, _queue) = device_and_queue()?;
     let mut buffers = BTreeMap::new();
     for (node, source) in expert_sources {
-        if !plan.prepared.block_nodes.contains(node) {
-            return Err(MetalError::ExpertSourceUnsupported {
-                node: *node,
-                reason: "node is not a bound block input",
-            });
-        }
+        // The preflight above checked every key before touching the device.
         let entries = source.entries();
         entries.first().ok_or(MetalError::ExpertSourceUnsupported {
             node: *node,

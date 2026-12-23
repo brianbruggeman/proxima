@@ -2042,8 +2042,7 @@ where
     if !carries_packed {
         return BTreeMap::new();
     }
-    block_node_ids(program)
-        .into_iter()
+    crate::bind::iter_block_node_ids(program)
         .filter_map(|node| {
             let name = program[node.0 as usize].name()?;
             let (_, operand) = named.iter().find(|(candidate, _)| *candidate == name)?;
