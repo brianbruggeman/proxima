@@ -1,4 +1,29 @@
-use omega::command_buffer_plan::chunk_boundaries;
+use omega::command_buffer_plan::{ChunkPlan, chunk_boundaries, level_cuts};
+
+#[test]
+fn level_cursor_matches_materialized_wavefront_cuts_and_restarts() {
+    for levels in [&[][..], &[0, 4, 8, 13, 20], &[3, 9, 14, 20]] {
+        for total in [0, 1, 7, 21, 842] {
+            for chunks in [0, 1, 2, 4, 8, 16, 32] {
+                for growth in [1000, 1350, 4000] {
+                    let plan = ChunkPlan::new(total, chunks, 3, growth);
+                    let raw = chunk_boundaries(total, chunks, 3, growth);
+                    let expected = proxima_tensor::bind::snap_to_level_starts(&raw, levels);
+                    let cuts = || level_cuts(plan.cuts(), levels);
+                    assert_eq!(cuts().count(), expected.iter().filter(|&&x| x > 0).count());
+                    assert!(cuts().eq(expected.into_iter().filter(|&x| x > 0)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn level_cursor_drops_zero_and_repeated_diagnostic_cuts() {
+    let boundaries = [0, 1, 4, 4, 6, 8, 12];
+    assert!(level_cuts(boundaries.into_iter(), &[0, 3, 8]).eq([3, 8]));
+    assert!(level_cuts(boundaries.into_iter(), &[]).eq([1, 4, 6, 8, 12]));
+}
 
 const LONG_PLAN_OPS: usize = 842;
 const SHORT_PLAN_OPS: usize = 383;

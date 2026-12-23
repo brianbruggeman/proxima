@@ -37,26 +37,90 @@ pub fn chunk_boundaries(
     head_ops: usize,
     growth_permille: u32,
 ) -> Vec<usize> {
-    if chunk_count <= 1 || total_ops == 0 {
-        return Vec::new();
+    let plan = ChunkPlan::new(total_ops, chunk_count, head_ops, growth_permille);
+    let mut cuts = Vec::with_capacity(chunk_count.min(total_ops).saturating_sub(1));
+    cuts.extend(plan.cuts());
+    cuts
+}
+
+/// Fixed-point schedule shared by targets that encode ahead of execution.
+/// The normalization is computed once. Each cursor carries only scalars.
+pub struct ChunkPlan {
+    total: usize,
+    head: usize,
+    chunks: usize,
+    growth: u128,
+    series: u128,
+}
+
+impl ChunkPlan {
+    /// Empty programs and single submissions have no interior cuts.
+    #[must_use]
+    pub fn new(total: usize, count: usize, head: usize, growth: u32) -> Self {
+        let headed = head > 0 && head < total && count > 2;
+        let head = if headed { head } else { 0 };
+        let chunks = if total == 0 {
+            0
+        } else {
+            count - usize::from(headed)
+        };
+        let growth = if headed {
+            growth.clamp(PERMILLE_ONE, GROWTH_PERMILLE_CEILING)
+        } else {
+            PERMILLE_ONE
+        };
+        let growth = u128::from(growth);
+        let series = if growth == u128::from(PERMILLE_ONE) {
+            chunks as u128 * FIXED_POINT_ONE
+        } else {
+            series_total(chunks, growth)
+        };
+        Self {
+            total,
+            head,
+            chunks,
+            growth,
+            series,
+        }
     }
-    let headed = head_ops > 0 && head_ops < total_ops && chunk_count > 2;
-    let (start, tail_chunks) = if headed {
-        (head_ops, chunk_count - 1)
-    } else {
-        (0, chunk_count)
-    };
-    let mut boundaries = Vec::with_capacity(chunk_count - 1);
-    if headed {
-        boundaries.push(head_ops);
+
+    /// Stream unique interior positions, including the optional first cut.
+    pub fn cuts(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut weight = FIXED_POINT_ONE;
+        let mut cumulative = 0u128;
+        let mut previous = self.head;
+        let span = (self.total - self.head) as u128;
+        let head = (self.head != 0).then_some(self.head);
+        head.into_iter()
+            .chain((1..self.chunks).filter_map(move |_| {
+                cumulative = cumulative.saturating_add(weight);
+                weight = weight.saturating_mul(self.growth) / u128::from(PERMILLE_ONE);
+                let cut = self.head + (span.saturating_mul(cumulative) / self.series) as usize;
+                if cut <= previous || cut >= self.total {
+                    return None;
+                }
+                previous = cut;
+                Some(cut)
+            }))
     }
-    let tail_growth = if headed {
-        growth_permille
-    } else {
-        PERMILLE_ONE
-    };
-    push_grown_split(&mut boundaries, start, total_ops, tail_chunks, tail_growth);
-    boundaries
+}
+
+/// Move ascending cuts to dependency boundaries. Positions before the first
+/// level stay unchanged. Drop zero and duplicate cuts to avoid empty buffers.
+pub fn level_cuts<'a>(
+    cuts: impl Iterator<Item = usize> + 'a,
+    levels: &'a [u32],
+) -> impl Iterator<Item = usize> + 'a {
+    let mut previous = 0;
+    cuts.filter_map(move |cut| {
+        let after = levels.partition_point(|&start| start as usize <= cut);
+        let aligned = after.checked_sub(1).map_or(cut, |i| levels[i] as usize);
+        if aligned <= previous {
+            return None;
+        }
+        previous = aligned;
+        Some(aligned)
+    })
 }
 
 fn series_total(chunks: usize, growth: u128) -> u128 {
@@ -67,28 +131,4 @@ fn series_total(chunks: usize, growth: u128) -> u128 {
             Some(current)
         })
         .fold(0u128, u128::saturating_add)
-}
-
-fn push_grown_split(
-    boundaries: &mut Vec<usize>,
-    start: usize,
-    total_ops: usize,
-    chunks: usize,
-    growth_permille: u32,
-) {
-    let growth = u128::from(growth_permille.clamp(PERMILLE_ONE, GROWTH_PERMILLE_CEILING));
-    let span = (total_ops - start) as u128;
-    let series = series_total(chunks, growth);
-    let mut weight = FIXED_POINT_ONE;
-    let mut cumulative = 0u128;
-    let mut previous = start;
-    for _ in 1..chunks {
-        cumulative = cumulative.saturating_add(weight);
-        weight = weight.saturating_mul(growth) / u128::from(PERMILLE_ONE);
-        let boundary = start + (span.saturating_mul(cumulative) / series) as usize;
-        if boundary > previous && boundary < total_ops {
-            boundaries.push(boundary);
-            previous = boundary;
-        }
-    }
 }
