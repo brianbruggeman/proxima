@@ -37,7 +37,7 @@ pub(super) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) 
             .aliases_for(name)
             .any(|(alias, prefix)| match alias {
                 TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => {
-                    manifest.tensor(&alloc::format!("{prefix}{from}")).is_some()
+                    super::alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).is_some()
                 }
                 TensorAlias::Join { .. } => false,
             })

@@ -453,12 +453,12 @@ fn routed_expert_count(leaf: &str, shape: &[Extent]) -> Option<u32> {
 /// a part alias cuts `part` of `of` row groups. A profile none of whose
 /// sources the checkpoint stores (every dense profile) refuses with
 /// [`InteropError::HfMoeWeightsUnsupported`] rather than guessing at a name.
-fn moe_stack_source(
-    manifest: &Manifest,
+fn moe_stack_source<'m>(
+    manifest: &'m Manifest,
     binding: &BindingProfile,
     leaf: &str,
     shape: &[Extent],
-) -> Result<(String, u32, u32), InteropError> {
+) -> Result<(&'m TensorEntry, u32, u32), InteropError> {
     binding
         .aliases_for(leaf)
         .find_map(|(alias, prefix)| {
@@ -467,8 +467,7 @@ fn moe_stack_source(
                 TensorAlias::Rename { from, .. } => (from, 0, 1),
                 TensorAlias::Join { .. } => return None,
             };
-            let name = format!("{prefix}{from}");
-            manifest.tensor(&name).map(|_| (name, part, of))
+            alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).map(|entry| (entry, part, of))
         })
         .ok_or_else(|| InteropError::HfMoeWeightsUnsupported {
             expert_count: routed_expert_count(leaf, shape).unwrap_or(0),
@@ -536,7 +535,7 @@ fn bind_safetensors_expert_stack<'file>(
     shape: &[Extent],
     weights: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
-    let (name, part, of) = moe_stack_source(manifest, binding, leaf, shape)?;
+    let (entry, part, of) = moe_stack_source(manifest, binding, leaf, shape)?;
     let [
         Extent::Static(experts),
         Extent::Static(input),
@@ -548,14 +547,13 @@ fn bind_safetensors_expert_stack<'file>(
             feature: "expert stack extents".into(),
         });
     };
-    let entry = find_entry(manifest, &name)?;
     let (experts, input, output) = (*experts as usize, *input as usize, *output as usize);
     let rows = output * of as usize;
     let expected = [experts as u64, rows as u64, input as u64];
     if of == 0 || part >= of || entry.shape != expected {
         return Err(InteropError::SafetensorsAxesMismatch {
             leaf: leaf.into(),
-            tensor: name,
+            tensor: entry.name.as_str().into(),
             leaf_axes: expected.to_vec(),
             tensor_axes: entry.shape.clone(),
         });
@@ -573,7 +571,7 @@ fn bind_safetensors_expert_stack<'file>(
             )
         }
         None => {
-            let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, &name)?;
+            let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, &entry.name)?;
             let cut = expert_row_part(&decoded, experts, rows, input, part as usize, of as usize);
             let stacked = transpose_expert_stack(&cut, leaf, experts, output, input)?;
             weights.resident_bytes += stacked.len() * core::mem::size_of::<f32>();
@@ -660,6 +658,14 @@ fn validate_safetensors_data_ranges(
     Ok(())
 }
 
+/// Match the two borrowed pieces of an alias without constructing a directory key.
+fn alias_entry<'m>(manifest: &'m Manifest, prefix: &[u8], from: &[u8]) -> Option<&'m TensorEntry> {
+    manifest
+        .tensors
+        .iter()
+        .find(|entry| entry.name.as_bytes().strip_prefix(prefix) == Some(from))
+}
+
 fn safetensors_source<'manifest>(
     manifest: &'manifest Manifest,
     binding: &BindingProfile,
@@ -672,8 +678,7 @@ fn safetensors_source<'manifest>(
     for (alias, prefix) in binding.aliases_for(leaf) {
         match alias {
             TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => {
-                let source = format!("{prefix}{from}");
-                if let Some(entry) = manifest.tensor(&source) {
+                if let Some(entry) = alias_entry(manifest, prefix.as_bytes(), from.as_bytes()) {
                     return Ok(entry);
                 }
             }
@@ -842,7 +847,9 @@ fn dense_part(binding: &BindingProfile, leaf: &str, entry: &TensorEntry) -> Opti
     binding
         .aliases_for(leaf)
         .find_map(|(alias, prefix)| match alias {
-            TensorAlias::Part { from, part, of, .. } if format!("{prefix}{from}") == entry.name => {
+            TensorAlias::Part { from, part, of, .. }
+                if entry.name.as_bytes().strip_prefix(prefix.as_bytes()) == Some(from.as_bytes()) =>
+            {
                 Some((*part, *of))
             }
             _ => None,

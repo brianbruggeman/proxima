@@ -183,12 +183,10 @@ fn granitemoe_binding_dense_profile_refuses_moe_leaves() {
         })
     ));
     assert_eq!(
-        routed.expect("granitemoe names the stack"),
-        (
-            "model.layers.0.block_sparse_moe.input_linear.weight".to_string(),
-            0,
-            2
-        )
+        routed
+            .map(|(entry, part, of)| (entry.name.as_str(), part, of))
+            .expect("granitemoe names the stack"),
+        ("model.layers.0.block_sparse_moe.input_linear.weight", 0, 2)
     );
 }
 
