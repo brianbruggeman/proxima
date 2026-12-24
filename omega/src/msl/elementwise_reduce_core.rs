@@ -755,6 +755,8 @@ pub(super) fn push_packed_row_multi_row_body(
     let operand_count = resolved.operands().len();
     let rows = recorded_packed_rows(resolved)?;
     let cap = recorded_activation_rows(resolved)? as usize;
+    let split = resolved.packed_row_k_split.unwrap_or(1) as usize;
+    let seed_lane = if split > 1 { "lane == 0u && sgitg == 0u" } else { "lane == 0u" };
     let init_expr = fold_init_expr(resolved, init)?;
     let identity = cooperative_identity(resolved, reduce_op)?;
     let combine_fn = simd_combine_fn(resolved.node, reduce_op)?;
@@ -799,7 +801,7 @@ pub(super) fn push_packed_row_multi_row_body(
         for s in 0..cap {
             for q in 0..rows {
                 source.push_str(&format!(
-                    "    sumf[{s}][{q}] = (lane == 0u) ? ({init_expr}) : ({identity});\n"
+                    "    sumf[{s}][{q}] = ({seed_lane}) ? ({init_expr}) : ({identity});\n"
                 ));
             }
         }
@@ -807,7 +809,7 @@ pub(super) fn push_packed_row_multi_row_body(
         source.push_str(&format!("    for (int s = 0; s < {cap}; ++s) {{\n"));
         source.push_str(&format!("        for (int q = 0; q < {rows}; ++q) {{\n"));
         source.push_str(&format!(
-            "            sumf[s][q] = (lane == 0u) ? ({init_expr}) : ({identity});\n"
+            "            sumf[s][q] = ({seed_lane}) ? ({init_expr}) : ({identity});\n"
         ));
         source.push_str("        }\n    }\n");
     }
@@ -952,7 +954,7 @@ pub(super) fn push_packed_row_multi_row_body(
         let launch = FlatLaunch {
             rows,
             lanes: SIMD_WIDTH as usize,
-            simdgroups: 1,
+            simdgroups: split,
             weight,
             other,
             other_stride_is_one,
@@ -1121,6 +1123,7 @@ pub(super) fn push_packed_row_multi_row_body(
     push_multi_row_lane_epilogue(
         source,
         &MultiRowEpilogue {
+            split,
             element_type,
             identity: &identity,
             combine_fn,
@@ -1138,6 +1141,7 @@ pub(super) fn push_packed_row_multi_row_body(
 /// What [`push_multi_row_lane_epilogue`] needs to render the write-back of a
 /// `cap`-token by `rows`-row accumulator group.
 struct MultiRowEpilogue<'a> {
+    split: usize,
     element_type: &'a str,
     identity: &'a str,
     combine_fn: &'a str,
@@ -1162,6 +1166,7 @@ fn push_multi_row_lane_epilogue(
     epilogue: &MultiRowEpilogue<'_>,
 ) -> Result<(), EmitError> {
     let MultiRowEpilogue {
+        split,
         element_type,
         identity,
         combine_fn,
@@ -1173,12 +1178,26 @@ fn push_multi_row_lane_epilogue(
         epilogue_operands,
     } = epilogue;
     let pair_total = cap * rows;
+    if *split > 1 {
+        source.push_str(&format!(
+            "    threadgroup {element_type} partials[{}][{pair_total}];\n", split - 1
+        ));
+    }
     for token in 0..*cap {
         for row in 0..*rows {
             source.push_str(&format!(
                 "    {element_type} reduced_{token}_{row} = {combine_fn}(sumf[{token}][{row}]);\n"
             ));
+            if *split > 1 {
+                source.push_str(&format!(
+                    "    if (sgitg != 0u && lane == 0u) partials[sgitg - 1u][{}] = reduced_{token}_{row};\n",
+                    token * rows + row
+                ));
+            }
         }
+    }
+    if *split > 1 {
+        source.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sgitg != 0u) return;\n");
     }
     for round_first in (0..pair_total).step_by(SIMD_WIDTH as usize) {
         let round_last = (round_first + SIMD_WIDTH as usize).min(pair_total);
@@ -1198,6 +1217,12 @@ fn push_multi_row_lane_epilogue(
             "        uint pair_index = (uint)lane + {round_first}u;\n"
         ));
         source.push_str(&format!("        if (pair_index < {pair_total}u) {{\n"));
+        if *split > 1 {
+            source.push_str(&format!(
+                "            for (uint i = 0; i < {}u; ++i) pair_value += partials[i][pair_index];\n",
+                split - 1
+            ));
+        }
         source.push_str(&format!(
             "            uint token_slot = pair_index / {rows}u;\n"
         ));

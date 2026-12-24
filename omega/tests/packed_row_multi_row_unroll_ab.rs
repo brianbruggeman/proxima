@@ -187,6 +187,41 @@ fn run_bits(
     output.root().iter().map(|value| value.to_bits()).collect()
 }
 
+#[test]
+fn narrow_multi_run_matches_unsplit_on_device() {
+    const K: usize = 4096;
+    const FEATURES: usize = 65;
+    const TOKENS: usize = 3;
+    let rows: Vec<_> = (0..FEATURES).map(|i| random_vec(i as u64 + 1, K)).collect();
+    let packed = pack_rows(TestCodec::Q8_0, &rows, K);
+    let activation = random_vec(991, TOKENS * K);
+    let (program, sum) = matmul_program(TOKENS as u32, K as u32, FEATURES as u32);
+    let blocks = [
+        QuantizedBlock::Packed { codec: omega::Codec::Q8_0, bytes: &packed },
+        QuantizedBlock::Float32(&activation),
+    ];
+    let run = |limit| temp_env::with_vars(
+        [
+            ("PROXIMA_PACKED_K_SPLIT", Some(limit)),
+            ("PROXIMA_PACKED_LANE_RUN_BYTES", Some("4")),
+            ("PROXIMA_TILED_GEMM_DISABLE", Some("q8_0")),
+        ],
+        || {
+            let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::llama_relaxed())
+                .expect("plan narrow projection");
+            let keys = plan.kernel_keys().expect("resolve projection");
+            assert_eq!(keys.iter().any(|key| key.contains("_ks4r1_lr4")), limit == "8", "{keys:?}");
+            omega::execute_plan(&plan, &blocks).expect("execute projection")
+        },
+    );
+    let baseline = run("1");
+    let split = run("8");
+    assert_eq!(split.root().len(), TOKENS * FEATURES);
+    for (&actual, &expected) in split.root().iter().zip(baseline.root()) {
+        assert!((actual - expected).abs() <= 1e-4 * expected.abs().max(1.0), "{actual} vs {expected}");
+    }
+}
+
 /// One `(codec, tokens, K, rows)` case: `PROXIMA_MULTI_ROW_UNROLL=1`
 /// must reproduce the explicitly disabled loop bit-for-bit.
 fn assert_unroll_bit_exact(codec: TestCodec, tokens: usize, k: usize, rows: usize, seed: u64) {

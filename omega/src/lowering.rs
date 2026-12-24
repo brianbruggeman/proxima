@@ -309,6 +309,11 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             .as_ref()
             .map(|block| packed_row_body(op, block, executes));
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
+        if let Some(split) = multi_run_split(op, executes) {
+            op.packed_row_k_split = Some(split);
+            op.packed_row_rows = Some(1);
+            op.packed_row_simdgroup_rows = Some(1);
+        }
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
         op.cpu_packed_dot = packed_dot_schedule(op, policy, executes);
@@ -879,6 +884,32 @@ fn packed_row_k_split(
     );
     let split = u32::try_from(split).ok().filter(|&split| split > 1)?;
     whole_bytes.then_some((split, executes.packed_rows_ksplit?))
+}
+
+// Long, narrow projections expose too few independent outputs. Only split
+// byte runs already admitted for a complete activation tile and tree sum.
+fn multi_run_split(op: &BoundOp, executes: &Executes) -> Option<u32> {
+    const SWEEPS_PER_GROUP: u64 = 8;
+    let block = op.packed_row_block.as_ref()?;
+    let wave = u64::from(executes.wave_width?);
+    let run = u64::from(op.packed_row_lane_run_bytes?);
+    if op.packed_row_body != Some(proxima_tensor::PackedRowBody::FlatByteRun)
+        || !op.reduce_folds_as_tree
+        || packed_row_block_token_total(block, &op.extents) <= 1
+        || op.packed_row_simdgroup_rows.is_none()
+    {
+        return None;
+    }
+    let features = block.feature_axes.iter().try_fold(1_u64, |count, &axis| {
+        count.checked_mul(op.extents[axis as usize])
+    })?;
+    let k = op.extents[block.reduce_dim];
+    if features > k / SWEEPS_PER_GROUP || features > wave * wave / 2 {
+        return None;
+    }
+    let sweeps = k.checked_div(run)?.checked_div(wave)?;
+    let split = k_split_for(sweeps, SWEEPS_PER_GROUP, executes.packed_k_split_max?);
+    u32::try_from(split).ok().filter(|&groups| groups > 1)
 }
 
 /// The K split, its rows per simdgroup and the lane-run bytes of a two-operand `Reduce` with one
@@ -3863,6 +3894,21 @@ pub(crate) mod tests {
             }
             let facts = unroll_facts(Some(8)).with_unsafe_expert_sources(unsafe_sources);
             lowered(op, NumericPolicy::llama_relaxed(), &facts).reduce_lane_run
+        }
+
+        #[test]
+        fn narrow_multi_run_splits_only_long_reductions() {
+            let facts = crate::msl::executes()
+                .with_activation_rows_per_fold(Some(8))
+                .with_packed_lane_run_bytes(Some(4))
+                .with_packed_k_split_max(Some(8));
+            for (k, features, expected) in [(4096, 256, Some(4)), (256, 256, None), (4096, 2048, None)] {
+                let op = tiled_gemm_op(3, k, features);
+                let weight = op.operands()[0].0;
+                let packed = reading_packed(op, weight, Codec::Q8_0);
+                let plan = lowered(packed, NumericPolicy::llama_relaxed(), &facts);
+                assert_eq!(plan.packed_row_k_split, expected);
+            }
         }
 
         #[test]
