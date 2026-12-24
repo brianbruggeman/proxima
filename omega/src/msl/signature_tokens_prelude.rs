@@ -259,7 +259,7 @@ pub(super) fn grid_threads_with_schedule(
         // one thread per `(v_head, value_row)` pair -- `render_gated_delta_net`'s
         // own doc; `tiled_gemm_threadgroup_width`'s sibling arm widens the
         // threadgroup to exactly `head_v_dim` so `num_v_heads` threadgroups
-        // land, one per head.
+        // cover the contiguous state cells.
         BoundOpKind::GatedDeltaNet {
             num_v_heads,
             head_v_dim,
@@ -1023,12 +1023,8 @@ pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, Emi
 /// loop `crate::cpu::run_gated_delta_net` (via that function) already runs
 /// on CPU, so this parity test's oracle and this kernel compute the exact
 /// same arithmetic in the exact same order (design doc `fused-gdn-kernel.md`
-/// §2/§4). Dispatch is `num_v_heads` threadgroups of `head_v_dim` threads
-/// each (`grid_threads`/`tiled_gemm_threadgroup_width`'s own
-/// `GatedDeltaNet` arms); `thread_position_in_grid = vh * head_v_dim + row`
-/// under `dispatchThreads_threadsPerThreadgroup`'s linear grouping (the
-/// same derivation `render_cached_attention`'s own doc uses), so `vh`/`row`
-/// recover cleanly from `gid` alone with no extra kernel parameter.
+/// §2/§4). Linearize in the physical order [row, value head]. Adjacent
+/// lanes read adjacent state cells at every step of the key reduction.
 ///
 /// `kv_heads`/`num_v_heads`/`head_k_dim`/`head_v_dim` are baked `constexpr`
 /// -- they size the register array and the dispatch grid, and
@@ -1088,18 +1084,18 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     source.push_str(&format!(
         "    constexpr long kv_heads = {kv_heads}; constexpr long num_v_heads = {num_v_heads}; \
          constexpr long head_k_dim = {head_k_dim}; constexpr long head_v_dim = {head_v_dim}; \
-         constexpr long group = num_v_heads / kv_heads; constexpr long max_head_k_dim = {head_k_dim_max};\n"
+         constexpr long group = num_v_heads / kv_heads;\n"
     ));
     source.push_str(
-        "    const long vh = (long)gid / head_v_dim;\n\
-         const long row = (long)gid % head_v_dim;\n\
-         if (vh >= num_v_heads) { return; }\n\
+        "    const long vh = (long)gid % num_v_heads;\n\
+         const long row = (long)gid / num_v_heads;\n\
+         if (row >= head_v_dim) { return; }\n\
          const long kh = vh / group;\n\
          const long n_tokens = u.n_tokens;\n\
          const long qk_head_stride = u.query_key_head_stride;\n\
          const long qk_dim_stride = u.query_key_dim_stride;\n\
          const float inv_sqrt_key_dim = as_type<float>((uint)u.inv_sqrt_key_dim_bits);\n\
-         float state_row[max_head_k_dim];\n\
+         float state_row[head_k_dim];\n\
          for (long i = 0; i < head_k_dim; i++) {\n\
          \tstate_row[i] = state_in[(i * head_v_dim + row) * num_v_heads + vh];\n\
          }\n\
