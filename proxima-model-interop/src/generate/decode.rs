@@ -271,24 +271,93 @@ where
     }
 }
 
-/// A verify step's evaluation kept past its readout: the nodes evaluated, how
-/// many positions the program ran, how many the caches advanced by, and per
-/// recurrent layer its index, `qkv_mixed` root, stage conv input root,
-/// per-row state roots and the convolution and stage histories from before
-/// the step.
-type RetainedVerify<Value> = (
-    Evaluated,
-    usize,
-    usize,
-    Vec<(
-        usize,
-        NodeId,
-        Option<NodeId>,
-        Vec<NodeId>,
-        RollingHistory<Value>,
-        RollingHistory<Value>,
-    )>,
-);
+/// Commit only the recurrent rows actually delivered. Until delivery stops,
+/// the original histories remain in place and the evaluation owns every candidate.
+struct CommitVerified<'a, F> {
+    backend: core::marker::PhantomData<F>,
+    roots: &'a [LayerCacheRoots],
+    widths: &'a [LayerPadRowWidths],
+    positions: usize,
+    delivered: usize,
+}
+
+impl<'a, F> Pipe for CommitVerified<'a, F>
+where
+    F: FnMut(usize, usize) -> Option<bool>,
+{
+    type In = (Evaluated, &'a mut [LayerCacheState], F);
+    type Out = ();
+    type Err = InteropError;
+
+    async fn call(
+        &self,
+        (mut eval, caches, mut commit_placed): Self::In,
+    ) -> Result<(), InteropError> {
+        for (layer, ((width, roots), cache)) in
+            self.widths.iter().zip(self.roots).zip(caches).enumerate()
+        {
+            let (
+                LayerPadRowWidths::Ssm {
+                    conv_history_len,
+                    stage_history_len,
+                    stage_history_row,
+                    ..
+                },
+                LayerCacheRoots::Ssm {
+                    qkv_mixed,
+                    per_position_state_out,
+                    stage_conv_input,
+                    ..
+                },
+                LayerCacheState::Ssm(cache),
+            ) = (width, roots, cache)
+            else {
+                continue;
+            };
+            let read = |node| {
+                eval.get(node)
+                    .map(|(data, _)| data)
+                    .ok_or(InteropError::MissingEvaluatedNode { node })
+            };
+            let qkv = read(*qkv_mixed)?;
+            let invalid = InteropError::SpeculativeStateShape {
+                layer,
+                positions: self.positions,
+                state_roots: per_position_state_out.len(),
+                qkv_elements: qkv.len(),
+            };
+            if self.positions == 0
+                || !(1..=self.positions).contains(&self.delivered)
+                || per_position_state_out.len() != self.positions
+                || !qkv.len().is_multiple_of(self.positions)
+            {
+                return Err(invalid);
+            }
+            cache.advance_conv_history(
+                &qkv[..self.delivered * (qkv.len() / self.positions)],
+                *conv_history_len,
+            );
+            if let Some(stage) = stage_conv_input
+                && *stage_history_len != 0
+            {
+                let data = read(*stage)?;
+                let Some(rows) = data.get(..self.delivered.saturating_mul(*stage_history_row))
+                else {
+                    return Err(invalid);
+                };
+                cache.advance_stage_history(rows, *stage_history_len);
+            }
+            if commit_placed(layer, self.delivered - 1).ok_or(invalid)? {
+                continue;
+            }
+            let node = per_position_state_out[self.delivered - 1];
+            cache.state = eval
+                .take_f32(node)
+                .ok_or(InteropError::MissingEvaluatedNode { node })?;
+        }
+        Ok(())
+    }
+}
 
 /// The request-level `draft_n`/`draft_n_accepted` event: llama-server's own
 /// per-request field names (`tools/server/server-common.cpp:96-101`'s
@@ -1130,6 +1199,7 @@ impl<'file> LoadedModel<'file> {
         token_history: &[u32],
         draft: &[u32],
         ple_rows_scratch: &'call mut Vec<i32>,
+        needs_ple_rows: bool,
         device_resident: &[bool],
         device_codec: (Option<Codec>, Option<Codec>),
         named_blocks: &mut Vec<(&'call str, QuantizedBlock<'call>)>,
@@ -1139,7 +1209,7 @@ impl<'file> LoadedModel<'file> {
             "ids",
             QuantizedBlock::Int32(position_inputs.ids_i32.as_slice()),
         ));
-        if self.program.iter().any(|op| op.name() == Some("ple_rows")) {
+        if needs_ple_rows {
             let hashed =
                 self.ple_rows
                     .as_ref()
@@ -3141,30 +3211,22 @@ impl<'file> LoadedModel<'file> {
         // recurrent state is device-resident on every placing backend; the only
         // inputs are the backend and (per layer) whether the layer owns state.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let ssm_placement_enabled =
-            runtime.is_metal() && !(prediction::requested(serving_config) && seed_cached_len == 0);
+        let ssm_placement_enabled = runtime.is_metal()
+            && !(prediction::requested(serving_config) && moe_pre_gather_requested);
+        // The alternate state stores candidate zero. Retain only additional
+        // rows needed at the largest verification width seen in this request.
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        let mut verify_buffers = Vec::new();
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let ssm_placement_max_layer = None;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let ssm_state_input_nodes: Vec<Option<NodeId>> = cache_names
-            .iter()
-            .map(|names| match names {
-                LayerCacheNames::Ssm { state, .. } => {
-                    self.program
-                        .iter()
-                        .enumerate()
-                        .find_map(|(index, op)| match op {
-                            Op::Input {
-                                name: Some(name), ..
-                            } if name == state => Some(NodeId(index as u32)),
-                            _ => None,
-                        })
-                }
-                _ => None,
-            })
-            .collect();
+        let mut ssm_state_input_nodes = vec![None; cache_names.len()];
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let ssm_state_buffers: Vec<Option<(PlacedBuffer, PlacedBuffer)>> = layer_row_widths
+        let mut bound_program = None;
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        let mut second_is_input = false;
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        let mut ssm_state_buffers: Vec<Option<(PlacedBuffer, PlacedBuffer)>> = layer_row_widths
             .iter()
             .map(
                 |widths| -> Result<Option<(PlacedBuffer, PlacedBuffer)>, InteropError> {
@@ -3184,12 +3246,26 @@ impl<'file> LoadedModel<'file> {
             )
             .collect::<Result<_, _>>()?;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        for (buffer, widths) in ssm_state_buffers.iter().zip(&layer_row_widths) {
+        for ((buffer, widths), layer) in ssm_state_buffers
+            .iter()
+            .zip(&layer_row_widths)
+            .zip(&layer_caches)
+        {
             if let (Some((input, output)), LayerPadRowWidths::Ssm { state_len, .. }) =
                 (buffer, widths)
             {
                 let byte_length = state_len * core::mem::size_of::<f32>();
-                omega::metal::zero_placed_buffer(input, byte_length)?;
+                if seed_cached_len == 0 {
+                    omega::metal::zero_placed_buffer(input, byte_length)?;
+                } else if let LayerCacheState::Ssm(cache) = layer
+                    && cache.state.len() == *state_len
+                {
+                    omega::try_write_placed_buffer_f32(input, 0, &cache.state)?;
+                } else {
+                    return Err(InteropError::UnsupportedServingConfig(
+                        String::from("missing recurrent state for the supplied prefix"),
+                    ));
+                }
                 omega::metal::zero_placed_buffer(output, byte_length)?;
             }
         }
@@ -3235,9 +3311,14 @@ impl<'file> LoadedModel<'file> {
         // each closure invocation below.
         let mut step_input_scratch: Vec<StepInput> = Vec::new();
         let mut ple_rows_scratch: Vec<i32> = Vec::new();
-        let gdn_prefill_names: Vec<String> = (0..self.architecture.block_count as usize)
-            .map(|layer| alloc::format!("gdn_prefill.{layer}.delta_out"))
-            .collect();
+        let needs_ple_rows = has_hashed_rows(&self.program);
+        // A rewrite can hoist different tables. Keep only the current graph's
+        // borrowed descriptors, never the step-local KV or activation views.
+        let mut weight_program = None;
+        let mut weight_blocks = Vec::new();
+        let mut roots: Vec<NodeId> = Vec::new();
+        let mut delta_program = None;
+        let mut delta_nodes = Vec::new();
         let mut gdn_prefill_zero_scratch: Vec<f32> = Vec::new();
         let mut moe_pre_gather_plan: Option<PreGatherPlan> = None;
         #[cfg(feature = "moe-expert-prefetch")]
@@ -3370,12 +3451,12 @@ impl<'file> LoadedModel<'file> {
         // A ring cache carried in from a call that ran without speculation
         // has no slack to rewind into ([`rings_cover_speculation`]), so
         // speculation stays off for that call rather than rewinding inexactly.
-        // A recurrent state placed on the device between steps
-        // has no host copy to resume a partly accepted draft from.
+        // Pre-gather schedules have no per-position placement contract.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let recurrent_state_is_placed = ssm_state_buffers.iter().any(Option::is_some);
+        let unsupported_placement =
+            moe_pre_gather_requested && ssm_state_buffers.iter().any(Option::is_some);
         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
-        let recurrent_state_is_placed = false;
+        let unsupported_placement = false;
         // A cached trunk alone cannot reconstruct the shifted prediction KV.
         let mut prediction = if prediction::requested(serving_config) && seed_cached_len == 0 {
             let head = self
@@ -3393,7 +3474,7 @@ impl<'file> LoadedModel<'file> {
             || forced_draft_width.is_some()
             || prediction.is_some())
             && rings_cover_speculation(&layer_caches, draft_limit)
-            && !(self.recurrent_speculative_verify.is_some() && recurrent_state_is_placed);
+            && !(self.recurrent_speculative_verify.is_some() && unsupported_placement);
         if speculative_enabled
             && !kv_cache_format::row_tiled_reads(
                 &serving_config.kv_cache_key_quant,
@@ -3429,9 +3510,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         );
         let mut inputs = PositionInputs::default();
         let mut recurrent_verify_programs = BTreeMap::new();
-        // the last verify step's evaluation, kept by ownership so a stop inside
-        // its accepted span can resume each recurrent layer from an earlier row
-        let mut retained_verify: Option<RetainedVerify<_>> = None;
+
         let mut validated_programs: BTreeSet<usize> = BTreeSet::new();
         // the two-layer cache checksum walks whole caches every step; only an enabled debug level pays for it
         #[cfg(feature = "instrument")]
@@ -3499,7 +3578,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // a one-token call never repays it: the greedy program is its own plan, and a prefill restore
         // landing between sampled drafts would evict their cached plan and rebuild it for nothing
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let greedy_on_device = device_kv_eligible
+        let greedy_on_device = (device_kv_eligible
+            || (program_has_recurrent_state
+                && ssm_placement_enabled
+                && !moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol)))
             && max_tokens > 1
             && matches!(logits_sink, LogitsSink::Discard)
             && sample_config.temperature <= 0.0
@@ -3553,7 +3635,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
         let mut kv_carry_program = 0usize;
         let mut kv_carry_step_reported: Option<bool> = None;
         let mut kv_live = false;
-        'decode: while step < max_tokens {
+        while step < max_tokens {
+            let mut pending_verify = None;
             settled_tokens.clear();
             'evaluate: {
                 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
@@ -4101,7 +4184,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     );
                     #[cfg(feature = "instrument")]
                     let named_blocks_weights_started = read_ticks();
-                    self.push_weight_blocks(&mut named_blocks, step_hoisted)?;
+                    if weight_program != Some(active_program_hash) {
+                        weight_blocks.clear();
+                        self.push_weight_blocks(&mut weight_blocks, step_hoisted)?;
+                        weight_program = Some(active_program_hash);
+                    }
+                    named_blocks.extend_from_slice(&weight_blocks);
                     #[cfg(feature = "instrument")]
                     debug!(
                         step = step as u64,
@@ -4350,6 +4438,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &token_history,
                         verified_draft,
                         &mut ple_rows_scratch,
+                        needs_ple_rows,
                         device_resident_view,
                         device_cache_codec,
                         &mut named_blocks,
@@ -4391,12 +4480,29 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let on_prefill_cut = prefill_cut_address == Some(program_address);
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    let greedy_rows = if speculative_step { new_count } else { 1 };
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    let matches_graph = |held: &GreedyProgram| {
+                        held.key().matches_graph(
+                            active_program_hash,
+                            active_logits_root,
+                            on_prefill_cut,
+                            greedy_rows,
+                        )
+                    };
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    let greedy_shape = if speculative_step {
+                        recurrent_verify.is_some() && token_override.is_none()
+                    } else {
+                        device_kv_eligible || new_count == 1
+                    };
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     if greedy_on_device
+                        && greedy_shape
                         && greedy_program
                             .as_ref()
-                            .is_none_or(|held| held.key().is_prefill_cut() != on_prefill_cut)
+                            .is_none_or(|held| !matches_graph(held))
                         && !greedy_declined
-                        && !speculative_step
                         && step_batch_needs_logits(split_prefill, is_last_step_batch)
                     {
                         if let Some(replaced) = greedy_program.take() {
@@ -4408,7 +4514,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             vocab_size as u32,
                             suppressed_ids,
                             on_prefill_cut,
-                        );
+                        )
+                        .with_rows(greedy_rows);
                         match runtime.programs.greedy_for(key, active_program, &symbols)? {
                             Some(program) => greedy_program = Some(program),
                             None => {
@@ -4428,10 +4535,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         "named_blocks_phase"
                     );
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                    let greedy_step = greedy_program
-                        .as_ref()
-                        .is_some_and(|held| held.key().is_prefill_cut() == on_prefill_cut)
-                        && !speculative_step
+                    let greedy_step = greedy_program.as_ref().is_some_and(matches_graph)
+                        && greedy_shape
                         && step_batch_needs_logits(split_prefill, is_last_step_batch)
                         && token_override.is_none_or(|forced| forced.get(step).is_none());
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -4444,33 +4549,22 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         Some(held) if greedy_step => held.hash,
                         _ => active_program_hash,
                     };
-                    if active_program.iter().any(|operation| {
-                        operation.name().is_some_and(|name| {
-                            gdn_prefill_names.iter().any(|candidate| candidate == name)
-                        })
-                    }) {
-                        // The ordinary recurrent graph still owns a delta_out
-                        // input.  It is the zero external residual when the
-                        // host scan is not selected; leaving the leaf absent
-                        // makes the proven single-position path fail before
-                        // it can execute.
-                        let declared_shape = self
-                            .program
-                            .iter()
-                            .find_map(|operation| match operation {
-                                Op::Input {
-                                    name: Some(name),
-                                    shape,
-                                    ..
-                                } if name == &gdn_prefill_names[0] => Some(shape),
+                    // Node indices are graph-local. Rebind only on a graph
+                    // change, including prefill, verification and greedy cuts.
+                    if delta_program != Some(active_program_hash) {
+                        delta_nodes.clear();
+                        delta_nodes.extend(active_program.iter().enumerate().filter_map(|(i, op)| {
+                            match op {
+                                Op::Input { name: Some(name), .. } if is_delta_input(name.as_bytes()) => Some((i, 0usize)),
                                 _ => None,
-                            })
-                            .ok_or_else(|| InteropError::PreGatherExecutionUnsupported {
-                                architecture: String::from(self.family()),
-                                reason: String::from(
-                                    "gdn prefill zero input shape is unavailable",
-                                ),
-                            })?;
+                            }
+                        }));
+                        delta_program = Some(active_program_hash);
+                    }
+                    for (node, length) in &mut delta_nodes {
+                        let Op::Input { shape: declared_shape, .. } = &active_program[*node] else {
+                            continue;
+                        };
                         let extents = proxima_tensor::shape::resolve_leaf_shape(
                             declared_shape,
                             &symbols,
@@ -4492,14 +4586,19 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     "gdn prefill zero input shape is unavailable",
                                 ),
                             })?;
-                        gdn_prefill_zero_scratch.clear();
-                        gdn_prefill_zero_scratch.resize(element_count, 0.0);
-                        for name in &gdn_prefill_names {
-                            named_blocks.push((
-                                name.as_str(),
-                                QuantizedBlock::Float32(&gdn_prefill_zero_scratch),
-                            ));
+                        if gdn_prefill_zero_scratch.len() < element_count {
+                            gdn_prefill_zero_scratch.resize(element_count, 0.0);
                         }
+                        *length = element_count;
+                    }
+                    for &(node, element_count) in &delta_nodes {
+                        let Op::Input { name: Some(name), .. } = &active_program[node] else {
+                            continue;
+                        };
+                        named_blocks.push((
+                            name.as_str(),
+                            QuantizedBlock::Float32(&gdn_prefill_zero_scratch[..element_count]),
+                        ));
                     }
                     #[cfg(feature = "instrument")]
                     let named_blocks_weights_ticks = elapsed_ticks(named_blocks_weights_started);
@@ -4513,8 +4612,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(feature = "instrument")]
                     let root_select_started = read_ticks();
 
-                    let mut roots: Vec<NodeId> =
-                        Vec::with_capacity(1 + active_layer_roots.len() * 3);
+                    roots.clear();
+                    roots.reserve(1 + active_layer_roots.len() * 3);
                     let monolithic_prefill_requested =
                         moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol)
                             && runtime.uses_gpu()
@@ -4762,6 +4861,16 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     }
 
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    if ssm_placement_enabled && bound_program != Some(active_program_hash) {
+                        let inputs = program_input_nodes(active_program);
+                        for (node, names) in ssm_state_input_nodes.iter_mut().zip(&cache_names) {
+                            if let LayerCacheNames::Ssm { state, .. } = names {
+                                *node = inputs.get(state.as_str()).copied();
+                            }
+                        }
+                        bound_program = Some(active_program_hash);
+                    }
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let mut ssm_input_placements: Vec<(
                         NodeId,
                         &PlacedBuffer,
@@ -4774,11 +4883,25 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         usize,
                     )> = Vec::new();
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    if speculative_step && ssm_placement_enabled {
+                        verify_buffers.resize_with(
+                            active_layer_roots.len(),
+                            super::verified_rows::VerifiedRows::new,
+                        );
+                    }
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    let mut candidates_by_layer = verify_buffers.iter_mut();
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     for (layer, roots_for_layer) in active_layer_roots.iter().enumerate() {
+                        let candidates = candidates_by_layer.next();
                         if ssm_placement_enabled
                             && ssm_placement_max_layer.is_none_or(|maximum| layer <= maximum)
                             && let (
-                                LayerCacheRoots::Ssm { state_out, .. },
+                                LayerCacheRoots::Ssm {
+                                    state_out,
+                                    per_position_state_out,
+                                    ..
+                                },
                                 Some(state_input),
                                 Some((input_buffer, output_buffer)),
                             ) = (
@@ -4787,13 +4910,28 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 ssm_state_buffers[layer].as_ref(),
                             )
                         {
-                            let (input_buffer, output_buffer) = if cached_len.is_multiple_of(2) {
+                            let (input_buffer, output_buffer) = if !second_is_input {
                                 (input_buffer, output_buffer)
                             } else {
                                 (output_buffer, input_buffer)
                             };
                             ssm_input_placements.push((state_input, input_buffer, 0));
-                            ssm_output_placements.push((*state_out, output_buffer, 0));
+                            if speculative_step {
+                                let invalid =
+                                    || InteropError::MissingEvaluatedNode { node: *state_out };
+                                if per_position_state_out.len() != new_count {
+                                    return Err(invalid());
+                                }
+                                let outputs = candidates.ok_or_else(invalid)?.outputs(
+                                    output_buffer,
+                                    per_position_state_out,
+                                    |spare| allocate_placed_buffer(omega::placed_buffer_len(spare)),
+                                )?;
+                                ssm_output_placements
+                                    .extend(outputs.map(|(&node, buffer)| (node, buffer, 0)));
+                            } else {
+                                ssm_output_placements.push((*state_out, output_buffer, 0));
+                            }
                             #[cfg(feature = "instrument")]
                             if layer == 0 {
                                 debug!(
@@ -5268,7 +5406,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                         input_nodes: &ssm_state_input_nodes,
                                         buffers: &ssm_state_buffers,
                                         maximum_layer: ssm_placement_max_layer,
-                                        use_second_as_input: !cached_len.is_multiple_of(2),
+                                        use_second_as_input: second_is_input,
                                     }),
                                 },
                                 &mut before_moe_gather,
@@ -6068,6 +6206,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     // cache to match it, so this generic advance is skipped
                     // here rather than corrected twice.
                     if !active_layer_roots.is_empty() && !speculative_step {
+                        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                        {
+                            // Even-width chunks still produce one new recurrent state.
+                            second_is_input = !second_is_input;
+                        }
                         cached_len += new_count;
                         seal_attention_layers(
                             &mut layer_caches,
@@ -6112,32 +6255,78 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     // (temperature, penalties, seed, `token_override`), not
                     // only plain argmax.
                     if speculative_step {
-                        let (logits, _shape) = evaluated.get(active_logits_root).ok_or(
-                            InteropError::MissingEvaluatedNode {
-                                node: active_logits_root,
-                            },
-                        )?;
-                        if logits.len() != new_count * vocab_size {
-                            return Err(InteropError::LogitsShapeMismatch {
-                                expected_rows: new_count,
-                                found_rows: logits.len() / vocab_size,
-                                vocab: vocab_size,
-                            });
-                        }
+                        // Read just the winning index per verified position. Only an
+                        // invalid pick needs its full placed row for host sampling.
                         // The step clears this buffer before evaluation. Write the
                         // verified prefix directly into the delivery queue.
                         let emitted = &mut settled_tokens;
-                        for (row_index, row) in logits.chunks_exact(vocab_size).enumerate() {
-                            let row = logits_without_suppressed(row, suppressed_ids);
-                            let selected = select_decoded_token(
-                                step + row_index,
-                                &row,
-                                &token_history,
-                                repeat_window,
-                                token_override,
-                                sample_config,
-                                &mut rng,
-                            )?;
+                        for row_index in 0..new_count {
+                            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                            let device = greedy_program.as_ref().filter(|_| greedy_step);
+                            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                            let picked = device.and_then(|held| {
+                                super::device_token_at(
+                                    &evaluated,
+                                    held.token,
+                                    held.finite,
+                                    vocab_size,
+                                    row_index,
+                                )
+                            });
+                            #[cfg(not(all(
+                                feature = "metal-output-placement",
+                                target_os = "macos"
+                            )))]
+                            let picked: Option<u32> = None;
+                            let selected = if let Some(token) = picked {
+                                token
+                            } else {
+                                let start = row_index * vocab_size;
+                                #[cfg(all(
+                                    feature = "metal-output-placement",
+                                    target_os = "macos"
+                                ))]
+                                let placed = device
+                                    .map(|held| {
+                                        omega::try_read_placed_buffer_f32(
+                                            &held.logits,
+                                            start * core::mem::size_of::<f32>(),
+                                            vocab_size,
+                                        )
+                                    })
+                                    .transpose()?;
+                                #[cfg(not(all(
+                                    feature = "metal-output-placement",
+                                    target_os = "macos"
+                                )))]
+                                let placed: Option<Vec<f32>> = None;
+                                let row = if let Some(row) = placed.as_deref() {
+                                    row
+                                } else {
+                                    let (logits, _) = evaluated.get(active_logits_root).ok_or(
+                                        InteropError::MissingEvaluatedNode {
+                                            node: active_logits_root,
+                                        },
+                                    )?;
+                                    if logits.len() != new_count * vocab_size {
+                                        return Err(InteropError::LogitsShapeMismatch {
+                                            expected_rows: new_count,
+                                            found_rows: logits.len() / vocab_size,
+                                            vocab: vocab_size,
+                                        });
+                                    }
+                                    &logits[start..start + vocab_size]
+                                };
+                                select_decoded_token(
+                                    step + row_index,
+                                    &logits_without_suppressed(row, suppressed_ids),
+                                    &token_history,
+                                    repeat_window,
+                                    token_override,
+                                    sample_config,
+                                    &mut rng,
+                                )?
+                            };
                             emitted.push(selected);
                             token_history.push(selected);
                             if verified_draft.get(row_index) != Some(&selected) {
@@ -6210,9 +6399,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // layer, left untouched until now, takes that many
                         // `qkv_mixed` rows and the state its program kept after
                         // the last of them.
-                        if recurrent_verify.is_some() {
+                        if let Some(verify) = recurrent_verify {
                             let keep_positions = cached_len_before_step + emitted.len();
-                            let mut resumes = Vec::new();
+                            // State commitment follows callback delivery below.
                             for (layer, widths) in layer_row_widths.iter().enumerate() {
                                 match (widths, &mut layer_caches[layer], &active_layer_roots[layer])
                                 {
@@ -6230,55 +6419,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                         cache.k_pass.truncate(keep_positions * pass_row)?;
                                         cache.v.truncate(keep_positions * v_row)?;
                                     }
-                                    (
-                                        LayerPadRowWidths::Ssm {
-                                            conv_history_len, ..
-                                        },
-                                        LayerCacheState::Ssm(cache),
-                                        LayerCacheRoots::Ssm {
-                                            qkv_mixed,
-                                            per_position_state_out,
-                                            stage_conv_input,
-                                            ..
-                                        },
-                                    ) => {
-                                        let (qkv_data, _) = evaluated.get(*qkv_mixed).ok_or(
-                                            InteropError::MissingEvaluatedNode { node: *qkv_mixed },
-                                        )?;
-                                        if per_position_state_out.len() != new_count
-                                            || !qkv_data.len().is_multiple_of(new_count)
-                                        {
-                                            return Err(InteropError::SpeculativeStateShape {
-                                                layer,
-                                                positions: new_count,
-                                                state_roots: per_position_state_out.len(),
-                                                qkv_elements: qkv_data.len(),
-                                            });
-                                        }
-                                        let state_root = per_position_state_out[emitted.len() - 1];
-                                        let (state_data, _) = evaluated.get(state_root).ok_or(
-                                            InteropError::MissingEvaluatedNode { node: state_root },
-                                        )?;
-                                        resumes.push((
-                                            layer,
-                                            *qkv_mixed,
-                                            *stage_conv_input,
-                                            per_position_state_out.clone(),
-                                            cache.conv_history.clone(),
-                                            cache.stage_history.clone(),
-                                        ));
-                                        let retained_elements =
-                                            emitted.len() * (qkv_data.len() / new_count);
-                                        cache.advance(
-                                            &qkv_data[..retained_elements],
-                                            state_data,
-                                            *conv_history_len,
-                                        );
-                                    }
                                     _ => {}
                                 }
                             }
-                            retained_verify = Some((evaluated, emitted.len(), new_count, resumes));
+                            // KV store casts only rewrite attention roots.
+                            pending_verify =
+                                Some((evaluated, verify.layer_roots.as_slice(), new_count));
                         }
                         // The append loop above wrote `new_count` positions'
                         // worth of K/V for every layer; a rollback keeps only
@@ -6786,10 +6932,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 settled_tokens.push(token_id);
             }
 
+            let mut stop = false;
             for (offset, &token_id) in settled_tokens.iter().enumerate() {
                 if step >= max_tokens {
                     undelivered = settled_tokens.len() - offset;
-                    break 'decode;
+                    stop = true;
+                    break;
                 }
                 if offset > 0 {
                     #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
@@ -6816,9 +6964,38 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 if let ControlFlow::Break(by_eos) = delivery {
                     stopped_by_eos = by_eos;
                     undelivered = settled_tokens.len() - offset - 1;
-                    break 'decode;
+                    stop = true;
+                    break;
                 }
                 step += 1;
+            }
+            if let Some((eval, roots, positions)) = pending_verify
+                && (!stop || runtime.prefix_retention != PrefixRetention::Discard)
+            {
+                #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                let commit = |layer: usize, row: usize| {
+                    let Some(pair) = ssm_state_buffers.get_mut(layer)? else {
+                        return Some(false);
+                    };
+                    verify_buffers
+                        .get_mut(layer)?
+                        .commit(pair, second_is_input, row)?;
+                    Some(true)
+                };
+                #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
+                let commit = |_: usize, _: usize| Some(false);
+                CommitVerified {
+                    backend: core::marker::PhantomData,
+                    roots,
+                    widths: &layer_row_widths,
+                    positions,
+                    delivered: settled_tokens.len() - undelivered,
+                }
+                .call((eval, &mut layer_caches, commit))
+                .await?;
+            }
+            if stop {
+                break;
             }
         }
 
@@ -6876,49 +7053,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     _ => {}
                 }
             }
-            if let Some((evaluated, forwarded, positions, resumes)) = retained_verify.take() {
-                let kept = forwarded - undelivered;
-                for (layer, qkv_root, stage_root, state_roots, conv_history, stage_history) in resumes {
-                    if let (
-                        LayerPadRowWidths::Ssm {
-                            conv_history_len,
-                            stage_history_len,
-                            stage_history_row,
-                            ..
-                        },
-                        LayerCacheState::Ssm(cache),
-                    ) = (&layer_row_widths[layer], &mut layer_caches[layer])
-                    {
-                        let state_root = state_roots[kept - 1];
-                        let (state_data, _) = evaluated
-                            .get(state_root)
-                            .ok_or(InteropError::MissingEvaluatedNode { node: state_root })?;
-                        let (qkv_data, _) = evaluated
-                            .get(qkv_root)
-                            .ok_or(InteropError::MissingEvaluatedNode { node: qkv_root })?;
-                        cache.conv_history = conv_history;
-                        cache.stage_history = stage_history;
-                        cache.advance(
-                            &qkv_data[..kept * (qkv_data.len() / positions)],
-                            state_data,
-                            *conv_history_len,
-                        );
-                        if let Some(stage_root) = stage_root
-                            && *stage_history_len != 0
-                        {
-                            let (stage_data, _) = evaluated.get(stage_root).ok_or(
-                                InteropError::MissingEvaluatedNode { node: stage_root },
-                            )?;
-                            cache.advance_stage_history(
-                                &stage_data[..kept * stage_history_row],
-                                *stage_history_len,
-                            );
-                        }
-                    }
-                }
-            }
-        }
 
+        }
         // Exactly the tokens `cached_len` now covers: `seed_ids ++ ids`
         // (this call's own new range) plus however many of its OWN
         // generated tokens have themselves been forward-passed since --
@@ -6961,6 +7097,14 @@ not read this cache format; only the single-row decode kernel reads it from the 
         }
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         {
+            if runtime.prefix_retention != PrefixRetention::Discard {
+                for (buffers, layer) in ssm_state_buffers.iter().zip(&mut layer_caches) {
+                    if let (Some((first, second)), LayerCacheState::Ssm(cache)) = (buffers, layer) {
+                        let current = if second_is_input { second } else { first };
+                        omega::read_placed_buffer_f32_into(current, 0, &mut cache.state)?;
+                    }
+                }
+            }
             if let Some(held) = greedy_program.take() {
                 runtime.programs.keep_greedy(held);
             }
@@ -7848,6 +7992,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             ids,
             &[],
             &mut ple_rows_scratch,
+            has_hashed_rows(&self.program),
             &[],
             (None, None),
             &mut named_blocks,
@@ -8135,6 +8280,16 @@ struct KvCarryLeaf {
     field: usize,
 }
 
+fn has_hashed_rows(program: &[Op]) -> bool {
+    program.iter().any(|op| op.name().is_some_and(|name| name.as_bytes() == b"ple_rows"))
+}
+
+fn is_delta_input(name: &[u8]) -> bool {
+    name.strip_prefix(b"gdn_prefill.")
+        .and_then(|suffix| suffix.strip_suffix(b".delta_out"))
+        .is_some_and(|index| !index.is_empty() && index.iter().all(u8::is_ascii_digit))
+}
+
 fn program_input_nodes(program: &[Op]) -> BTreeMap<&str, NodeId> {
     program
         .iter()
@@ -8366,4 +8521,19 @@ fn flush_carried_state(
     }
     runtime.set_state_carry(Vec::new());
     Ok(())
+}
+
+#[cfg(test)]
+mod step_leaf_tests {
+    use super::is_delta_input;
+
+    #[test]
+    fn delta_residual_requires_a_complete_layer_index() {
+        assert!(is_delta_input(b"gdn_prefill.0.delta_out"));
+        assert!(is_delta_input(b"gdn_prefill.107.delta_out"));
+        assert!(!is_delta_input(b"gdn_prefill..delta_out"));
+        assert!(!is_delta_input(b"gdn_prefill.1x.delta_out"));
+        assert!(!is_delta_input(b"gdn_prefill.1.delta_out.weight"));
+        assert!(!is_delta_input(b"block.gdn_prefill.1.delta_out"));
+    }
 }

@@ -170,6 +170,41 @@ mod tests {
         device_token(&evaluated, token, finite, VOCAB)
     }
 
+    #[test]
+    fn verification_picks_read_each_row_and_decline_nonfinite_rows() {
+        let (program, logits) = logits_program(alloc::vec![
+            proxima_tensor::Extent::Symbolic(0),
+            proxima_tensor::Extent::Static(VOCAB as u32)
+        ]);
+        let mut rows = alloc::vec![0.0; 3 * VOCAB];
+        rows[13] = 2.0;
+        rows[VOCAB + 59] = 3.0;
+        rows[2 * VOCAB + 11] = f32::NAN;
+        let (augmented, token, finite) = with_greedy_argmax(
+            &program,
+            logits,
+            VOCAB as u32,
+            &fixture_shapes(&program, &[3]),
+            &[],
+        )
+        .expect("argmax fits three rows");
+        let named = [("logits", QuantizedBlock::Float32(&rows))];
+        let plan = omega::plan_named(
+            &augmented,
+            &[3],
+            &named,
+            &[token, finite],
+            NumericPolicy::default(),
+        )
+        .unwrap();
+        let evaluated = omega::execute_plan_named(&plan, &named).unwrap();
+        let pick = |r| super::super::device_token_at(&evaluated, token, finite, VOCAB, r);
+        assert_eq!(
+            [pick(0), pick(1), pick(2), pick(3)],
+            [Some(13), Some(59), None, None]
+        );
+    }
+
     fn pick_on_host(row: &[f32]) -> Option<u32> {
         sample_next_token(row, &[], greedy_config(), &mut fastrand::Rng::with_seed(1))
     }

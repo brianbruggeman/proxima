@@ -38,6 +38,7 @@ pub(super) struct GreedyKey<'a> {
     suppressed_ids: alloc::borrow::Cow<'a, [u32]>,
     /// whether the extended program is the prefill cut, which the loop alternates with decode
     from_prefill_cut: bool,
+    rows: usize,
 }
 
 impl<'a> GreedyKey<'a> {
@@ -54,11 +55,20 @@ impl<'a> GreedyKey<'a> {
             vocab,
             suppressed_ids: alloc::borrow::Cow::Borrowed(suppressed_ids),
             from_prefill_cut,
+            rows: 1,
         }
     }
 
-    pub(super) fn is_prefill_cut(&self) -> bool {
-        self.from_prefill_cut
+    pub(super) fn with_rows(mut self, rows: usize) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    pub(super) fn matches_graph(&self, hash: u64, root: NodeId, cut: bool, rows: usize) -> bool {
+        self.program_hash == hash
+            && self.logits_root == root
+            && self.from_prefill_cut == cut
+            && self.rows == rows
     }
 }
 
@@ -80,7 +90,7 @@ impl GreedyProgram {
     }
 
     fn logits_bytes(&self) -> usize {
-        self.key.vocab as usize * core::mem::size_of::<f32>()
+        self.key.rows * self.key.vocab as usize * core::mem::size_of::<f32>()
     }
 
     /// `None` when the program does not accept the argmax ops.
@@ -89,6 +99,15 @@ impl GreedyProgram {
         program: &[Op],
         shapes: &Shapes,
     ) -> Result<Option<Self>, InteropError> {
+        if shapes
+            .extents()
+            .get(key.logits_root.0 as usize)
+            .and_then(|s| s.first())
+            .copied()
+            != Some(key.rows as u64)
+        {
+            return Ok(None);
+        }
         let Some((extended, token, finite)) = with_greedy_argmax(
             program,
             key.logits_root,
@@ -98,7 +117,14 @@ impl GreedyProgram {
         ) else {
             return Ok(None);
         };
-        let logits = allocate_placed_buffer(key.vocab as usize * core::mem::size_of::<f32>())?;
+        let Some(bytes) = key
+            .rows
+            .checked_mul(key.vocab as usize)
+            .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+        else {
+            return Ok(None);
+        };
+        let logits = allocate_placed_buffer(bytes)?;
         let hash = program_hash(&extended);
         Ok(Some(Self {
             // Only a successfully built program outlives the request.
@@ -108,6 +134,7 @@ impl GreedyProgram {
                 vocab: key.vocab,
                 suppressed_ids: alloc::borrow::Cow::Owned(key.suppressed_ids.into_owned()),
                 from_prefill_cut: key.from_prefill_cut,
+                rows: key.rows,
             },
             program: extended,
             token,

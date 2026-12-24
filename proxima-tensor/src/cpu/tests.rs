@@ -18641,6 +18641,28 @@ fn trunc_matches_the_rounding_probe_values() {
 }
 
 #[test]
+fn evaluated_take_transfers_the_selected_allocation_once() {
+    let node = NodeId(2);
+    let other = NodeId(3);
+    let data = vec![1.0, 2.0];
+    let address = data.as_ptr();
+    let mut outputs = Evaluated::from_typed_parts(
+        node,
+        vec![
+            (node, vec![2], TypedBuffer::Float32(data)),
+            (other, vec![1], TypedBuffer::Int64(vec![3])),
+        ],
+        None,
+        BTreeSet::new(),
+    );
+    assert!(outputs.take_f32(other).is_none());
+    let taken = outputs.take_f32(node);
+    assert_eq!(taken.as_ref().map(Vec::as_ptr), Some(address));
+    assert!(outputs.take_f32(node).is_none());
+    assert!(outputs.get_typed(other).is_some());
+}
+
+#[test]
 fn evaluated_int64_result_round_trips_through_typed_parts() {
     let node = NodeId(3);
     let values = vec![-4, 0, 9_223_372_036_854_775_807];

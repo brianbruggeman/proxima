@@ -124,6 +124,20 @@ impl Evaluated {
             .and_then(|(_, shape, data)| Some((Element::unwrap_block(data)?, shape.as_slice())))
     }
 
+    /// Move one owned float output into the next step without copying its
+    /// payload. Placed and differently typed outputs remain untouched.
+    #[must_use]
+    pub fn take_f32(&mut self, node: NodeId) -> Option<Vec<f32>> {
+        let index = self
+            .results
+            .iter()
+            .position(|(id, _, data)| *id == node && matches!(data, TypedBuffer::Float32(_)))?;
+        let (_, _, TypedBuffer::Float32(data)) = self.results.swap_remove(index) else {
+            return None;
+        };
+        Some(data)
+    }
+
     /// `true` if `node` was a requested output whose bytes a backend placed
     /// directly into the caller's own buffer rather than copying into this
     /// `Evaluated` — see [`Evaluated::from_parts_with_placed`]. A `false`

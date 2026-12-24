@@ -342,6 +342,8 @@ mod tests_all;
 mod thread_index_census_tests;
 #[cfg(test)]
 mod verify_bound_tests;
+#[cfg(any(test, all(feature = "metal-output-placement", target_os = "macos")))]
+mod verified_rows;
 mod warm_buffers;
 mod warm_load;
 #[cfg(test)]
@@ -364,10 +366,20 @@ pub(super) fn device_token(
     finite: NodeId,
     vocab: usize,
 ) -> Option<u32> {
+    device_token_at(evaluated, token, finite, vocab, 0)
+}
+
+pub(super) fn device_token_at(
+    evaluated: &Evaluated,
+    token: NodeId,
+    finite: NodeId,
+    vocab: usize,
+    row: usize,
+) -> Option<u32> {
     let (picked, _) = evaluated.get(token)?;
     let (clean, _) = evaluated.get(finite)?;
-    let index = *picked.first()?;
-    let clean_entries = *clean.first()?;
+    let index = *picked.get(row)?;
+    let clean_entries = *clean.get(row)?;
     let in_vocabulary = index >= 0.0 && index < vocab as f32;
     (clean_entries == vocab as f32 && in_vocabulary).then_some(index as u32)
 }
