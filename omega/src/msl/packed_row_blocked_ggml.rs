@@ -3,6 +3,8 @@ use super::*;
 use crate::render;
 use proxima_tensor::{PackedRowBody, PackedRowReference};
 
+pub(super) const AFFINE_RUN_MARKER: &str = "device const uchar *codes = blk + ";
+
 pub(super) fn push_affine_runs(
     source: &mut String,
     resolved: &BoundOp,
@@ -76,7 +78,7 @@ pub(super) fn push_affine_runs(
     source.push_str(&format!(
         "for (uint q = 0; q < {rows}u; ++q) {{\n\
          device const uchar *blk = {base} + ((weight_base[q] + {offset}r) / {group}L) * {bytes}L;\n\
-         device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n",
+         {AFFINE_RUN_MARKER}{payload}u + ((r % {group}L) / 4L) * {step}L;\n",
     ));
     if paired_header {
         source.push_str("float2 header = as_type<float2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");

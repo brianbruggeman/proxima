@@ -1868,6 +1868,7 @@ pub(super) fn push_packed_row_group_bases(
     )
 )]
 pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
+    AFFINE_RUN_MARKER,
     "q2k_element(blk",
     "q3k_pair_dot(blk",
     "q3k_element(blk",
