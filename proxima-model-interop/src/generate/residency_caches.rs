@@ -5290,7 +5290,6 @@ impl BackendRuntime {
     /// CUDA answer false and take the host path until CUDA has a device-output primitive.
     #[cfg(all(
         feature = "std",
-        feature = "proxima-autograd",
         feature = "metal-output-placement",
         target_os = "macos"
     ))]

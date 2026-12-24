@@ -16,6 +16,8 @@ fn invalid(reason: &'static str) -> InteropError {
     InteropError::InvalidRecurrentConfig { reason }
 }
 
+const CACHE_PLANES: usize = 4;
+
 pub(super) struct Head<'file> {
     pub(super) verification: PreparedVerification,
     graph: ForwardProgram,
@@ -25,7 +27,7 @@ pub(super) struct Head<'file> {
     weights: BoundWeights<'file>,
     shared: Vec<usize>,
     width: usize,
-    planes: [(&'static str, NodeId, usize); 4],
+    planes: [(&'static str, NodeId, usize); CACHE_PLANES],
 }
 
 impl<'file> Head<'file> {
@@ -109,7 +111,7 @@ pub(super) struct Session<'m, 'file> {
     origin: usize,
     committed: usize,
     hidden: Vec<f32>,
-    kv: [Vec<f32>; 4],
+    kv: segment_rows::SegmentRows<CACHE_PLANES>,
 }
 
 impl<'m, 'file> Session<'m, 'file> {
@@ -124,7 +126,7 @@ impl<'m, 'file> Session<'m, 'file> {
             origin,
             committed: 0,
             hidden: Vec::new(),
-            kv: core::array::from_fn(|_| Vec::new()),
+            kv: Default::default(),
         }
     }
 
@@ -262,15 +264,23 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             self.capacity,
         )
         .max(1);
+        let call = segment_rows::SegmentCall {
+            program: &head.graph.program,
+            edges: &head.planes,
+            start,
+            count: n,
+            extent,
+            outputs,
+            resident: &session.resident,
+        };
+        let host_planes = session.kv.prepare(runtime, &call, self.capacity, self.bucket)?;
         let eval = {
-            let planes =
-                head.planes
-                    .into_iter()
-                    .zip(&mut session.kv)
-                    .map(|((name, _, width), data)| {
-                        data.resize(extent * width, 0.);
-                        (name, QuantizedBlock::Float32(data))
-                    });
+            let host = &mut session.kv.host[..host_planes];
+            for ((_, _, width), data) in head.planes.iter().zip(host.iter_mut()) {
+                data.resize(extent * width, 0.);
+            }
+            let planes = head.planes.into_iter().zip(session.kv.host[..host_planes].iter())
+                .map(|((name, _, _), data)| (name, QuantizedBlock::Float32(data)));
             // Budget the binding descriptors in bytes. Payloads stay borrowed.
             // Larger graphs retain the growable path without limiting model size.
             const STACK_BYTES: usize = 4096;
@@ -299,14 +309,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 }
                 spill.as_slice()
             };
-            runtime.evaluate_segment(
-                &head.graph.program,
-                &crate::lowering::symbols::reserved(n, extent),
-                named,
-                outputs,
-                &session.resident,
-                None,
-            )?
+            session.kv.evaluate(runtime, &call, named)?
         };
         let read = |node| {
             eval.get(node)
@@ -328,7 +331,9 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 .hidden
                 .extend_from_slice(&rows[(n - 1) * head.width..]);
         }
-        for ((_, root, width), data) in head.planes.iter().zip(&mut session.kv) {
+        for ((_, root, width), data) in head.planes.iter().zip(&mut session.kv.host)
+            .take(host_planes)
+        {
             let rows = read(*root)?;
             if rows.len() != n * width {
                 return Err(invalid("prediction cache row width"));

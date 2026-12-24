@@ -261,6 +261,7 @@ mod device_kv;
 mod disk_tier_tests;
 mod draft_model;
 mod prediction;
+mod segment_rows;
 #[cfg(test)]
 mod draft_simple_tests;
 mod drafter;
