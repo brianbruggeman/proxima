@@ -928,7 +928,11 @@ fn affine_route_reuses_only_a_proven_shared_activation() {
             assert!(!crate::lowering::factor_routed_affine(&packed, NumericPolicy::bit_exact()));
             assert_eq!(source.contains("other_base[0] + r"), shared);
             assert_eq!(source.contains("xsum +="), shared);
-            if shared && source.contains("uint wave =") {
+            assert!(source.contains("uint wave ="));
+            if !cfg!(feature = "metal-reduction-literal") {
+                assert!(source.contains("passes = uint(u.reduction_total)"));
+            }
+            if shared {
                 assert!(source.contains("origin_plane + q *"));
             }
         }

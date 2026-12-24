@@ -2069,6 +2069,34 @@ pub(crate) fn shared_route_axes(op: &BoundOp) -> Option<&[u16]> {
     Some(output_axes)
 }
 
+/// Select complete affine waves using the target's lane count. The proof
+/// covers every partition, even when the trip count comes from a uniform.
+pub(crate) fn affine_row_sweep(
+    op: &BoundOp,
+    depth: u64,
+    lanes: u32,
+) -> Option<proxima_numeric::run_plan::AffineSweep> {
+    use proxima_numeric::run_plan::{AffineRun, AffineSweep};
+    let block = op.packed_row_block.as_ref()?;
+    if packed_row_block_token_total(block, &op.extents) != 1 {
+        return None;
+    }
+    let layout = AffineRun::layout(block.codec)?;
+    let run = AffineRun::derive(block.codec, |_| true)?;
+    let groups = op.packed_row_k_split.unwrap_or(1);
+    let basic = run.shifts.len() as u32;
+    let sweep = |width| AffineSweep::derive(block.codec, depth, lanes, width, groups);
+    // Four runs occupy three or four words. Unequal partitions and short
+    // rows fall back to individual runs or the checked scalar tail.
+    if groups == 1
+        && (run.four_run_words(layout.elements, layout.block_bytes) || run.unit.bytes == 4)
+        && let Some(plan) = sweep(basic * 4)
+    {
+        return Some(plan);
+    }
+    sweep(basic)
+}
+
 /// Distribute the shared activation sum over adjacent affine features only
 /// when both the addressing proof and the numeric rewrite grant hold.
 pub(crate) fn factor_routed_affine(op: &BoundOp, policy: NumericPolicy) -> bool {

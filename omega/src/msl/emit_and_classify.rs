@@ -1960,6 +1960,16 @@ pub(super) fn metal_specialization(
         multi_row_unroll: knobs.multi_row_unroll && multi_row.is_some(),
         multi_row_index32,
         factor_affine: crate::lowering::factor_routed_affine(resolved, numeric_policy),
+        affine_sweep: match &resolved.kind {
+            BoundOpKind::Reduce { output_axes, .. }
+                if resolved.packed_row_body == Some(proxima_tensor::PackedRowBody::Planes) =>
+            {
+                crate::lowering::affine_row_sweep(
+                    resolved, reduction_len(resolved, output_axes), SIMD_WIDTH as u32,
+                )
+            }
+            _ => None,
+        },
         // no real `expert_source_mode` at cache-key time -- see
         // `coord_index32_active`'s own doc; the same `!weight_gathered`-style
         // reasoning does not apply here (this seam never gathers), but this

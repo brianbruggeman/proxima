@@ -266,6 +266,8 @@ pub(crate) struct MetalOnlyExtras {
     pub multi_row_index32: bool,
     /// Numeric policy permits sharing the activation sum across feature rows.
     pub factor_affine: bool,
+    /// Exact per-wave byte and element strides. Only literal kernels bake passes.
+    pub affine_sweep: Option<proxima_numeric::run_plan::AffineSweep>,
     /// narrows the cooperative-reduce coordinate decomposition's divisors to
     /// `uint` only when every output extent fits `u32`. Feeds the `_c32`
     /// suffix.
@@ -1053,6 +1055,10 @@ mod gated {
         }
         if metal.factor_affine {
             identity.push_str("_factor_affine");
+        }
+        if let Some(sweep) = metal.affine_sweep {
+            identity.push_str("_affine_wave");
+            identity.push_str(&sweep.elements.to_string());
         }
         if metal.coord_index32 {
             identity.push_str("_c32");

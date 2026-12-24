@@ -2079,18 +2079,6 @@ fn log_reduction_literal_once(active: bool) {
 ))]
 fn log_reduction_literal_once(_active: bool) {}
 
-#[cfg(test)]
-#[cfg(not(all(feature = "metal-reduction-literal", feature = "std")))]
-pub(super) const fn reduction_literal_override() -> bool {
-    false
-}
-
-#[cfg(test)]
-#[cfg(not(all(feature = "metal-reduction-literal", feature = "std")))]
-pub(super) const fn reduction_literal_decode_only() -> bool {
-    false
-}
-
 /// The reduction-length token a packed-row body loops to -- the runtime
 /// `u.reduction_total` uniform by default, or `metal.reduction_literal`
 /// baked as a compiled `long` literal when the emit-time record admits one.

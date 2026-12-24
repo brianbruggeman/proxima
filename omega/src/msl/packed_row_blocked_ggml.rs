@@ -59,19 +59,10 @@ pub(super) fn push_affine_runs(
     let step = u32::from(run.unit.bytes) * run.unit.count;
     let bound = packed_row_reduction_bound_token(metal);
     let first = if k_split > 1 { "sgitg" } else { "0u" };
-    let sweep_for = |width| metal.reduction_literal.filter(|_| tokens.is_none()).and_then(|k| {
-        proxima_numeric::run_plan::AffineSweep::derive(
-            codec, k, SIMD_WIDTH.try_into().ok()?, width,
-            k_split.try_into().ok()?,
-        )
-    });
-    // Four runs fill three or four aligned words. Keep short reductions
-    // and unequal partitions on the original one-run schedule.
     let basic = run.shifts.len() as u32;
-    let wide = k_split == 1 && (run.four_run_words(group, bytes) || run.unit.bytes == 4)
-        && sweep_for(basic * 4).is_some();
-    let width = if wide { basic * 4 } else { basic };
-    let exact = sweep_for(width);
+    let exact = metal.affine_sweep.filter(|_| tokens.is_none());
+    let width = exact.map_or(basic, |plan| plan.elements / SIMD_WIDTH as u32);
+    let wide = width > basic;
     let shared = tokens.is_none() && crate::lowering::shared_route_axes(resolved).is_some();
     // Keep the checkpoint address wide. When each wave consumes complete
     // blocks, the header and payload offsets are invariant across passes.
@@ -89,13 +80,19 @@ pub(super) fn push_affine_runs(
                  }}\n"
             ));
         }
+        if metal.reduction_literal.is_some() {
+            source.push_str(&format!("const uint passes = {}u;\n", sweep.passes));
+        } else {
+            let span = sweep.elements * k_split as u32;
+            source.push_str(&format!("const uint passes = uint({bound}) / {span}u;\n"));
+        }
         source.push_str(&format!(
             "uint code_offset = ((lane * {width}u) % {group}u) / {basic}u * {step}u;\n\
-             for (uint pass = 0; pass < {}u; ++pass) {{\n\
+             for (uint pass = 0; pass < passes; ++pass) {{\n\
                 uint wave = {first} + pass * {k_split}u;\n\
                 uint r = lane * {width}u + wave * {}u;\n\
                 uint offset = wave * {}u;\n",
-            sweep.passes, sweep.elements, sweep.bytes,
+            sweep.elements, sweep.bytes,
         ));
     } else {
         source.push_str(&format!(
