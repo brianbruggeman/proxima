@@ -214,12 +214,6 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             ("lm_head_row", QuantizedBlock::Float32(&last)),
             ("prediction_hidden", QuantizedBlock::Float32(hidden)),
         ];
-        let bindings = head.weights.iter_blocks();
-        let mut named = Vec::with_capacity(bindings.size_hint().0 + step.len() + head.planes.len());
-        for block in bindings {
-            named.push(block?);
-        }
-        named.extend(step);
         let [a, b, c, v] = head.planes.map(|(_, root, _)| root);
         let (token, finite) = head.pick;
         let residual = head
@@ -250,18 +244,46 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             self.capacity,
         )
         .max(1);
-        for ((name, _, width), data) in head.planes.iter().zip(&mut session.kv) {
-            data.resize(extent * width, 0.);
-            named.push((*name, QuantizedBlock::Float32(data)));
-        }
-        let eval = runtime.evaluate_segment(
-            &head.graph.program,
-            &crate::lowering::symbols::reserved(n, extent),
-            &named,
-            outputs,
-            &session.resident,
-            None,
-        )?;
+        let eval = {
+            let planes =
+                head.planes
+                    .into_iter()
+                    .zip(&mut session.kv)
+                    .map(|((name, _, width), data)| {
+                        data.resize(extent * width, 0.);
+                        (name, QuantizedBlock::Float32(data))
+                    });
+            // Budget the binding descriptors in bytes. Payloads stay borrowed.
+            // Larger graphs retain the growable path without limiting model size.
+            const STACK_BYTES: usize = 4096;
+            const INLINE: usize = STACK_BYTES / core::mem::size_of::<(&str, QuantizedBlock<'_>)>();
+            let bindings = head
+                .weights
+                .iter_blocks()
+                .chain(step.into_iter().chain(planes).map(Ok));
+            let mut inline = arrayvec::ArrayVec::<_, INLINE>::new();
+            let mut spill;
+            let named = if bindings.size_hint().1.is_some_and(|len| len <= INLINE) {
+                for binding in bindings {
+                    inline.push(binding?);
+                }
+                inline.as_slice()
+            } else {
+                spill = Vec::with_capacity(bindings.size_hint().0);
+                for binding in bindings {
+                    spill.push(binding?);
+                }
+                spill.as_slice()
+            };
+            runtime.evaluate_segment(
+                &head.graph.program,
+                &crate::lowering::symbols::reserved(n, extent),
+                named,
+                outputs,
+                &session.resident,
+                None,
+            )?
+        };
         let read = |node| {
             eval.get(node)
                 .map(|(data, _)| data)
