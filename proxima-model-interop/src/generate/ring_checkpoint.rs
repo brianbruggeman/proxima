@@ -248,32 +248,50 @@ pub(super) fn planned_positions(
 ) -> Vec<usize> {
     let max = config.max_checkpoints as usize;
     let interval = config.checkpoint_interval as usize;
-    if max == 0 || config.ring_rewind_slack == 0 {
+    if max == 0 || config.ring_rewind_slack == 0 || resume_len >= prompt_len {
         return Vec::new();
     }
-    let multiples = (interval > 0)
-        .then(|| (resume_len / interval + 1) * interval)
-        .into_iter()
-        .flat_map(|first| (first..prompt_len).step_by(interval));
-    let resume = (resume_len > 0).then_some(resume_len);
-    let mut wanted: Vec<usize> = resume
-        .into_iter()
-        .chain(marks.iter().copied())
-        .chain(multiples)
-        .filter(|position| *position >= resume_len && *position < prompt_len && *position > 0)
-        .filter(|position| !existing.contains(position))
-        .collect();
-    wanted.sort_unstable();
-    wanted.dedup();
-    let mut merged: Vec<usize> = existing
-        .iter()
-        .copied()
-        .chain(wanted.iter().copied())
-        .collect();
-    merged.sort_unstable();
-    let kept = retained_positions(&merged, max);
-    wanted.retain(|position| kept.contains(position));
-    wanted
+    // Keep the pinned minimum and newest tail in the result buffer. Adding
+    // another position can never make a discarded interior point survive.
+    let mut kept = Vec::new();
+    let mut offer = |position| {
+        let Err(mut slot) = kept.binary_search(&position) else { return };
+        if kept.len() == max {
+            let victim = usize::from(max > 1);
+            if slot == victim {
+                return;
+            }
+            // A new minimum replaces the pin itself, leaving the tail intact.
+            kept.remove(victim.min(slot));
+            slot = slot.saturating_sub(1);
+        }
+        kept.insert(slot, position);
+    };
+    for &position in existing {
+        offer(position);
+    }
+    for position in core::iter::once(resume_len).chain(marks.iter().copied()) {
+        if position > 0 && (resume_len..prompt_len).contains(&position) {
+            offer(position);
+        }
+    }
+    if interval > 0 {
+        // Skip the interior even for a million-token prompt at interval one.
+        let last = (prompt_len - 1) / interval;
+        let before = resume_len / interval;
+        if last > before {
+            let first = before + 1;
+            if max > 1 {
+                offer(first * interval);
+            }
+            let tail = max.saturating_sub(1).max(1);
+            for index in (last.saturating_sub(tail - 1).max(first))..=last {
+                offer(index * interval);
+            }
+        }
+    }
+    kept.retain(|position| !existing.contains(position));
+    kept
 }
 
 #[cfg(test)]
@@ -355,6 +373,32 @@ mod tests {
             max_checkpoints,
             ..PromptCacheConfig::off()
         }
+    }
+
+    #[test]
+    fn bounded_plan_matches_full_sort_with_marks_and_retained_snapshots() {
+        let existing = [5, 17];
+        let marks = [29, 11, 17, 2, 11, 0, 31];
+        for resume in 0..=31 {
+            for interval in 0..=8 {
+                for max in 0..=8 {
+                    let mut all = existing.to_vec();
+                    all.extend((resume.max(1)..31).filter(|&p| {
+                        p == resume || marks.contains(&p) || (interval > 0 && p % interval == 0)
+                    }));
+                    all.sort_unstable();
+                    all.dedup();
+                    let mut expected = retained_positions(&all, max);
+                    expected.retain(|p| !existing.contains(p));
+                    assert_eq!(
+                        planned_positions(&existing, resume, 31, &marks, &config(interval as u32, max as u32)),
+                        expected
+                    );
+                }
+            }
+        }
+        let end = usize::MAX;
+        assert_eq!(planned_positions(&[], 0, end, &[], &config(1, 3)), [1, end - 2, end - 1]);
     }
 
     /// A checkpoint taken at 20 tokens restores the ring layer to exactly the
