@@ -408,6 +408,62 @@ impl HadamardFold {
         )
     }
 
+    /// Project through a folded [expert, output, input] matrix. Routes have
+    /// shape [sequence, slot]. Gate and up share one rotated input per token.
+    /// Down reads a different rotated input for each selected slot.
+    pub fn project_routed(
+        &self,
+        program: &mut Vec<Op>,
+        rotated: NodeId,
+        weight: NodeId,
+        routes: NodeId,
+        slotwise: bool,
+    ) -> NodeId {
+        const SEQ: u16 = 0;
+        const SLOT: u16 = 1;
+        const OUT: u16 = 2;
+        const BLOCK: u16 = 3;
+        const OUTER: u16 = 4;
+        const INNER: u16 = 5;
+        const RANK: u16 = INNER + 1;
+        let axes = [SEQ, SLOT, OUT, BLOCK, OUTER, INNER];
+        let input: &[u16] = if slotwise {
+            &[SEQ, SLOT, BLOCK, OUTER, INNER]
+        } else {
+            &[SEQ, BLOCK, OUTER, INNER]
+        };
+        let mut base = map::projection(RANK, &[SEQ, OUT, INNER]);
+        base.axes[0] = AxisIndex::default();
+        let terms = &mut base.axes[2].terms;
+        terms.clear();
+        terms.push(AxisTerm { axis: BLOCK, coeff: self.block as i32 });
+        terms.push(AxisTerm { axis: OUTER, coeff: self.inner as i32 });
+        terms.push(AxisTerm::projection(INNER));
+        let projection = |indices: &[u16]| IndexMap::Affine(map::projection(RANK, indices));
+        let gathered = IndexMap::Computed {
+            indices: routes,
+            index_map: map::projection(RANK, &[SEQ, SLOT]),
+            base,
+            gathered_dim: 0,
+        };
+        let product = op::append(program, Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Multiply,
+            operands: alloc::vec![(weight, gathered), (rotated, projection(input))],
+            name: None,
+        });
+        op::append(program, Op::Reduce(Reduce {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: product,
+            in_map: projection(&axes),
+            out_map: projection(&[SEQ, SLOT, OUT]),
+            keep: Keep::Reduce,
+            name: None,
+        }))
+    }
+
     /// Contracts a rotated activation `[lead, blocks, n1, n2]` against a weight whose flat input
     /// axis is first and whose remaining axes are `free` letters (`"hc"` for `[in, h, c]`).
     pub fn project_folded(
@@ -449,10 +505,18 @@ impl HadamardFold {
 }
 
 fn leading(lead: &str, read: &str, iteration: &str) -> String {
-    match lead.is_empty() {
-        true => alloc::format!("{read}->{iteration}"),
-        false => alloc::format!("{lead},{read}->{lead}{iteration}"),
+    // The affine grammar requires each leading input axis to have its own
+    // field. The iteration side uses the compact spelling even for two axes.
+    let mut map = String::with_capacity(lead.len() * 3 + read.len() + "->".len() + iteration.len());
+    for axis in lead.chars() {
+        map.push(axis);
+        map.push(',');
     }
+    map.push_str(read);
+    map.push_str("->");
+    map.push_str(lead);
+    map.push_str(iteration);
+    map
 }
 
 /// Regroups an activation whose operand axes are named by `x_axes` (letters `u`, `g`, `d`, and
@@ -744,6 +808,46 @@ mod tests {
         let restored = evaluate(&program, &[&z_data], width as usize, restored);
 
         assert_close(&restored, &expected);
+    }
+
+    #[test]
+    fn routed_fold_matches_direct_block_rotation_for_shared_and_slot_inputs() {
+        use crate::cpu::QuantizedBlock::{Float32, Int32};
+        const WIDTH: usize = BLOCK as usize * 2;
+        const OUTPUTS: usize = 3;
+        let routes = [1, 0, 1, 1];
+        let weights = activation(2 * OUTPUTS * WIDTH);
+        let outer = rotation_data(OUTER);
+        let inner = rotation_data(INNER);
+        let signs = signs_data(WIDTH);
+        for slotwise in [false, true] {
+            let mut program = Vec::new();
+            let mut axes = alloc::vec![Extent::Static(SEQUENCE)];
+            if slotwise { axes.push(Extent::Static(2)); }
+            axes.push(Extent::Static(WIDTH as u32));
+            let x = input_leaf(&mut program, DType::FLOAT32, axes, "x");
+            let stack = input_leaf(&mut program, DType::FLOAT32,
+                alloc::vec![Extent::Static(2), Extent::Static(OUTPUTS as u32), Extent::Static(WIDTH as u32)], "stack");
+            let ids = input_leaf(&mut program, DType::INT32,
+                alloc::vec![Extent::Static(SEQUENCE), Extent::Static(2)], "ids");
+            let fold = HadamardFold::declare(&mut program, BLOCK, WIDTH as u32, WIDTH as u32, 1, true, &[]);
+            let rotated = fold.rotate_flat(&mut program, x, WIDTH as u32, if slotwise { "sk" } else { "s" }).unwrap();
+            let root = fold.project_routed(&mut program, rotated, stack, ids, slotwise);
+            let data = activation(WIDTH * if slotwise { routes.len() } else { SEQUENCE as usize });
+            let blocks = [Float32(&data), Float32(&weights), Int32(&routes),
+                Float32(&outer), Float32(&inner), Float32(&signs)];
+            let result = crate::cpu::evaluate_quantized(&program, &[], &blocks, &[root]).unwrap();
+            let rotated = reference(&data, &signs, WIDTH);
+            let mut expected = Vec::new();
+            for (slot, &expert) in routes.iter().enumerate() {
+                let start = if slotwise { slot } else { slot / 2 } * WIDTH;
+                for output in 0..OUTPUTS {
+                    let offset = (expert as usize * OUTPUTS + output) * WIDTH;
+                    expected.push((0..WIDTH).map(|i| rotated[start + i] * f64::from(weights[offset+i])).sum());
+                }
+            }
+            assert_close(result.root(), &expected);
+        }
     }
 
     #[test]
