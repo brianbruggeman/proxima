@@ -996,6 +996,7 @@ pub struct LoadedModel<'file> {
     /// drafted width from [`ModelDescriptor::verify_at_width`] when the decode
     /// loop first meets that width, never at load time.
     pub(super) recurrent_speculative_verify: Option<ModelDescriptor>,
+    pub(super) prediction: Option<prediction::Head<'file>>,
     /// The same `file_bytes` slice [`Self::load`]/[`Self::load_inner`]
     /// registered with `omega::backend::register_checkpoint_mapping` (GGUF
     /// checkpoints only -- [`Self::load_from_safetensors`] never registers

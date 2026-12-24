@@ -259,6 +259,7 @@ mod device_kv;
 #[cfg(test)]
 mod disk_tier_tests;
 mod draft_model;
+mod prediction;
 #[cfg(test)]
 mod draft_simple_tests;
 mod drafter;
@@ -354,8 +355,22 @@ use decode::*;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use device_kv::{DeviceKv, KvLeafNodes, RewindOutcome, device_step_rows, kv_leaf_nodes};
 use draft_model::ModelProposer;
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-use greedy_device::device_token;
+/// The device's pick, only when the row held `vocab` clean entries and the
+/// index is one the vocabulary has. `None` sends the caller to the host path
+/// over the placed logits.
+pub(super) fn device_token(
+    evaluated: &Evaluated,
+    token: NodeId,
+    finite: NodeId,
+    vocab: usize,
+) -> Option<u32> {
+    let (picked, _) = evaluated.get(token)?;
+    let (clean, _) = evaluated.get(finite)?;
+    let index = *picked.first()?;
+    let clean_entries = *clean.first()?;
+    let in_vocabulary = index >= 0.0 && index < vocab as f32;
+    (clean_entries == vocab as f32 && in_vocabulary).then_some(index as u32)
+}
 #[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
 use kv_ring::test_attention_cache;
 use kv_ring::{

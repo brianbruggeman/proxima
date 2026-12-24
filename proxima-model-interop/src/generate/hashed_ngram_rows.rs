@@ -124,64 +124,43 @@ impl HashedNgramRows {
     pub(super) fn rows(
         &self,
         history: &[u32],
+        draft: &[u32],
         positions: Range<usize>,
         out: &mut Vec<i32>,
     ) -> Result<(), InteropError> {
-        check_history(history, positions.end)?;
+        let available = history.len().saturating_add(draft.len());
+        check_history(available, positions.end)?;
+        // Tentative rows are visible to later candidates in this batch only.
+        // Fold each predecessor once, without materializing the joined slice.
+        let token = |at: usize| {
+            if at < history.len() {
+                history[at]
+            } else {
+                draft[at - history.len()]
+            }
+        };
         out.clear();
         out.reserve(positions.len() * self.heads());
-        let mut context = alloc::vec![0u32; self.ngram_size as usize];
         for position in positions {
-            self.push_position_rows(history, position, &mut context, out)?;
+            let current = token(position);
+            self.refuse_embedding_fed(current, position)?;
+            let mut mixed = u64::from(current).wrapping_mul(self.layer_multipliers[0]);
+            let mut cut = false;
+            for step in 1..self.ngram_size as usize {
+                let predecessor = if cut {
+                    self.eos_token_id
+                } else {
+                    position
+                        .checked_sub(step)
+                        .map(token)
+                        .unwrap_or(self.eos_token_id)
+                };
+                cut = predecessor == self.eos_token_id;
+                mixed ^= u64::from(predecessor).wrapping_mul(self.layer_multipliers[step]);
+                self.push_head_rows(mixed, step + 1, out);
+            }
         }
         Ok(())
-    }
-
-    /// Appends one position's rows: its context window, then every n-gram
-    /// window's mix indexed into the per-head row ranges.
-    fn push_position_rows(
-        &self,
-        history: &[u32],
-        position: usize,
-        context: &mut [u32],
-        out: &mut Vec<i32>,
-    ) -> Result<(), InteropError> {
-        self.refuse_embedding_fed(history, position)?;
-        self.context_window(history, position, context);
-        for window in 2..=context.len() {
-            let mixed = self.mix(&context[..window]);
-            self.push_head_rows(mixed, window, out);
-        }
-        Ok(())
-    }
-
-    /// One position's context window: its own token, then each predecessor
-    /// back, eos-filled from the first missing or eos predecessor on.
-    fn context_window(&self, history: &[u32], position: usize, context: &mut [u32]) {
-        context[0] = history[position];
-        let mut cut = false;
-        for (step, slot) in context.iter_mut().enumerate().skip(1) {
-            let predecessor = if cut {
-                None
-            } else {
-                position.checked_sub(step).map(|at| history[at])
-            };
-            cut = cut || predecessor.is_none() || predecessor == Some(self.eos_token_id);
-            *slot = if cut {
-                self.eos_token_id
-            } else {
-                predecessor.unwrap_or(self.eos_token_id)
-            };
-        }
-    }
-
-    /// `ctx[0]*mult[0] ^ ctx[1]*mult[1] ^ ...`, u64 wrapping multiplies and xor.
-    fn mix(&self, context: &[u32]) -> u64 {
-        let mut mixed = u64::from(context[0]).wrapping_mul(self.layer_multipliers[0]);
-        for (token, multiplier) in context.iter().zip(&self.layer_multipliers).skip(1) {
-            mixed ^= u64::from(*token).wrapping_mul(*multiplier);
-        }
-        mixed
     }
 
     /// Appends the `heads_per_ngram` rows the `window`-gram mix indexes:
@@ -200,8 +179,8 @@ impl HashedNgramRows {
     /// header's image token standing in the history, the same stand-in the
     /// oracle's `tok_of` hashes; an absent image token (0) falls back to eos
     /// there and is indistinguishable from a real eos token here.
-    fn refuse_embedding_fed(&self, history: &[u32], position: usize) -> Result<(), InteropError> {
-        if self.image_token_id != 0 && history[position] == self.image_token_id {
+    fn refuse_embedding_fed(&self, current: u32, position: usize) -> Result<(), InteropError> {
+        if self.image_token_id != 0 && current == self.image_token_id {
             return Err(InteropError::EmbeddingFedPosition { position });
         }
         Ok(())
@@ -216,11 +195,11 @@ pub(crate) fn ple_key(family: &str, name: &str) -> String {
     format!("{family}.ple.{name}")
 }
 
-fn check_history(history: &[u32], end: usize) -> Result<(), InteropError> {
-    if end > history.len() {
+fn check_history(history: usize, end: usize) -> Result<(), InteropError> {
+    if end > history {
         return Err(InteropError::TokenHistoryTooShort {
             position: end,
-            history: history.len(),
+            history,
         });
     }
     Ok(())
@@ -340,13 +319,31 @@ mod tests {
     }
 
     #[test]
+    fn speculative_rows_match_joined_history_at_every_split() {
+        let hashed = synthetic(3, 2, 7, 0);
+        let tokens = [1, 2, 7, 3, 5];
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        hashed
+            .rows(&tokens, &[], 0..tokens.len(), &mut expected)
+            .expect("joined");
+        for split in 0..=tokens.len() {
+            let (committed, draft) = tokens.split_at(split);
+            hashed
+                .rows(committed, draft, 0..tokens.len(), &mut actual)
+                .expect("split");
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn an_eos_predecessor_cuts_every_earlier_context() {
         let hashed = synthetic(3, 2, 7, 0);
         let token = 1234u32;
         let mut rows = Vec::new();
 
         hashed
-            .rows(&[7, token], 1..2, &mut rows)
+            .rows(&[7, token], &[], 1..2, &mut rows)
             .expect("a token-fed position");
 
         let expected = expected_three_gram_rows(&hashed, token);
@@ -364,7 +361,7 @@ mod tests {
         let mut rows = Vec::new();
 
         hashed
-            .rows(&[token], 0..1, &mut rows)
+            .rows(&[token], &[], 0..1, &mut rows)
             .expect("a token-fed position");
 
         let expected = expected_three_gram_rows(&hashed, token);
@@ -381,7 +378,7 @@ mod tests {
         let history = [1u32, 2, 3, 99, 5];
         let mut rows = Vec::new();
 
-        let refused = hashed.rows(&history, 3..4, &mut rows);
+        let refused = hashed.rows(&history, &[], 3..4, &mut rows);
 
         assert!(
             matches!(
@@ -391,7 +388,7 @@ mod tests {
             "the image token at position 3 stands in for an embedding input: {refused:?}"
         );
         assert!(
-            hashed.rows(&history, 2..3, &mut rows).is_ok(),
+            hashed.rows(&history, &[], 2..3, &mut rows).is_ok(),
             "a token-fed position beside it still computes"
         );
     }
@@ -534,7 +531,7 @@ mod tests {
 
         let mut actual = Vec::new();
         hashed
-            .rows(&tokens, 0..tokens.len(), &mut actual)
+            .rows(&tokens, &[], 0..tokens.len(), &mut actual)
             .expect("every position is token-fed");
 
         assert_eq!(

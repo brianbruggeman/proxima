@@ -104,22 +104,7 @@ fn suppress_ids(
     .ok()
 }
 
-/// The device's pick, only when the row held `vocab` clean entries and the
-/// index is one the vocabulary has. `None` sends the caller to the host path
-/// over the placed logits.
-pub(super) fn device_token(
-    evaluated: &Evaluated,
-    token: NodeId,
-    finite: NodeId,
-    vocab: usize,
-) -> Option<u32> {
-    let (picked, _) = evaluated.get(token)?;
-    let (clean, _) = evaluated.get(finite)?;
-    let index = *picked.first()?;
-    let clean_entries = *clean.first()?;
-    let in_vocabulary = index >= 0.0 && index < vocab as f32;
-    (clean_entries == vocab as f32 && in_vocabulary).then_some(index as u32)
-}
+
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

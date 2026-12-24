@@ -33,6 +33,25 @@ use proxima_tensor::bind::shapes_at;
 
 const KV_CACHE_INPUT_PREFIX: &str = "kv_cache.";
 
+/// A verifier consumes the current token and up to two proposals.
+/// Neither verification width should displace the resident prompt plan.
+/// Longer batches share one slot so varying prompt lengths stay bounded.
+#[cfg(all(feature = "gpu", not(feature = "cuda")))]
+fn plan_class(rows: usize) -> usize {
+    const CURRENT: usize = 1;
+    const PAIR: usize = 2;
+    const WIDE: usize = CURRENT + PAIR + 1;
+    rows.clamp(CURRENT, WIDE)
+}
+
+#[cfg(all(test, feature = "gpu", not(feature = "cuda")))]
+#[test]
+fn paired_verification_keeps_prefill_resident() {
+    let classes = [1, 2, 3, 87].map(plan_class);
+    assert!(classes.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(plan_class(87), plan_class(usize::MAX));
+}
+
 #[cfg(feature = "gpu")]
 type PlanShape<Roots, Binding> = (usize, usize, Roots, bool, Binding);
 
@@ -3945,16 +3964,8 @@ pub struct BackendRuntime {
     /// decode now hits this cache `bucket_tokens - 1` times out of every
     /// `bucket_tokens` steps instead of never.
     ///
-    /// [`Self::resolve_cached_plan`] clears this on every miss instead of
-    /// accumulating entries: measured on a real decode before bucketing
-    /// landed (`plan_cache_len` / `plan_misses` in `token_breakdown_metal`)
-    /// this map grew 1:1 with the step index and `plan_hits` never left 0,
-    /// so every step but the first was retaining a `Plan` that could never
-    /// be looked up again for the rest of the call -- a Rust-heap leak
-    /// (`phys_footprint_bytes` climbed while `omega::metal::current_allocated_size()`
-    /// stayed flat over the same steps, proving the growth was not
-    /// GPU-side). Clearing on miss keeps exactly the one entry worth
-    /// keeping: the bucket a caller is currently inside.
+    /// Keep one KV bucket per execution class. Prefill must not evict
+    /// a reusable verifier or single-token plan on every request.
     pub(super) plans: alloc::collections::BTreeMap<(usize, usize, Vec<NodeId>, bool, u64), Plan>,
     /// Plans for the stable pre-gather router/gather partitions. The segment
     /// programs reuse node IDs across layers, so this cache is keyed by the
@@ -4157,13 +4168,15 @@ impl BackendRuntime {
         let Some(identity) = self.resident_home else {
             return;
         };
-        if !self.decode_plans.is_empty()
+        if !self.plans.is_empty()
+            || !self.decode_plans.is_empty()
             || !self.placed_plans.is_empty()
             || !self.kv_buffers.is_empty()
         {
             return;
         }
         let resident = resident_plans::take(&identity, self.omega_runtime.as_ref());
+        self.plans = resident.host;
         self.decode_plans = resident.decode;
         self.placed_plans = resident.wide;
         self.placed_order = resident.wide_order;
@@ -4185,7 +4198,30 @@ impl BackendRuntime {
                 None,
                 resident_plans::plan_bytes,
             ));
+            // Share the existing wide-plan budget. Ordered keys give shorter
+            // verification batches priority over prompt-sized arenas.
+            let mut remaining = wide
+                .values()
+                .fold(self.resident_prefill_plan_bytes, |left, plan| {
+                    left.saturating_sub(resident_plans::plan_bytes(plan))
+                });
+            let mut host = core::mem::take(&mut self.plans);
+            host.retain(|key, plan| {
+                let omega::backend::Plan::Metal(metal) = plan else {
+                    return false;
+                };
+                metal.release_caller_buffers();
+                if key.0 == 1 {
+                    return true;
+                }
+                let Some(left) = remaining.checked_sub(resident_plans::plan_bytes(metal)) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            });
             let plans = resident_plans::ResidentPlans {
+                host,
                 decode: core::mem::take(&mut self.decode_plans),
                 wide,
                 wide_order,
@@ -4332,6 +4368,7 @@ impl BackendRuntime {
         if runtime.is_metal() {
             let identity = resident_plans::PlanIdentity::of(config);
             let resident = resident_plans::take(&identity, runtime.omega_runtime.as_ref());
+            runtime.plans = resident.host;
             runtime.decode_plans = resident.decode;
             runtime.placed_plans = resident.wide;
             runtime.placed_order = resident.wide_order;
@@ -4681,21 +4718,16 @@ impl BackendRuntime {
             active_plan(&mut self.plans, Some(active), probe)
         });
         #[cfg(not(feature = "cuda"))]
-        let recent = active_plan(&mut self.plans, None, probe);
+        let recent = self.plans.iter_mut().find_map(|(key, plan)| {
+            ((key.0, key.1, key.2.as_slice(), key.3, key.4) == probe).then_some(plan)
+        });
         let plan = if let Some(plan) = recent {
             self.plan_hits += 1;
             plan
         } else {
             let shape = (probe.0, probe.1, outputs.to_vec(), probe.3, program_hash);
             let exact_activations = self.exact_activations;
-            // prefill599 retarget: a genuine miss is about to clear `self.plans`
-            // (`resolve_cached_plan`'s own doc: it keeps exactly one entry), so
-            // the PRIOR miss's plan is only reachable right here, one line
-            // before that clear runs. `shape_footprint`/`kernel_keys` are both
-            // pure re-derivations off `self.prepared`/`self.numeric_policy`, so
-            // snapshotting them here costs nothing on a cache HIT (this branch
-            // is never taken then) and is `instrument`-gated off the default
-            // decode path either way.
+            // Snapshot the plan being replaced before eviction.
             #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
             let previous_plan_snapshot = if !self.plans.contains_key(&shape) {
                 self.plans.values().next().and_then(|plan| {
@@ -4725,9 +4757,8 @@ impl BackendRuntime {
             #[cfg(feature = "cuda")]
             self.settle_cuda_plans(&shape);
             #[cfg(not(feature = "cuda"))]
-            if !self.plans.contains_key(&shape) {
-                self.plans.clear();
-            }
+            self.plans
+                .retain(|key, _| plan_class(key.0) != plan_class(shape.0));
             let plan = Self::resolve_kept_plan(
                 &mut self.plans,
                 &mut self.plan_hits,
@@ -6680,12 +6711,7 @@ impl BackendRuntime {
         }
     }
 
-    /// Live entry count in [`Self::plans`] -- the direct witness that
-    /// [`Self::resolve_cached_plan`]'s clear-on-miss policy keeps this bounded at 1
-    /// through ordinary autoregressive decode's strictly increasing
-    /// `cached_len`, rather than growing 1:1 with the step index as it did
-    /// before that policy landed. See `token_breakdown_metal`'s
-    /// `plan_cache_len` field.
+    /// Number of retained shape classes for token_breakdown_metal.
     #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
     pub(crate) fn plans_len(&self) -> usize {
         self.plans.len()
@@ -8180,6 +8206,10 @@ pub struct SpeculativeDecodeStats {
     pub per_type: [SpeculativeTypeStats; SPECULATIVE_NGRAM_TYPE_COUNT],
     /// second-model proposals, kept apart from the five n-gram families.
     pub draft_simple: SpeculativeTypeStats,
+    /// Predictions from a checkpoint's appended layer.
+    pub draft_mtp: SpeculativeTypeStats,
+    /// Subset of MTP proposals obtained by byte continuation.
+    pub mtp_bytes: SpeculativeTypeStats,
     /// Serving-machine evaluations that entered `ServingState::Prefill`: the
     /// prompt's own evaluation (one per decode call; cacheless
     /// architectures re-enter it every step).
@@ -8246,6 +8276,8 @@ impl SpeculativeDecodeStats {
                 self.per_type[index].since(initial.per_type[index])
             }),
             draft_simple: self.draft_simple.since(initial.draft_simple),
+            draft_mtp: self.draft_mtp.since(initial.draft_mtp),
+            mtp_bytes: self.mtp_bytes.since(initial.mtp_bytes),
             prefill_steps: self.prefill_steps.saturating_sub(initial.prefill_steps),
             decode_steps: self.decode_steps.saturating_sub(initial.decode_steps),
             accept_steps: self.accept_steps.saturating_sub(initial.accept_steps),
@@ -8284,6 +8316,11 @@ impl SpeculativeDecodeStats {
         drafted: usize,
         accepted: usize,
     ) {
+        if type_id == crate::SpeculativeType::DraftMtp {
+            self.draft_mtp.drafted += drafted as u64;
+            self.draft_mtp.accepted += accepted as u64;
+            return;
+        }
         if type_id == crate::SpeculativeType::DraftSimple {
             self.draft_simple.drafted += drafted as u64;
             self.draft_simple.accepted += accepted as u64;
@@ -8299,6 +8336,9 @@ impl SpeculativeDecodeStats {
     /// `speculative_ngram_type_index` does not recognise.
     #[must_use]
     pub fn per_type_stats(&self, type_id: crate::SpeculativeType) -> SpeculativeTypeStats {
+        if type_id == crate::SpeculativeType::DraftMtp {
+            return self.draft_mtp;
+        }
         if type_id == crate::SpeculativeType::DraftSimple {
             return self.draft_simple;
         }

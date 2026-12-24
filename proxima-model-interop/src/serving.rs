@@ -156,13 +156,11 @@ pub enum GdnPrefillBackend {
 /// identically so this crate's config round-trips llama.cpp's own `--spec-type`
 /// vocabulary (`common_speculative_type_to_str`,
 /// `common/speculative.cpp:2229-2244`). Every upstream variant is present so
-/// a config file naming a not-yet-wired type (e.g. `draft-mtp`) still parses
-/// -- [`apply_serving_config`] is where an unwired selection is rejected,
-/// not this enum (this crate's own convention: an unimplemented knob is a
-/// per-field validation error, not a smaller enum). This crate's own
-/// `speculative-decode-llama-parity` sub-specs own the draft-model
-/// families' correctness; only the five n-gram types plus `None` run end to
-/// end today (`generate/decode.rs`'s own speculative branch).
+/// settings can be parsed before admission. The generation loop supports
+/// n-grams, an independent draft model and one appended prediction layer.
+/// `draft-mtp` requires a routed trunk with hyper-connections. It proposes
+/// one token by default, with an optional second verified slot. A resumed trunk prefix
+/// has no matching prediction cache and continues with target decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeType {
     None,
@@ -379,6 +377,10 @@ pub struct SpeculativeConfig<'model> {
     /// llama.cpp's `common_params_speculative_draft::n_max` (`common/common.h:328`):
     /// maximum tokens to draft.
     pub n_max: i32,
+    /// Feed the first prediction back through the head for one more slot.
+    pub mtp_pair: bool,
+    /// Exact byte suffix for the second slot. Zero always uses the learned head.
+    pub mtp_byte_suffix: usize,
     /// llama.cpp's `common_params_speculative_draft::n_min` (`common/common.h:329`):
     /// minimum draft tokens to keep.
     pub n_min: i32,
@@ -410,6 +412,8 @@ impl SpeculativeConfig<'static> {
         Self {
             speculative_types: SpeculativeTypeSet::empty(),
             n_max: 3,
+            mtp_pair: false,
+            mtp_byte_suffix: 0,
             n_min: 0,
             p_min: 0.0,
             draft_model_path: None,
@@ -1576,7 +1580,6 @@ pub fn apply_serving_config(config: &ServingConfig, sequence: usize) -> Result<(
         if matches!(
             type_id,
             SpeculativeType::DraftEagle3
-                | SpeculativeType::DraftMtp
                 | SpeculativeType::DraftDflash
                 | SpeculativeType::DraftDspark
         ) {
@@ -1604,7 +1607,7 @@ pub fn apply_serving_config(config: &ServingConfig, sequence: usize) -> Result<(
         return Err(InteropError::UnsupportedServingConfig(format!(
             "speculative.speculative_types={unwired_types} (--spec-type): draft-model \
              speculation needs a second GGUF checkpoint's forward path, owned by each named \
-             type's own speculative-<type> sub-spec; only none, draft-simple and the five n-gram types \
+             type's own speculative-<type> sub-spec; none, draft-simple, draft-mtp and the five n-gram types \
              (ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache) run end to end \
              today"
         )));

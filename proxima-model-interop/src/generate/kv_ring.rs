@@ -316,6 +316,9 @@ pub(super) fn speculative_draft_limit(
             .speculative_types
             .iter_priority_order()
             .filter_map(|drafter| match drafter {
+                SpeculativeType::DraftMtp => {
+                    Some(1 + usize::from(config.mtp_pair && config.n_max > 1))
+                }
                 SpeculativeType::DraftSimple => Some(config.n_max.max(1) as usize),
                 SpeculativeType::NgramSimple => Some(usize::from(config.ngram_simple.size_m)),
                 SpeculativeType::NgramMapK => Some(usize::from(config.ngram_map_k.size_m)),

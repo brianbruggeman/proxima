@@ -69,7 +69,14 @@ impl<'a> Pipe for VerifyWidth<'a> {
 }
 
 /// One chunk width's program with its logits root, cache roots and content hash.
-type ChunkWidthProgram = (usize, Vec<Op>, NodeId, Vec<LayerCacheRoots>, u64);
+type ChunkWidthProgram = (
+    usize,
+    Vec<Op>,
+    NodeId,
+    Vec<LayerCacheRoots>,
+    u64,
+    Option<NodeId>,
+);
 
 /// Whether the step must build a per-step expert table. A GPU accepts one
 /// only when a per-expert plan installed slab copies; a per-layer contiguous
@@ -262,6 +269,10 @@ fn emit_request_speculative_stats(request: &SpeculativeDecodeStats) {
         ngram_cache_accepted = request.per_type[4].accepted,
         draft_simple_drafted = request.draft_simple.drafted,
         draft_simple_accepted = request.draft_simple.accepted,
+        draft_mtp_drafted = request.draft_mtp.drafted,
+        draft_mtp_accepted = request.draft_mtp.accepted,
+        mtp_bytes_drafted = request.mtp_bytes.drafted,
+        mtp_bytes_accepted = request.mtp_bytes.accepted,
         "draft_n_accepted: request-level speculative decode draft/accept totals"
     );
 }
@@ -1059,6 +1070,7 @@ impl<'file> LoadedModel<'file> {
         dense_attention_pad_scratch: &'call mut [DenseAttentionPadScratch],
         step_input_scratch: &'call mut Vec<StepInput>,
         token_history: &[u32],
+        draft: &[u32],
         ple_rows_scratch: &'call mut Vec<i32>,
         device_resident: &[bool],
         device_codec: (Option<Codec>, Option<Codec>),
@@ -1078,6 +1090,7 @@ impl<'file> LoadedModel<'file> {
                     })?;
             hashed.rows(
                 token_history,
+                draft,
                 new_start..new_start + new_count,
                 ple_rows_scratch,
             )?;
@@ -3070,7 +3083,8 @@ impl<'file> LoadedModel<'file> {
         // recurrent state is device-resident on every placing backend; the only
         // inputs are the backend and (per layer) whether the layer owns state.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let ssm_placement_enabled = runtime.is_metal();
+        let ssm_placement_enabled =
+            runtime.is_metal() && !(prediction::requested(serving_config) && seed_cached_len == 0);
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let ssm_placement_max_layer = None;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -3256,7 +3270,7 @@ impl<'file> LoadedModel<'file> {
                 {
                     continue;
                 }
-                let (program, roots, layer_roots, _moe_sites, _diagnostics) =
+                let (program, roots, layer_roots, _moe_sites, diagnostics) =
                     crate::recurrent_routed_interval::recurrent_routed_interval_forward_program_at_width(
                         hparams,
                         Some(width as u32),
@@ -3277,6 +3291,7 @@ impl<'file> LoadedModel<'file> {
                     roots.logits,
                     layer_roots,
                     prefill_hash,
+                    diagnostics.last().map(|layer| layer.stream_residual),
                 ));
             }
         }
@@ -3303,10 +3318,24 @@ impl<'file> LoadedModel<'file> {
         let recurrent_state_is_placed = ssm_state_buffers.iter().any(Option::is_some);
         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
         let recurrent_state_is_placed = false;
-        let speculative_enabled =
-            (!drafter_set.is_empty() || model_proposer.is_some() || forced_draft_width.is_some())
-                && rings_cover_speculation(&layer_caches, draft_limit)
-                && !(self.recurrent_speculative_verify.is_some() && recurrent_state_is_placed);
+        // A cached trunk alone cannot reconstruct the shifted prediction KV.
+        let mut prediction = if prediction::requested(serving_config) && seed_cached_len == 0 {
+            let head = self
+                .prediction
+                .as_ref()
+                .ok_or(InteropError::InvalidRecurrentConfig {
+                    reason: "load with prediction enabled before requesting drafts",
+                })?;
+            Some(prediction::Session::new(head))
+        } else {
+            None
+        };
+        let speculative_enabled = (!drafter_set.is_empty()
+            || model_proposer.is_some()
+            || forced_draft_width.is_some()
+            || prediction.is_some())
+            && rings_cover_speculation(&layer_caches, draft_limit)
+            && !(self.recurrent_speculative_verify.is_some() && recurrent_state_is_placed);
         if speculative_enabled
             && !kv_cache_format::row_tiled_reads(
                 &serving_config.kv_cache_key_quant,
@@ -3490,6 +3519,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     _ => None,
                 };
                 let mut model_drafted = false;
+                let mut predicted = false;
+                let mut byte_tail = false;
                 // Speculative decode's draft half (`drafter.rs`'s
                 // `DrafterSet`, a faithful port of llama.cpp's own
                 // `common_speculative_draft` priority walk, then the draft
@@ -3562,6 +3593,49 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         {
                             propose(&token_history, step_draft_limit, &mut speculative_draft)?;
                             model_drafted = !speculative_draft.is_empty();
+                        }
+                        if speculative_draft.is_empty()
+                            && step_draft_limit > 0
+                            && let Some(session) = prediction.as_mut()
+                        {
+                            let settings = &serving_config.speculative;
+                            let pair = settings.mtp_pair
+                                && settings.n_max > 1
+                                && step_draft_limit.min(history_limit) > 1;
+                            let mut proposal = prediction::Proposal {
+                                pass: if pair {
+                                    prediction::Pass::First
+                                } else {
+                                    prediction::Pass::Single
+                                },
+                                session: core::marker::PhantomData,
+                                positions: &position_plan,
+                                history: &token_history,
+                                capacity: kv_capacity,
+                                bucket: serving_config.kv_bucket_tokens,
+                                factors: rope_freq_factors(&self.weights),
+                            };
+                            let first = proposal.call((session, runtime)).await?;
+                            speculative_draft.push(first);
+                            if pair {
+                                let continuation = prediction::byte_continuation(
+                                    &self.vocab,
+                                    &token_history,
+                                    &speculative_draft,
+                                    settings.mtp_byte_suffix,
+                                )
+                                .await?;
+                                let second = if let Some(id) = continuation {
+                                    byte_tail = true;
+                                    session.discard_tentative();
+                                    id
+                                } else {
+                                    proposal.pass = prediction::Pass::Last(first);
+                                    proposal.call((session, runtime)).await?
+                                };
+                                speculative_draft.push(second);
+                            }
+                            predicted = true;
                         }
                     }
                 } else {
@@ -3727,7 +3801,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         let (_offset, width) = one_evaluation_chunks[batch_index];
                         // every width in `one_evaluation_chunks` was built into
                         // `one_evaluation_prefill_programs` above, in the same loop.
-                        let (_, program, _logits_root, layer_roots, prefill_hash) =
+                        let (_, program, _logits_root, layer_roots, prefill_hash, _) =
                             one_evaluation_prefill_programs
                                 .iter()
                                 .find(|(built_width, ..)| *built_width == width)
@@ -4043,9 +4117,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         .sum();
                     #[cfg(feature = "instrument")]
                     let named_blocks_kv_started = read_ticks();
-                    // `token_history` already carries exactly `cached_len +
-                    // new_count` entries at this point (the same invariant
-                    // `recent_tokens`'s repeat-penalty slice below relies on).
+                    // Only hashed rows need the tentative tail alongside committed history.
                     // The SAME assembly [`Self::forward_node_values_on_backend`]
                     // calls -- position/RoPE inputs, `cached_len`/`lm_head_row`,
                     // `sliding_rope_inputs`' leaves, and every KV/SSM
@@ -4218,6 +4290,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &mut dense_attention_pad_scratch,
                         &mut step_input_scratch,
                         &token_history,
+                        verified_draft,
                         &mut ple_rows_scratch,
                         device_resident_view,
                         device_cache_codec,
@@ -4417,6 +4490,30 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         roots.extend(self.duplicate_head_roots.iter().copied());
                     }
                     roots.extend_from_slice(node_values_sink.nodes());
+                    let residual = if prediction.is_some() {
+                        let node = if let Some(graph) = recurrent_verify {
+                            graph
+                                .layer_diagnostics
+                                .last()
+                                .map(|layer| layer.stream_residual)
+                        } else if one_evaluation_prefill {
+                            one_evaluation_prefill_programs
+                                .iter()
+                                .find(|p| p.0 == new_count)
+                                .and_then(|p| p.5)
+                        } else {
+                            self.moe_layer_diagnostics
+                                .last()
+                                .map(|layer| layer.stream_residual)
+                        }
+                        .ok_or(InteropError::InvalidRecurrentConfig {
+                            reason: "missing trunk residual",
+                        })?;
+                        roots.push(node);
+                        Some(node)
+                    } else {
+                        None
+                    };
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     if let (true, Some(held)) = (greedy_step, &greedy_program) {
                         roots.push(held.token);
@@ -5526,6 +5623,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     }
 
                     node_values_sink.observe(&evaluated)?;
+                    if let (Some(session), Some(node)) = (prediction.as_mut(), residual) {
+                        let (rows, _) = evaluated
+                            .get(node)
+                            .ok_or(InteropError::MissingEvaluatedNode { node })?;
+                        session.observe(cached_len, rows)?;
+                    }
 
                     if monolithic_all_low {
                         let mut router_scratch =
@@ -6000,7 +6103,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             |drafted, chosen| if drafted == chosen { 1.0 } else { 0.0 },
                         );
                         let drafting_type = drafter_set.active_type().or_else(|| {
-                            model_drafted.then_some(crate::SpeculativeType::DraftSimple)
+                            if predicted {
+                                Some(crate::SpeculativeType::DraftMtp)
+                            } else {
+                                model_drafted.then_some(crate::SpeculativeType::DraftSimple)
+                            }
                         });
                         debug!(
                             step = step as u64,
@@ -6011,6 +6118,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             "speculative_verify"
                         );
                         speculative_stats.record_verify_step(verified_draft.len(), accepted);
+                        if byte_tail {
+                            speculative_stats.mtp_bytes.drafted += 1;
+                            speculative_stats.mtp_bytes.accepted +=
+                                u64::from(accepted == verified_draft.len());
+                        }
                         if let Some(type_id) = drafting_type {
                             speculative_stats.record_per_type(
                                 type_id,
@@ -7676,6 +7788,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             &mut dense_attention_pad_scratch,
             &mut step_input_scratch,
             ids,
+            &[],
             &mut ple_rows_scratch,
             &[],
             (None, None),

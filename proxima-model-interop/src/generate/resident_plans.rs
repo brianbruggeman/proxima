@@ -174,6 +174,8 @@ pub(super) type DecodePlans = BTreeMap<DecodePlanKey, Plan>;
 /// `wide` is stale and ignored.
 #[derive(Default)]
 pub(super) struct ResidentPlans {
+    /// Full graphs with host outputs, distinguished by program hash.
+    pub(super) host: BTreeMap<(usize, usize, Vec<NodeId>, bool, u64), omega::backend::Plan>,
     pub(super) decode: DecodePlans,
     pub(super) wide: DecodePlans,
     pub(super) wide_order: Vec<DecodePlanKey>,
@@ -184,7 +186,8 @@ pub(super) struct ResidentPlans {
 
 impl ResidentPlans {
     fn is_empty(&self) -> bool {
-        self.decode.is_empty()
+        self.host.is_empty()
+            && self.decode.is_empty()
             && self.wide.is_empty()
             && self.kv_buffers.is_empty()
             && self.programs.is_empty()
@@ -391,7 +394,7 @@ impl ResidentStore {
     /// Decode and wide plans held.
     #[cfg(test)]
     pub(super) fn plan_count(&self) -> usize {
-        self.plans.decode.len() + self.plans.wide.len()
+        self.plans.host.len() + self.plans.decode.len() + self.plans.wide.len()
     }
 
     #[cfg(test)]

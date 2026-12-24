@@ -1057,19 +1057,8 @@ mod tests {
     #[ignore = "requires PROXIMA_SERVING_MODEL_PATH with a declared prediction layer"]
     fn prediction_binds_the_mapped_checkpoint() {
         use proxima_primitives::pipe::Pipe;
-        let path = std::env::var_os("PROXIMA_SERVING_MODEL_PATH").expect("model path");
-        #[cfg(unix)]
-        let split = std::env::var_os("PROXIMA_GGUF_SHARDS")
-            .map(|rest| crate::test_support::split::open(&path, &rest).expect("shard mapping"));
-        #[cfg(not(unix))]
-        let split: Option<(memmap2::Mmap, ParsedGguf)> = None;
-        let single;
-        let (bytes, header) = if let Some((ref mapping, header)) = split {
-            (&mapping[..], header)
-        } else {
-            single = crate::CheckpointMapping::open_file(path.as_ref()).expect("mapping");
-            (single.bytes(), parse_complete(single.bytes()).expect("header"))
-        };
+        let (source, header) = crate::test_support::prediction_checkpoint();
+        let bytes = &source[..];
         let trunk = crate::header_descriptor(&header, crate::KvLayout::Full).expect("trunk");
         let stage = BindPrediction {
             header: &header,

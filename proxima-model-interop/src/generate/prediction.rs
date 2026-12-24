@@ -1,0 +1,409 @@
+//! Shifted next-token proposals. Only the target verifier commits tokens.
+use super::*;
+
+pub(super) fn requested(config: &ServingConfig<'_>) -> bool {
+    config
+        .speculative
+        .speculative_types
+        .contains(crate::SpeculativeType::DraftMtp)
+}
+
+fn invalid(reason: &'static str) -> InteropError {
+    InteropError::InvalidRecurrentConfig { reason }
+}
+
+pub(super) struct Head<'file> {
+    graph: ForwardProgram,
+    hash: u64,
+    pick: (NodeId, NodeId),
+    vocab: usize,
+    weights: BoundWeights<'file>,
+    width: usize,
+    planes: [(&'static str, NodeId, usize); 4],
+}
+
+impl<'file> Head<'file> {
+    pub(super) fn load(
+        header: &ParsedGguf,
+        bytes: &'file [u8],
+        trunk: &ModelDescriptor,
+        precision: &[crate::serving::WeightPrecisionRule<'_>],
+    ) -> Result<Self, InteropError> {
+        let bind = crate::BindPrediction {
+            header,
+            bytes,
+            trunk,
+            precision,
+        };
+        let (mut graph, weights) = proxima_primitives::driver::block_on(bind.call(()))?;
+        let pick =
+            proxima_tensor::spec::greedy_argmax(&mut graph.program, graph.logits, trunk.vocab)?;
+        let hash = program_hash(&graph.program);
+        let [LayerCacheRoots::DenseAttention((first, second, pass, value))] =
+            graph.layer_roots.as_slice()
+        else {
+            return Err(invalid("prediction requires one dense cache"));
+        };
+        let plane = |name: &'static str, root| {
+            let Some(Op::Input { shape, .. }) =
+                graph.program.iter().find(|op| op.name() == Some(name))
+            else {
+                return Err(invalid("prediction cache input missing"));
+            };
+            let [_, Extent::Static(h), Extent::Static(d)] = shape.as_slice() else {
+                return Err(invalid("prediction cache geometry"));
+            };
+            Ok((name, root, *h as usize * *d as usize))
+        };
+        let planes = [
+            plane("kv_cache.0.k_first", *first)?,
+            plane("kv_cache.0.k_second", *second)?,
+            plane("kv_cache.0.k_pass", *pass)?,
+            plane("kv_cache.0.v", *value)?,
+        ];
+        let width = trunk
+            .hyper_connection
+            .ok_or_else(|| invalid("missing prediction streams"))?
+            .streams as usize
+            * trunk.embedding as usize;
+        Ok(Self {
+            graph,
+            hash,
+            pick,
+            vocab: trunk.vocab as usize,
+            weights,
+            width,
+            planes,
+        })
+    }
+}
+
+pub(super) struct Session<'m, 'file> {
+    head: &'m Head<'file>,
+    resident: BTreeSet<&'m str>,
+    inputs: PositionInputs,
+    committed: usize,
+    hidden: Vec<f32>,
+    kv: [Vec<f32>; 4],
+}
+
+impl<'m, 'file> Session<'m, 'file> {
+    pub(super) fn new(head: &'m Head<'file>) -> Self {
+        Self {
+            head,
+            resident: head.weights.names(),
+            inputs: PositionInputs::default(),
+            committed: 0,
+            hidden: Vec::new(),
+            kv: core::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    pub(super) fn discard_tentative(&mut self) {
+        self.hidden.clear();
+    }
+
+    // A rejected verification tail can be overwritten. Never append it to KV.
+    pub(super) fn observe(&mut self, start: usize, rows: &[f32]) -> Result<(), InteropError> {
+        let offset = start
+            .checked_sub(self.committed)
+            .and_then(|n| n.checked_mul(self.head.width))
+            .filter(|&i| i <= self.hidden.len())
+            .ok_or_else(|| invalid("noncontiguous prediction rows"))?;
+        self.hidden.truncate(offset);
+        self.hidden.extend_from_slice(rows);
+        Ok(())
+    }
+}
+
+pub(super) async fn byte_continuation(
+    vocab: &Vocab,
+    history: &[u32],
+    suffix: &[u32],
+    width: usize,
+) -> Result<Option<u32>, InteropError> {
+    use proxima_tokenizer::draft::byte_window::ByteWindow;
+    // Bound the search per proposal and keep the query entirely on the stack.
+    const DRAFT_WINDOWS: usize = 4096;
+    const MAX_DRAFT_BYTES: usize = 128;
+    if width == 0 {
+        return Ok(None);
+    }
+    let mut scratch = [0; MAX_DRAFT_BYTES];
+    let bytes = scratch
+        .get_mut(..width)
+        .ok_or_else(|| invalid("byte suffix exceeds configured capacity"))?;
+    ByteWindow::<DRAFT_WINDOWS> {
+        vocab,
+        history,
+        suffix,
+    }
+    .call(bytes)
+    .await
+    .map_err(|_| invalid("invalid byte continuation input"))
+}
+
+pub(super) struct Proposal<'a, 'm, 'file> {
+    pub session: core::marker::PhantomData<&'a Session<'m, 'file>>,
+    pub positions: &'a PositionPlan,
+    pub factors: Option<&'a [f32]>,
+    pub history: &'a [u32],
+    pub capacity: usize,
+    pub bucket: usize,
+    pub pass: Pass,
+}
+
+/// Only rows backed by target residuals may advance the prediction cache.
+#[derive(Clone, Copy)]
+pub(super) enum Pass {
+    Single,
+    First,
+    Last(u32),
+}
+
+impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
+    type In = (&'a mut Session<'m, 'file>, &'a mut BackendRuntime);
+    type Out = u32;
+    type Err = InteropError;
+
+    async fn call(&self, (session, runtime): Self::In) -> Result<u32, InteropError> {
+        let head = session.head;
+        let start = session.committed;
+        let ids = match &self.pass {
+            Pass::Last(id) => core::slice::from_ref(id),
+            _ => self
+                .history
+                .get(start + 1..)
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(|| invalid("missing shifted token"))?,
+        };
+        let n = ids.len();
+        let hidden = session
+            .hidden
+            .get(..n * head.width)
+            .ok_or_else(|| invalid("missing shifted residual"))?;
+        let Ok(()) = self
+            .positions
+            .batch(ids, &[], start, self.factors)
+            .call(&mut session.inputs)
+            .await;
+        let position = &session.inputs;
+        let cached = [start as f32];
+        let last = [(n - 1) as f32];
+        let step = [
+            ("ids", QuantizedBlock::Int32(&position.ids_i32)),
+            ("eps", QuantizedBlock::Float32(&position.epsilon)),
+            ("rope_cos", QuantizedBlock::Float32(&position.cos)),
+            ("rope_sin", QuantizedBlock::Float32(&position.sin)),
+            ("cached_len", QuantizedBlock::Float32(&cached)),
+            ("lm_head_row", QuantizedBlock::Float32(&last)),
+            ("prediction_hidden", QuantizedBlock::Float32(hidden)),
+        ];
+        let bindings = head.weights.iter_blocks();
+        let mut named = Vec::with_capacity(bindings.size_hint().0 + step.len() + head.planes.len());
+        for block in bindings {
+            named.push(block?);
+        }
+        named.extend(step);
+        let [a, b, c, v] = head.planes.map(|(_, root, _)| root);
+        let (token, finite) = head.pick;
+        let residual = head
+            .graph
+            .layer_diagnostics
+            .last()
+            .ok_or_else(|| invalid("missing prediction residual"))?
+            .stream_residual;
+        let picks = [token, finite];
+        let committed = [token, finite, a, b, c, v];
+        let chained = [token, finite, a, b, c, v, residual];
+        let outputs: &[NodeId] = match self.pass {
+            Pass::Single => &committed,
+            Pass::First => &chained,
+            Pass::Last(_) => &picks,
+        };
+        runtime.settle_kv_padding(
+            &head.graph.program,
+            head.hash,
+            &crate::lowering::symbols::reserved(n, self.capacity.max(start + n)),
+            || outputs,
+        );
+        let extent = cached_kv_extent(
+            runtime.pads_cached_kv(head.hash, n),
+            start,
+            n,
+            self.bucket,
+            self.capacity,
+        )
+        .max(1);
+        for ((name, _, width), data) in head.planes.iter().zip(&mut session.kv) {
+            data.resize(extent * width, 0.);
+            named.push((*name, QuantizedBlock::Float32(data)));
+        }
+        let eval = runtime.evaluate_segment(
+            &head.graph.program,
+            &crate::lowering::symbols::reserved(n, extent),
+            &named,
+            outputs,
+            &session.resident,
+            None,
+        )?;
+        let read = |node| {
+            eval.get(node)
+                .map(|(data, _)| data)
+                .ok_or(InteropError::MissingEvaluatedNode { node })
+        };
+        let proposal = device_token(&eval, token, finite, head.vocab)
+            .ok_or_else(|| invalid("invalid prediction logits"))?;
+        session.hidden.clear();
+        if matches!(self.pass, Pass::Last(_)) {
+            return Ok(proposal);
+        }
+        if matches!(self.pass, Pass::First) {
+            let rows = read(residual)?;
+            if rows.len() != n * head.width {
+                return Err(invalid("prediction residual width"));
+            }
+            session
+                .hidden
+                .extend_from_slice(&rows[(n - 1) * head.width..]);
+        }
+        for ((_, root, width), data) in head.planes.iter().zip(&mut session.kv) {
+            let rows = read(*root)?;
+            if rows.len() != n * width {
+                return Err(invalid("prediction cache row width"));
+            }
+            let end = (start + n) * width;
+            if data.len() < end {
+                data.resize(end, 0.);
+            }
+            data[start * width..end].copy_from_slice(rows);
+        }
+        session.committed += n;
+        Ok(proposal)
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::expect_used)]
+fn byte_continuation_checks_tentative_suffix_and_rejects_ambiguity() {
+    let vocab = Vocab::new(
+        vec!["ab".into(), "c".into(), "d".into(), "e".into()],
+        &[],
+        None,
+        None,
+        None,
+    )
+    .expect("fixture vocabulary");
+    let search = |history: &[u32], width| {
+        proxima_primitives::driver::block_on(byte_continuation(&vocab, history, &[1], width))
+    };
+    let history = &[0, 1, 2, 0];
+    assert_eq!(search(history, 3).expect("unique suffix"), Some(2));
+    assert_eq!(search(history, 0).expect("disabled"), None);
+    assert_eq!(search(&[0, 1, 2, 0, 1, 3, 0], 3).expect("ambiguous"), None);
+    assert!(search(history, usize::MAX).is_err());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires PROXIMA_SERVING_MODEL_PATH with an appended prediction layer"]
+#[allow(clippy::expect_used)]
+fn prediction_verifies_against_target_ids() {
+    let (source, header) = crate::test_support::prediction_checkpoint();
+    let mut config = ServingConfig {
+        temperature: 0.0,
+        gpu_layers: crate::GPU_LAYERS_ALL,
+        prompt_cache: crate::PromptCacheConfig::off(),
+        speculative: crate::SpeculativeConfig::none(),
+        ..Default::default()
+    };
+    config.speculative.speculative_types =
+        crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
+    let model = LoadedModel::load_with_serving(&header, &source, &config).expect("load prediction");
+    const LIMIT: usize = 48;
+    let run = |config: ServingConfig, prompt: &str| {
+        let mut streamed = [0u32; LIMIT];
+        let mut delivered = 0;
+        let mut first = None;
+        let start = std::time::Instant::now();
+        let mut stats = crate::SpeculativeDecodeStats::default();
+        let (ids, _, _) = model
+            .generate_streaming_with_speculative_stats(
+                prompt,
+                LIMIT,
+                config,
+                &mut |event| {
+                    if !matches!(event.phase, super::Phase::Token) {
+                        return core::ops::ControlFlow::Continue(());
+                    }
+                    first.get_or_insert_with(|| start.elapsed());
+                    streamed[delivered] = event.token_id;
+                    delivered += 1;
+                    core::ops::ControlFlow::Continue(())
+                },
+                &mut stats,
+                None,
+            )
+            .expect("generate");
+        let elapsed = start.elapsed();
+        assert_eq!(ids.as_slice(), &streamed[..delivered]);
+        eprintln!(
+            "pair={} proposals={} wall={:.2} tok/s first={:?}",
+            config.speculative.mtp_pair,
+            stats.drafted_total,
+            delivered as f64 / elapsed.as_secs_f64(),
+            first.expect("expected a streamed token"),
+        );
+        (ids, stats)
+    };
+    let generate = |config| run(config, "fn add(a: i32, b: i32) -> i32 {");
+    let (baseline, _) = generate(config.with_speculative(crate::SpeculativeConfig::none()));
+    let (ids, stats) = generate(config);
+    assert_eq!(ids, baseline);
+    assert!(stats.draft_mtp.drafted > 0);
+    assert_eq!(stats.draft_mtp.drafted, stats.drafted_total);
+    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+    {
+        let count = || proxima_primitives::driver::block_on(model.serving.lock()).plan_count();
+        let cold = count();
+        assert!(cold > 0, "serving context lost the verification plans");
+        let (warm, repeated) = generate(config);
+        assert_eq!(warm, baseline);
+        assert_eq!(repeated.accepted_total, stats.accepted_total);
+        assert_eq!(count(), cold, "repeating a request grew the plan cache");
+    }
+    eprintln!(
+        "VERIFY-PASS: {} target IDs matched, {} accepted of {} learned proposals",
+        ids.len(),
+        stats.accepted_total,
+        stats.drafted_total
+    );
+    config.speculative.mtp_pair = true;
+    config.speculative.mtp_byte_suffix = 8;
+    let (paired, pairs) = generate(config);
+    assert_eq!(paired, baseline);
+    assert!(pairs.drafted_total > pairs.verify_steps);
+    eprintln!(
+        "VERIFY-PASS: {} paired IDs matched, {} accepted of {} proposals over {} passes, {} byte proposals",
+        paired.len(),
+        pairs.accepted_total,
+        pairs.drafted_total,
+        pairs.verify_steps,
+        pairs.mtp_bytes.drafted
+    );
+    let repeated = "let a = read_value(input)?;\nlet b = read_value(input)?;\nlet c = read_value(input)?;\nlet d =";
+    let (reference, _) = run(
+        config.with_speculative(crate::SpeculativeConfig::none()),
+        repeated,
+    );
+    let (actual, stats) = run(config, repeated);
+    assert_eq!(actual, reference);
+    assert!(stats.mtp_bytes.drafted > 0);
+    eprintln!(
+        "VERIFY-PASS: {} repeated-code IDs matched, {} byte proposals, {} accepted",
+        actual.len(),
+        stats.mtp_bytes.drafted,
+        stats.mtp_bytes.accepted
+    );
+}

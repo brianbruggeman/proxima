@@ -500,3 +500,20 @@ mod tests {
 
 #[cfg(unix)]
 pub(crate) mod split;
+
+/// Map the configured prediction fixture once and borrow both graphs from it.
+#[allow(clippy::expect_used)]
+pub(crate) fn prediction_checkpoint() -> (Mmap, ParsedGguf) {
+    let path = env::var_os("PROXIMA_SERVING_MODEL_PATH").expect("model path");
+    #[cfg(unix)]
+    if let Some(rest) = env::var_os("PROXIMA_GGUF_SHARDS") {
+        return split::open(&path, &rest).expect("shard mapping");
+    }
+    let mapping = match crate::CheckpointMapping::open_file(path.as_ref()).expect("mapping") {
+        crate::CheckpointMapping::File { mapping, .. } => mapping,
+        #[cfg(target_os = "linux")]
+        crate::CheckpointMapping::Pmem(_) => unreachable!("open_file maps a regular file"),
+    };
+    let header = parse_complete(&mapping).expect("header");
+    (mapping, header)
+}

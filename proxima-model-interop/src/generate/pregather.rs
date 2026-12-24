@@ -2937,7 +2937,10 @@ impl<'file> LoadedModel<'file> {
     ) -> Result<Self, InteropError> {
         let family = metadata_str(parsed, "general.architecture")?;
         let measured = measured_serving_defaults(family)?;
-        let effective = measured.with_overrides(serving_config);
+        let mut effective = measured.with_overrides(serving_config);
+        if prediction::requested(serving_config) {
+            effective.speculative_verify = true;
+        }
         if effective.speculative_verify == measured.speculative_verify
             && effective.activation == measured.activation
         {
@@ -3074,6 +3077,21 @@ impl<'file> LoadedModel<'file> {
         };
         let recurrent_speculative_verify =
             source.recurrent_speculative_verify(parsed, kv_layout, descriptor)?;
+        let prediction = if serving_config.is_some_and(prediction::requested) {
+            let trunk = recurrent_speculative_verify.as_ref().ok_or(
+                InteropError::InvalidRecurrentConfig {
+                    reason: "prediction requires a recurrent verifier",
+                },
+            )?;
+            Some(prediction::Head::load(
+                parsed,
+                file_bytes,
+                trunk,
+                weight_precision,
+            )?)
+        } else {
+            None
+        };
         let checkpoint_bytes = source.checkpoint_bytes(file_bytes);
         let vocab = match vocab {
             Some(vocab) => vocab,
@@ -3164,6 +3182,7 @@ impl<'file> LoadedModel<'file> {
                 .map_or(0, |(program, ..)| program_hash(program)),
             prefill_row_cut_program,
             recurrent_speculative_verify,
+            prediction,
             checkpoint_mapping: file_bytes,
         }
         .validated()
@@ -3462,6 +3481,7 @@ impl<'file> LoadedModel<'file> {
             prefill_row_cut_program: None,
             prefill_row_cut_program_hash: 0,
             recurrent_speculative_verify: None,
+            prediction: None,
             checkpoint_mapping: file_bytes,
         }
         .validated()

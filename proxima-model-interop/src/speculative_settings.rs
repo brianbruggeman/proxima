@@ -269,6 +269,16 @@ pub struct SpeculativeSettings {
     #[setting(default = 3)]
     #[builder(default = 3)]
     pub n_max: i32,
+    /// Allow two verified proposals when the draft budget permits.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    #[serde(default)]
+    pub mtp_pair: bool,
+    /// Number of suffix bytes to match before running a second head pass.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    #[serde(default)]
+    pub mtp_byte_suffix: usize,
     /// llama.cpp's `common_params_speculative_draft::n_min`.
     #[setting(default = 0)]
     #[builder(default = 0)]
@@ -360,6 +370,8 @@ impl SpeculativeSettings {
         SpeculativeConfig {
             speculative_types,
             n_max: self.n_max,
+            mtp_pair: self.mtp_pair,
+            mtp_byte_suffix: self.mtp_byte_suffix,
             n_min: self.n_min,
             p_min: self.p_min,
             draft_model_path: self.draft_model_path.as_deref(),
@@ -612,6 +624,24 @@ mod tests {
         )
         .expect("write temp toml file");
         toml_file
+    }
+
+    #[test]
+    fn paired_prediction_settings_reach_the_runtime() {
+        temp_env::with_vars(
+            [
+                ("PROXIMA_SPECULATIVE_TYPES", Some("draft-mtp")),
+                ("PROXIMA_SPECULATIVE_MTP_PAIR", Some("true")),
+                ("PROXIMA_SPECULATIVE_MTP_BYTE_SUFFIX", Some("8")),
+            ],
+            || {
+                let settings = SpeculativeSettings::from_env()
+                    .unwrap_or_else(|err| panic!("from_env failed: {err}"));
+                let config = settings.as_speculative_config();
+                assert!(config.mtp_pair);
+                assert_eq!(config.mtp_byte_suffix, 8);
+            },
+        );
     }
 
     fn off_settings() -> SpeculativeSettings {

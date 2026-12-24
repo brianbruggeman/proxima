@@ -2850,6 +2850,7 @@ pub(super) mod memory_fit_gate_tests {
             prefill_row_cut_program: None,
             prefill_row_cut_program_hash: 0,
             recurrent_speculative_verify: None,
+            prediction: None,
             expert_slab: Mutex::new(crate::expert_slab::ExpertSlab::new()),
             expert_sidecar: None,
             prompt_cache: Mutex::new(crate::generate::PromptCache::new()),
