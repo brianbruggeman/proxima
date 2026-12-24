@@ -2893,6 +2893,7 @@ impl<'file> LoadedModel<'file> {
                 header_bytes,
                 shards,
                 table: None,
+                binding: None,
                 host_bytes: 0,
             },
             Some(vocab),
@@ -2947,7 +2948,9 @@ impl<'file> LoadedModel<'file> {
         config: &ServingConfig<'_>,
     ) -> Result<Self, InteropError> {
         let registered = Self::largest_shard(shards);
-        let source = WeightSource::Directory { header_bytes, shards, table: None, host_bytes: 0 };
+        let source = WeightSource::Directory {
+            header_bytes, shards, table: None, binding: None, host_bytes: 0,
+        };
         Self::load_configured(parsed, registered, source, Some(vocab), config)
     }
 
@@ -2964,9 +2967,39 @@ impl<'file> LoadedModel<'file> {
         config: &ServingConfig<'_>,
         table: (&'file str, crate::AffineRows<'file>),
     ) -> Result<Self, InteropError> {
-        let (shards, host) = table.1.partition_shards(shards);
+        Self::load_from_hf_directory_with_binding(
+            parsed, header_bytes, shards, vocab, config, Vec::new(), Some(table),
+        )
+    }
+
+    /// Use one physical directory profile for the trunk and prediction head.
+    /// Directory aliases precede the embedded family rules. The combined
+    /// profile is shared by all binding passes and released before serving.
+    ///
+    /// # Errors
+    /// Returns a binding error for invalid aliases, missing or ambiguous weights.
+    pub fn load_from_hf_directory_with_binding(
+        parsed: &ParsedGguf,
+        header_bytes: &'file [u8],
+        shards: &mut [HfShard<'file>],
+        vocab: Vocab,
+        config: &ServingConfig<'_>,
+        aliases: Vec<crate::profiles::TensorAlias>,
+        table: Option<(&'file str, crate::AffineRows<'file>)>,
+    ) -> Result<Self, InteropError> {
+        let mut profile = crate::profiles::binding_profile(metadata_str(parsed, "general.architecture")?)?;
+        if !aliases.is_empty() {
+            profile.aliases.splice(..0, aliases);
+            conflaguration::Validate::validate(&profile).map_err(|_| {
+                InteropError::InvalidRecurrentConfig { reason: "invalid directory binding profile" }
+            })?;
+        }
+        let (shards, host) = match &table {
+            Some((_, rows)) => rows.partition_shards(shards),
+            None => shards.split_at(shards.len()),
+        };
         let source = WeightSource::Directory {
-            header_bytes, shards, table: Some(table),
+            header_bytes, shards, table, binding: Some(&profile),
             host_bytes: host.iter().map(|file| file.1.len()).sum(),
         };
         Self::load_configured(parsed, Self::largest_shard(shards), source, Some(vocab), config)

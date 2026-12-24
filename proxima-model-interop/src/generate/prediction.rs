@@ -47,7 +47,7 @@ impl<'file> Head<'file> {
             limit => limit.min(trunk.vocab),
         };
         let stage = crate::bind_leaves::PredictionRows(&bind, match source {
-            WeightSource::Directory { shards, .. } => Some(*shards),
+            WeightSource::Directory { shards, binding, .. } => Some((*shards, *binding)),
             WeightSource::Gguf => None,
         });
         let (mut graph, weights) = proxima_primitives::driver::block_on(stage.call(rows))?;
@@ -525,19 +525,21 @@ fn replay_completion(same_cache: bool) {
             (manifest, bytes, start)
         }).collect::<Vec<_>>();
         let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocabulary");
-        if let Some(leaf) = table_leaf.as_deref() {
+        let aliases = std::env::var_os("PROXIMA_DIRECTORY_ALIASES").map(|path| {
+            serde_json::from_slice(&std::fs::read(path).expect("binding file")).expect("binding profile")
+        }).unwrap_or_default();
+        let table = table_leaf.as_deref().map(|leaf| {
             let module = std::env::var("PROXIMA_TABLE_SOURCE").expect("table source");
             let tensor = header.tensors.iter().find(|t| t.name == leaf).expect("table leaf");
             let [width, height] = tensor.dims.as_slice() else { panic!("expected matrix") };
             let table = proxima_primitives::driver::block_on(crate::AffineRows::bind(
                 &shards, module.as_bytes(), (*height).try_into().unwrap(), (*width).try_into().unwrap(),
             )).expect("table bind");
-            LoadedModel::load_from_hf_directory_with_rows(
-                &header, &source, &mut shards, vocab, &config, (leaf, table),
-            )
-        } else {
-            LoadedModel::load_from_hf_directory_with_serving(&header, &source, &shards, vocab, &config)
-        }.expect("directory load")
+            (leaf, table)
+        });
+        LoadedModel::load_from_hf_directory_with_binding(
+            &header, &source, &mut shards, vocab, &config, aliases, table,
+        ).expect("directory load")
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")
     };

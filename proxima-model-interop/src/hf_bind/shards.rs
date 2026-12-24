@@ -36,7 +36,8 @@ pub(crate) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) 
         || binding
             .aliases_for(name)
             .any(|(alias, prefix)| match alias {
-                TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => {
+                TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. }
+                | TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. } => {
                     super::alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).is_some()
                 }
                 TensorAlias::Join { .. } => false,
@@ -75,7 +76,8 @@ impl<'a, 'file> Pipe for ReadDirectory<'a, 'file> {
 
 /// Only validation can issue this gate. Keep the exact program and profile
 /// with the immutable source so neither can change between the two passes.
-struct ValidatedConfig {
+struct ValidatedConfig<'a, 'file> {
+    joins: alloc::vec::Vec<super::affine_gate::RowJoin<'a, 'file>>,
     mapped_bytes: usize,
     shard_count: usize,
 }
@@ -95,16 +97,18 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
         self,
         program: &'a [Op],
         binding: &'a BindingProfile,
-    ) -> Result<(ValidatedConfig, ShardPipe<'a, 'file>), InteropError> {
+    ) -> Result<(ValidatedConfig<'a, 'file>, ShardPipe<'a, 'file>), InteropError> {
         let mapped_bytes =
             self.mapped_bytes
                 .ok_or_else(|| InteropError::SafetensorsDataRangeInvalid {
                     tensor: "<directory>".into(),
                     reason: "mapped size exceeds address space",
                 })?;
-        for op in program {
+        let consumers = super::consumers_of(program);
+        let mut joins = alloc::vec::Vec::new();
+        for (index, op) in program.iter().enumerate() {
             let Op::Input {
-                name: Some(name), ..
+                name: Some(name), shape, ..
             } = op
             else {
                 continue;
@@ -117,6 +121,15 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 .iter()
                 .filter(|(m, _, _)| stores(m, binding, name));
             if self.tensors == 0 || owners.next().is_none() {
+                if let Some((TensorAlias::Join { from, .. }, prefix)) =
+                    binding.aliases_for(name).find(|(rule, _)| matches!(rule, TensorAlias::Join { .. }))
+                {
+                    let role = super::role_of(program, &consumers, index, name, shape)?;
+                    joins.push(super::affine_gate::RowJoin::read(
+                        self.shards, name, shape, role, prefix, from,
+                    )?);
+                    continue;
+                }
                 return Err(InteropError::UnknownTensor {
                     name: String::from(name.as_str()),
                 });
@@ -128,7 +141,6 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 });
             }
         }
-        let consumers = super::consumers_of(program);
         for (manifest, bytes, start) in self.shards {
             super::validate_safetensors_data_ranges(manifest, bytes, *start)?;
             super::visit_program_views(
@@ -147,6 +159,7 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
         }
         Ok((
             ValidatedConfig {
+                joins,
                 mapped_bytes,
                 shard_count: self.shards.len(),
             },
@@ -239,6 +252,9 @@ pub(crate) fn bind_configured_shards<'file>(
         let (validated, mut pipe) = config.validate(program, binding)?;
         pipe.precision = precision;
         let mut merged = BoundWeights::new(precision);
+        for join in validated.joins {
+            join.bind(&mut merged)?;
+        }
         let mut consumed = 0;
         while let Some((manifest, bytes, _)) = pipe.remaining.get().first() {
             if program.iter().any(|op| {

@@ -465,7 +465,8 @@ fn moe_stack_source<'m>(
             let (from, part, of) = match alias {
                 TensorAlias::Part { from, part, of, .. } => (from, *part, *of),
                 TensorAlias::Rename { from, .. } => (from, 0, 1),
-                TensorAlias::Join { .. } => return None,
+            TensorAlias::Join { .. } | TensorAlias::UnitOffset { .. }
+            | TensorAlias::NegativeExp { .. } => return None,
             };
             alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).map(|entry| (entry, part, of))
         })
@@ -677,7 +678,8 @@ fn safetensors_source<'manifest>(
     }
     for (alias, prefix) in binding.aliases_for(leaf) {
         match alias {
-            TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => {
+            TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. }
+            | TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. } => {
                 if let Some(entry) = alias_entry(manifest, prefix.as_bytes(), from.as_bytes()) {
                     return Ok(entry);
                 }
@@ -892,6 +894,28 @@ fn bind_safetensors_leaf<'file>(
     view: &SafetensorsTensorView<'_, 'file>,
     weights: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
+    // Only transform the actual selected source. A native graph-name match
+    // always takes precedence over the physical directory's aliases.
+    let transform = if view.name == view.leaf {
+        None
+    } else {
+        binding.aliases_for(&view.leaf).find(|(alias, prefix)| {
+            let from = match alias {
+                TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. }
+                | TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => from,
+                TensorAlias::Join { .. } => return false,
+            };
+            view.name.as_bytes().strip_prefix(prefix.as_bytes()) == Some(from.as_bytes())
+        }).and_then(|(alias, _)| match alias {
+            TensorAlias::UnitOffset { .. } | TensorAlias::NegativeExp { .. } => Some(alias),
+            _ => None,
+        })
+    };
+    if transform.is_some() && view.affine.is_some() {
+        return Err(InteropError::SafetensorsBindingUnsupported {
+            leaf: view.leaf.as_str().into(), feature: "scalar transform on packed groups".into(),
+        });
+    }
     if let Some(groups) = &view.affine {
         return groups.bind(view, weights, None);
     }
@@ -906,9 +930,14 @@ fn bind_safetensors_leaf<'file>(
         .and_then(|stored| {
             precision_target_for(weights, leaf, stored).map(|target| (stored, target))
         });
-    if recode.is_some() || binding.decodes_to_f32(leaf) {
+    if recode.is_some() || transform.is_some() || binding.decodes_to_f32(leaf) {
         let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, view.name)?;
-        let decoded = view.part_of(decoded);
+        let mut decoded = view.part_of(decoded);
+        match transform {
+            Some(TensorAlias::UnitOffset { .. }) => decoded.iter_mut().for_each(|v| *v += 1.0),
+            Some(TensorAlias::NegativeExp { .. }) => decoded.iter_mut().for_each(|v| *v = -v.exp()),
+            _ => {}
+        }
         if let Some((stored, target)) = recode {
             let transpose = (role == Role::InOut && codec_from_ggml_type(target).is_none())
                 .then_some((rows, columns));

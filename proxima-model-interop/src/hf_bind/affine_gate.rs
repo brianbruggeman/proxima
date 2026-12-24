@@ -10,6 +10,93 @@ const BIASES: &[u8] = b".biases";
 mod rows;
 pub use rows::AffineRows;
 
+/// The binder owns only descriptors until validation of every shard finishes.
+/// Borrow each plane, even when the same logical matrix spans several files.
+pub(super) struct RowJoin<'a, 'f> {
+    leaf: &'a str,
+    layout: BlockLayout,
+    bytes: usize,
+    parts: Vec<(&'f [u8], Groups<'f>)>,
+}
+
+impl<'a, 'f> RowJoin<'a, 'f> {
+    pub(super) fn read(
+        shards: &[HfShard<'f>],
+        leaf: &'a str,
+        shape: &[Extent],
+        role: Role,
+        prefix: &str,
+        sources: &[String],
+    ) -> Result<Self, InteropError> {
+        let invalid = |reason: &'static str| InteropError::SafetensorsBindingUnsupported {
+            leaf: leaf.into(), feature: reason.into(),
+        };
+        let [Extent::Static(left), Extent::Static(right)] = shape else {
+            return Err(invalid("row join requires a static matrix"));
+        };
+        let (rows, width) = match role {
+            Role::InOut => (*right, *left),
+            Role::Pointwise | Role::Native => (*left, *right),
+            Role::Gathered => return Err(invalid("row join of routed stacks")),
+        };
+        let mut parts = Vec::with_capacity(sources.len());
+        let mut remaining = rows;
+        let mut layout = None;
+        for source in sources {
+            let mut found = shards.iter().filter_map(|(manifest, file_bytes, start)| {
+                let entry = alias_entry(manifest, prefix.as_bytes(), source.as_bytes())?;
+                Some((ReadGate { manifest, file_bytes, data_start: *start, shards }, entry))
+            });
+            let Some((gate, entry)) = found.next() else {
+                return Err(InteropError::UnknownTensor { name: format!("{prefix}{source}") });
+            };
+            if found.next().is_some() {
+                return Err(invalid("ambiguous row join source"));
+            }
+            let [height, _] = entry.shape.as_slice() else {
+                return Err(invalid("expected matrix row group"));
+            };
+            let height = u32::try_from(*height).map_err(|_| invalid("oversized row group"))?;
+            remaining = remaining.checked_sub(height).ok_or_else(|| invalid("too many rows"))?;
+            let axes = [Extent::Static(height), Extent::Static(width)];
+            let view = gate.read(Request { leaf, shape: &axes, role: Role::Native, entry, part: None })?;
+            let groups = view.affine.ok_or_else(|| invalid("expected grouped affine rows"))?;
+            if layout.replace(groups.layout).is_some_and(|prior| prior != groups.layout) {
+                return Err(invalid("incompatible row formats"));
+            }
+            parts.push((view.bytes, groups));
+        }
+        let layout = layout.ok_or_else(|| invalid("empty row join"))?;
+        if remaining != 0 {
+            return Err(invalid("incomplete row join"));
+        }
+        let bytes = (rows as usize).checked_mul(width as usize / usize::from(layout.elements))
+            .and_then(|n| n.checked_mul(usize::from(layout.block_bytes)))
+            .ok_or_else(|| invalid("row join size overflow"))?;
+        Ok(Self { leaf, layout, bytes, parts })
+    }
+
+    pub(super) fn bind(self, weights: &mut BoundWeights<'_>) -> Result<(), InteropError> {
+        if weights.precision.iter().any(|rule| rule.matches(self.leaf)) {
+            return Err(InteropError::SafetensorsBindingUnsupported {
+                leaf: self.leaf.into(), feature: "explicit recode of joined groups".into(),
+            });
+        }
+        let mut packed = Vec::with_capacity(self.bytes);
+        for (codes, groups) in self.parts {
+            for index in 0..groups.scales.len() / groups.width {
+                for plane in groups.block_parts(codes, index) {
+                    packed.extend_from_slice(plane);
+                }
+            }
+        }
+        debug_assert_eq!(packed.len(), self.bytes);
+        weights.resident_bytes += packed.len();
+        weights.packed_owned.push((self.leaf.into(), packed, Codec::Block(self.layout)));
+        Ok(())
+    }
+}
+
 pub(super) struct ReadGate<'m, 'f, 's> {
     pub manifest: &'m Manifest,
     pub file_bytes: &'f [u8],
@@ -330,6 +417,62 @@ mod tests {
             metadata: Default::default(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn packed_join_follows_profile_order_across_shards() {
+        let planes = [
+            file("a.weight", DType::UINT32, 6, &[0; 48]),
+            file("b.weight", DType::UINT32, 6, &[0; 48]),
+            file("a.scales", DType::FLOAT16, 1, &[0, 60, 0, 60]),
+            file("b.scales", DType::FLOAT16, 1, &[0, 60, 0, 60]),
+            file("a.biases", DType::FLOAT16, 1, &[0, 60, 0, 64]),
+            file("b.biases", DType::FLOAT16, 1, &[0, 66, 0, 68]),
+        ];
+        let files = planes.each_ref().map(|p| shard(p));
+        let mut binding = BindingProfile::default();
+        binding.aliases.push(TensorAlias::Join {
+            leaf: "joined.weight".into(), from: vec!["b.weight".into(), "a.weight".into()],
+        });
+        let bind = |files, rows| {
+            let program = [Op::Input {
+                dtype: DType::FLOAT32, name: Some("joined.weight".into()),
+                shape: vec![Extent::Static(rows), Extent::Static(32)],
+            }];
+            bind_safetensors_shards(files, &program, &binding)
+        };
+        let weights = bind(&files[..], 4).unwrap();
+        let [(name, packed, codec)] = weights.packed_owned() else { panic!("one join") };
+        assert_eq!(name, "joined.weight");
+        let mut decoded = [0.; 128];
+        proxima_numeric::decode::decode_blocks(codec, packed, &mut decoded).unwrap();
+        for (row, expected) in decoded.chunks_exact(32).zip([3., 4., 1., 2.]) {
+            assert_eq!(row, [expected; 32]);
+        }
+        assert!(bind(&files[..5], 4).is_err());
+        assert!(bind(&files[..], 3).is_err());
+        assert!(bind(&files[..], 5).is_err());
+    }
+
+    #[test]
+    fn directory_parameter_transforms_apply_once_to_selected_sources() {
+        let scale = file("source.scale", DType::BFLOAT16, 1, &[128, 63, 0, 64]);
+        let log = file("source.log", DType::FLOAT16, 1, &[0, 0, 0, 60]);
+        let input = |leaf: &str| Op::Input {
+            dtype: DType::FLOAT32, name: Some(leaf.into()),
+            shape: vec![Extent::Static(2), Extent::Static(1)],
+        };
+        let program = [input("scale.weight"), input("decay.weight")];
+        let mut binding = BindingProfile::default();
+        binding.aliases.push(TensorAlias::UnitOffset {
+            leaf: "scale.weight".into(), from: "source.scale".into(),
+        });
+        binding.aliases.push(TensorAlias::NegativeExp {
+            leaf: "decay.weight".into(), from: "source.log".into(),
+        });
+        let weights = bind_safetensors_shards(&[shard(&scale), shard(&log)], &program, &binding).unwrap();
+        assert_eq!(weights.owned()[0].1, [2., 3.]);
+        assert_eq!(weights.owned()[1].1, [-1., -1f32.exp()]);
     }
 
     #[test]

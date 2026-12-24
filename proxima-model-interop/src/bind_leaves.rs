@@ -77,7 +77,7 @@ impl<'file> proxima_primitives::pipe::Pipe for BindPrediction<'_, 'file> {
 
 pub(crate) struct PredictionRows<'a, 'file>(
     pub(crate) &'a BindPrediction<'a, 'file>,
-    pub(crate) Option<&'a [crate::HfShard<'file>]>,
+    pub(crate) Option<(&'a [crate::HfShard<'file>], Option<&'a crate::profiles::BindingProfile>)>,
 );
 
 impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
@@ -98,8 +98,8 @@ impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
         let family = metadata_str(bind.header, "general.architecture")?;
         let profile = crate::profiles::binding_profile(family)?;
         let weights = match self.1 {
-            Some(shards) => crate::hf_bind::shards::bind_configured_shards(
-                shards, &draft.program, &profile, bind.precision, |_| {},
+            Some((shards, directory)) => crate::hf_bind::shards::bind_configured_shards(
+                shards, &draft.program, directory.unwrap_or(&profile), bind.precision, |_| {},
             ),
             None => bind_program_leaves(
                 bind.header, bind.bytes, &draft.program, &profile, bind.precision,
@@ -621,6 +621,7 @@ fn resolve<'directory>(
     binding
         .aliases_for(leaf)
         .find_map(|(alias, prefix)| match alias {
+            TensorAlias::UnitOffset { .. } | TensorAlias::NegativeExp { .. } => None,
             TensorAlias::Rename { from, .. } => directory
                 .get(format!("{prefix}{from}").as_str())
                 .map(|tensor| Source::Direct(tensor)),
@@ -1006,11 +1007,34 @@ pub(crate) fn role_of(
             if let Op::Reduce(reduce) = &program[reducer]
                 && reduce.body == ScalarOp::Add
                 && reduce.operand.0 as usize == consumer
-                && let Some(order) = contraction_order(leaf, map.affine(), reduce, shape)?
+                && let Some(order) = contraction_order(leaf, map.affine(), None, reduce, shape)?
             {
                 // Keep looking: a later gathered consumer takes precedence.
                 conflicting |= order_seen.is_some_and(|prior| prior != order);
                 order_seen = Some(order);
+            }
+            // A broadcast of one can supply extents for a flattened axis.
+            // Follow that identity view to the contraction without expanding
+            // its weight or composing a second owned index pattern.
+            if let Op::Elementwise { body: ScalarOp::Multiply, operands: product, .. } = &program[reducer]
+                && operands.len() == 2
+                && operands.iter().any(|(node, _)| matches!(program[node.0 as usize],
+                    Op::Constant { value: 1.0, .. }))
+                && let Some((_, via)) = product.iter().find(|(id, _)| id.0 as usize == consumer)
+                && !via.is_data_dependent()
+            {
+                for &sum in &consumers[reducer] {
+                    if let Op::Reduce(reduce) = &program[sum]
+                        && reduce.body == ScalarOp::Add
+                        && reduce.operand.0 as usize == reducer
+                        && let Some(order) = contraction_order(
+                            leaf, map.affine(), Some(via.affine()), reduce, shape,
+                        )?
+                    {
+                        conflicting |= order_seen.is_some_and(|prior| prior != order);
+                        order_seen = Some(order);
+                    }
+                }
             }
         }
     }
@@ -1026,6 +1050,7 @@ pub(crate) fn role_of(
 fn contraction_order(
     leaf: &str,
     pattern: &IndexPattern,
+    via: Option<&IndexPattern>,
     reduce: &Reduce,
     shape: &[Extent],
 ) -> Result<Option<Role>, InteropError> {
@@ -1062,7 +1087,13 @@ fn contraction_order(
         if axis
             .terms
             .iter()
-            .all(|term| contracted_operand_axes.contains(&term.axis))
+            .all(|term| match via {
+                None => contracted_operand_axes.contains(&term.axis),
+                Some(view) => view.axes.get(term.axis as usize).is_some_and(|axis| {
+                    !axis.terms.is_empty() && axis.terms.iter()
+                        .all(|mapped| contracted_operand_axes.contains(&mapped.axis))
+                }),
+            })
         {
             contracted.push(position);
         } else {
@@ -1420,6 +1451,33 @@ mod tests {
             Role::Pointwise
         );
         assert_binds_the_stored_ramp_borrowed(&program);
+    }
+
+    #[test]
+    fn a_unit_broadcast_preserves_the_following_contraction_order() {
+        let mut program = contraction("w", &[3, 2], [2, 1]);
+        let sum = program.pop().unwrap();
+        let mut product = program.pop().unwrap();
+        let ones = append(&mut program, Op::Constant {
+            dtype: DType::FLOAT32, shape: vec![Extent::Static(3)], value: 1.0,
+        });
+        let Op::Elementwise { operands, .. } = &mut product else { panic!() };
+        let leaf = operands[1].0;
+        operands[1].0 = append(&mut program, Op::Elementwise {
+            dtype: DType::FLOAT32, body: ScalarOp::Multiply, name: None,
+            operands: vec![
+                (leaf, IndexMap::Affine(map::projection(2, &[0, 1]))),
+                (ones, IndexMap::Affine(map::projection(2, &[0]))),
+            ],
+        });
+        let id = append(&mut program, product);
+        let Op::Reduce(mut reduce) = sum else { panic!() };
+        reduce.operand = id;
+        program.push(Op::Reduce(reduce));
+        assert_eq!(role_of_leaf(&program, "w", &[3, 2]), Role::InOut);
+        let Op::Constant { value, .. } = &mut program[ones.0 as usize] else { panic!() };
+        *value = 2.0;
+        assert_eq!(role_of_leaf(&program, "w", &[3, 2]), Role::Pointwise);
     }
 
     #[test]

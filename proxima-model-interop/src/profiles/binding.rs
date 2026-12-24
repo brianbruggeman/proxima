@@ -41,6 +41,10 @@ pub enum TensorAlias {
     /// The leaf reads another tensor's bytes under its own name (a tied output
     /// projection reading the embedding table).
     Rename { leaf: String, from: String },
+    /// Directory scale stored as a residual around one.
+    UnitOffset { leaf: String, from: String },
+    /// Directory parameter stored as the logarithm of its negative.
+    NegativeExp { leaf: String, from: String },
     /// The leaf is part `part` of `of` equal slices of one fused tensor's row
     /// axis (`ne1`), taken within every outer index of any axis beyond it.
     Part {
@@ -57,7 +61,8 @@ pub enum TensorAlias {
 impl TensorAlias {
     fn leaf(&self) -> &str {
         match self {
-            Self::Rename { leaf, .. } | Self::Part { leaf, .. } | Self::Join { leaf, .. } => leaf,
+            Self::Rename { leaf, .. } | Self::Part { leaf, .. } | Self::Join { leaf, .. }
+            | Self::UnitOffset { leaf, .. } | Self::NegativeExp { leaf, .. } => leaf,
         }
     }
 }

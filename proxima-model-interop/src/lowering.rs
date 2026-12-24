@@ -616,7 +616,7 @@ pub fn bind_hf_checkpoint<'file>(
     layout: KvLayout,
     shards: &[HfShard<'file>],
 ) -> Result<BoundProgram<'file>, InteropError> {
-    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[], None)
+    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[], (None, None))
 }
 
 pub(crate) fn bind_hf_configured<'file>(
@@ -626,12 +626,19 @@ pub(crate) fn bind_hf_configured<'file>(
     shards: &[HfShard<'file>],
     config: Option<&ModelDescriptor>,
     precision: &[crate::serving::WeightPrecisionRule<'_>],
-    table: Option<&(&str, crate::AffineRows<'file>)>,
+    (profile, table): (Option<&crate::profiles::BindingProfile>, Option<&(&str, crate::AffineRows<'file>)>),
 ) -> Result<BoundProgram<'file>, InteropError> {
     let (default, architecture) = header(header_source, layout)?;
     let descriptor = config.unwrap_or(&default);
     let mut forward = build_forward(descriptor)?;
-    let binding = binding_profile(&architecture.family)?;
+    let default_binding;
+    let binding = match profile {
+        Some(binding) => binding,
+        None => {
+            default_binding = binding_profile(&architecture.family)?;
+            &default_binding
+        }
+    };
     #[cfg(all(feature = "metal", target_os = "macos"))]
     let advise = crate::mapping_residency::advise_will_need;
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
@@ -646,7 +653,7 @@ pub(crate) fn bind_hf_configured<'file>(
             .filter(|g| forward.program[g.table.0 as usize].name() == Some(*leaf));
         let index = found.next().ok_or_else(invalid)?.table.0 as usize;
         if found.next().is_some()
-            || shards.iter().any(|s| crate::hf_bind::shards::stores(&s.0, &binding, leaf))
+            || shards.iter().any(|s| crate::hf_bind::shards::stores(&s.0, binding, leaf))
         {
             return Err(invalid());
         }
@@ -659,7 +666,7 @@ pub(crate) fn bind_hf_configured<'file>(
     } else {
         None
     };
-    let mut weights = bind_configured_shards(shards, &forward.program, &binding, precision, advise)?;
+    let mut weights = bind_configured_shards(shards, &forward.program, binding, precision, advise)?;
     if let Some((leaf, _)) = table
         && weights.precision.iter().any(|rule| rule.matches(leaf))
     {

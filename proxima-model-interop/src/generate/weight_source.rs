@@ -22,6 +22,7 @@ pub(super) enum WeightSource<'shards, 'file> {
     Directory {
         header_bytes: &'file [u8],
         shards: &'shards [HfShard<'file>],
+        binding: Option<&'shards crate::profiles::BindingProfile>,
         table: Option<(&'file str, crate::AffineRows<'file>)>,
         host_bytes: usize,
     },
@@ -53,8 +54,12 @@ impl<'file> WeightSource<'_, 'file> {
                 header_bytes,
                 shards,
                 table,
+                binding,
                 ..
-            } => bind_hf_configured(parsed, header_bytes, kv_layout, shards, descriptor, weight_precision, table.as_ref()),
+            } => bind_hf_configured(
+                parsed, header_bytes, kv_layout, shards, descriptor, weight_precision,
+                (*binding, table.as_ref()),
+            ),
         }
     }
 
@@ -106,6 +111,8 @@ fn exercise_directory(stream: bool) {
     use proxima_safetensors::{HEADER_LEN_BYTES, SafetensorsModel, TensorPayload};
     use proxima_numeric::DType;
     const LEAF: &str = "token_embd.weight";
+    const OUTPUT: &str = "output.weight";
+    const SOURCE: &str = "model.lm_head.weight";
     let mut source = recurrent_checkpoint(false);
     let header = proxima_gguf::parse_complete(&source).expect("fixture");
     let embedding = header.tensors.iter().find(|t| t.name == LEAF).expect("embedding");
@@ -129,7 +136,7 @@ fn exercise_directory(stream: bool) {
             let len = tensor.nbytes().expect("tensor bytes") as usize;
             assert_eq!(len, tensor.element_count() as usize * size_of::<f32>());
             TensorPayload {
-                name: tensor.name.clone(),
+                name: if stream && tensor.name == OUTPUT { SOURCE.into() } else { tensor.name.clone() },
                 dtype: proxima_numeric::DType::FLOAT32,
                 shape: tensor.dims.iter().rev().copied().collect(),
                 data: &source[start..start + len],
@@ -170,8 +177,11 @@ fn exercise_directory(stream: bool) {
         let table = proxima_primitives::driver::block_on(crate::AffineRows::bind(
             &shards, b"embedding", height as u32, 64,
         )).expect("bind embedding");
-        LoadedModel::load_from_hf_directory_with_rows(
-            &header, &[], &mut shards, vocab, &config, (LEAF, table),
+        let aliases = vec![crate::profiles::TensorAlias::Rename {
+            leaf: OUTPUT.into(), from: SOURCE.into(),
+        }];
+        LoadedModel::load_from_hf_directory_with_binding(
+            &header, &[], &mut shards, vocab, &config, aliases, Some((LEAF, table)),
         )
     } else {
         LoadedModel::load_from_hf_directory_with_serving(&header, &[], &shards, vocab, &config)
