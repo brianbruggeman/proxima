@@ -53,6 +53,16 @@ fn debug_name(layout: FloatLayout) -> Option<&'static str> {
 }
 
 impl DType {
+    /// Resolve an integer storage word from its declared bit width and signedness.
+    /// Unknown widths cannot name a wire type in the numeric registry.
+    #[must_use]
+    pub fn integer_word(bits: u32, signed: bool) -> Option<Self> {
+        crate::float_layout::NAMED_LAYOUTS.iter()
+            .map(|&(layout, _)| Self::Layout(layout))
+            .find(|dtype| dtype.is_integer() && dtype.is_signed_integer() == signed
+                && dtype.bits() == bits as usize)
+    }
+
     pub const INT8: Self = Self::Layout(FloatLayout::INT8);
     pub const UINT8: Self = Self::Layout(FloatLayout::UINT8);
     pub const INT16: Self = Self::Layout(FloatLayout::INT16);

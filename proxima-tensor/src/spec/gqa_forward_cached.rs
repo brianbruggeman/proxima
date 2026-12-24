@@ -1534,7 +1534,7 @@ pub fn append_split_hyper_connection_mix(
 #[test]
 fn split_hyper_connection_preserves_stream_major_axes() {
     let mut ops = Vec::new();
-    let dtype = DType::FLOAT32;
+    let dtype = proxima_numeric::NumericFormat::host_element().to_dtype().unwrap();
     let mut leaf = |name, shape: &[u32]| {
         input_leaf(
             &mut ops,
@@ -1545,7 +1545,7 @@ fn split_hyper_connection_preserves_stream_major_axes() {
     };
     let x = leaf("x", &[1, 2, 3]);
     let eps = leaf("eps", &[1]);
-    let half = leaf("half", &[]);
+    let half = leaf("mix_scale", &[]);
     let one = leaf("one", &[]);
     let norm = leaf("norm", &[2, 3]);
     let down = leaf("down", &[2, 3, 1]);
@@ -1567,10 +1567,10 @@ fn split_hyper_connection_preserves_stream_major_axes() {
     )
     .unwrap();
     let projection = projection.unwrap();
-    let values: &[(&str, &[f32])] = &[
+    let values: &[(&str, &[proxima_numeric::decode::HostElement])] = &[
         ("x", &[1.; 6]),
         ("eps", &[0.]),
-        ("half", &[0.5]),
+        ("mix_scale", &[0.5]),
         ("one", &[1.]),
         ("norm", &[1., 2., 3., 4., 5., 6.]),
         ("down", &[0.; 6]),

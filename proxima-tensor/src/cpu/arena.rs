@@ -127,15 +127,14 @@ impl Evaluated {
     /// Move one owned float output into the next step without copying its
     /// payload. Placed and differently typed outputs remain untouched.
     #[must_use]
-    pub fn take_f32(&mut self, node: NodeId) -> Option<Vec<f32>> {
+    pub fn take_host(&mut self, node: NodeId) -> Option<Vec<proxima_numeric::decode::HostElement>> {
+        use super::typed_eval::Element;
+        use proxima_numeric::decode::HostElement;
         let index = self
             .results
             .iter()
-            .position(|(id, _, data)| *id == node && matches!(data, TypedBuffer::Float32(_)))?;
-        let (_, _, TypedBuffer::Float32(data)) = self.results.swap_remove(index) else {
-            return None;
-        };
-        Some(data)
+            .position(|(id, _, data)| *id == node && HostElement::unwrap_block(data).is_some())?;
+        HostElement::unwrap_owned(self.results.swap_remove(index).2).ok()
     }
 
     /// `true` if `node` was a requested output whose bytes a backend placed

@@ -623,7 +623,7 @@ impl Hoisted {
         symbols: &[u64],
         indices: crate::cpu::QuantizedBlock<'_>,
         table: crate::cpu::QuantizedBlock<'_>,
-        rows: &mut Vec<f32>,
+        rows: &mut Vec<proxima_numeric::decode::HostElement>,
     ) -> Result<bool, TensorError> {
         use crate::cpu::QuantizedBlock;
         let (QuantizedBlock::Int32(ids), QuantizedBlock::Packed { bytes, .. }) =
@@ -652,10 +652,13 @@ impl Hoisted {
         use crate::map::{AxisIndex, AxisTerm};
         use proxima_numeric::DType;
 
-        let [Op::Input { dtype: DType::INT32, shape, .. },
+        let [Op::Input { dtype: index, shape, .. },
             Op::Input { shape: source, .. },
-            Op::Elementwise { dtype: DType::FLOAT32, body: ScalarOp::Identity, operands, .. }]
+            Op::Elementwise { dtype: output, body: ScalarOp::Identity, operands, .. }]
             = self.producer.as_slice() else { return None };
+        if *index != DType::integer_word(i32::BITS, true)? || !output.numeric_format().is_host_element() {
+            return None;
+        }
         let [Extent::Static(height), Extent::Static(width)] = source.as_slice()
             else { return None };
         let [(NodeId(1), IndexMap::Computed {
@@ -1044,7 +1047,9 @@ mod tests {
         program.pop();
         let gather = row_gathers(&program)[0];
         let hoisted = hoist_row_gather(&mut program, &gather).unwrap();
-        let codec = Codec::Iq4Nl;
+        let codec = Codec::ALL.into_iter().find(|codec| matches!(codec, Codec::Levels(levels)
+            if matches!(levels.levels, proxima_numeric::LevelTable::Explicit(_))
+                && levels.elements() == 32)).expect("nonlinear level table");
         let size = usize::from(codec.packed_bytes());
         let mut bytes = vec![0; 4 * 128 / usize::from(codec.packed_elements()) * size];
         for (i, block) in bytes.chunks_exact_mut(size).enumerate() {

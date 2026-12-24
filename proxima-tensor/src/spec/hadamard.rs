@@ -64,7 +64,7 @@ impl HadamardFold {
             return Err(invalid());
         }
         // The leaf is a packed byte buffer. The bound codec supplies its element layout.
-        *dtype = DType::UINT8;
+        *dtype = DType::integer_word(u8::BITS, false).ok_or_else(invalid)?;
         shape.swap(1, 2);
         if let Some(Some((fold, rotated))) = reuse.as_deref() {
             return Ok(fold.project_routed(program, *rotated, weight, routes, slotwise));
@@ -498,13 +498,13 @@ impl HadamardFold {
             gathered_dim: 0,
         };
         let product = op::append(program, Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype: program[rotated.0 as usize].dtype(),
             body: ScalarOp::Multiply,
             operands: alloc::vec![(weight, gathered), (rotated, projection(input))],
             name: None,
         });
         op::append(program, Op::Reduce(Reduce {
-            dtype: DType::FLOAT32,
+            dtype: program[rotated.0 as usize].dtype(),
             body: ScalarOp::Add,
             init: ReduceInit::Zero,
             operand: product,
@@ -863,7 +863,8 @@ mod tests {
 
     #[test]
     fn routed_fold_matches_direct_block_rotation_for_shared_and_slot_inputs() {
-        use crate::cpu::QuantizedBlock::{Float32, Int32};
+        use crate::cpu::QuantizedBlock;
+        let word = proxima_numeric::NumericFormat::host_element().to_dtype().unwrap();
         const WIDTH: usize = BLOCK as usize * 2;
         const OUTPUTS: usize = 3;
         let routes = [1, 0, 1, 1];
@@ -876,17 +877,17 @@ mod tests {
             let mut axes = alloc::vec![Extent::Static(SEQUENCE)];
             if slotwise { axes.push(Extent::Static(2)); }
             axes.push(Extent::Static(WIDTH as u32));
-            let x = input_leaf(&mut program, DType::FLOAT32, axes, "x");
-            let stack = input_leaf(&mut program, DType::FLOAT32,
+            let x = input_leaf(&mut program, word, axes, "x");
+            let stack = input_leaf(&mut program, word,
                 alloc::vec![Extent::Static(2), Extent::Static(OUTPUTS as u32), Extent::Static(WIDTH as u32)], "stack");
-            let ids = input_leaf(&mut program, DType::INT32,
+            let ids = input_leaf(&mut program, DType::integer_word(i32::BITS, true).unwrap(),
                 alloc::vec![Extent::Static(SEQUENCE), Extent::Static(2)], "ids");
             let fold = HadamardFold::declare(&mut program, BLOCK, WIDTH as u32, WIDTH as u32, 1, true, &[]);
             let rotated = fold.rotate_flat(&mut program, x, WIDTH as u32, if slotwise { "sk" } else { "s" }).unwrap();
             let root = fold.project_routed(&mut program, rotated, stack, ids, slotwise);
             let data = activation(WIDTH * if slotwise { routes.len() } else { SEQUENCE as usize });
-            let blocks = [Float32(&data), Float32(&weights), Int32(&routes),
-                Float32(&outer), Float32(&inner), Float32(&signs)];
+            let blocks = [QuantizedBlock::from(data.as_slice()), QuantizedBlock::from(weights.as_slice()), QuantizedBlock::Int32(&routes),
+                QuantizedBlock::from(outer.as_slice()), QuantizedBlock::from(inner.as_slice()), QuantizedBlock::from(signs.as_slice())];
             let result = crate::cpu::evaluate_quantized(&program, &[], &blocks, &[root]).unwrap();
             let rotated = reference(&data, &signs, WIDTH);
             let mut expected = Vec::new();
@@ -894,7 +895,10 @@ mod tests {
                 let start = if slotwise { slot } else { slot / 2 } * WIDTH;
                 for output in 0..OUTPUTS {
                     let offset = (expert as usize * OUTPUTS + output) * WIDTH;
-                    expected.push((0..WIDTH).map(|i| rotated[start + i] * f64::from(weights[offset+i])).sum());
+                    fn product<T: From<proxima_numeric::decode::HostElement> + core::ops::Mul<Output = T>>(
+                        lhs: T, rhs: proxima_numeric::decode::HostElement,
+                    ) -> T { lhs * T::from(rhs) }
+                    expected.push((0..WIDTH).map(|i| product(rotated[start + i], weights[offset + i])).sum());
                 }
             }
             assert_close(result.root(), &expected);

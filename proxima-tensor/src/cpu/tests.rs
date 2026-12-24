@@ -18649,16 +18649,16 @@ fn evaluated_take_transfers_the_selected_allocation_once() {
     let mut outputs = Evaluated::from_typed_parts(
         node,
         vec![
-            (node, vec![2], TypedBuffer::Float32(data)),
+            (node, vec![2], <proxima_numeric::decode::HostElement as typed_eval::Element>::wrap(data)),
             (other, vec![1], TypedBuffer::Int64(vec![3])),
         ],
         None,
         BTreeSet::new(),
     );
-    assert!(outputs.take_f32(other).is_none());
-    let taken = outputs.take_f32(node);
+    assert!(outputs.take_host(other).is_none());
+    let taken = outputs.take_host(node);
     assert_eq!(taken.as_ref().map(Vec::as_ptr), Some(address));
-    assert!(outputs.take_f32(node).is_none());
+    assert!(outputs.take_host(node).is_none());
     assert!(outputs.get_typed(other).is_some());
 }
 
@@ -19212,7 +19212,7 @@ fn a_materialized_packed_product_evaluates_as_the_fused_one_at_every_token_count
 
 #[test]
 fn flat_scale_preserves_base_and_gaps() {
-    let (program, _, out) = row_sum_exp_program(DType::FLOAT32);
+    let (program, _, out) = row_sum_exp_program(<proxima_numeric::decode::HostElement as typed_eval::Element>::DTYPE);
     let shapes = shape::infer(&program, &[]).unwrap();
     let mut ops = bind(&program, &shapes, &[out], NumericPolicy::default()).unwrap();
     let op = ops
@@ -19234,9 +19234,9 @@ fn flat_scale_preserves_base_and_gaps() {
             out_layout.flat_axis(output_axes, &op.extents),
             (pitch == 5).then_some(1)
         );
-        let mut values = [1.0f32; 24];
+        let mut values = [1.0; 24];
         scale_output(op, 3.0, &mut values);
-        let mut expected = [1.0f32; 24];
+        let mut expected = [1.0; 24];
         for row in 0..3 {
             let start = 2 + row * pitch as usize;
             expected[start..start + 5].fill(3.0);
@@ -19250,10 +19250,10 @@ fn packed_gather_reads_a_matrix_of_indices_without_expanding_the_table() {
     let mut program = Vec::new();
     let table = block(
         &mut program,
-        DType::UINT8,
+        <u8 as typed_eval::Element>::DTYPE,
         &[Extent::Static(2), Extent::Static(32)],
     );
-    let indices = f32_block(&mut program, &[Extent::Static(2), Extent::Static(2)]);
+    let indices = block(&mut program, <proxima_numeric::decode::HostElement as typed_eval::Element>::DTYPE, &[Extent::Static(2), Extent::Static(2)]);
     let result = crate::spec::gather_computed(
         &mut program,
         table,
@@ -19261,7 +19261,7 @@ fn packed_gather_reads_a_matrix_of_indices_without_expanding_the_table() {
         map::projection(3, &[0, 1]),
         map::affine(3, &[(&[], 0), (&[AxisTerm::projection(2)], 0)]),
         0,
-        DType::FLOAT32,
+        <proxima_numeric::decode::HostElement as typed_eval::Element>::DTYPE,
     );
     let shapes = shape::infer(&program, &[]).unwrap();
     let bound = bind::bind(&program, &shapes, &[result], NumericPolicy::bit_exact()).unwrap();
@@ -19269,7 +19269,7 @@ fn packed_gather_reads_a_matrix_of_indices_without_expanding_the_table() {
     let bytes = packed_gather_hand_bytes();
     let weights = BTreeMap::from([(table, packed_block_over(&bytes))]);
     assert!(packed_gather_read(op, Some(&weights)).is_some());
-    let mut buffers: Vec<Option<Cow<'_, [f32]>>> = vec![None; program.len()];
+    let mut buffers: Vec<Option<Cow<'_, [proxima_numeric::decode::HostElement]>>> = vec![None; program.len()];
     buffers[indices.0 as usize] = Some(Cow::Borrowed(&[1., 0., 0., 1.]));
     let mut output = [0.; 128];
     run_node_into(op, &buffers, Some(&weights), None, None, &mut output).unwrap();

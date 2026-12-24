@@ -446,7 +446,7 @@ where
             }
             let node = per_position_state_out[self.delivered - 1];
             cache.state = eval
-                .take_f32(node)
+                .take_host(node)
                 .ok_or(InteropError::MissingEvaluatedNode { node })?;
         }
         Ok(())

@@ -1928,7 +1928,7 @@ fn matmul_program() -> (Vec<Op>, NodeId, NodeId, NodeId) {
 
 #[test]
 fn ready_batch_preserves_order_across_interpreter_chunks_and_reuses_storage() {
-    let program = [Op::Iota { dtype: DType::FLOAT32, extent: Extent::Static(1) }];
+    let program = [Op::Iota { dtype: proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(), extent: Extent::Static(1) }];
     let shapes = shape::infer(&program, &[]).expect("iota infers");
     let op = bind(&program, &shapes, &[NodeId(0)], NumericPolicy::bit_exact())
         .expect("iota binds").remove(0);

@@ -20,12 +20,15 @@ fn rebuilt_expression(
         return None;
     };
     let Op::Iota {
-        dtype: DType::FLOAT32,
+        dtype,
         extent: crate::Extent::Symbolic(0),
     } = program.get(first)?
     else {
         return None;
     };
+    if !dtype.numeric_format().is_host_element() {
+        return None;
+    }
     let Op::Elementwise {
         body: ScalarOp::Greater,
         operands: compare,

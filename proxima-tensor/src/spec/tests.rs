@@ -8,7 +8,7 @@ fn channel_range_reads_only_the_window_in_each_head_and_position() {
     let mut program = Vec::new();
     let input = input_leaf(
         &mut program,
-        DType::FLOAT32,
+        proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(),
         alloc::vec![Extent::Symbolic(0), Extent::Static(2), Extent::Static(4)],
         "heads",
     );
@@ -16,13 +16,13 @@ fn channel_range_reads_only_the_window_in_each_head_and_position() {
     let window = per_head_channel_range(&mut program, input, "h", 4, 1, 2).expect("slice");
     assert_eq!(program.len(), before + 1);
     let values = [
-        f32::NAN, 1., 2., 0., 0., 3., 4., 0.,
-        0., 5., 6., 0., 0., 7., 8., f32::NAN,
+        proxima_numeric::decode::HostElement::NAN, 1., 2., 0., 0., 3., 4., 0.,
+        0., 5., 6., 0., 0., 7., 8., proxima_numeric::decode::HostElement::NAN,
     ];
     let result = crate::cpu::evaluate_quantized_named(
         &program,
         &[2],
-        &[("heads", crate::cpu::QuantizedBlock::Float32(&values))],
+        &[("heads", crate::cpu::QuantizedBlock::from(&values[..]))],
         &[window],
     )
     .expect("evaluate bounded window");
@@ -26876,7 +26876,7 @@ async fn gdn_native_heads_contract_in_checkpoint_order() {
     let mut leaf = |name: &str, axes: &[u32]| {
         input_leaf(
             &mut p,
-            DType::FLOAT32,
+            proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(),
             axes.iter().copied().map(Extent::Static).collect(),
             name,
         )
