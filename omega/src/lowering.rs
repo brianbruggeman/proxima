@@ -1974,6 +1974,44 @@ pub(crate) fn shared_route_axes(op: &BoundOp) -> Option<&[u16]> {
     Some(output_axes)
 }
 
+/// Order complete feature tiles across routes before moving to the next
+/// feature range. The offsets themselves stay in the original address space.
+pub(crate) fn routed_feature_tile(op: &BoundOp) -> Option<(u32, u32, u32)> {
+    // Bound the bytes spanned by one sweep using the packed physical stride.
+    const SWEEP_BYTES: u64 = 1 << 20;
+    const MAX_ROUTES: u64 = 64;
+    let &[position, rank, feature] = shared_route_axes(op)? else {
+        return None;
+    };
+    let positions = op.extents[position as usize];
+    let routes = positions.checked_mul(op.extents[rank as usize])?;
+    let features = op.extents[feature as usize];
+    let rows = u64::from(op.packed_row_simdgroup_rows?);
+    if positions < 2 || !(2..=MAX_ROUTES).contains(&routes)
+        || op.packed_row_k_split.is_some() || rows < 2
+    {
+        return None;
+    }
+    u32::try_from(routes.checked_mul(features)?).ok()?;
+    let block = op.packed_row_block.as_ref()?;
+    let layout = block.codec.block_layout()?;
+    let width = u64::from(layout.elements);
+    let stride = u64::try_from(op.operands()[block.weight].1.stride(feature)).ok()?;
+    if width == 0 || !stride.is_multiple_of(width) {
+        return None;
+    }
+    let bytes = (stride / width).checked_mul(u64::from(layout.block_bytes))?;
+    let limit = SWEEP_BYTES.checked_div(routes.checked_mul(bytes)?)?;
+    if rows > limit || features <= limit {
+        return None;
+    }
+    let mut tile = rows;
+    while tile <= limit / 2 && features.is_multiple_of(tile * 2) {
+        tile *= 2;
+    }
+    Some((routes as u32, features as u32, tile as u32))
+}
+
 /// A single token tile writes complete rows in dispatch order. The input
 /// may still need separate feature and route coordinates. A split writes
 /// partial results, so its store is not covered by the output layout.

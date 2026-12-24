@@ -930,3 +930,32 @@ fn shared_route_only_for_complete_power_of_two_feature_groups() {
         }
     }
 }
+
+#[test]
+fn shared_route_sweeps_cover_the_rectangle_once() {
+    let policy = NumericPolicy::llama_relaxed();
+    for (positions, selected) in [(3, 8), (2, 4), (1, 8), (9, 8)] {
+        let op = stacked_gathered_matmul_op(positions, selected, 16, 512, 2048, true);
+        let weight = op.operands()[0].0;
+        let mut packed = crate::fixture_format::reading_packed(op, weight, crate::lowering::Codec::Q4K);
+        lower(core::slice::from_mut(&mut packed), policy, &executes());
+        let plan = crate::lowering::routed_feature_tile(&packed);
+        assert_eq!(plan.is_some(), matches!(positions, 2 | 3), "{positions}x{selected}");
+        let source = emit(&packed, policy).expect("projection").source;
+        assert_eq!(source.contains("uint route_tile ="), plan.is_some());
+        let Some((routes, features, tile)) = plan else { continue };
+        let rows = packed.packed_row_simdgroup_rows.expect("rows");
+        assert_eq!(routes, positions * selected);
+        assert_eq!(features, 512);
+        assert!(tile.is_multiple_of(rows));
+        let mut seen = vec![false; (features * routes) as usize];
+        for linear in (0..routes * features).step_by(rows as usize) {
+            let group = linear / tile;
+            let first = (group % routes) * features + (group / routes) * tile + linear % tile;
+            for i in first..first + rows {
+                assert!(!core::mem::replace(&mut seen[i as usize], true));
+            }
+        }
+        assert!(seen.into_iter().all(core::convert::identity));
+    }
+}

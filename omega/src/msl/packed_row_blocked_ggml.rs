@@ -99,7 +99,13 @@ pub(super) fn push_packed_row_blocked_body(
     // one byte load, one mask, one fma (`docs/discipline.md` ROW 74).
     {
         let run = Q4K_BLOCK_ELEMENTS / SIMD_WIDTH as usize;
-        source.push_str(&format!("    long group_first = output_index * {rows};\n"));
+        if let Some((routes, features, tile)) = crate::lowering::routed_feature_tile(resolved) {
+            source.push_str(&format!(
+                "    uint linear_row = uint(output_index) * {rows}u;\n    uint route_tile = linear_row / {tile}u;\n    uint sweep = route_tile / {routes}u;\n    uint route = route_tile - sweep * {routes}u;\n    long group_first = long(route * {features}u + sweep * {tile}u + linear_row % {tile}u);\n"
+            ));
+        } else {
+            source.push_str(&format!("    long group_first = output_index * {rows};\n"));
+        }
         source.push_str(&format!("    {element_type} sumf[{rows}];\n"));
         // when the seed and the algebraic identity are the textually same
         // token (true for every op this path actually reaches: Add/Zero,
