@@ -3238,6 +3238,28 @@ mod chunk_boundary_tests {
     use super::command_buffer_chunk_boundaries;
 
     #[test]
+    fn same_multirow_plan_can_alternate_prompt_and_verification_submission() {
+        use proxima_numeric::{DType, NumericPolicy};
+        use proxima_tensor::{Extent, NodeId, Op};
+        let program = [Op::Constant {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Symbolic(0)],
+            value: 1.0,
+        }];
+        let mut plan = crate::metal::plan(
+            &program, &[3], &[], &[NodeId(0)], NumericPolicy::default(),
+        ).expect("three-row plan");
+        plan.command_buffer_chunks = 8;
+        let diagnostics = super::MetalDiagnostics::default();
+        for (verify, expected) in [(false, 1), (true, 8), (false, 1)] {
+            plan.set_decode_submission(verify);
+            assert_eq!(super::command_buffer_chunk_count(
+                plan.command_buffer_chunks(), plan.command_buffer_chunks_decode_shaped, &diagnostics,
+            ), expected);
+        }
+    }
+
+    #[test]
     fn decode_step_gets_the_sized_head_then_chunks_that_do_not_shrink() {
         let boundaries = command_buffer_chunk_boundaries(1150, 8);
         assert_eq!(boundaries.len(), 7, "8 chunks need 7 boundaries");

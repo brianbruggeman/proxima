@@ -421,7 +421,7 @@ fn prediction_verifies_against_target_ids() {
 
 /// Replay a llama.cpp completion with its original rendered prompt. The oracle
 /// is used only by the observer and never supplied to the proposal machinery.
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 #[test]
 #[ignore = "requires a prediction checkpoint and PROXIMA_GENERATION_ORACLE"]
 #[allow(clippy::expect_used)]
@@ -436,13 +436,16 @@ fn streaming_matches_generation_oracle() {
     let completion: Completion = serde_json::from_slice(&std::fs::read(path).expect("completion"))
         .expect("llama.cpp completion");
     assert!(!completion.tokens.is_empty());
+    use conflaguration::Settings;
+    let settings = crate::ServingSettings::from_env().expect("serving settings");
+    let precision = settings.weight_precision_rules().expect("precision rules");
     let (source, header) = crate::test_support::prediction_checkpoint();
     let mut config = ServingConfig {
         temperature: 0.0,
         gpu_layers: crate::GPU_LAYERS_ALL,
         prompt_cache: crate::PromptCacheConfig::off(),
         speculative: crate::SpeculativeConfig::none(),
-        ..Default::default()
+        ..settings.as_serving_config(&precision)
     };
     config.speculative.speculative_types =
         crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);

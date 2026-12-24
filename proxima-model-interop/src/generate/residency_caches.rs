@@ -5855,6 +5855,7 @@ impl BackendRuntime {
         output_placements: &[(NodeId, &PlacedBuffer, usize)],
         expert_sources: Option<&BTreeMap<NodeId, proxima_tensor::cpu::ExpertSource<'_>>>,
         kv_codecs: (Option<Codec>, Option<Codec>),
+        verifying: bool,
     ) -> Result<Evaluated, InteropError> {
         self.settle_warm();
         reject_bounded_placed_execution(
@@ -5998,6 +5999,8 @@ impl BackendRuntime {
                 )?
             }
         };
+        // Width determines retention. A multi-row verifier still submits decode work.
+        plan.set_decode_submission(decode_shaped || verifying);
         let executed = if let Some(expert_sources) = expert_sources {
             execute_plan_named_with_placements_and_expert_sources(
                 plan,

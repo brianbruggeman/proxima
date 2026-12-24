@@ -2499,6 +2499,14 @@ impl Plan {
         self.command_buffer_chunks
     }
 
+    /// Select the submission schedule for this execution. A verifier
+    /// advances the decode stream by several rows in one evaluation.
+    /// Its cache shape can also occur during prompt processing, so the
+    /// caller sets the phase on every use of a shared plan.
+    pub fn set_decode_submission(&mut self, decoding: bool) {
+        self.command_buffer_chunks_decode_shaped = decoding;
+    }
+
     /// This plan's currently applied [`MathMode`] -- the read side of
     /// [`Self::set_math_mode`], added so a caller (or a test) can prove a
     /// build path actually applied a mode rather than only asserting that a

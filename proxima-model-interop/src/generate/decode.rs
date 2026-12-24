@@ -5458,6 +5458,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     &ssm_output_placements,
                                     expert_source_substitutions,
                                     device_cache_codec,
+                                    speculative_step,
                                 )?),
                             }
                         } else if dispatch_profile_target {
@@ -7528,6 +7529,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &output_placements,
                         None,
                         (None, None),
+                        false,
                     )?,
                 };
                 #[cfg(not(all(feature = "instrument", feature = "metal", target_os = "macos")))]
@@ -7541,6 +7543,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     &output_placements,
                     None,
                     (None, None),
+                    false,
                 )?;
                 #[cfg(feature = "instrument")]
                 let evaluate_ticks = elapsed_ticks(evaluate_started);
