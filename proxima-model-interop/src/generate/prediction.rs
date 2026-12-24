@@ -570,6 +570,10 @@ fn replay_completion(same_cache: bool) {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")
     };
     eprintln!("oracle setup including model load={:?}", startup.elapsed());
+    let (entries, bytes) = model.weights.packed_owned().iter()
+        .filter(|(_, payload, _)| payload.is_mapped())
+        .fold((0usize, 0usize), |(n, bytes), (_, payload, _)| (n + 1, bytes + payload.len()));
+    eprintln!("mapped packed weights entries={entries} bytes={bytes}");
     let mut completion = completion;
     if same_cache {
         let (reference, _, _) = model

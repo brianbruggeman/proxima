@@ -201,7 +201,7 @@ impl<'a, 'f> RowJoin<'a, 'f> {
         }
         debug_assert_eq!(packed.len(), self.bytes);
         weights.resident_bytes += packed.len();
-        weights.packed_owned.push((self.leaf.into(), packed, Codec::Block(self.layout)));
+        weights.packed_owned.push((self.leaf.into(), packed.into(), Codec::Block(self.layout)));
         Ok(())
     }
 }
@@ -452,6 +452,24 @@ pub(super) fn matrix(
 }
 
 impl Groups<'_> {
+    // Hash the exact selected planes and every decision that changes their
+    // byte order. Logical interpretation always comes from the live graph.
+    fn store_key(&self, codes: &[u8], rows: usize, interleave: Option<usize>) -> u128 {
+        const PACKING_VERSION: &[u8] = b"affine-plane-interleave-v1";
+        let mut hash = xxhash_rust::xxh3::Xxh3::new();
+        hash.update(PACKING_VERSION);
+        hash.update(&self.layout.elements.to_le_bytes());
+        hash.update(&self.layout.block_bytes.to_le_bytes());
+        for field in [self.width, rows, interleave.unwrap_or_default()] {
+            hash.update(&(field as u64).to_le_bytes());
+        }
+        for plane in [self.scales, self.biases, codes] {
+            hash.update(&(plane.len() as u64).to_le_bytes());
+            hash.update(plane);
+        }
+        hash.digest128()
+    }
+
     // Streaming the flat order avoids indexing three planes for each group.
     // Fixed-width headers let the compiler inline both small copies. Payload
     // width still comes from the numeric layout, including sub-byte codes.
@@ -498,18 +516,34 @@ impl Groups<'_> {
             return Err(invalid("explicit recode of grouped affine weights"));
         }
         let count = self.scales.len() / self.width;
-        let mut packed =
-            Vec::with_capacity(view.bytes.len() + self.scales.len() + self.biases.len());
+        let rows = view.shape.first().copied().unwrap_or_default() as usize;
+        if let Some(dim) = interleave
+            && (dim == 0 || !dim.is_multiple_of(2) || rows == 0 || !rows.is_multiple_of(dim)
+                || !count.is_multiple_of(rows))
+        {
+            return Err(invalid("invalid rotary head geometry"));
+        }
+        let len = view.bytes.len() + self.scales.len() + self.biases.len();
+        let store = crate::weight_store::PackedStore::configured().and_then(|store| {
+            let capacity = store.allocation(len)?;
+            Some((store, self.store_key(view.bytes, rows, interleave), capacity))
+        });
+        let codec = Codec::Block(self.layout);
+        if let Some((store, key, _)) = &store {
+            let Ok(hit) = proxima_primitives::driver::block_on(store.call((*key, len)));
+            if let Some(bytes) = hit {
+                weights.resident_bytes += len;
+                weights.packed_owned.push((view.leaf.as_str().into(), bytes, codec));
+                return Ok(());
+            }
+        }
+        let mut packed = Vec::with_capacity(store.as_ref().map_or(len, |(_, _, cap)| *cap));
         let mut append = |index: usize| {
             for bytes in self.block_parts(view.bytes, index) {
                 packed.extend_from_slice(bytes);
             }
         };
         if let Some(dim) = interleave {
-            let rows = view.shape[0] as usize;
-            if dim == 0 || !dim.is_multiple_of(2) || !rows.is_multiple_of(dim) {
-                return Err(invalid("invalid rotary head geometry"));
-            }
             let per_row = count / rows;
             for head in (0..rows).step_by(dim) {
                 for pair in 0..dim / 2 {
@@ -526,9 +560,13 @@ impl Groups<'_> {
             (0..count).for_each(append);
         }
         weights.resident_bytes += packed.len();
+        let packed = match store {
+            Some((store, key, _)) => store.publish(key, packed),
+            None => packed.into(),
+        };
         weights
             .packed_owned
-            .push((view.leaf.as_str().into(), packed, Codec::Block(self.layout)));
+            .push((view.leaf.as_str().into(), packed, codec));
         Ok(())
     }
 }

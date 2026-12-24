@@ -33,6 +33,10 @@ use std::time::{Duration, SystemTime};
 
 use xxhash_rust::xxh3::Xxh3;
 
+mod packed;
+pub use packed::PackedBytes;
+pub(crate) use packed::PackedStore;
+
 use crate::error::InteropError;
 use crate::serving::{NamePattern, WeightPrecisionRule};
 
@@ -179,13 +183,24 @@ pub fn publish(
     budget_bytes: u64,
     torn_age: Duration,
 ) -> Result<PathBuf, InteropError> {
+    publish_entry(dir, key, bytes, budget_bytes, torn_age, STORE_EXTENSION)
+}
+
+fn publish_entry(
+    dir: &Path,
+    key: u128,
+    bytes: &[u8],
+    budget_bytes: u64,
+    torn_age: Duration,
+    extension: &str,
+) -> Result<PathBuf, InteropError> {
     fs::create_dir_all(dir)?;
     let sequence = NEXT_TORN.fetch_add(1, Ordering::Relaxed);
     let torn = dir.join(format!(
         "{key:032x}.{}.{sequence}.{TORN_EXTENSION}",
         process::id()
     ));
-    let target = store_path(dir, key);
+    let target = store_path(dir, key).with_extension(extension);
     let written = write_synced(&torn, bytes).and_then(|()| fs::rename(&torn, &target));
     if let Err(error) = written {
         let _ = fs::remove_file(&torn);
@@ -237,7 +252,7 @@ pub fn evict_to_budget(dir: &Path, budget_bytes: u64, keep: &Path) {
             entry
                 .path()
                 .extension()
-                .is_some_and(|ext| ext == STORE_EXTENSION)
+                .is_some_and(|ext| ext == STORE_EXTENSION || ext == packed::EXTENSION)
         })
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;

@@ -191,7 +191,7 @@ fn contiguous_expert_stacks<'file>(weights: &mut BoundWeights<'file>) {
     for (name, parts, codec) in ranges {
         let bytes = parts.concat();
         weights.resident_bytes += bytes.len();
-        weights.packed_owned.push((name, bytes, codec));
+        weights.packed_owned.push((name, bytes.into(), codec));
     }
 }
 

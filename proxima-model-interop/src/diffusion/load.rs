@@ -262,7 +262,7 @@ pub fn load_weights(
             .map_err(|why| format!("{}: {codec:?}: {why}", binding.leaf))?;
         bound
             .packed_owned
-            .push((binding.leaf.clone(), packed.as_bytes().to_vec(), codec));
+            .push((binding.leaf.clone(), packed.as_bytes().to_vec().into(), codec));
     }
     Ok(bound)
 }

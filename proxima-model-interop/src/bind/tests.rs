@@ -1554,7 +1554,8 @@ fn sequential_weight_precision_rebinds_produce_distinct_names_and_leave_the_firs
     )
     .expect("first recode, to q8_0");
 
-    let entry_after_first = state.packed_owned[0].clone();
+    let (prior_name, bytes, kind) = &state.packed_owned[0];
+    let entry_after_first = (prior_name.clone(), bytes.to_vec().into(), *kind);
 
     state.precision = crate::bind::owned_precision_rules(&second_rules);
     bind_dense_as(

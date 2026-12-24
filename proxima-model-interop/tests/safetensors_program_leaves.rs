@@ -959,7 +959,7 @@ fn a_persisted_checkpoint_rebinds_with_no_recode_and_the_same_narrow_bytes() {
             panic!("the rule matches exactly one leaf, so one buffer is recoded");
         };
         assert!(name.starts_with(matrix) && name.contains('@'), "{name}");
-        bytes.clone()
+        bytes.to_vec()
     };
 
     let mut persisted = Vec::new();
@@ -1063,7 +1063,7 @@ fn recoded_matrix_bytes(model: &ModelWeights, target: GgmlType) -> Vec<u8> {
     let [(_, bytes, _)] = leased.packed_owned() else {
         panic!("the rule matches exactly one leaf, so one buffer is recoded");
     };
-    bytes.clone()
+    bytes.to_vec()
 }
 
 #[test]

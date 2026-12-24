@@ -1076,7 +1076,7 @@ pub struct BoundWeights<'file> {
         alloc::string::String,
         proxima_tensor::cpu::QuantizedBlock<'file>,
     )>,
-    pub(crate) packed_owned: Vec<(alloc::string::String, Vec<u8>, Codec)>,
+    pub(crate) packed_owned: Vec<(alloc::string::String, crate::weight_store::PackedBytes, Codec)>,
     pub(crate) expert_ranges: Vec<(alloc::string::String, Vec<&'file [u8]>, Codec)>,
     pub(crate) precision: Vec<OwnedWeightPrecisionRule>,
 }
@@ -1178,7 +1178,7 @@ impl<'file> BoundWeights<'file> {
     /// [`Codec`]'s own doc for why these cannot live in
     /// [`Self::packed`] at `'file`.
     #[must_use]
-    pub fn packed_owned(&self) -> &[(alloc::string::String, Vec<u8>, Codec)] {
+    pub fn packed_owned(&self) -> &[(alloc::string::String, crate::weight_store::PackedBytes, Codec)] {
         &self.packed_owned
     }
 
@@ -1240,7 +1240,7 @@ impl<'file> BoundWeights<'file> {
         bytes: Vec<u8>,
         codec: Codec,
     ) -> Self {
-        self.packed_owned.push((name.into(), bytes, codec));
+        self.packed_owned.push((name.into(), bytes.into(), codec));
         self
     }
 
@@ -1977,7 +1977,7 @@ pub(crate) fn recode_decoded<'file>(
         state.resident_bytes += byte_len;
         let recoded_name = alloc::format!("{target_name}@{}", codec_name_suffix(kind));
         emit_weight_recoded(&recoded_name, source_type, target, bytes_before, byte_len);
-        state.packed_owned.push((recoded_name, encoded, kind));
+        state.packed_owned.push((recoded_name, encoded.into(), kind));
     }
 
     Ok(())
@@ -2091,7 +2091,7 @@ pub(crate) fn bind_matmul_weight_paired<'file>(
         owned[..gate_bytes.len()].copy_from_slice(gate_bytes);
         owned[gate_bytes.len()..].copy_from_slice(up_bytes);
         state.resident_bytes += owned.len();
-        state.packed_owned.push((target_name, owned, kind));
+        state.packed_owned.push((target_name, owned.into(), kind));
     }
     Ok(())
 }
@@ -2170,7 +2170,7 @@ pub(crate) fn bind_matmul_weight_triple<'file>(
         owned[q_bytes.len()..q_bytes.len() + k_bytes.len()].copy_from_slice(k_bytes);
         owned[q_bytes.len() + k_bytes.len()..].copy_from_slice(v_bytes);
         state.resident_bytes += owned.len();
-        state.packed_owned.push((target_name, owned, kind));
+        state.packed_owned.push((target_name, owned.into(), kind));
     }
     Ok(())
 }
@@ -2427,7 +2427,7 @@ pub fn bind_moe_expert_weights<'file>(
 
     if let Some(kind) = codec_from_ggml_type(plan.ggml_type) {
         state.resident_bytes += stacked_bytes.len();
-        state.packed_owned.push((stacked_name, stacked_bytes, kind));
+        state.packed_owned.push((stacked_name, stacked_bytes.into(), kind));
         return Ok(());
     }
 

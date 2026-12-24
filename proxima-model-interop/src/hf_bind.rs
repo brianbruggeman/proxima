@@ -1307,7 +1307,7 @@ fn hf_bind_rope_weight<'file>(
         let row_bytes = in_dim / usize::from(codec.packed_elements()) * usize::from(codec.packed_bytes());
         let permuted = permute_rope_rows(bytes, head_count, head_dim, row_bytes);
         state.resident_bytes += permuted.len();
-        state.packed_owned.push((store_name, permuted, codec));
+        state.packed_owned.push((store_name, permuted.into(), codec));
         return Ok(());
     }
     let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, &lookup_name)?;
