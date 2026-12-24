@@ -10,6 +10,8 @@ pub(super) struct SegmentRows<T, const N: usize> {
     buffers: arrayvec::ArrayVec<(NodeId, PlacedBuffer, usize), N>,
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     capacity: usize,
+    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+    last_row: Option<(PlacedBuffer, usize)>,
 }
 
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -27,6 +29,8 @@ impl<T, const N: usize> Default for SegmentRows<T, N> {
             buffers: arrayvec::ArrayVec::new(),
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             capacity: 0,
+            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+            last_row: None,
         }
     }
 }
@@ -39,6 +43,9 @@ pub(super) struct SegmentCall<'a, const N: usize> {
     pub extent: usize,
     pub outputs: &'a [NodeId],
     pub resident: &'a BTreeSet<&'a str>,
+    /// Input, output and row width of a transient edge between adjacent
+    /// segments. The producer writes all rows and the consumer reads the last.
+    pub link: Option<(NodeId, NodeId, usize)>,
 }
 
 impl<T, const N: usize> SegmentRows<T, N> {
@@ -92,6 +99,22 @@ impl<T, const N: usize> SegmentRows<T, N> {
         if required > self.capacity {
             return Err(geometry());
         }
+        if let Some((_, output, width)) = call.link {
+            if call.outputs.contains(&output) {
+                let stride = width.checked_mul(size_of::<T>()).ok_or_else(geometry)?;
+                let bytes = call.count.checked_mul(stride).ok_or_else(geometry)?;
+                let offset = bytes.checked_sub(stride).ok_or_else(geometry)?;
+                if let Some((buffer, previous)) = self.last_row.as_mut()
+                    && omega::placed_buffer_len(buffer) >= bytes
+                {
+                    *previous = offset;
+                } else {
+                    self.last_row = Some((allocate_placed_buffer(bytes)?, offset));
+                }
+            } else if call.count != 1 || self.last_row.is_none() {
+                return Err(geometry());
+            }
+        }
         Ok(0)
     }
 
@@ -106,7 +129,7 @@ impl<T, const N: usize> SegmentRows<T, N> {
         Ok(N)
     }
 
-    pub(super) fn evaluate(
+    pub(super) fn evaluate<const SLOTS: usize>(
         &self,
         runtime: &mut BackendRuntime,
         call: &SegmentCall<'_, N>,
@@ -115,12 +138,21 @@ impl<T, const N: usize> SegmentRows<T, N> {
         let symbols = crate::lowering::symbols::reserved(call.count, call.extent);
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         if !self.buffers.is_empty() {
-            let mut inputs = arrayvec::ArrayVec::<_, N>::new();
-            let mut writes = arrayvec::ArrayVec::<_, N>::new();
+            const { assert!(SLOTS > N) }
+            let mut inputs = arrayvec::ArrayVec::<_, SLOTS>::new();
+            let mut writes = arrayvec::ArrayVec::<_, SLOTS>::new();
             for ((input, buffer, stride), &(_, root, _)) in self.buffers.iter().zip(call.edges) {
                 inputs.push((*input, buffer, 0));
                 if call.outputs.contains(&root) {
                     writes.push((root, buffer, call.start * stride));
+                }
+            }
+            if let Some((input, output, _)) = call.link {
+                let (buffer, offset) = self.last_row.as_ref().ok_or_else(geometry)?;
+                if call.outputs.contains(&output) {
+                    writes.push((output, buffer, 0));
+                } else {
+                    inputs.push((input, buffer, *offset));
                 }
             }
             return runtime.evaluate_segment_with_placements_keyed(
@@ -145,4 +177,48 @@ impl<T, const N: usize> SegmentRows<T, N> {
             None,
         )
     }
+}
+
+#[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
+#[test]
+#[allow(clippy::expect_used)]
+fn shorter_segment_reuses_the_buffer_and_selects_its_own_last_row() {
+    let runtime = BackendRuntime::new(&ServingConfig {
+        gpu_layers: crate::GPU_LAYERS_ALL,
+        ..ServingConfig::default()
+    });
+    let mut rows = SegmentRows::<HostElement, 1>::default();
+    let program = [Op::Input {
+        name: Some("cache".into()),
+        dtype: proxima_numeric::NumericFormat::host_element().to_dtype().expect("host type"),
+        shape: vec![Extent::Symbolic(0)],
+    }];
+    let mut call = SegmentCall {
+        program: &program,
+        edges: &[("cache", NodeId(1), 1)],
+        start: 0,
+        count: 1,
+        extent: 1,
+        outputs: &[],
+        resident: &BTreeSet::new(),
+        link: Some((NodeId(2), NodeId(3), 4)),
+    };
+    let mut prepare = |call: &SegmentCall<'_, 1>| {
+        rows.prepare(&runtime, call, 8, 1)?;
+        let (buffer, offset) = rows.last_row.as_ref().expect("device edge");
+        Ok::<_, InteropError>((core::ptr::from_ref(&**buffer), *offset))
+    };
+    assert!(prepare(&call).is_err());
+    call.outputs = &[NodeId(3)];
+    call.count = 5;
+    let (first, offset) = prepare(&call).expect("producer");
+    let stride = 4 * size_of::<HostElement>();
+    assert_eq!(offset, 4 * stride);
+    call.count = 2;
+    let (second, offset) = prepare(&call).expect("short producer");
+    assert!(core::ptr::eq(first, second));
+    assert_eq!(offset, stride);
+    call.count = 1;
+    call.outputs = &[];
+    assert_eq!(prepare(&call).expect("consumer").1, stride);
 }

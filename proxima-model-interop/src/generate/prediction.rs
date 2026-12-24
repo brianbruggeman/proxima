@@ -17,6 +17,7 @@ fn invalid(reason: &'static str) -> InteropError {
 }
 
 const CACHE_PLANES: usize = 4;
+const RESIDUAL_INPUT: &str = "prediction_hidden";
 
 pub(super) struct Head<'file> {
     pub(super) verification: PreparedVerification,
@@ -27,6 +28,7 @@ pub(super) struct Head<'file> {
     weights: BoundWeights<'file>,
     shared: Vec<usize>,
     width: usize,
+    residual_input: NodeId,
     planes: [(&'static str, NodeId, usize); CACHE_PLANES],
 }
 
@@ -90,6 +92,7 @@ impl<'file> Head<'file> {
         let verification = PreparedVerification::compile(trunk, 1 + proposals)?;
         Ok(Self {
             verification,
+            residual_input: find_input_node(&graph.program, RESIDUAL_INPUT)?,
             graph,
             hash,
             pick,
@@ -213,10 +216,6 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 .ok_or_else(|| invalid("missing shifted token"))?,
         };
         let n = ids.len();
-        let hidden = session
-            .hidden
-            .get(..n * head.width)
-            .ok_or_else(|| invalid("missing shifted residual"))?;
         let Ok(()) = self
             .positions
             .batch(ids, &[], absolute, self.factors)
@@ -232,7 +231,6 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             ("rope_sin", QuantizedBlock::from(&position.sin[..])),
             ("cached_len", QuantizedBlock::from(&cached[..])),
             ("lm_head_row", QuantizedBlock::from(&last[..])),
-            ("prediction_hidden", QuantizedBlock::from(&hidden[..])),
         ];
         let [a, b, c, v] = head.planes.map(|(_, root, _)| root);
         let (token, finite) = head.pick;
@@ -272,8 +270,17 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             extent,
             outputs,
             resident: &session.resident,
+            link: (!matches!(self.pass, Pass::Single))
+                .then_some((head.residual_input, residual, head.width)),
         };
         let host_planes = session.kv.prepare(runtime, &call, self.capacity, self.bucket)?;
+        let hidden = if host_planes == 0 && call.link.is_some() && matches!(self.pass, Pass::Last(_)) {
+            None
+        } else {
+            let rows = session.hidden.get(..n * head.width)
+                .ok_or_else(|| invalid("missing shifted residual"))?;
+            Some((RESIDUAL_INPUT, QuantizedBlock::from(rows)))
+        };
         let eval = {
             let host = &mut session.kv.host[..host_planes];
             for ((_, _, width), data) in call.edges.iter().zip(host.iter_mut()) {
@@ -294,7 +301,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                         .ok_or_else(|| invalid("unsupported shared prediction weight"))?;
                     Ok((name.as_str(), block))
                 }))
-                .chain(step.into_iter().chain(planes).map(Ok));
+                .chain(step.into_iter().chain(hidden).chain(planes).map(Ok));
             let mut inline = arrayvec::ArrayVec::<_, INLINE>::new();
             let mut spill;
             let named = if bindings.size_hint().1.is_some_and(|len| len <= INLINE) {
@@ -309,7 +316,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 }
                 spill.as_slice()
             };
-            session.kv.evaluate(runtime, &call, named)?
+            session.kv.evaluate::<{ CACHE_PLANES + 1 }>(runtime, &call, named)?
         };
         let read = |node| {
             eval.get(node)
@@ -322,7 +329,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
         if matches!(self.pass, Pass::Last(_)) {
             return Ok(proposal);
         }
-        if matches!(self.pass, Pass::First) {
+        if host_planes != 0 && matches!(self.pass, Pass::First) {
             let rows = read(residual)?;
             if rows.len() != n * head.width {
                 return Err(invalid("prediction residual width"));
