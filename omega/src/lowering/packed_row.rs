@@ -224,6 +224,20 @@ pub(crate) fn classify_packed_row_block_facts(
         return Err(PackedRowBlockRejection::LevelBodyNotRendered);
     }
     if block_rendered_elements(block.codec, executes).is_some() {
+        if let Some(layout) = proxima_numeric::run_plan::AffineRun::layout(block.codec) {
+            let (_, weight, lookup, ..) = &resolved.operands()[block.weight];
+            let group = i64::from(layout.elements);
+            let activation = &resolved.operands()[block.other];
+            if !resolved.reduce_folds_as_tree
+                || weight.base % group != 0
+                || lookup.as_ref().is_some_and(|map| map.element_stride % group != 0)
+                || block.feature_axes.iter().any(|&axis| weight.stride(axis) % group != 0)
+                || activation.2.is_some()
+                || activation.1.stride(block.reduce_dim as u16) != 1
+            {
+                return Err(PackedRowBlockRejection::BlockBodyNotRendered);
+            }
+        }
         if packed_row_block_token_total(&block, &resolved.extents) > 1 {
             return Err(PackedRowBlockRejection::MultiRowBodyMissing);
         }
@@ -337,6 +351,12 @@ pub(crate) fn row_block_extent_multiple(codec: Codec, executes: &Executes) -> Op
 /// extent need only be a multiple of this, not of 256. Admission here and the emitted body both
 /// derive from this one decision.
 pub(crate) fn block_rendered_elements(codec: Codec, executes: &Executes) -> Option<usize> {
+    if let Some(layout) = proxima_numeric::run_plan::AffineRun::layout(codec) {
+        return (typed_field_planned(&layout.scale, executes)
+            && layout.min.as_ref().is_some_and(|field| typed_field_planned(field, executes))
+            && proxima_numeric::run_plan::AffineRun::derive(codec, |_| true).is_some())
+            .then_some(usize::from(layout.elements));
+    }
     if let Some(layout) = scalar_run_read(codec, executes) {
         let run = usize::try_from(executes.packed_scalar_run?).ok()?;
         return scalar_run_planned(layout, run, executes).then_some(run);

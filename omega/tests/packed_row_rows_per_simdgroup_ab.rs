@@ -21,6 +21,59 @@ use proxima_tensor::{
     projection,
 };
 
+#[test]
+fn affine_runs_match_integer_dot_on_device() {
+    use proxima_numeric::{block_layout::BlockLayout, float_layout::FloatLayout};
+    const K: usize = 1536;
+    const ROWS: usize = 256;
+    const GROUP: usize = 128;
+    let (program, sum) = matvec_program(K as u32, ROWS as u32);
+    let activation = core::array::from_fn::<_, K, _>(|i| (i % 7) as f32 - 3.);
+    for bits in [4u8, 6, 8] {
+        let layout = BlockLayout::group_affine(bits, GROUP as u16, FloatLayout::BF16).unwrap();
+        let codec = omega::Codec::Block(layout);
+        let shapes = proxima_tensor::infer(&program, &[]).unwrap();
+        let mut bound: Vec<_> = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::llama_relaxed())
+            .unwrap()
+            .into_iter()
+            .map(|op| fixture_format::reading_packed(op, NodeId(0), codec))
+            .collect();
+        proxima_tensor::correct_packed_matmul_layouts(&mut bound).unwrap();
+        let reduce = bound.iter().find(|op| op.node == sum).unwrap();
+        let kernel = omega::emit(reduce, NumericPolicy::llama_relaxed()).unwrap();
+        let run = "uint bits = uint(codes[0])";
+        assert!(kernel.source.contains(run), "{bits}-bit run missing");
+        let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
+        assert!(!strict.source.contains(run), "strict fold reordered");
+        let mut packed = Vec::new();
+        let mut expected = [0f32; ROWS];
+        for (row, dot) in expected.iter_mut().enumerate() {
+            for (index, &x) in activation.iter().enumerate() {
+                if index % GROUP == 0 {
+                    packed.extend(0x3f80u16.to_le_bytes());
+                    packed.extend(0xbf80u16.to_le_bytes());
+                }
+                let code = (index * 11 + row) % (1 << bits);
+                *dot += x * (code as f32 - 1.);
+                for bit in 0..usize::from(bits) {
+                    let shift = (index * usize::from(bits) + bit) % 8;
+                    if shift == 0 {
+                        packed.push(0u8);
+                    }
+                    *packed.last_mut().unwrap() |= (((code >> bit) & 1) << shift) as u8;
+                }
+            }
+        }
+        let blocks = [
+            QuantizedBlock::Packed { codec, bytes: &packed },
+            QuantizedBlock::Float32(&activation),
+        ];
+        let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::llama_relaxed()).unwrap();
+        let output = omega::execute_plan(&plan, &blocks).unwrap();
+        assert_eq!(output.root(), expected.as_slice(), "{bits}-bit");
+    }
+}
+
 fn random_vec(seed: u64, count: usize) -> Vec<f32> {
     let mut lcg = Lcg(seed);
     (0..count).map(|_| lcg.next_unit()).collect()

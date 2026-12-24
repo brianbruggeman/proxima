@@ -271,6 +271,45 @@ pub(super) fn push_packed_row_blocked_body(
                     })?,
             );
             }
+            PackedRowBody::Planes if let Some(layout) = proxima_numeric::run_plan::AffineRun::layout(codec) => {
+                let refused = |reason| EmitError::PackedCodecNotSupported {
+                    node: resolved.node, codec: reason,
+                };
+                let run = proxima_numeric::run_plan::AffineRun::derive(codec, |_| true)
+                    .ok_or_else(|| refused("affine run"))?;
+                let read = |field| sub_block_matvec::typed_field_read(field)
+                    .map_err(|err| refused(err.0));
+                let scale = read(&layout.scale)?;
+                let bias = read(layout.min.as_ref().ok_or_else(|| refused("affine bias"))?)?;
+                let group = layout.elements;
+                let bytes = layout.block_bytes;
+                let payload = run.payload;
+                let [a, b, c, d] = run.shifts;
+                let mask = run.mask;
+                let step = u32::from(run.unit.bytes) * run.unit.count;
+                let bound = packed_row_reduction_bound_token(metal);
+                let first = if k_split > 1 { "sgitg" } else { "0u" };
+                // A lane reads one complete run. No widened read may straddle
+                // the final group (in particular the three-byte six-bit run).
+                source.push_str(&format!(
+                    "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n\
+                     for (uint q = 0; q < {rows}u; ++q) {{\n\
+                     device const uchar *blk = in{weight} + ((weight_base[q] + r) / {group}L) * {bytes}L;\n\
+                     device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n\
+                     uint bits = uint(codes[0]);\n",
+                    SIMD_WIDTH as usize * k_split * run.shifts.len(),
+                ));
+                for index in 1..step {
+                    let shift = index * u8::BITS;
+                    source.push_str(&format!("bits |= uint(codes[{index}]) << {shift}u;\n"));
+                }
+                source.push_str(&format!(
+                    "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
+                     {element_type}4 x = *(device const packed_{element_type}4 *)(in{other} + other_base[q] + r);\n\
+                     sumf[q] += dot(x, values * {scale} + {bias});\n\
+                     }}\n    }}\n"
+                ));
+            }
             PackedRowBody::Planes => {
             let refused = |refusal: sub_block_matvec::SubBlockMatvecRefusal| {
                 EmitError::PackedCodecNotSupported {
