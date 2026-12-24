@@ -43,7 +43,6 @@ pub(super) fn push_packed_row_blocked_body(
         .packed_row_k_split
         .map_or(1, |split| split as usize);
     let level_stage_words = lowered_level_stage_words(resolved);
-    let executes = executes_for(knobs);
     if packed_row_block_token_total(block, &resolved.extents) > 1 {
         push_packed_row_multi_row_body(
             source,
@@ -56,12 +55,12 @@ pub(super) fn push_packed_row_blocked_body(
             block,
             epilogue_body,
             epilogue_operands,
-            knobs,
             expert_source_mode,
             metal,
         )?;
         return Ok(());
     }
+    let executes = executes_for(knobs);
     let PackedRowBlock {
         weight,
         other,

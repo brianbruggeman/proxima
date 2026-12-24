@@ -1509,17 +1509,17 @@ fn q4_0_multi_row_pair_lane_active(
 /// the generic arm every multi-row experiment reproduces -- admitting an
 /// experiment whenever a fast body would instead render means comparing
 /// against the WRONG current generic arm order.
-fn multi_row_generic_arm_current(
-    resolved: &BoundOp,
+fn multi_row_generic_arm_current<'a>(
+    resolved: &'a BoundOp,
     quantized: &[Option<Codec>],
     expert_source_mode: bool,
-) -> Option<(PackedRowBlock, Codec)> {
+) -> Option<(&'a PackedRowBlock, Codec)> {
     if expert_source_mode {
         return None;
     }
-    let block = resolved.packed_row_block.clone()?;
-    if packed_row_block_token_total(&block, &resolved.extents) <= 1
-        || flat_lane_run(resolved, &block).is_some()
+    let block = resolved.packed_row_block.as_ref()?;
+    if packed_row_block_token_total(block, &resolved.extents) <= 1
+        || flat_lane_run(resolved, block).is_some()
     {
         return None;
     }
@@ -1538,7 +1538,7 @@ fn multi_row_generic_arm_current(
         return None;
     };
     if fast_q4_0_active(resolved, expert_source_mode)
-        || fast_q6k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
+        || fast_q6k_active(resolved, quantized, block, *reduce_op, expert_source_mode)
     {
         return None;
     }

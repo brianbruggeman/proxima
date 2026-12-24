@@ -743,7 +743,6 @@ pub(super) fn push_packed_row_multi_row_body(
     block: &PackedRowBlock,
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
-    knobs: &EmitKnobs,
     expert_source_mode: bool,
     metal: &MetalOnlyExtras,
 ) -> Result<(), EmitError> {
@@ -763,16 +762,11 @@ pub(super) fn push_packed_row_multi_row_body(
     let weight_gathered = gather_slots[weight].is_some();
     // zero-init, accumulate, and epilogue all index `sumf[s][q]`; all three
     // must unroll to literals or the array never promotes out of memory.
-    let unroll_active = multi_row_unroll_active(resolved, quantized, knobs, expert_source_mode);
-    let index32_active = multi_row_index32_active(resolved, quantized, knobs, expert_source_mode);
-    let pair_lane_active = fast_q4_0_pair_lane_active(
-        resolved,
-        quantized,
-        block,
-        reduce_op,
-        knobs,
-        expert_source_mode,
-    );
+    // Consume the exact decisions used for pipeline identity. Expert
+    // source operands cannot use the dense address calculation.
+    let unroll_active = !expert_source_mode && metal.multi_row_unroll;
+    let index32_active = !expert_source_mode && metal.multi_row_index32;
+    let pair_lane_active = !expert_source_mode && metal.q4_0_multi_row_pair_lane;
 
     source.push_str("    long feature_total = 1;\n");
     for index in 0..feature_axes.len() {
