@@ -281,7 +281,7 @@ impl PlanIdentity {
             frequency_penalty: _,
             presence_penalty: _,
             seed: _,
-            // placed plans refuse a configured runtime, so none is built under one
+            // The resident store compares the complete runtime separately.
             omega_runtime: _,
             // the plan key's own second field
             kv_bucket_tokens: _,
@@ -372,6 +372,7 @@ impl PlanIdentity {
 #[derive(Default)]
 pub(super) struct ResidentStore {
     identity: Option<PlanIdentity>,
+    runtime: Option<omega::config::RuntimeConfig>,
     plans: ResidentPlans,
 }
 
@@ -507,17 +508,27 @@ pub(super) fn clear_active() {
 
 /// Removes and returns the active store's plans when they were built under
 /// `identity`; plans built under anything else are dropped, not returned.
-pub(super) fn take(identity: &PlanIdentity) -> ResidentPlans {
-    let store = ACTIVE.with(|slot| core::mem::take(&mut *slot.borrow_mut()));
-    match store.identity {
-        Some(held) if held == *identity => store.plans,
-        _ => ResidentPlans::default(),
-    }
+pub(super) fn take(
+    identity: &PlanIdentity,
+    runtime: Option<&omega::config::RuntimeConfig>,
+) -> ResidentPlans {
+    // Keep the immutable settings in the slot across a lease. A new
+    // profile must not inherit kernels or KV storage from the old one.
+    let (matched, plans) = ACTIVE.with(|slot| {
+        let mut store = slot.borrow_mut();
+        let matched = store.identity.take() == Some(*identity) && store.runtime.as_ref() == runtime;
+        (matched, core::mem::take(&mut store.plans))
+    });
+    if matched { plans } else { ResidentPlans::default() }
 }
 
 /// Stores `plans` in the active slot under `identity`. Nothing to keep
 /// stores nothing.
-pub(super) fn put(identity: PlanIdentity, plans: ResidentPlans) {
+pub(super) fn put(
+    identity: PlanIdentity,
+    runtime: Option<&omega::config::RuntimeConfig>,
+    plans: ResidentPlans,
+) {
     if plans.is_empty() {
         return;
     }
@@ -532,10 +543,12 @@ pub(super) fn put(identity: PlanIdentity, plans: ResidentPlans) {
         "resident_plans_held"
     );
     ACTIVE.with(|slot| {
-        *slot.borrow_mut() = ResidentStore {
-            identity: Some(identity),
-            plans,
-        };
+        let mut store = slot.borrow_mut();
+        if store.runtime.as_ref() != runtime {
+            store.runtime = runtime.cloned();
+        }
+        store.identity = Some(identity);
+        store.plans = plans;
     });
 }
 
@@ -1011,10 +1024,27 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_lowering_cannot_reuse_a_placed_buffer() -> Result<(), omega::MetalError> {
+        let identity = PlanIdentity::of(&ServingConfig::default());
+        let first = omega::config::RuntimeConfig::default();
+        let mut other = first.clone();
+        other.allow_fusion = !first.allow_fusion;
+        let mut plans = ResidentPlans::default();
+        plans.kv_buffers.push(placed(1)?);
+        put(identity, Some(&first), plans);
+        let hit = take(&identity, Some(&first));
+        assert_eq!(hit.kv_buffers.len(), 1);
+        put(identity, Some(&first), hit);
+        assert!(take(&identity, Some(&other)).is_empty());
+        assert!(take(&identity, Some(&first)).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn an_empty_resident_set_is_not_stored() {
         let identity = PlanIdentity::of(&ServingConfig::default());
 
-        put(identity, ResidentPlans::default());
+        put(identity, None, ResidentPlans::default());
 
         assert_eq!(resident_len(), 0);
         assert!(ACTIVE.with(|slot| slot.borrow().identity.is_none()));

@@ -4163,7 +4163,7 @@ impl BackendRuntime {
         {
             return;
         }
-        let resident = resident_plans::take(&identity);
+        let resident = resident_plans::take(&identity, self.omega_runtime.as_ref());
         self.decode_plans = resident.decode;
         self.placed_plans = resident.wide;
         self.placed_order = resident.wide_order;
@@ -4192,7 +4192,7 @@ impl BackendRuntime {
                 kv_buffers: core::mem::take(&mut self.kv_buffers),
                 programs: core::mem::take(&mut self.programs),
             };
-            resident_plans::put(identity, plans);
+            resident_plans::put(identity, self.omega_runtime.as_ref(), plans);
         }
     }
 }
@@ -4331,7 +4331,7 @@ impl BackendRuntime {
         let mut runtime = Self::new(config);
         if runtime.is_metal() {
             let identity = resident_plans::PlanIdentity::of(config);
-            let resident = resident_plans::take(&identity);
+            let resident = resident_plans::take(&identity, runtime.omega_runtime.as_ref());
             runtime.decode_plans = resident.decode;
             runtime.placed_plans = resident.wide;
             runtime.placed_order = resident.wide_order;
