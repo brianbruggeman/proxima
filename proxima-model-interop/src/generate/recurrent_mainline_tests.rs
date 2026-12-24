@@ -683,7 +683,7 @@ mod served_weights {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
 mod resident_cuda_plans {
     use core::ops::ControlFlow;
 

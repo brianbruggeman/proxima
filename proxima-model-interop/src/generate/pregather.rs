@@ -3236,7 +3236,7 @@ impl<'file> LoadedModel<'file> {
             serving: AsyncMutex::new(serving_context),
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             kv_buffer_source: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
             cuda_resident: Arc::default(),
             prewarm_gate: PrewarmGate::new(),
             prewarm_queue: PrewarmQueue::new(),
@@ -3541,7 +3541,7 @@ impl<'file> LoadedModel<'file> {
             serving: AsyncMutex::new(install.serving_context),
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             kv_buffer_source: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
             cuda_resident: Arc::default(),
             prewarm_gate: PrewarmGate::new(),
             prewarm_queue: PrewarmQueue::new(),

@@ -6,9 +6,9 @@ use core::ops::ControlFlow;
 use omega::config::{KvPaddingPolicy, RuntimeConfig, SelectionMode};
 
 #[cfg(feature = "cuda")]
-use super::cuda_resident_plans::{
-    CudaPlanIdentity, CudaPlanKey, CudaResidentPlans, same_width_class,
-};
+use super::plan_class::{CudaPlanKey, same_width_class};
+#[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
+use super::cuda_resident_plans::{CudaPlanIdentity, CudaResidentPlans};
 #[cfg(feature = "gpu")]
 use super::warm_up::WarmUp;
 use super::*;
@@ -4043,7 +4043,7 @@ pub struct BackendRuntime {
     resident_payload_comparison_passes: usize,
     #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
     cuda_resident_inputs: Option<OwnedGpuInputs>,
-    #[cfg(feature = "cuda")]
+    #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
     cuda_home: Option<(Arc<CudaResidentPlans>, CudaPlanIdentity)>,
     #[cfg(feature = "cuda")]
     active_cuda_shape: Option<CudaPlanKey>,
@@ -4373,7 +4373,7 @@ impl BackendRuntime {
             resident_payload_comparison_passes: 0,
             #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
             cuda_resident_inputs: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
             cuda_home: None,
             #[cfg(feature = "cuda")]
             active_cuda_shape: None,
@@ -6783,7 +6783,7 @@ impl BackendRuntime {
 
     /// A runtime that resumes `home`'s resident plans when they were built
     /// under the same [`CudaPlanIdentity`] as `config`, and returns them on drop.
-    #[cfg(feature = "cuda")]
+    #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
     pub(super) fn resuming_cuda(home: &Arc<CudaResidentPlans>, config: &ServingConfig) -> Self {
         let mut runtime = Self::new(config);
         if let Some(identity) = CudaPlanIdentity::of(config).filter(|_| runtime.uses_gpu()) {

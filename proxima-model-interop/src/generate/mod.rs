@@ -232,8 +232,9 @@ pub use weight_source::DirectoryLayout;
 use weight_source::WeightSource;
 #[macro_use]
 mod pregather;
-#[macro_use]
 #[cfg(feature = "cuda")]
+mod plan_class;
+#[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
 mod cuda_resident_plans;
 mod residency_caches;
 #[cfg(feature = "gpu")]

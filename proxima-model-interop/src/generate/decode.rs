@@ -1589,7 +1589,7 @@ impl<'file> LoadedModel<'file> {
             residency.register_sidecar(Arc::clone(sidecar.mapping()), monotonic_now());
         }
         self.expert_sidecar = Some(sidecar);
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
         self.cuda_resident.clear();
         self.clear_prompt_cache();
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
