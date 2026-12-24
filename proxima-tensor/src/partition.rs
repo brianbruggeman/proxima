@@ -617,6 +617,7 @@ impl Hoisted {
     ///
     /// # Errors
     /// A selected block could not be decoded.
+    #[cfg(feature = "std")]
     pub fn try_packed_rows(
         &self,
         symbols: &[u64],
