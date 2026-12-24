@@ -1486,16 +1486,27 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
         heads: *num_v_heads as usize,
         kv_heads: *kv_heads as usize,
     };
-    let mut state = slot_words(buffers, exact, state_in.0)?.to_vec();
+    // A folded identity can name one step inside a larger backing slot.
+    // Pass only the logical operand to the scan, preserving its size checks.
+    let view = |operand: &bind::BoundOperand, len: usize| {
+        let words = slot_words(buffers, exact, operand.0)?;
+        words.get(..len)
+            .ok_or(TensorError::NotLowerable {
+                node: resolved.node,
+                reason: "gated delta net operand exceeds its backing slot",
+            })
+    };
+    let key_len = shape.key_dim * shape.kv_heads;
+    let mut state = view(state_in, shape.state_len())?.to_vec();
     run_gdn_prefill_scan(GdnPrefillScan {
         shape,
-        query: slot_words(buffers, exact, query.0)?,
-        key: slot_words(buffers, exact, key.0)?,
+        query: view(query, key_len)?,
+        key: view(key, key_len)?,
         query_key_head_stride: *query_key_head_stride as usize,
         query_key_dim_stride: *query_key_dim_stride as usize,
-        value: slot_words(buffers, exact, value.0)?,
-        gate: slot_words(buffers, exact, gate.0)?,
-        beta: slot_words(buffers, exact, beta.0)?,
+        value: view(value, shape.output_len())?,
+        gate: view(gate, shape.heads)?,
+        beta: view(beta, shape.heads)?,
         inv_sqrt_key_dim: *inv_sqrt_key_dim,
         state: &mut state,
         output,
