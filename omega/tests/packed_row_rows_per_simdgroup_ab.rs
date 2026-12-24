@@ -56,10 +56,16 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         };
         let wide = match bits {
             6 => "packed_uint3 *)codes",
+            8 if tokens > 1 => "packed_uchar4 *)codes",
             8 => "packed_uint4 *)codes",
             _ => run,
         };
         assert!(kernel.source.contains(run) || kernel.source.contains(wide), "{bits}-bit run missing");
+        assert_eq!(
+            kernel.source.contains("dot(hi[s], high)"),
+            tokens > 1 && bits == 8,
+            "paired byte sweep for {bits}-bit K={K}, tokens={tokens}",
+        );
         if K == 4096 {
             assert!(kernel.source.contains("long(sgitg)") || kernel.source.contains("wave = sgitg +"),
                 "unsplit {bits}-bit, {tokens} rows");

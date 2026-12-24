@@ -60,7 +60,7 @@ pub(super) fn push_affine_runs(
     let bound = packed_row_reduction_bound_token(metal);
     let first = if k_split > 1 { "sgitg" } else { "0u" };
     let basic = run.shifts.len() as u32;
-    let exact = metal.affine_sweep.filter(|_| tokens.is_none());
+    let exact = metal.affine_sweep.filter(|_| !routed);
     let width = exact.map_or(basic, |plan| plan.elements / SIMD_WIDTH as u32);
     let wide = width > basic;
     let shared = tokens.is_none() && crate::lowering::shared_route_axes(resolved).is_some();
@@ -123,6 +123,18 @@ pub(super) fn push_affine_runs(
             }
         }
     }
+    if wide && let Some(cap) = tokens {
+        // The shared schedule proves contiguous byte codes and full waves.
+        // Load both activation vectors once, before traversing features.
+        source.push_str(&format!(
+            "{element_type}4 lo[{cap}], hi[{cap}];\n\
+             #pragma unroll\n\
+             for (uint s = 0; s < {cap}u; ++s) {{\n\
+                device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[s] + r);\n\
+                lo[s] = x[0]; hi[s] = x[1];\n\
+             }}\n"
+        ));
+    }
     if wide || shared {
         source.push_str("#pragma unroll\n");
     }
@@ -140,6 +152,18 @@ pub(super) fn push_affine_runs(
     }
     if paired_header {
         source.push_str("float2 header = as_type<float2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
+    }
+    if wide && let Some(cap) = tokens {
+        source.push_str(&format!(
+            "device const packed_uchar4 *pair = (device const packed_uchar4 *)codes;\n\
+             {element_type}4 low = {element_type}4(uchar4(pair[0])) * {scale} + {bias};\n\
+             {element_type}4 high = {element_type}4(uchar4(pair[1])) * {scale} + {bias};\n\
+             #pragma unroll\n\
+             for (uint s = 0; s < {cap}u; ++s) {{\n\
+                sumf[s][q] += dot(lo[s], low) + dot(hi[s], high);\n\
+             }}\n}}\n}}\n"
+        ));
+        return Ok(());
     }
     if wide {
         source.push_str(&format!(

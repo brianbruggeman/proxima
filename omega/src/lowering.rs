@@ -2078,14 +2078,21 @@ pub(crate) fn affine_row_sweep(
 ) -> Option<proxima_numeric::run_plan::AffineSweep> {
     use proxima_numeric::run_plan::{AffineRun, AffineSweep};
     let block = op.packed_row_block.as_ref()?;
-    if packed_row_block_token_total(block, &op.extents) != 1 {
-        return None;
-    }
     let layout = AffineRun::layout(block.codec)?;
     let run = AffineRun::derive(block.codec, |_| true)?;
     let groups = op.packed_row_k_split.unwrap_or(1);
     let basic = run.shifts.len() as u32;
     let sweep = |width| AffineSweep::derive(block.codec, depth, lanes, width, groups);
+    // Dense rows reuse a single code stream across all activations. Pair
+    // contiguous byte runs only when every lane stays inside its group.
+    if packed_row_block_token_total(block, &op.extents) != 1 {
+        if !op.reduce_folds_as_tree || gather_slot(op, block.weight).is_some()
+            || layout.contiguous_byte_codes()?.code_bytes != 1
+        {
+            return None;
+        }
+        return sweep(basic * 2);
+    }
     // Four runs occupy three or four words. Unequal partitions and short
     // rows fall back to individual runs or the checked scalar tail.
     if groups == 1
