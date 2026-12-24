@@ -1478,6 +1478,17 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
             "    for (long k = (long)lane; k < {reduction_bound}; k += 32L) {{\n"
         ));
     }
+    // The activation address depends on the token and reduction coordinate
+    // alone. Read it once per lane and reuse it across the output features.
+    for s in 0..cap {
+        let activation = operand_read(
+            quantized,
+            other,
+            &format!("(other_base[{s}] + k * other_stride)"),
+            other_codec,
+        );
+        source.push_str(&format!("        const {element_type} activation_{s} = {activation};\n"));
+    }
     for q in 0..rows {
         // Each literal `q`/`s` iteration gets its OWN brace scope -- the
         // dynamic-loop generic arm this mirrors gets a fresh block scope
@@ -1510,13 +1521,7 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
         for s in 0..cap {
             source.push_str("            {\n");
             source.push_str(&format!(
-                "                scratch[{other}] = {};\n",
-                operand_read(
-                    quantized,
-                    other,
-                    &format!("(other_base[{s}] + k * other_stride)"),
-                    other_codec
-                )
+                "                scratch[{other}] = activation_{s};\n"
             ));
             let value_expr = render::body_steps(
                 &Msl,

@@ -9,7 +9,7 @@
 //! expression text, only the induction variables become literals. This gate
 //! proves the unroll changes no arithmetic: for every `(codec, tokens, K,
 //! rows)` shape, `PROXIMA_MULTI_ROW_UNROLL=1` must produce BIT-EXACT
-//! (`to_bits()`) output against the unset-env default on the SAME packed
+//! (`to_bits()`) output against the explicitly disabled loop on the SAME packed
 //! weight/activation bytes.
 
 #![cfg(all(feature = "metal", target_os = "macos"))]
@@ -182,9 +182,9 @@ fn run_bits(
 }
 
 /// One `(codec, tokens, K, rows)` case: `PROXIMA_MULTI_ROW_UNROLL=1`
-/// must reproduce the unset-env default bit-for-bit.
+/// must reproduce the explicitly disabled loop bit-for-bit.
 fn assert_unroll_bit_exact(codec: TestCodec, tokens: usize, k: usize, rows: usize, seed: u64) {
-    let baseline = run_bits(codec, tokens, k, rows, seed, None);
+    let baseline = run_bits(codec, tokens, k, rows, seed, Some("0"));
     let shared = run_bits(codec, tokens, k, rows, seed, Some("1"));
     assert_eq!(
         baseline.len(),
@@ -194,7 +194,7 @@ fn assert_unroll_bit_exact(codec: TestCodec, tokens: usize, k: usize, rows: usiz
     assert_eq!(
         baseline, shared,
         "tokens={tokens} K={k} rows={rows}: PROXIMA_MULTI_ROW_UNROLL=1 produced different \
-         bits than the unset-env default -- the register-tile staging must not reorder or alter \
+         bits than the explicitly disabled loop -- the register-tile staging must not reorder or alter \
          any output's accumulation"
     );
 }
@@ -207,6 +207,9 @@ macro_rules! unroll_ab_case {
         }
     };
 }
+
+unroll_ab_case!(q4k_verify_three_rows, TestCodec::Q4K, 3, 2048, 257, 509);
+unroll_ab_case!(q6k_verify_three_rows, TestCodec::Q6K, 3, 2048, 257, 510);
 
 unroll_ab_case!(
     q4_0_tokens27_k1536_rows12288,
