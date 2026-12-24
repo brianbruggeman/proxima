@@ -53,6 +53,14 @@ fn routed_projection_reads_activation_before_feature_loop() {
         .split_once("weight_base[q] + weight_expert_base[s] + k")
         .expect("weight uses the current route");
     assert!(before_weight.contains("for (int q = 0;"));
+    assert!(source.contains("constexpr long other_stride = 1L;"));
+    let BoundOpKind::Reduce { operands, .. } = &mut op.kind else {
+        panic!("gathered product must reduce");
+    };
+    operands[1].1.strides[2] = 2;
+    let strided = emit(&op, policy).expect("strided activation").source;
+    assert!(strided.contains("long other_stride = u.operand_strides[1][2];"));
+    assert!(!strided.contains("constexpr long other_stride"));
 }
 
 #[test]

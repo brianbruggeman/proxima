@@ -910,9 +910,15 @@ pub(super) fn push_packed_row_multi_row_body(
         source.push_str("    }\n");
     }
 
-    source.push_str(&format!(
-        "    long other_stride = u.operand_strides[{other}][{reduce_dim}];\n"
-    ));
+    // Use the same stride proof that distinguishes these pipeline keys.
+    let other_stride_is_one = metal.packed_row_block_stride_is_one == Some(true);
+    if other_stride_is_one {
+        source.push_str("    constexpr long other_stride = 1L;\n");
+    } else {
+        source.push_str(&format!(
+            "    long other_stride = u.operand_strides[{other}][{reduce_dim}];\n"
+        ));
+    }
     // `Q6_K` has a layout-driven multi-row body (`fast_q6k` below); a `Q4_K`
     // multi-row group at or above its tiled minimum takes the tiled form
     // instead, so no hand-written pair-dot body exists for it.
@@ -939,7 +945,7 @@ pub(super) fn push_packed_row_multi_row_body(
             simdgroups: 1,
             weight,
             other,
-            other_stride_is_one: resolved.operands()[other].1.stride(reduce_dim as u16) == 1,
+            other_stride_is_one,
             lane_run: Some(run),
         };
         let body = FlatBlockForm::plan(&layout)
@@ -974,7 +980,6 @@ pub(super) fn push_packed_row_multi_row_body(
             metal,
         )?;
     } else if fast_q6k {
-        let other_stride_is_one = resolved.operands()[other].1.stride(reduce_dim as u16) == 1;
         let layout = block
             .codec
             .block_layout()
