@@ -59,24 +59,31 @@ pub(super) fn push_affine_runs(
     let step = u32::from(run.unit.bytes) * run.unit.count;
     let bound = packed_row_reduction_bound_token(metal);
     let first = if k_split > 1 { "sgitg" } else { "0u" };
-    let exact = metal.reduction_literal.filter(|_| tokens.is_none()).and_then(|k| {
+    let sweep_for = |width| metal.reduction_literal.filter(|_| tokens.is_none()).and_then(|k| {
         proxima_numeric::run_plan::AffineSweep::derive(
-            codec, k, SIMD_WIDTH.try_into().ok()?, run.shifts.len().try_into().ok()?,
+            codec, k, SIMD_WIDTH.try_into().ok()?, width,
             k_split.try_into().ok()?,
         )
     });
+    // Four runs fill three or four aligned words. Keep short reductions
+    // and unequal partitions on the original one-run schedule.
+    let basic = run.shifts.len() as u32;
+    let wide = k_split == 1 && (run.four_run_words(group, bytes) || run.unit.bytes == 4)
+        && sweep_for(basic * 4).is_some();
+    let width = if wide { basic * 4 } else { basic };
+    let exact = sweep_for(width);
     // Keep the checkpoint address wide. When each wave consumes complete
     // blocks, the header and payload offsets are invariant across passes.
     if let Some(sweep) = exact {
         source.push_str(&format!(
             "device const uchar *planes[{rows}];\n\
              for (uint q = 0; q < {rows}u; ++q) {{\n\
-                planes[q] = {base} + (weight_base[q] / {group}L + (lane * 4u) / {group}u) * {bytes}L;\n\
+                planes[q] = {base} + (weight_base[q] / {group}L + (lane * {width}u) / {group}u) * {bytes}L;\n\
              }}\n\
-             uint code_offset = ((lane * 4u) % {group}u) / 4u * {step}u;\n\
+             uint code_offset = ((lane * {width}u) % {group}u) / {basic}u * {step}u;\n\
              for (uint pass = 0; pass < {}u; ++pass) {{\n\
                 uint wave = {first} + pass * {k_split}u;\n\
-                uint r = lane * 4u + wave * {}u;\n\
+                uint r = lane * {width}u + wave * {}u;\n\
                 uint offset = wave * {}u;\n",
             sweep.passes, sweep.elements, sweep.bytes,
         ));
@@ -97,6 +104,9 @@ pub(super) fn push_affine_runs(
     } else {
         ""
     };
+    if wide {
+        source.push_str("#pragma unroll\n");
+    }
     source.push_str(&format!("for (uint q = 0; q < {rows}u; ++q) {{\n"));
     if exact.is_some() {
         source.push_str(&format!(
@@ -111,6 +121,29 @@ pub(super) fn push_affine_runs(
     }
     if paired_header {
         source.push_str("float2 header = as_type<float2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
+    }
+    if wide {
+        source.push_str(&format!(
+            "uint{step} words = uint{step}(*(device const packed_uint{step} *)codes);\n\
+             device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[q] + r);\n"
+        ));
+        for i in 0..width / basic {
+            let start = i * step * u8::BITS;
+            let word = start / u32::BITS;
+            let shift = start % u32::BITS;
+            let bits = if shift + step * u8::BITS > u32::BITS {
+                format!("(words[{word}] >> {shift}u) | (words[{}] << {}u)", word + 1, u32::BITS - shift)
+            } else {
+                format!("words[{word}] >> {shift}u")
+            };
+            source.push_str(&format!(
+                "{{ uint bits = {bits};\n\
+                 {element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
+                 sumf[q] += dot({element_type}4(x[{i}]), values * {scale} + {bias}); }}\n"
+            ));
+        }
+        source.push_str("}\n}\n");
+        return Ok(());
     }
     match (run.unit.bytes, run.unit.count) {
         (1, 3) if run.paired_word(group, bytes) => {
