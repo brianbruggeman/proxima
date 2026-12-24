@@ -854,7 +854,8 @@ impl<'file> LoadedModel<'file> {
         hoisted: &Hoisted,
         symbols: &[u64],
         named_blocks: &[(&str, QuantizedBlock<'_>)],
-    ) -> Result<Evaluated, InteropError> {
+        scratch: &mut Vec<f32>,
+    ) -> Result<Option<Evaluated>, InteropError> {
         let table = host_rows::table_name(hoisted);
         let ids_name = hoisted.producer.first().and_then(Op::name).ok_or_else(|| {
             self.host_rows_unsupported("the host producer has no named index leaf")
@@ -868,6 +869,9 @@ impl<'file> LoadedModel<'file> {
             .ok_or_else(|| {
                 self.host_rows_unsupported("the step feeds no block for the producer's index leaf")
             })?;
+        if hoisted.try_packed_rows(symbols, ids_block, table_block, scratch)? {
+            return Ok(None);
+        }
         host.evaluate_segment(
             &hoisted.producer,
             symbols,
@@ -875,7 +879,7 @@ impl<'file> LoadedModel<'file> {
             &[hoisted.output],
             &BTreeSet::new(),
             None,
-        )
+        ).map(Some)
     }
 
     /// Every bound weight name, hoisted or not.
@@ -3290,6 +3294,8 @@ impl<'file> LoadedModel<'file> {
         // its content: an address can be reused by a different program
         let mut host_rewrites: BTreeMap<u64, Option<HostRewrite>> = BTreeMap::new();
         let mut host_runtime = None;
+        // Each host producer owns one reusable row buffer for this request.
+        let mut host_row_results: Vec<(Vec<f32>, Option<Evaluated>)> = Vec::new();
         if let Some(executes) = &host_rows_executes {
             host_rows::rewrite_cached(&mut host_rewrites, self.program_hash, || {
                 self.host_rewrite_for(executes, &self.program, host_rows_max_new)
@@ -4173,8 +4179,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         runtime.set_kv_cached_rows(cached_len as u64);
                     }
                     let prep_carry_done = std::time::Instant::now();
-                    // declared before `named_blocks` so the rows it borrows outlive it
-                    let mut host_row_results: Vec<Evaluated> = Vec::new();
                     let mut named_blocks: Vec<(&str, QuantizedBlock)> = Vec::with_capacity(
                         self.weights.owned.len()
                             + self.weights.packed.len()
@@ -4458,19 +4462,25 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 ..*serving_config
                             })
                         });
-                        for hoisted in step_hoisted {
-                            host_row_results.push(self.evaluate_host_rows(
+                        if host_row_results.len() < step_hoisted.len() {
+                            host_row_results.resize_with(step_hoisted.len(), Default::default);
+                        }
+                        for (hoisted, (scratch, evaluated)) in step_hoisted.iter().zip(&mut host_row_results) {
+                            *evaluated = self.evaluate_host_rows(
                                 host,
                                 hoisted,
                                 &symbols,
                                 &named_blocks,
-                            )?);
+                                scratch,
+                            )?;
                         }
-                        for (hoisted, evaluated) in step_hoisted.iter().zip(&host_row_results) {
-                            let (rows, _shape) =
-                                evaluated.get(hoisted.output).ok_or_else(|| {
+                        for (hoisted, (scratch, evaluated)) in step_hoisted.iter().zip(&host_row_results) {
+                            let rows = match evaluated {
+                                None => scratch.as_slice(),
+                                Some(result) => result.get(hoisted.output).ok_or_else(|| {
                                     self.host_rows_unsupported("the host producer returned no rows")
-                                })?;
+                                })?.0,
+                            };
                             named_blocks
                                 .push((hoisted.leaf.as_str(), QuantizedBlock::Float32(rows)));
                         }

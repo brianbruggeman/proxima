@@ -2665,7 +2665,7 @@ pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
 /// width this crate has bound (Qwen3's 1024 and 2560, both multiples of
 /// 256) satisfies this, and a checkpoint whose embedding width does not is
 /// reported here rather than silently mis-decoded.
-pub(super) fn dequantize_row(
+pub(crate) fn dequantize_row(
     node: NodeId,
     block: &QuantizedBlock<'_>,
     row_index: usize,

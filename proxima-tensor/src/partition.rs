@@ -611,6 +611,70 @@ pub struct Hoisted {
     pub leaf: String,
 }
 
+impl Hoisted {
+    /// Gather canonical, whole-block rows into reusable storage. Returns false
+    /// for any other map or layout so the ordinary producer can evaluate it.
+    ///
+    /// # Errors
+    /// A selected block could not be decoded.
+    pub fn try_packed_rows(
+        &self,
+        symbols: &[u64],
+        indices: crate::cpu::QuantizedBlock<'_>,
+        table: crate::cpu::QuantizedBlock<'_>,
+        rows: &mut Vec<f32>,
+    ) -> Result<bool, TensorError> {
+        use crate::cpu::QuantizedBlock;
+        use crate::map::{AxisIndex, AxisTerm};
+        use proxima_numeric::DType;
+
+        let (QuantizedBlock::Int32(ids), QuantizedBlock::Packed { bytes, .. }) =
+            (indices, table) else { return Ok(false) };
+        let [Op::Input { dtype: DType::INT32, shape, .. },
+            Op::Input { shape: source, .. },
+            Op::Elementwise { dtype: DType::FLOAT32, body: ScalarOp::Identity, operands, .. }]
+            = self.producer.as_slice() else { return Ok(false) };
+        let [Extent::Static(height), Extent::Static(width)] = source.as_slice()
+            else { return Ok(false) };
+        let [(NodeId(1), IndexMap::Computed {
+            indices: NodeId(0), index_map, base, gathered_dim: 0,
+        })] = operands.as_slice() else { return Ok(false) };
+        let [lookup, column] = base.axes.as_slice() else { return Ok(false) };
+        let projection = |axis: &AxisIndex, position: usize| {
+            axis.offset == 0 && axis.len.is_none()
+                && axis.terms.as_slice() == [AxisTerm::projection(position as u16)]
+        };
+        if self.output != NodeId(2) || usize::from(base.iter_rank) != shape.len() + 1
+            || index_map.iter_rank != base.iter_rank || index_map.axes.len() != shape.len()
+            || *lookup != AxisIndex::default() || !projection(column, shape.len())
+            || !index_map.axes.iter().enumerate().all(|(i, axis)| projection(axis, i))
+        {
+            return Ok(false);
+        }
+        let count = shape.iter().try_fold(1usize, |count, extent| {
+            count.checked_mul(match extent {
+                Extent::Static(n) => *n as usize,
+                Extent::Symbolic(i) => usize::try_from(*symbols.get(*i as usize)?).ok()?,
+            })
+        });
+        let Some((block_bytes, elements)) = table.block_layout() else { return Ok(false) };
+        let width = *width as usize;
+        let Some(len) = ids.len().checked_mul(width) else { return Ok(false) };
+        if count != Some(ids.len()) || width == 0 || elements == 0 || !width.is_multiple_of(elements)
+            || (*height as usize).checked_mul(width / elements)
+                .and_then(|n| n.checked_mul(block_bytes)) != Some(bytes.len())
+            || ids.iter().any(|&id| id < 0 || id as u32 >= *height)
+        {
+            return Ok(false);
+        }
+        rows.resize(len, 0.0);
+        for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(width)) {
+            crate::cpu::dequantize_row(self.output, &table, id as usize, width, row)?;
+        }
+        Ok(true)
+    }
+}
+
 /// Rewrites `program` in place so `gather.table` is no longer a table but the
 /// already-gathered rows: the leaf becomes
 /// `Input { name: "{table}@rows", shape: indices_shape ++ table_shape[1..] }`
@@ -958,6 +1022,41 @@ mod tests {
     }
 
     #[test]
+    fn packed_rows_follow_symbolic_batches_of_integer_heads() {
+        use crate::cpu::{QuantizedBlock, evaluate_quantized_named};
+        use proxima_numeric::codec::Codec;
+        let (mut program, _) = gather_then_negate(4, 128, 6);
+        let Op::Input { shape, .. } = &mut program[0] else { panic!() };
+        *shape = vec![Extent::Symbolic(0), Extent::Static(2)];
+        let Op::Elementwise { operands, .. } = &mut program[2] else { panic!() };
+        let IndexMap::Computed { base, index_map, .. } = &mut operands[0].1 else { panic!() };
+        *index_map = map::projection(3, &[0, 1]);
+        *base = map::projection(3, &[2]);
+        base.axes.insert(0, map::AxisIndex::default());
+        program.pop();
+        let gather = row_gathers(&program)[0];
+        let hoisted = hoist_row_gather(&mut program, &gather).unwrap();
+        let codec = Codec::Iq4Nl;
+        let size = usize::from(codec.packed_bytes());
+        let mut bytes = vec![0; 4 * 128 / usize::from(codec.packed_elements()) * size];
+        for (i, block) in bytes.chunks_exact_mut(size).enumerate() {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2..].fill(i as u8);
+        }
+        let table = QuantizedBlock::Packed { codec, bytes: &bytes };
+        let mut scratch = Vec::new();
+        for batch in [3, 1, 2] {
+            let ids = QuantizedBlock::Int32(&[3, 2, 1, 3, 0, 1][..batch * 2]);
+            let symbols = [batch as u64];
+            let reference = evaluate_quantized_named(
+                &hoisted.producer, &symbols, &[("ids", ids), (TABLE_NAME, table)], &[hoisted.output],
+            ).unwrap();
+            assert!(hoisted.try_packed_rows(&symbols, ids, table, &mut scratch).unwrap());
+            assert_eq!(scratch.as_slice(), reference.get(hoisted.output).unwrap().0);
+        }
+    }
+
+    #[test]
     fn hoisted_rows_equal_device_gather_on_a_q6k_table() {
         use crate::cpu::{QuantizedBlock, evaluate_quantized_named};
         use proxima_gguf::quant::q6_k::{BLOCK_BYTES, QK_K, quantize};
@@ -997,6 +1096,22 @@ mod tests {
         )
         .expect("the producer evaluates on the host");
         let (rows, rows_shape) = produced.get(hoisted.output).expect("rows output");
+        let mut direct = Vec::new();
+        let exact_ids = QuantizedBlock::Int32(&[4, 0, 5]);
+        assert!(hoisted.try_packed_rows(&[], exact_ids, table_block, &mut direct).unwrap());
+        assert_eq!(direct.as_slice(), rows);
+        let allocation = direct.as_ptr();
+        assert!(hoisted.try_packed_rows(&[], exact_ids, table_block, &mut direct).unwrap());
+        assert_eq!(allocation, direct.as_ptr());
+        for invalid in [&[-1, 0, 5][..], &[6, 0, 5], &[0, 1]] {
+            assert!(!hoisted.try_packed_rows(&[], QuantizedBlock::Int32(invalid), table_block, &mut direct).unwrap());
+        }
+        assert!(!hoisted.try_packed_rows(&[], ids_block, table_block, &mut direct).unwrap());
+        let mut offset = hoisted.clone();
+        let Op::Elementwise { operands, .. } = &mut offset.producer[2] else { panic!() };
+        let IndexMap::Computed { base, .. } = &mut operands[0].1 else { panic!() };
+        base.axes[1].offset = 1;
+        assert!(!offset.try_packed_rows(&[], exact_ids, table_block, &mut direct).unwrap());
         assert_eq!(rows_shape, [u64::from(seq), u64::from(dim)]);
         let rows = rows.to_vec();
 
