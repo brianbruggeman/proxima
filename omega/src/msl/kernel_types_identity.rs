@@ -2028,6 +2028,7 @@ pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool
 /// other than `"1"`/`"decode"` keeps today's uniform-driven emit for every
 /// op. `"1"` and `"decode"` both admit baking; [`reduction_literal_decode_only`]
 /// narrows `"decode"` further to single-token ops -- see its own doc for why.
+#[cfg(test)]
 #[cfg(all(feature = "metal-reduction-literal", feature = "std"))]
 pub(super) fn reduction_literal_override() -> bool {
     let active = matches!(
@@ -2045,6 +2046,7 @@ pub(super) fn reduction_literal_override() -> bool {
 /// share, so this mode isolates the bake to the shape it was designed and
 /// measured against, while `"1"` keeps baking every admitted op (decode and
 /// prefill alike) for the original A/B comparison.
+#[cfg(test)]
 #[cfg(all(feature = "metal-reduction-literal", feature = "std"))]
 pub(super) fn reduction_literal_decode_only() -> bool {
     matches!(std::env::var("PROXIMA_REDUCTION_LITERAL"), Ok(value) if value.trim() == "decode")
@@ -2054,6 +2056,7 @@ pub(super) fn reduction_literal_decode_only() -> bool {
 /// process, matching the other `log_*_once` diagnostics. Gated on
 /// `instrument` alone -- the override itself stays `std`-only and fires
 /// regardless of `instrument`.
+#[cfg(test)]
 #[cfg(all(feature = "metal-reduction-literal", feature = "instrument"))]
 fn log_reduction_literal_once(active: bool) {
     static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -2068,6 +2071,7 @@ fn log_reduction_literal_once(active: bool) {
     });
 }
 
+#[cfg(test)]
 #[cfg(all(
     feature = "metal-reduction-literal",
     feature = "std",
@@ -2075,11 +2079,13 @@ fn log_reduction_literal_once(active: bool) {
 ))]
 fn log_reduction_literal_once(_active: bool) {}
 
+#[cfg(test)]
 #[cfg(not(all(feature = "metal-reduction-literal", feature = "std")))]
 pub(super) const fn reduction_literal_override() -> bool {
     false
 }
 
+#[cfg(test)]
 #[cfg(not(all(feature = "metal-reduction-literal", feature = "std")))]
 pub(super) const fn reduction_literal_decode_only() -> bool {
     false

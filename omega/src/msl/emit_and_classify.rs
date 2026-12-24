@@ -1845,16 +1845,40 @@ pub(super) fn fast_q6k_active(
 /// mode agree on this field exactly like every other axis
 /// [`metal_specialization`] computes. See [`MetalOnlyExtras::reduction_literal`]'s
 /// own doc for the invariant this maintains.
-fn reduction_literal_value(resolved: &BoundOp, output_axes: &[u16]) -> Option<u64> {
-    if !reduction_literal_override() {
-        return None;
-    }
+fn reduction_literal_value(
+    resolved: &BoundOp,
+    output_axes: &[u16],
+    mode: crate::ReductionLiteral,
+) -> Option<u64> {
     let block = resolved.packed_row_block.as_ref()?;
-    if reduction_literal_decode_only() && packed_row_block_token_total(block, &resolved.extents) > 1
-    {
-        return None;
-    }
-    Some(reduction_len(resolved, output_axes))
+    admits_literal(mode, || packed_row_block_token_total(block, &resolved.extents))
+        .then(|| reduction_len(resolved, output_axes))
+}
+
+// Cache identity and rendering must use the same plan-local setting, even
+// when a different plan in this process uses the ambient defaults.
+fn admits_literal(mode: crate::ReductionLiteral, tokens: impl FnOnce() -> u64) -> bool {
+    cfg!(feature = "metal-reduction-literal")
+        && match mode {
+            crate::ReductionLiteral::Off => false,
+            crate::ReductionLiteral::All => true,
+            crate::ReductionLiteral::DecodeOnly => tokens() <= 1,
+        }
+}
+
+#[cfg(all(test, feature = "metal-reduction-literal"))]
+#[test]
+fn reduction_literal_selection_uses_the_plan_under_conflicting_defaults() {
+    use crate::ReductionLiteral::{All, DecodeOnly, Off};
+    temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("1"), || {
+        assert!(!admits_literal(Off, || 1));
+        assert!(admits_literal(DecodeOnly, || 1));
+        assert!(!admits_literal(DecodeOnly, || 2));
+    });
+    temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("0"), || {
+        assert!(admits_literal(All, || 2));
+        assert!(admits_literal(DecodeOnly, || 1));
+    });
 }
 
 /// The one function that builds a Metal kernel's full specialization record —
@@ -1928,7 +1952,7 @@ pub(super) fn metal_specialization(
     });
     let reduction_literal = match &resolved.kind {
         BoundOpKind::Reduce { output_axes, .. } => {
-            reduction_literal_value(resolved, output_axes)
+            reduction_literal_value(resolved, output_axes, knobs.reduction_literal)
         }
         _ => None,
     };
