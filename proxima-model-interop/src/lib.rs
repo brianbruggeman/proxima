@@ -170,7 +170,7 @@ pub use bind::{
 };
 pub use bind::{ModelHparams, SlidingRope, architecture_from_metadata, gguf_tensor_as_f32};
 #[cfg(feature = "std")]
-pub use bind_leaves::bind_program_leaves;
+pub use bind_leaves::{BindPrediction, bind_program_leaves};
 #[cfg(feature = "std")]
 pub use model_weights::{LeasedWeights, ModelWeights};
 #[cfg(feature = "std")]

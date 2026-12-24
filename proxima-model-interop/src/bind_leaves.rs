@@ -56,6 +56,42 @@ use crate::prism_hadamard::{PrismHadamard, prism_hadamard_from_metadata};
 use crate::profiles::{BindingProfile, TensorAlias};
 use crate::serving::WeightPrecisionRule;
 
+/// Lower the declared next-token layer and bind its graph to the same
+/// checkpoint mapping and precision rules as the trunk. No device selection.
+pub struct BindPrediction<'a, 'file> {
+    pub header: &'a ParsedGguf,
+    pub trunk: &'a proxima_tensor::spec::ModelDescriptor,
+    pub precision: &'a [WeightPrecisionRule<'a>],
+    pub bytes: &'file [u8],
+}
+
+impl<'file> proxima_primitives::pipe::Pipe for BindPrediction<'_, 'file> {
+    type In = ();
+    type Out = (proxima_tensor::spec::ForwardProgram, BoundWeights<'file>);
+    type Err = InteropError;
+
+    async fn call(&self, (): ()) -> Result<Self::Out, Self::Err> {
+        if !matches!(draft_layer_range(self.header, self.trunk.block_count),
+            Some((start, end)) if end - start == 1)
+        {
+            return Err(InteropError::InvalidRecurrentConfig {
+                reason: "prediction requires one declared layer after the trunk",
+            });
+        }
+        let mut draft = proxima_tensor::spec::prediction_forward(self.trunk)?;
+        let family = metadata_str(self.header, "general.architecture")?;
+        let weights = bind_program_leaves(
+            self.header,
+            self.bytes,
+            &draft.program,
+            &crate::profiles::binding_profile(family)?,
+            self.precision,
+        )?;
+        crate::retarget_recoded_leaves(&mut draft.program, &weights);
+        Ok((draft, weights))
+    }
+}
+
 /// How the program reads a leaf, decided from the ops that consume it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Role {
@@ -1016,6 +1052,150 @@ mod tests {
     use crate::Codec;
     use crate::profiles::binding_profile;
     use crate::test_support::parsed_header_with_extra_tensors;
+
+    #[test]
+    #[ignore = "requires PROXIMA_SERVING_MODEL_PATH with a declared prediction layer"]
+    fn prediction_binds_the_mapped_checkpoint() {
+        use proxima_primitives::pipe::Pipe;
+        let path = std::env::var_os("PROXIMA_SERVING_MODEL_PATH").expect("model path");
+        #[cfg(unix)]
+        let split = std::env::var_os("PROXIMA_GGUF_SHARDS")
+            .map(|rest| crate::test_support::split::open(&path, &rest).expect("shard mapping"));
+        #[cfg(not(unix))]
+        let split: Option<(memmap2::Mmap, ParsedGguf)> = None;
+        let single;
+        let (bytes, header) = if let Some((ref mapping, header)) = split {
+            (&mapping[..], header)
+        } else {
+            single = crate::CheckpointMapping::open_file(path.as_ref()).expect("mapping");
+            (single.bytes(), parse_complete(single.bytes()).expect("header"))
+        };
+        let trunk = crate::header_descriptor(&header, crate::KvLayout::Full).expect("trunk");
+        let stage = BindPrediction {
+            header: &header,
+            trunk: &trunk,
+            precision: &[],
+            bytes,
+        };
+        let (draft, weights) =
+            proxima_primitives::driver::block_on(stage.call(())).expect("bind draft");
+        let bound = weights.names();
+        for op in &draft.program {
+            if let Op::Input {
+                name: Some(name), ..
+            } = op
+                && name.as_bytes().ends_with(b".weight")
+            {
+                assert!(bound.contains(name.as_str()), "missing {name}");
+            }
+        }
+        assert_eq!(draft.layer_roots.len(), 1);
+        assert!(bound.contains("output.weight"));
+        assert!(bound.contains("token_embd.weight"));
+        eprintln!(
+            "prediction weights={} nodes={}",
+            bound.len(),
+            draft.program.len()
+        );
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            let symbols = crate::lowering::symbols::reserved(1, 1);
+            let config = crate::ServingConfig {
+                gpu_layers: crate::GPU_LAYERS_ALL,
+                ..Default::default()
+            };
+            let model = crate::LoadedModel::load_with_serving(&header, bytes, &config)
+                .expect("load trunk");
+            let residual = model
+                .moe_layer_diagnostics()
+                .last()
+                .expect("trunk layer")
+                .stream_residual;
+            let steps = model
+                .forward_cached_node_values_on_backend(
+                    "1",
+                    &[model.logits_root(), residual],
+                    &config,
+                )
+                .expect("run trunk");
+            let rows = steps.last().expect("trunk step");
+            let next = rows[0]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .expect("sample")
+                .0;
+            let ids = [i32::try_from(next).expect("token")];
+            let family = metadata_str(&header, "general.architecture").expect("family");
+            let eps = crate::metadata_f32_optional(
+                &header,
+                &format!("{family}.attention.layer_norm_rms_epsilon"),
+                f32::NAN,
+            );
+            assert!(eps.is_finite());
+            let mut runtime = crate::generate::BackendRuntime::new(&config);
+            assert!(runtime.uses_gpu());
+            let mut planes = Vec::new();
+            for op in &draft.program {
+                let Op::Input {
+                    name: Some(name),
+                    shape,
+                    ..
+                } = op
+                else {
+                    continue;
+                };
+                if bound.contains(name.as_str()) || name.as_bytes() == b"ids" {
+                    continue;
+                }
+                let size = proxima_tensor::shape::resolve_leaf_shape(shape, &symbols)
+                    .expect("input shape")
+                    .iter()
+                    .product::<u64>() as usize;
+                let value = match name.as_bytes() {
+                    b"prediction_hidden" => {
+                        assert_eq!(rows[1].len(), size);
+                        continue;
+                    }
+                    b"rope_cos" => 1.0,
+                    b"eps" => eps,
+                    b"cached_len" | b"lm_head_row" | b"rope_sin" => 0.0,
+                    n if n.starts_with(b"kv_cache.") => 0.0,
+                    _ => panic!("unexpected input {name}"),
+                };
+                planes.push((name.as_str(), alloc::vec![value; size]));
+            }
+            let mut inputs = weights
+                .iter_blocks()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("weights");
+            inputs.push(("ids", QuantizedBlock::Int32(&ids)));
+            inputs.push(("prediction_hidden", QuantizedBlock::Float32(&rows[1])));
+            inputs.extend(
+                planes
+                    .iter()
+                    .map(|(name, data)| (*name, QuantizedBlock::Float32(data))),
+            );
+            let result = runtime
+                .evaluate_segment(
+                    &draft.program,
+                    &symbols,
+                    &inputs,
+                    &[draft.logits],
+                    &bound,
+                    None,
+                )
+                .expect("prediction graph runs on device");
+            let (scores, _) = result.get(draft.logits).expect("logits");
+            assert_eq!(scores.len(), trunk.vocab as usize);
+            assert!(scores.iter().all(|x| x.is_finite()));
+            assert!(scores.windows(2).any(|pair| pair[0] != pair[1]));
+            eprintln!(
+                "VERIFY-PASS: mapped prediction layer produced {} finite, nonconstant Metal logits",
+                scores.len()
+            );
+        }
+    }
 
     fn dims(values: &[u64]) -> ArrayVec<u64, { proxima_gguf::tensor::MAX_DIMS }> {
         values.iter().copied().collect()

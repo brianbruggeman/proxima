@@ -497,3 +497,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(unix)]
+pub(crate) mod split;
