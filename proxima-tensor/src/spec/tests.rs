@@ -26860,3 +26860,45 @@ mod cached_attention_bodies {
         );
     }
 }
+#[proxima::test]
+async fn gdn_native_heads_contract_in_checkpoint_order() {
+    let mut p = Vec::new();
+    let mut leaf = |name: &str, axes: &[u32]| {
+        input_leaf(
+            &mut p,
+            DType::FLOAT32,
+            axes.iter().copied().map(Extent::Static).collect(),
+            name,
+        )
+    };
+    let tail = GdnSequenceTail {
+        x: leaf("x", &[1, 1]),
+        delta_out: leaf("delta", &[1, 2, 2, 2]),
+        z: leaf("z", &[1, 2, 2, 2]),
+        head_eps: leaf("eps", &[2, 2]),
+        norm_weight: leaf("norm", &[2]),
+        out_weight: leaf("w", &[8, 1]),
+        inv_head_v_dim: count_constant(&mut p, 2),
+        head_v_dim: 2,
+        kv_heads: 2,
+        group: 2,
+    };
+    let out = short_conv_delta_net::sequence_tail_layout(&mut p, tail, true, false, None)
+        .expect("native head layout")
+        .output;
+    let result = crate::cpu::evaluate_named(
+        &p,
+        &[],
+        &[
+            ("x", &[0.]),
+            ("delta", &[1.; 8]),
+            ("z", &[1., 2., 3., 4., 5., 6., 7., 8.]),
+            ("eps", &[0.; 4]),
+            ("norm", &[1.; 2]),
+            ("w", &[0., 0., 1., 0., 0., 0., 0., 0.]),
+        ],
+        &[out],
+    )
+    .expect("execute");
+    assert_eq!(result.get(out).expect("output").0, &[3.]);
+}

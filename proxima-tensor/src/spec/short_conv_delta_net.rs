@@ -2041,6 +2041,16 @@ pub fn append_delta_net_sequence_tail_projected(
     ssm_out_head_major: bool,
     fold: Option<&HadamardFold>,
 ) -> Result<GdnSequenceTailTaps, TensorError> {
+    sequence_tail_layout(program, tail, ssm_out_head_major, true, fold)
+}
+
+pub(super) fn sequence_tail_layout(
+    program: &mut Vec<Op>,
+    tail: GdnSequenceTail,
+    ssm_out_head_major: bool,
+    v_head_reordered: bool,
+    fold: Option<&HadamardFold>,
+) -> Result<GdnSequenceTailTaps, TensorError> {
     let mean_square = mean_of_squares(
         program,
         tail.delta_out,
@@ -2080,11 +2090,20 @@ pub fn append_delta_net_sequence_tail_projected(
         ScalarOp::Multiply,
         &[(normed, "sjug->sjug"), (tail.norm_weight, "j->sjug")],
     )?;
+    // Reduce along the physical row in storage order so packed projections
+    // can read contiguous groups in either head layout.
+    let native = fold.is_none() && ssm_out_head_major && !v_head_reordered;
     let gated = elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Multiply,
-        &[(normed_gamma, "sjug->sguj"), (tail.z, "sugj->sguj")],
+        &[
+            (
+                normed_gamma,
+                if native { "sjug->sugj" } else { "sjug->sguj" },
+            ),
+            (tail.z, if native { "sugj->sugj" } else { "sugj->sguj" }),
+        ],
     )?;
     let projected = match fold {
         Some(fold) => {
@@ -2107,7 +2126,13 @@ pub fn append_delta_net_sequence_tail_projected(
             fold.project_folded(program, rotated, tail.out_weight, "s", "d")?
         }
         None => {
-            let out_weight_map = if ssm_out_head_major {
+            let out_weight_map = if ssm_out_head_major && !v_head_reordered {
+                alloc::format!(
+                    "{}*u+{}*g+j,d->ugjd",
+                    tail.group * tail.head_v_dim,
+                    tail.head_v_dim
+                )
+            } else if ssm_out_head_major {
                 alloc::format!(
                     "{}*g+{}*u+j,d->ugjd",
                     tail.kv_heads * tail.head_v_dim,
@@ -2145,7 +2170,13 @@ pub fn append_delta_net_sequence_tail_projected(
                 program,
                 DType::FLOAT32,
                 ScalarOp::Multiply,
-                &[(gated, "sguj->sgujd"), (out_weight_split, "ugjd->sgujd")],
+                &[
+                    (gated, if native { "sugj->sugjd" } else { "sguj->sgujd" }),
+                    (
+                        out_weight_split,
+                        if native { "ugjd->sugjd" } else { "ugjd->sgujd" },
+                    ),
+                ],
             )?;
             reduce(
                 program,
@@ -2153,8 +2184,12 @@ pub fn append_delta_net_sequence_tail_projected(
                 ScalarOp::Add,
                 ReduceInit::Zero,
                 product,
-                "sgujd->sgujd",
-                "sd->sgujd",
+                if native {
+                    "sugjd->sugjd"
+                } else {
+                    "sgujd->sgujd"
+                },
+                if native { "sd->sugjd" } else { "sd->sgujd" },
             )?
         }
     };
@@ -3013,7 +3048,7 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
         // sans-IO executor supplies its caller-owned `[s,j,u,g]` scan
         // output as `delta_out`") -- this recurrence is exactly that
         // caller.
-        let tail = append_delta_net_sequence_tail_projected(
+        let tail = sequence_tail_layout(
             program,
             GdnSequenceTail {
                 x,
@@ -3028,6 +3063,7 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
                 group,
             },
             ssm_out_head_major,
+            v_head_reordered,
             fold,
         )?;
 
@@ -3172,17 +3208,24 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
             ScalarOp::Multiply,
             &[(normed_out, "jug->jug"), (ssm_norm_weight, "j->jug")],
         )?;
-        let gated_out_map = if v_head_reordered {
+        let native = fold.is_none() && ssm_out_head_major && !v_head_reordered;
+        let gated_out_map = if native {
+            "jug->ugj"
+        } else if v_head_reordered {
             "jug->guj"
         } else {
             "jug->jug"
         };
-        let gated_gate_map = if v_head_reordered {
+        let gated_gate_map = if native {
+            "ugj->ugj"
+        } else if v_head_reordered {
             "ugj->guj"
         } else {
             "ugj->jug"
         };
-        let gated_product_map = if v_head_reordered {
+        let gated_product_map = if native {
+            "ugj->ugjd"
+        } else if v_head_reordered {
             "guj->gujd"
         } else {
             "jug->gujd"
@@ -3222,7 +3265,9 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
                 fold.project_folded(program, rotated, ssm_out, "", "d")?
             }
             None => {
-                let out_weight_split_map = if ssm_out_head_major {
+                let out_weight_split_map = if ssm_out_head_major && !v_head_reordered {
+                    alloc::format!("{}*u+{head_v_dim}*g+j,d->ugjd", group * head_v_dim)
+                } else if ssm_out_head_major {
                     alloc::format!("{}*g+{head_v_dim}*u+j,d->ugjd", kv_heads * head_v_dim)
                 } else {
                     alloc::format!("{}*j+{group}*u+g,d->ugjd", kv_heads * group)
@@ -3242,7 +3287,10 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
                     ScalarOp::Multiply,
                     &[
                         (gated_out, gated_product_map),
-                        (ssm_out_split, "ugjd->gujd"),
+                        (
+                            ssm_out_split,
+                            if native { "ugjd->ugjd" } else { "ugjd->gujd" },
+                        ),
                     ],
                 )?;
                 reduce(
@@ -3251,8 +3299,8 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
                     ScalarOp::Add,
                     ReduceInit::Zero,
                     cur_product,
-                    "gujd->gujd",
-                    "d->gujd",
+                    if native { "ugjd->ugjd" } else { "gujd->gujd" },
+                    if native { "d->ugjd" } else { "d->gujd" },
                 )?
             }
         };
