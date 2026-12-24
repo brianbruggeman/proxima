@@ -1933,22 +1933,38 @@ pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
     super::matmul_form::FLAT_BLOCK_COUNT_MARKER,
 ];
 
-/// `cond ? a : (cond ? b : ...)` over `values`, picked by `lane`: the
-/// register-resident way to give each lane its own entry of a short array,
-/// where a private array indexed by `lane` is not.
-fn lane_select_expression(values: &[String]) -> String {
-    let last = values.len() - 1;
-    values
-        .iter()
-        .enumerate()
-        .rev()
-        .fold(String::new(), |tail, (index, value)| {
-            if index == last {
-                value.clone()
-            } else {
-                format!("(lane == {index}u ? {value} : {tail})")
-            }
-        })
+/// Stream each register selection once into the kernel source.
+fn push_lane_select(source: &mut String, rows: usize, emit: impl Fn(&mut String, usize)) {
+    use core::fmt::Write as _;
+    for row in 0..rows {
+        if row != 0 {
+            source.push_str(" : ");
+        }
+        if row + 1 < rows {
+            let _ = write!(source, "(lane == {row}u ? ");
+        }
+        emit(source, row);
+    }
+    for _ in 1..rows {
+        source.push(')');
+    }
+}
+
+#[test]
+fn lane_selection_preserves_order_and_uses_the_reserved_output() {
+    use core::fmt::Write as _;
+    for (rows, expected) in [
+        (1, "r0"),
+        (3, "(lane == 0u ? r0 : (lane == 1u ? r1 : r2))"),
+    ] {
+        let mut source = String::with_capacity(expected.len());
+        let capacity = source.capacity();
+        push_lane_select(&mut source, rows, |out, row| {
+            let _ = write!(out, "r{row}");
+        });
+        assert_eq!(source, expected);
+        assert_eq!(source.capacity(), capacity);
+    }
 }
 
 /// The row-blocked packed path's write tail when a fused epilogue follows the
@@ -1979,11 +1995,12 @@ fn push_packed_row_lane_parallel_tail(
         ));
     }
     source.push_str(&format!("    if (lane < {rows}u) {{\n"));
-    let reduced_rows: Vec<String> = (0..rows).map(|row| format!("reduced_row{row}")).collect();
-    source.push_str(&format!(
-        "        {element_type} reduced = {};\n",
-        lane_select_expression(&reduced_rows)
-    ));
+    use core::fmt::Write as _;
+    let _ = write!(source, "        {element_type} reduced = ");
+    push_lane_select(source, rows, |out, row| {
+        let _ = write!(out, "reduced_row{row}");
+    });
+    source.push_str(";\n");
     source.push_str("        long flat = group_first + (long)lane;\n");
     source.push_str("        if (flat < u.output_total) {\n");
     if let Some(axis) = direct_axis {
@@ -2011,13 +2028,11 @@ fn push_packed_row_lane_parallel_tail(
     }
     source.push_str(&format!("            long lane_coord[{rank_len}];\n"));
     for dim in 0..rank {
-        let coords: Vec<String> = (0..rows)
-            .map(|row| format!("coord_q_cache[{row}][{dim}]"))
-            .collect();
-        source.push_str(&format!(
-            "            lane_coord[{dim}] = {};\n",
-            lane_select_expression(&coords)
-        ));
+        let _ = write!(source, "            lane_coord[{dim}] = ");
+        push_lane_select(source, rows, |out, row| {
+            let _ = write!(out, "coord_q_cache[{row}][{dim}]");
+        });
+        source.push_str(";\n");
     }
     source.push_str("            long out_offset = u.out_base;\n");
     for dim in 0..rank {
