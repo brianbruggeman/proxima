@@ -8,11 +8,16 @@ pub(super) fn requested(config: &ServingConfig<'_>) -> bool {
         .contains(crate::SpeculativeType::DraftMtp)
 }
 
+pub(super) fn paired(settings: &crate::SpeculativeConfig<'_>) -> bool {
+    settings.mtp_pair && settings.n_max > 1
+}
+
 fn invalid(reason: &'static str) -> InteropError {
     InteropError::InvalidRecurrentConfig { reason }
 }
 
 pub(super) struct Head<'file> {
+    pub(super) verification: PreparedVerification,
     graph: ForwardProgram,
     hash: u64,
     pick: (NodeId, NodeId),
@@ -27,6 +32,7 @@ impl<'file> Head<'file> {
         header: &ParsedGguf,
         bytes: &'file [u8],
         trunk: &ModelDescriptor,
+        config: &ServingConfig<'_>,
         precision: &[crate::serving::WeightPrecisionRule<'_>],
     ) -> Result<Self, InteropError> {
         let bind = crate::BindPrediction {
@@ -66,7 +72,12 @@ impl<'file> Head<'file> {
             .ok_or_else(|| invalid("missing prediction streams"))?
             .streams as usize
             * trunk.embedding as usize;
+        // One sampled token and one learned proposal, plus an optional
+        // continuation. The same graph verifies learned and byte proposals.
+        let proposals = 1 + usize::from(paired(&config.speculative));
+        let verification = PreparedVerification::compile(trunk, 1 + proposals)?;
         Ok(Self {
+            verification,
             graph,
             hash,
             pick,

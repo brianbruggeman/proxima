@@ -32,13 +32,42 @@ use crate::host_rows::HostRewrite;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use proxima_core::ProximaError;
 
-type VerificationGraph = (ForwardProgram, u64);
+pub(super) type VerificationGraph = (ForwardProgram, u64);
 
-/// Request-local width lookup. A miss builds and hashes the graph once.
-/// Both paths borrow the entry directly through the end of the step.
+/// A model owns the configured verification width. Short tails and other
+/// draft sources can still select different widths within a request.
+pub(super) struct PreparedVerification {
+    width: usize,
+    graph: VerificationGraph,
+}
+
+impl PreparedVerification {
+    pub(super) fn compile(
+        descriptor: &ModelDescriptor,
+        width: usize,
+    ) -> Result<Self, InteropError> {
+        let verify = u32::try_from(width)
+            .ok()
+            .and_then(|width| descriptor.verify_at_width(width))
+            .ok_or_else(|| {
+                InteropError::UnsupportedServingConfig(alloc::format!(
+                    "the recurrent descriptor stopped arming verify at width {}",
+                    width
+                ))
+            })?;
+        let forward = build_forward(&verify)?;
+        let hash = program_hash(&forward.program);
+        Ok(Self {
+            width,
+            graph: (forward, hash),
+        })
+    }
+}
+
 struct VerifyWidth<'a> {
     descriptor: &'a ModelDescriptor,
     width: usize,
+    prepared: Option<&'a PreparedVerification>,
 }
 
 impl<'a> Pipe for VerifyWidth<'a> {
@@ -48,23 +77,52 @@ impl<'a> Pipe for VerifyWidth<'a> {
 
     async fn call(&self, graphs: Self::In) -> Result<Self::Out, Self::Err> {
         use alloc::collections::btree_map::Entry;
+        if let Some(prepared) = self.prepared.filter(|p| p.width == self.width) {
+            return Ok(&prepared.graph);
+        }
         match graphs.entry(self.width) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let verify = u32::try_from(self.width)
-                    .ok()
-                    .and_then(|width| self.descriptor.verify_at_width(width))
-                    .ok_or_else(|| {
-                        InteropError::UnsupportedServingConfig(alloc::format!(
-                            "the recurrent descriptor stopped arming verify at width {}",
-                            self.width
-                        ))
-                    })?;
-                let forward = build_forward(&verify)?;
-                let hash = program_hash(&forward.program);
-                Ok(entry.insert((forward, hash)))
+                let compiled = PreparedVerification::compile(self.descriptor, self.width)?;
+                Ok(entry.insert(compiled.graph))
             }
         }
+    }
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn prepared_verification_borrows_across_requests_and_builds_only_short_tails() {
+    use super::recurrent_checkpoint_fixture::recurrent_checkpoint;
+    use crate::lowering::{KvLayout, header_descriptor};
+    use proxima_primitives::driver::block_on;
+
+    let bytes = recurrent_checkpoint(true);
+    let parsed = proxima_gguf::pipe::parse_complete(&bytes).expect("valid recurrent checkpoint");
+    let mut descriptor = header_descriptor(&parsed, KvLayout::Full).expect("recurrent descriptor");
+    descriptor.speculative_verify = true;
+    let prepared =
+        PreparedVerification::compile(&descriptor, 3).expect("prepared full verification");
+    for _ in 0..2 {
+        let mut graphs = BTreeMap::new();
+        let lookup = |width| VerifyWidth {
+            descriptor: &descriptor,
+            width,
+            prepared: Some(&prepared),
+        };
+        let full = block_on(lookup(3).call(&mut graphs)).expect("full lookup");
+        assert!(core::ptr::eq(full, &prepared.graph));
+        assert!(graphs.is_empty());
+        let tail = block_on(lookup(2).call(&mut graphs)).expect("short tail lookup");
+        assert_ne!(tail.1, prepared.graph.1);
+        let tail_hash = tail.1;
+        assert_eq!(
+            block_on(lookup(2).call(&mut graphs))
+                .expect("cached tail lookup")
+                .1,
+            tail_hash
+        );
+        assert_eq!(graphs.len(), 1);
     }
 }
 
@@ -3599,8 +3657,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             && let Some(session) = prediction.as_mut()
                         {
                             let settings = &serving_config.speculative;
-                            let pair = settings.mtp_pair
-                                && settings.n_max > 1
+                            let pair = prediction::paired(settings)
                                 && step_draft_limit.min(history_limit) > 1;
                             let mut proposal = prediction::Proposal {
                                 pass: if pair {
@@ -3653,6 +3710,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     let lookup = VerifyWidth {
                         descriptor,
                         width: verify_width,
+                        prepared: self.prediction.as_ref().map(|head| &head.verification),
                     };
                     Some(lookup.call(&mut recurrent_verify_programs).await?)
                 } else {

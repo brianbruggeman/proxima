@@ -3077,21 +3077,23 @@ impl<'file> LoadedModel<'file> {
         };
         let recurrent_speculative_verify =
             source.recurrent_speculative_verify(parsed, kv_layout, descriptor)?;
-        let prediction = if serving_config.is_some_and(prediction::requested) {
-            let trunk = recurrent_speculative_verify.as_ref().ok_or(
-                InteropError::InvalidRecurrentConfig {
-                    reason: "prediction requires a recurrent verifier",
-                },
-            )?;
-            Some(prediction::Head::load(
-                parsed,
-                file_bytes,
-                trunk,
-                weight_precision,
-            )?)
-        } else {
-            None
-        };
+        let prediction =
+            if let Some(config) = serving_config.filter(|config| prediction::requested(config)) {
+                let trunk = recurrent_speculative_verify.as_ref().ok_or(
+                    InteropError::InvalidRecurrentConfig {
+                        reason: "prediction requires a recurrent verifier",
+                    },
+                )?;
+                Some(prediction::Head::load(
+                    parsed,
+                    file_bytes,
+                    trunk,
+                    config,
+                    weight_precision,
+                )?)
+            } else {
+                None
+            };
         let checkpoint_bytes = source.checkpoint_bytes(file_bytes);
         let vocab = match vocab {
             Some(vocab) => vocab,
