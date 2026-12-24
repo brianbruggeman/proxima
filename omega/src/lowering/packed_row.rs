@@ -15,8 +15,7 @@ use super::token_split::{
     axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
 };
 use super::{
-    Codec, gather_count, gather_slots, is_plain_product_reduce, legacy_super_block_arm,
-    lone_packed_weight,
+    Codec, gather_count, is_plain_product_reduce, legacy_super_block_arm, lone_packed_weight,
 };
 use crate::error::EmitError;
 
@@ -267,7 +266,7 @@ pub(crate) fn packed_row_header_hoist(op: &BoundOp, executes: &Executes) -> bool
     if !matches!(op.dtype, DType::Layout(_)) || !activation_buffer_is_word(op.dtype, executes) {
         return false;
     }
-    if gather_slots(op)[block.weight].is_some() {
+    if op.operands()[block.weight].2.is_some() {
         return false;
     }
     if op

@@ -124,6 +124,18 @@ pub fn gather_count(resolved: &BoundOp) -> usize {
     gathered_operand_count(resolved)
 }
 
+/// Resolve one gather binding without materializing the entire slot table.
+pub(crate) fn gather_slot(resolved: &BoundOp, index: usize) -> Option<usize> {
+    let operands = resolved.operands();
+    operands.get(index)?.2.as_ref()?;
+    Some(
+        operands[..index]
+            .iter()
+            .filter(|operand| operand.2.is_some())
+            .count(),
+    )
+}
+
 /// For each operand, `Some(slot)` if it gathers: `slot` is its position
 /// among only the gathered operands, matching the order [`dispatch_bindings`]
 /// appends `Indices` buffers and the order the `Uniforms` gather arrays are
@@ -1299,7 +1311,7 @@ fn contraction_tile_for(
         let (grouped_weight, _, _) = weight_slot(*first, *second)?;
         product_contraction(op, grouped_weight)?;
         op.operands().get(grouped_weight)?.2.as_ref()?;
-        gather_slots(op).get(grouped_weight).copied().flatten()?;
+        gather_slot(op, grouped_weight)?;
     }
     let (weight, codec, prequantized, plain_weight) = match weight_slot(*first, *second) {
         Some((weight, codec, prequantized)) => (weight, codec, prequantized, false),
@@ -1503,28 +1515,28 @@ fn activation_follows_gather(
     })
 }
 
-fn lean_gather_admits(
+/// A single packed gather may move outside the fold if its index is constant
+/// along every reduction axis. Stop at the second gather.
+pub(crate) fn lean_gather_admits<const RUN: u16>(
     resolved: &BoundOp,
-    weight_only: &[Option<Codec>],
+    codecs: &[Option<Codec>],
     output_axes: &[u16],
 ) -> bool {
-    let gathered: Vec<usize> = gather_slots(resolved)
-        .into_iter()
+    let mut gathered = resolved
+        .operands()
+        .iter()
         .enumerate()
-        .filter_map(|(index, slot)| slot.map(|_| index))
-        .collect();
-    match gathered.as_slice() {
-        [] => true,
-        [index] => {
-            weight_only
-                .get(*index)
-                .copied()
-                .flatten()
-                .is_some_and(|format| run_admits(&format, GATHER_RUN_ELEMENTS))
-                && gather_is_reduction_invariant(resolved, output_axes)
-        }
-        _ => false,
-    }
+        .filter_map(|(index, operand)| operand.2.as_ref().map(|_| index));
+    let Some(index) = gathered.next() else {
+        return true;
+    };
+    gathered.next().is_none()
+        && codecs
+            .get(index)
+            .copied()
+            .flatten()
+            .is_some_and(|format| run_admits(&format, RUN))
+        && gather_is_reduction_invariant(resolved, output_axes)
 }
 
 /// The packed int8 staged matvec's schedule for `op`, when the op, the numeric policy and the
@@ -1618,11 +1630,11 @@ fn staged_matvec_schedule(
         .iter()
         .map(|axis| op.extents[usize::from(*axis)])
         .product();
-    let gather = gather_slots(op).get(weight_slot).copied().flatten();
+    let gather = gather_slot(op, weight_slot);
     let gather_served = if gather_count(op) == 0 {
         true
     } else {
-        gather.is_some() && lean_gather_admits(op, &weight_only, output_axes)
+        gather.is_some() && lean_gather_admits::<GATHER_RUN_ELEMENTS>(op, &weight_only, output_axes)
     };
     let flat_rows = weight_only
         .iter()
@@ -3588,6 +3600,16 @@ pub(crate) mod tests {
             assert!(bound.operand_formats().any(|format| format.is_some()));
             assert_eq!(bound.reduce_unroll, None);
             assert_eq!(bound.reduce_epilogue_unroll, Some(8));
+        }
+
+        #[test]
+        fn gather_binding_matches_dispatch_order() {
+            let op = gathered_matmul_op(8, 16, 2048, 4096);
+            let slots = crate::lowering::gather_slots(&op);
+            for (index, slot) in slots.iter().enumerate() {
+                assert_eq!(crate::lowering::gather_slot(&op, index), *slot);
+            }
+            assert_eq!(crate::lowering::gather_slot(&op, slots.len()), None);
         }
 
         #[test]

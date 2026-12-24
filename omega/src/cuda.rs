@@ -84,7 +84,7 @@ use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
 use crate::lowering::{
     Binding, Codec, OperandDtypes, dispatch_bindings, flat_packed_rows, gather_count,
-    gather_is_reduction_invariant, gather_slots, lower, operand_dtype, program_operand_dtypes,
+    gather_slots, lower, operand_dtype, program_operand_dtypes,
     reduction_dims,
 };
 use crate::render::{self, Dialect, HardwareScalar, hardware_facts};
@@ -2957,19 +2957,7 @@ fn lean_gather_admissible(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bo
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return false;
     };
-    let gathered: Vec<usize> = gather_slots(resolved)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, slot)| slot.map(|_| index))
-        .collect();
-    match gathered.as_slice() {
-        [] => true,
-        [index] => {
-            chunk_slots(quantized).iter().any(|(slot, _)| slot == index)
-                && gather_is_reduction_invariant(resolved, output_axes)
-        }
-        _ => false,
-    }
+    crate::lowering::lean_gather_admits::<CHUNK_RUN>(resolved, quantized, output_axes)
 }
 
 /// Whether the cooperative body emits the lean loop over a gathered operand; the

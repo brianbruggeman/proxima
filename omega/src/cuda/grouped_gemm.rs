@@ -14,7 +14,7 @@ use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, unit_batched_product
 
 use super::mma_gemm::{GEMM_THREADS, MmaGemm, gemm_from_tile, gemm_tiles};
 use super::target::Target;
-use super::{CudaGridSpec, CudaKernel, EmitError, gather_slots};
+use super::{CudaGridSpec, CudaKernel, EmitError};
 use crate::backend::cuda::dialect::{Cuda, push_gather_fault_check};
 use crate::lowering::Binding;
 use crate::render::Dialect;
@@ -71,7 +71,7 @@ pub(super) fn grouped_from_tile(
     else {
         return Err(not_spelled());
     };
-    let Some(slot) = gather_slots(resolved).get(weight).copied().flatten() else {
+    let Some(slot) = crate::lowering::gather_slot(resolved, weight) else {
         return Err(not_spelled());
     };
     Ok(Some(GroupedGemm {

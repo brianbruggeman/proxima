@@ -657,7 +657,7 @@ pub(crate) fn splice_round_batched_reduce_base_table(
         .operands()
         .iter()
         .position(|(_, _, lookup, _)| lookup.is_some())
-        .and_then(|index| gather_slots(&round_zero)[index])
+        .and_then(|index| crate::lowering::gather_slot(&round_zero, index))
         .ok_or(EmitError::RenderKindMismatch {
             node: resolved.node,
             expected: "a round-batched reduce with a gathered stack operand",
@@ -1531,7 +1531,7 @@ fn multi_row_generic_arm_current<'a>(
     if quantized[block.other].is_some() {
         return None;
     }
-    if gather_slots(resolved)[block.weight].is_some() {
+    if resolved.operands()[block.weight].2.is_some() {
         return None;
     }
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
@@ -1784,7 +1784,7 @@ pub(super) fn fast_q4_0_admitted(
         return false;
     };
     !expert_source_mode
-        && gather_slots(resolved)[block.weight].is_none()
+        && resolved.operands()[block.weight].2.is_none()
         && block.codec == Codec::Q4_0
         && element_type == "float"
         && quantized[block.weight] == Some(Codec::Q4_0)
@@ -1807,7 +1807,7 @@ pub(super) fn fast_q6k_active(
 ) -> bool {
     cfg!(feature = "metal")
         && !expert_source_mode
-        && gather_slots(resolved)[block.weight].is_none()
+        && resolved.operands()[block.weight].2.is_none()
         && block.codec == Codec::Q6K
         && resolved.dtype == DType::FLOAT32
         && quantized[block.weight] == Some(Codec::Q6K)
@@ -2972,7 +2972,8 @@ fn lowered_expert_gather(
     if gather_count(resolved) == 0 {
         return Ok(None);
     }
-    let slot = gather_slots(resolved)[weight].ok_or(TiledGemmRejection::NotLowered)?;
+    let slot =
+        crate::lowering::gather_slot(resolved, weight).ok_or(TiledGemmRejection::NotLowered)?;
     Ok(Some(ExpertGather {
         slot,
         route_flat: true,

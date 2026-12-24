@@ -12,7 +12,7 @@ use super::target::Target;
 use super::int8_gemm::{activation_block_offset, activation_code_offset, activation_code_words, activation_scale_offset};
 use super::{
     CudaGridSpec, CudaKernel, EmitError, STAGED_GATHER_TOKEN, STAGED_SLOT_ACTIVATION_TOKEN,
-    WARP_SIZE, gather_slots, reduction_dims,
+    WARP_SIZE, reduction_dims,
 };
 use crate::backend::cuda::dialect::{Cuda, push_gather_fault_check};
 use crate::lowering::{Binding, reduced_run_is_contiguous};
@@ -90,7 +90,7 @@ pub(super) fn staged_matvec_text_token(resolved: &BoundOp) -> Option<String> {
         (false, false) => "g",
         (false, true) => "",
     };
-    let gathered = match gather_slots(resolved).get(operands.weight).copied().flatten() {
+    let gathered = match crate::lowering::gather_slot(resolved, operands.weight) {
         Some(_) => STAGED_GATHER_TOKEN,
         None => "",
     };
@@ -144,7 +144,7 @@ impl StagedMatvec {
             .ok_or(unspelled("staged_matvec_reduction_not_lowered"))?;
         Ok(Some(StagedMatvec {
             weight_slot: operands.weight,
-            gather: gather_slots(resolved).get(operands.weight).copied().flatten(),
+            gather: crate::lowering::gather_slot(resolved, operands.weight),
             activation_per_slot: resolved.staged_matvec_per_gather_slot,
             activation_slot: operands.activation,
             contiguous_activation: reduced_run_is_contiguous(

@@ -758,8 +758,8 @@ pub(super) fn push_packed_row_multi_row_body(
     let init_expr = fold_init_expr(resolved, init)?;
     let identity = cooperative_identity(resolved, reduce_op)?;
     let combine_fn = simd_combine_fn(resolved.node, reduce_op)?;
-    let gather_slots = gather_slots(resolved);
-    let weight_gathered = gather_slots[weight].is_some();
+    let weight_slot = crate::lowering::gather_slot(resolved, weight);
+    let weight_gathered = weight_slot.is_some();
     // zero-init, accumulate, and epilogue all index `sumf[s][q]`; all three
     // must unroll to literals or the array never promotes out of memory.
     // Consume the exact decisions used for pipeline identity. Expert
@@ -896,14 +896,14 @@ pub(super) fn push_packed_row_multi_row_body(
     // A routed expert's weight base depends on WHICH token slot `s` picked
     // it, not on the feature row `q` -- gathered once per token here,
     // alongside the token coordinate `other_base[s]` already decoded above,
-    // never re-fetched per `(s, q, k)` triple below. `gather_slots`/
+    // never re-fetched per `(s, q, k)` triple below. `weight_slot`/
     // `weight_gathered` are hoisted above the `token_group`/`feature_group`
     // emission now -- see that hoist's own doc.
     if weight_gathered {
         source.push_str(&format!("    long weight_expert_base[{cap}];\n"));
         source.push_str(&format!("    for (int s = 0; s < {cap}; ++s) {{\n"));
         source.push_str("        long web = 0;\n");
-        if let Some(slot) = gather_slots[weight] {
+        if let Some(slot) = weight_slot {
             push_cooperative_gather_fetch(source, weight, slot, rank, "token_coord[s]", "web");
         }
         source.push_str("        weight_expert_base[s] = web;\n");

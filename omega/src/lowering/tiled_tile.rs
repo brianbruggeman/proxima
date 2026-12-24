@@ -9,7 +9,7 @@ use proxima_tensor::{
 
 use super::packed_row::{PackedRowBlockRejection, classify_packed_row_block_with};
 use super::token_split::axes_fold_contiguously;
-use super::{Codec, gather_count, gather_slots};
+use super::{Codec, gather_count, gather_slot};
 
 /// Why a device that states [`TiledContractionFacts`] renders no simdgroup contraction tile for an
 /// op: one variant per condition `tiled_contraction_tile_for` checks, in the order it checks
@@ -103,13 +103,7 @@ pub(crate) fn tiled_contraction_tile_for(
     )
     .map_err(TiledGemmRejection::NotPackedRowBlock)?;
     let gathered = gather_count(op) != 0;
-    if gathered
-        && gather_slots(op)
-            .get(block.weight)
-            .copied()
-            .flatten()
-            .is_none()
-    {
+    if gathered && gather_slot(op, block.weight).is_none() {
         return Err(TiledGemmRejection::GatheredActivation);
     }
     let widens = scalar_widens(block.codec, &facts, grant);
