@@ -831,7 +831,8 @@ impl<'file> LoadedModel<'file> {
         max_new_count: u64,
     ) -> Result<Option<HostRewrite>, InteropError> {
         Ok(
-            host_rows::host_rows(program, executes, &self.weights, max_new_count)?.map(|rows| {
+            host_rows::host_rows(program, executes, &self.weights, max_new_count,
+                self.affine_rows.as_ref().map(|(name, _)| *name))?.map(|rows| {
                 let hash = program_hash(&rows.device_program);
                 (rows.device_program, hash, rows.hoisted)
             }),
@@ -848,20 +849,19 @@ impl<'file> LoadedModel<'file> {
     /// Runs one hoisted producer on the CPU runtime: gathers this step's rows
     /// of the table from the host's own bytes, reading the producer's index
     /// leaf out of the step's `named_blocks` (the `ids` the device also reads).
-    fn evaluate_host_rows(
+    async fn evaluate_host_rows(
         &self,
         host: &mut BackendRuntime,
         hoisted: &Hoisted,
         symbols: &[u64],
         named_blocks: &[(&str, QuantizedBlock<'_>)],
         scratch: &mut Vec<f32>,
+        packed: &mut Vec<u8>,
     ) -> Result<Option<Evaluated>, InteropError> {
         let table = host_rows::table_name(hoisted);
         let ids_name = hoisted.producer.first().and_then(Op::name).ok_or_else(|| {
             self.host_rows_unsupported("the host producer has no named index leaf")
         })?;
-        let table_block = host_rows::weight_block(&self.weights, table)?
-            .ok_or_else(|| self.host_rows_unsupported("a hoisted table is not a bound weight"))?;
         let ids_block = named_blocks
             .iter()
             .find(|(name, _)| *name == ids_name)
@@ -869,6 +869,28 @@ impl<'file> LoadedModel<'file> {
             .ok_or_else(|| {
                 self.host_rows_unsupported("the step feeds no block for the producer's index leaf")
             })?;
+        if let Some((source, rows)) = &self.affine_rows && *source == table {
+            use proxima_primitives::pipe::Pipe;
+            let QuantizedBlock::Int32(ids) = ids_block else {
+                return Err(self.host_rows_unsupported("expected integer indices"));
+            };
+            if hoisted.packed_row_shape(symbols, ids.len()) != Some(rows.dimensions()) {
+                return Err(self.host_rows_unsupported("unsupported affine row map"));
+            }
+            let size = |width| ids.len().checked_mul(width)
+                .ok_or_else(|| self.host_rows_unsupported("row size overflow"));
+            packed.resize(size(rows.row_bytes())?, 0);
+            scratch.resize(size(rows.dimensions().1)?, 0.0);
+            let gather = rows.gather();
+            let block = gather.call((ids, packed.as_mut_slice())).await?;
+            let unsupported = || self.host_rows_unsupported("expected packed affine rows");
+            block.dequantize(block.packed_bytes().ok_or_else(unsupported)?, scratch)
+                .ok_or_else(unsupported)?
+                .map_err(|_| self.host_rows_unsupported("could not decode affine rows"))?;
+            return Ok(None);
+        }
+        let table_block = host_rows::weight_block(&self.weights, table)?
+            .ok_or_else(|| self.host_rows_unsupported("a hoisted table is not a bound weight"))?;
         if hoisted.try_packed_rows(symbols, ids_block, table_block, scratch)? {
             return Ok(None);
         }
@@ -3289,6 +3311,7 @@ impl<'file> LoadedModel<'file> {
         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
         let host_rows_executes = (cfg!(feature = "cuda") && runtime.uses_gpu())
             .then(|| Executes::BASE.with_memory(proxima_tensor::DeviceMemory::Separate));
+        let host_rows_executes = host_rows_executes.or_else(|| self.affine_rows.as_ref().map(|_| Executes::BASE));
         let host_rows_max_new = ids.len() as u64;
         // keyed by the source program's `program_hash` (load_model.rs:1675),
         // its content: an address can be reused by a different program
@@ -3296,6 +3319,7 @@ impl<'file> LoadedModel<'file> {
         let mut host_runtime = None;
         // Each host producer owns one reusable row buffer for this request.
         let mut host_row_results: Vec<(Vec<f32>, Option<Evaluated>)> = Vec::new();
+        let mut packed_row_scratch = Vec::<u8>::new();
         if let Some(executes) = &host_rows_executes {
             host_rows::rewrite_cached(&mut host_rewrites, self.program_hash, || {
                 self.host_rewrite_for(executes, &self.program, host_rows_max_new)
@@ -4472,7 +4496,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 &symbols,
                                 &named_blocks,
                                 scratch,
-                            )?;
+                                &mut packed_row_scratch,
+                            ).await?;
                         }
                         for (hoisted, (scratch, evaluated)) in step_hoisted.iter().zip(&host_row_results) {
                             let rows = match evaluated {

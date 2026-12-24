@@ -958,6 +958,7 @@ pub struct LoadedModel<'file> {
     /// (`super::hashed_ngram_rows::HashedNgramRows`) -- `None` for every
     /// checkpoint that declares no `ple.ngram_size`.
     pub(super) ple_rows: Option<super::hashed_ngram_rows::HashedNgramRows>,
+    pub(super) affine_rows: Option<(&'file str, crate::AffineRows<'file>)>,
     /// The single-range, device-resident-KV counterpart of `program`/
     /// `logits_root`/`layer_roots` above -- `None` unless this build was
     /// compiled with `metal-output-placement` AND this checkpoint took the

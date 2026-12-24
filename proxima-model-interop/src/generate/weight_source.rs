@@ -22,6 +22,8 @@ pub(super) enum WeightSource<'shards, 'file> {
     Directory {
         header_bytes: &'file [u8],
         shards: &'shards [HfShard<'file>],
+        table: Option<(&'file str, crate::AffineRows<'file>)>,
+        host_bytes: usize,
     },
 }
 
@@ -50,8 +52,9 @@ impl<'file> WeightSource<'_, 'file> {
             Self::Directory {
                 header_bytes,
                 shards,
+                table,
                 ..
-            } => bind_hf_configured(parsed, header_bytes, kv_layout, shards, descriptor, weight_precision),
+            } => bind_hf_configured(parsed, header_bytes, kv_layout, shards, descriptor, weight_precision, table.as_ref()),
         }
     }
 
@@ -78,7 +81,7 @@ impl<'file> WeightSource<'_, 'file> {
     pub(super) fn checkpoint_bytes(&self, file_bytes: &[u8]) -> usize {
         match self {
             Self::Gguf => file_bytes.len(),
-            Self::Directory { shards, .. } => shards.iter().map(|shard| shard.1.len()).sum(),
+            Self::Directory { shards, host_bytes, .. } => host_bytes + shards.iter().map(|shard| shard.1.len()).sum::<usize>(),
         }
     }
 }
@@ -87,12 +90,41 @@ impl<'file> WeightSource<'_, 'file> {
 #[test]
 #[allow(clippy::expect_used)]
 fn directory_and_gguf_share_configured_recurrent_verification() {
+    exercise_directory(false);
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_directory_rows_match_greedy_during_recurrent_verification() {
+    exercise_directory(true);
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+fn exercise_directory(stream: bool) {
     use super::{LoadedModel, ServingConfig, recurrent_checkpoint_fixture::recurrent_checkpoint};
     use proxima_safetensors::{HEADER_LEN_BYTES, SafetensorsModel, TensorPayload};
-    let source = recurrent_checkpoint(false);
+    use proxima_numeric::DType;
+    const LEAF: &str = "token_embd.weight";
+    let mut source = recurrent_checkpoint(false);
     let header = proxima_gguf::parse_complete(&source).expect("fixture");
-    let files = header.tensors.chunks(header.tensors.len().div_ceil(2)).map(|chunk| {
-        let tensors = chunk.iter().map(|tensor| {
+    let embedding = header.tensors.iter().find(|t| t.name == LEAF).expect("embedding");
+    let height = embedding.dims[1] as usize;
+    assert_eq!(embedding.dims[0], 64);
+    let mut biases = Vec::new();
+    if stream {
+        let start = (header.data_offset + embedding.offset) as usize;
+        let data = &mut source[start..start + embedding.nbytes().expect("size") as usize];
+        for (i, group) in data.chunks_exact_mut(32 * size_of::<f32>()).enumerate() {
+            let (value, half) = [(1f32, 0x3c00u16), (2., 0x4000), (3., 0x4200), (4., 0x4400)][i % 4];
+            biases.extend(half.to_le_bytes());
+            for cell in group.chunks_exact_mut(size_of::<f32>()) {
+                cell.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    let mut files = header.tensors.chunks(header.tensors.len().div_ceil(2)).map(|chunk| {
+        let tensors = chunk.iter().filter(|t| !stream || t.name != LEAF).map(|tensor| {
             let start = (header.data_offset + tensor.offset) as usize;
             let len = tensor.nbytes().expect("tensor bytes") as usize;
             assert_eq!(len, tensor.element_count() as usize * size_of::<f32>());
@@ -107,7 +139,22 @@ fn directory_and_gguf_share_configured_recurrent_verification() {
             tensors, metadata: Default::default(),
         }).expect("write shard")
     }).collect::<Vec<_>>();
-    let shards = files.iter().map(|file| {
+    if stream {
+        let codes = vec![0u8; height * 48];
+        let scales = 0x3c00u16.to_le_bytes().repeat(height * 2);
+        let plane = |suffix, dtype, width, data| TensorPayload {
+            name: format!("embedding.shards.0.{suffix}"), dtype,
+            shape: vec![height as u64, width], data,
+        };
+        files.push(proxima_safetensors::write_complete(&SafetensorsModel {
+            tensors: vec![
+                plane("weight", DType::UINT32, 12, &codes),
+                plane("scales", DType::FLOAT16, 2, &scales),
+                plane("biases", DType::FLOAT16, 2, &biases),
+            ], metadata: Default::default(),
+        }).expect("write table"));
+    }
+    let mut shards = files.iter().map(|file| {
         let manifest = proxima_safetensors::parse_complete(file).expect("shard");
         let start = HEADER_LEN_BYTES as u64
             + u64::from_le_bytes(file[..HEADER_LEN_BYTES].try_into().expect("header length"));
@@ -119,9 +166,17 @@ fn directory_and_gguf_share_configured_recurrent_verification() {
         ..Default::default()
     };
     let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocab");
-    let model = LoadedModel::load_from_hf_directory_with_serving(
-        &header, &[], &shards, vocab, &config,
-    ).expect("directory with no GGUF payload");
+    let model = if stream {
+        let table = proxima_primitives::driver::block_on(crate::AffineRows::bind(
+            &shards, b"embedding", height as u32, 64,
+        )).expect("bind embedding");
+        LoadedModel::load_from_hf_directory_with_rows(
+            &header, &[], &mut shards, vocab, &config, (LEAF, table),
+        )
+    } else {
+        LoadedModel::load_from_hf_directory_with_serving(&header, &[], &shards, vocab, &config)
+    }.expect("directory with no GGUF payload");
+    assert_eq!(model.affine_rows.is_some(), stream);
     assert!(model.recurrent_speculative_verify.is_some());
     let reference = LoadedModel::load_with_serving(&header, &source, &config).expect("gguf");
     let mut stats = crate::SpeculativeDecodeStats::default();

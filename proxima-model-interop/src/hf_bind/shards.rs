@@ -31,7 +31,7 @@ const WEIGHT_SUFFIX: &[u8] = b".weight";
 /// bytes and the offset where tensor data begins (`8 + header length`).
 pub type HfShard<'file> = (Manifest, &'file [u8], u64);
 
-pub(super) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool {
+pub(crate) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool {
     manifest.tensor(name).is_some()
         || binding
             .aliases_for(name)

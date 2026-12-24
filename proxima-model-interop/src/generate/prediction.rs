@@ -510,13 +510,14 @@ fn replay_completion(same_cache: bool) {
     config.speculative.mtp_pair = true;
     config.speculative.mtp_byte_suffix = 8;
     let mappings;
+    let table_leaf = std::env::var("PROXIMA_TABLE_GRAPH_LEAF").ok();
     let mut model = if let Some(directory) = std::env::var_os("PROXIMA_MLX_DIRECTORY") {
         mappings = std::fs::read_dir(directory).expect("checkpoint directory")
             .map(|entry| entry.expect("directory entry").path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
             .map(|path| crate::CheckpointMapping::open_file(&path).expect("map shard"))
             .collect::<Vec<_>>();
-        let shards = mappings.iter().map(|file| {
+        let mut shards = mappings.iter().map(|file| {
             let bytes = file.bytes();
             let manifest = proxima_safetensors::parse_complete(bytes).expect("manifest");
             const PREFIX: usize = proxima_safetensors::HEADER_LEN_BYTES;
@@ -524,8 +525,19 @@ fn replay_completion(same_cache: bool) {
             (manifest, bytes, start)
         }).collect::<Vec<_>>();
         let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocabulary");
-        LoadedModel::load_from_hf_directory_with_serving(&header, &source, &shards, vocab, &config)
-            .expect("directory load")
+        if let Some(leaf) = table_leaf.as_deref() {
+            let module = std::env::var("PROXIMA_TABLE_SOURCE").expect("table source");
+            let tensor = header.tensors.iter().find(|t| t.name == leaf).expect("table leaf");
+            let [width, height] = tensor.dims.as_slice() else { panic!("expected matrix") };
+            let table = proxima_primitives::driver::block_on(crate::AffineRows::bind(
+                &shards, module.as_bytes(), (*height).try_into().unwrap(), (*width).try_into().unwrap(),
+            )).expect("table bind");
+            LoadedModel::load_from_hf_directory_with_rows(
+                &header, &source, &mut shards, vocab, &config, (leaf, table),
+            )
+        } else {
+            LoadedModel::load_from_hf_directory_with_serving(&header, &source, &shards, vocab, &config)
+        }.expect("directory load")
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")
     };

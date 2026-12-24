@@ -2843,6 +2843,7 @@ pub(super) mod memory_fit_gate_tests {
             recurrent_readouts: None,
             recurrent_routed_interval_hparams: None,
             ple_rows: None,
+            affine_rows: None,
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             single_range: None,
             speculative_verify_program: None,

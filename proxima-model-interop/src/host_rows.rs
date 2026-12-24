@@ -127,11 +127,12 @@ pub(crate) fn host_rows(
     executes: &Executes,
     weights: &BoundWeights<'_>,
     max_new_count: u64,
+    deferred: Option<&str>,
 ) -> Result<Option<HostRows>, InteropError> {
     let separate = executes.memory() == DeviceMemory::Separate;
     let wide = |shape: &[Extent]| matches!(shape.first(), Some(Extent::Static(rows))
         if executes.word_layout.is_some_and(|word| u128::from(*rows) > word.exact_integer_limit()));
-    if !separate && !program.iter().any(|op| matches!(op, Op::Input { shape, .. } if wide(shape))) {
+    if deferred.is_none() && !separate && !program.iter().any(|op| matches!(op, Op::Input { shape, .. } if wide(shape))) {
         return Ok(None);
     }
     let gathers = row_gathers(program);
@@ -150,12 +151,14 @@ pub(crate) fn host_rows(
         let Some(Op::Input { name: Some(name), shape, .. }) = program.get(gather.table.0 as usize) else {
             continue;
         };
-        let (Some(source), Some(row_bytes)) = (weight_source(weights, name), row_f32_bytes(shape)) else {
-            continue;
-        };
-        let step_bytes = max_new_count.saturating_mul(row_bytes as u64);
-        if shared_sources.contains(&source) || (!wide(shape) && (!separate || step_bytes >= source.1 as u64)) {
-            continue;
+        if deferred != Some(name.as_str()) {
+            let (Some(source), Some(row_bytes)) = (weight_source(weights, name), row_f32_bytes(shape)) else {
+                continue;
+            };
+            let step_bytes = max_new_count.saturating_mul(row_bytes as u64);
+            if shared_sources.contains(&source) || (!wide(shape) && (!separate || step_bytes >= source.1 as u64)) {
+                continue;
+            }
         }
         hoisted.push(hoist_row_gather(&mut device_program, gather)?);
         // Preserve node IDs for cache roots. A host-only index must no longer
@@ -276,7 +279,7 @@ mod tests {
         let (per_layer, tied) = (q6k_table(0x313_0001), q6k_table(0x313_0002));
         let weights = bound(&per_layer, &tied);
 
-        let outcome = host_rows(&gemma4_shaped_program(), &Executes::BASE, &weights, 1)
+        let outcome = host_rows(&gemma4_shaped_program(), &Executes::BASE, &weights, 1, None)
             .expect("a unified backend needs no rewrite");
 
         assert!(outcome.is_none());
@@ -288,7 +291,7 @@ mod tests {
         let (per_layer, tied) = (q6k_table(0x313_0001), q6k_table(0x313_0002));
         let weights = bound(&per_layer, &tied);
         let target = Executes::BASE.with_word_layout(Some(FloatLayout::BF8));
-        let rows = host_rows(&gemma4_shaped_program(), &target, &weights, u64::from(VOCAB))
+        let rows = host_rows(&gemma4_shaped_program(), &target, &weights, u64::from(VOCAB), None)
             .expect("rewrite succeeds")
             .expect("target cannot index the entire table");
         assert_eq!(rows.hoisted.len(), 1);
@@ -299,7 +302,7 @@ mod tests {
         let ids = input_leaf(&mut program, DType::INT32, vec![Extent::Static(SEQ)], "ids");
         let table = input_leaf(&mut program, DType::UINT8, table_shape(), PER_LAYER);
         let gathered = embedding_lookup(&mut program, table, ids);
-        let rows = host_rows(&program, &target, &weights, u64::from(VOCAB))
+        let rows = host_rows(&program, &target, &weights, u64::from(VOCAB), None)
             .expect("rewrite succeeds")
             .expect("index input moves with the table");
         assert!(matches!(rows.device_program[ids.0 as usize], Op::Constant { .. }));
@@ -313,7 +316,7 @@ mod tests {
         let weights = bound(&per_layer, &tied);
 
         let HostRows { device_program, hoisted } =
-            host_rows(&gemma4_shaped_program(), &separate(), &weights, u64::from(SEQ))
+            host_rows(&gemma4_shaped_program(), &separate(), &weights, u64::from(SEQ), None)
                 .expect("the scan succeeds")
                 .expect("one table qualifies");
 
@@ -329,7 +332,7 @@ mod tests {
         let (per_layer, tied) = (q6k_table(0x313_0001), q6k_table(0x313_0002));
         let weights = bound(&per_layer, &tied);
 
-        let outcome = host_rows(&gemma4_shaped_program(), &separate(), &weights, u64::from(VOCAB) * 8)
+        let outcome = host_rows(&gemma4_shaped_program(), &separate(), &weights, u64::from(VOCAB) * 8, None)
             .expect("the scan succeeds");
 
         assert!(outcome.is_none());
@@ -358,7 +361,7 @@ mod tests {
         let mut rewrite_of = |program: &[Op], cache: &mut BTreeMap<u64, Option<HostRewrite>>| {
             let rewrite = rewrite_cached(cache, content_key(program), || {
                 computed += 1;
-                Ok(host_rows(program, &executes, &weights, u64::from(SEQ))?
+                Ok(host_rows(program, &executes, &weights, u64::from(SEQ), None)?
                     .map(|rows| (rows.device_program, 0, rows.hoisted)))
             })
             .expect("the rewrite succeeds")
@@ -398,7 +401,7 @@ mod tests {
         )
         .expect("the unhoisted program evaluates");
         let (expected, expected_shape) = unhoisted.get(negated).expect("negated output");
-        let HostRows { device_program, hoisted } = host_rows(&program, &separate(), &weights, u64::from(SEQ))
+        let HostRows { device_program, hoisted } = host_rows(&program, &separate(), &weights, u64::from(SEQ), None)
             .expect("the scan succeeds")
             .expect("the table qualifies");
         let produced = evaluate_quantized_named(

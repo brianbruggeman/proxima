@@ -616,7 +616,7 @@ pub fn bind_hf_checkpoint<'file>(
     layout: KvLayout,
     shards: &[HfShard<'file>],
 ) -> Result<BoundProgram<'file>, InteropError> {
-    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[])
+    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[], None)
 }
 
 pub(crate) fn bind_hf_configured<'file>(
@@ -626,6 +626,7 @@ pub(crate) fn bind_hf_configured<'file>(
     shards: &[HfShard<'file>],
     config: Option<&ModelDescriptor>,
     precision: &[crate::serving::WeightPrecisionRule<'_>],
+    table: Option<&(&str, crate::AffineRows<'file>)>,
 ) -> Result<BoundProgram<'file>, InteropError> {
     let (default, architecture) = header(header_source, layout)?;
     let descriptor = config.unwrap_or(&default);
@@ -635,7 +636,42 @@ pub(crate) fn bind_hf_configured<'file>(
     let advise = crate::mapping_residency::advise_will_need;
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     let advise = |_: &[u8]| {};
+    // A deferred gather is a runtime input during binding. Keep its original
+    // name and node ID for the shared partition pass on every verifier width.
+    let deferred = if let Some((leaf, rows)) = table {
+        let invalid = || InteropError::SafetensorsBindingUnsupported {
+            leaf: (*leaf).into(), feature: "expected one matching affine row gather".into(),
+        };
+        let mut found = proxima_tensor::partition::row_gathers(&forward.program).into_iter()
+            .filter(|g| forward.program[g.table.0 as usize].name() == Some(*leaf));
+        let index = found.next().ok_or_else(invalid)?.table.0 as usize;
+        if found.next().is_some()
+            || shards.iter().any(|s| crate::hf_bind::shards::stores(&s.0, &binding, leaf))
+        {
+            return Err(invalid());
+        }
+        let Op::Input { name, shape, .. } = &mut forward.program[index] else { return Err(invalid()) };
+        if !matches!(shape.as_slice(), [proxima_tensor::Extent::Static(h), proxima_tensor::Extent::Static(w)]
+            if (*h as usize, *w as usize) == rows.dimensions()) {
+            return Err(invalid());
+        }
+        Some((index, name.take()))
+    } else {
+        None
+    };
     let mut weights = bind_configured_shards(shards, &forward.program, &binding, precision, advise)?;
+    if let Some((leaf, _)) = table
+        && weights.precision.iter().any(|rule| rule.matches(leaf))
+    {
+        return Err(InteropError::SafetensorsBindingUnsupported {
+            leaf: (*leaf).into(), feature: "explicit recode of deferred affine rows".into(),
+        });
+    }
+    if let Some((index, saved)) = deferred
+        && let Op::Input { name, .. } = &mut forward.program[index]
+    {
+        *name = saved;
+    }
     crate::retarget_recoded_leaves(&mut forward.program, &weights);
     let carried_optional = binding.optional.iter().filter(|name| {
         header_source

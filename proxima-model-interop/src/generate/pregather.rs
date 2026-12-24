@@ -2892,6 +2892,8 @@ impl<'file> LoadedModel<'file> {
             WeightSource::Directory {
                 header_bytes,
                 shards,
+                table: None,
+                host_bytes: 0,
             },
             Some(vocab),
         )
@@ -2945,8 +2947,29 @@ impl<'file> LoadedModel<'file> {
         config: &ServingConfig<'_>,
     ) -> Result<Self, InteropError> {
         let registered = Self::largest_shard(shards);
-        let source = WeightSource::Directory { header_bytes, shards };
+        let source = WeightSource::Directory { header_bytes, shards, table: None, host_bytes: 0 };
         Self::load_configured(parsed, registered, source, Some(vocab), config)
+    }
+
+    /// Stream a named gather-only input from a validated affine row table.
+    /// The directory retains mixed shards and registers only device inputs.
+    ///
+    /// # Errors
+    /// Refuses a missing, shared or incompatible gather or an invalid directory.
+    pub fn load_from_hf_directory_with_rows(
+        parsed: &ParsedGguf,
+        header_bytes: &'file [u8],
+        shards: &mut [HfShard<'file>],
+        vocab: Vocab,
+        config: &ServingConfig<'_>,
+        table: (&'file str, crate::AffineRows<'file>),
+    ) -> Result<Self, InteropError> {
+        let (shards, host) = table.1.partition_shards(shards);
+        let source = WeightSource::Directory {
+            header_bytes, shards, table: Some(table),
+            host_bytes: host.iter().map(|file| file.1.len()).sum(),
+        };
+        Self::load_configured(parsed, Self::largest_shard(shards), source, Some(vocab), config)
     }
 
     fn largest_shard(shards: &[HfShard<'file>]) -> &'file [u8] {
@@ -3208,6 +3231,10 @@ impl<'file> LoadedModel<'file> {
                 .then(|| crate::recurrent_routed_interval::hparams::from_metadata(parsed).ok())
                 .flatten(),
             ple_rows: super::hashed_ngram_rows::HashedNgramRows::from_header(parsed)?,
+            affine_rows: match source {
+                WeightSource::Directory { table, .. } => table,
+                WeightSource::Gguf => None,
+            },
             model_name: crate::bind::metadata_str_opt(parsed, "general.name").map(String::from),
             checkpoint_bytes,
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -3506,6 +3533,7 @@ impl<'file> LoadedModel<'file> {
             recurrent_readouts: readouts,
             recurrent_routed_interval_hparams: None,
             ple_rows: None,
+            affine_rows: None,
             // safetensors carries no `general.name`-equivalent key this
             // crate reads (`Self::model_name`'s own doc).
             model_name: None,

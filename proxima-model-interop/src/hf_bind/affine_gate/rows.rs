@@ -88,6 +88,10 @@ impl<'f> AffineRows<'f> {
         self.row_bytes
     }
 
+    pub(crate) fn dimensions(&self) -> (usize, usize) {
+        (self.rows, self.row_bytes / usize::from(self.layout.block_bytes) * usize::from(self.layout.elements))
+    }
+
     /// Partition borrowed descriptors into device and row-only files, in
     /// that order. Mixed files stay in the device budget in full. Only exact
     /// source slices already owned by this row plan qualify for exclusion.

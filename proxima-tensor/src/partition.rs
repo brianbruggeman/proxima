@@ -625,21 +625,42 @@ impl Hoisted {
         rows: &mut Vec<f32>,
     ) -> Result<bool, TensorError> {
         use crate::cpu::QuantizedBlock;
+        let (QuantizedBlock::Int32(ids), QuantizedBlock::Packed { bytes, .. }) =
+            (indices, table) else { return Ok(false) };
+        let Some((height, width)) = self.packed_row_shape(symbols, ids.len()) else {
+            return Ok(false);
+        };
+        let Some((block_bytes, elements)) = table.block_layout() else { return Ok(false) };
+        let Some(len) = ids.len().checked_mul(width) else { return Ok(false) };
+        if elements == 0 || !width.is_multiple_of(elements)
+            || height.checked_mul(width / elements)
+                .and_then(|n| n.checked_mul(block_bytes)) != Some(bytes.len())
+            || ids.iter().any(|&id| id < 0 || id as usize >= height)
+        {
+            return Ok(false);
+        }
+        rows.resize(len, 0.0);
+        for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(width)) {
+            crate::cpu::dequantize_row(self.output, &table, id as usize, width, row)?;
+        }
+        Ok(true)
+    }
+
+    /// Logical source shape for a direct integer gather of `count` rows.
+    pub fn packed_row_shape(&self, symbols: &[u64], count: usize) -> Option<(usize, usize)> {
         use crate::map::{AxisIndex, AxisTerm};
         use proxima_numeric::DType;
 
-        let (QuantizedBlock::Int32(ids), QuantizedBlock::Packed { bytes, .. }) =
-            (indices, table) else { return Ok(false) };
         let [Op::Input { dtype: DType::INT32, shape, .. },
             Op::Input { shape: source, .. },
             Op::Elementwise { dtype: DType::FLOAT32, body: ScalarOp::Identity, operands, .. }]
-            = self.producer.as_slice() else { return Ok(false) };
+            = self.producer.as_slice() else { return None };
         let [Extent::Static(height), Extent::Static(width)] = source.as_slice()
-            else { return Ok(false) };
+            else { return None };
         let [(NodeId(1), IndexMap::Computed {
             indices: NodeId(0), index_map, base, gathered_dim: 0,
-        })] = operands.as_slice() else { return Ok(false) };
-        let [lookup, column] = base.axes.as_slice() else { return Ok(false) };
+        })] = operands.as_slice() else { return None };
+        let [lookup, column] = base.axes.as_slice() else { return None };
         let projection = |axis: &AxisIndex, position: usize| {
             axis.offset == 0 && axis.len.is_none()
                 && axis.terms.as_slice() == [AxisTerm::projection(position as u16)]
@@ -649,29 +670,15 @@ impl Hoisted {
             || *lookup != AxisIndex::default() || !projection(column, shape.len())
             || !index_map.axes.iter().enumerate().all(|(i, axis)| projection(axis, i))
         {
-            return Ok(false);
+            return None;
         }
-        let count = shape.iter().try_fold(1usize, |count, extent| {
+        let expected = shape.iter().try_fold(1usize, |count, extent| {
             count.checked_mul(match extent {
                 Extent::Static(n) => *n as usize,
                 Extent::Symbolic(i) => usize::try_from(*symbols.get(*i as usize)?).ok()?,
             })
         });
-        let Some((block_bytes, elements)) = table.block_layout() else { return Ok(false) };
-        let width = *width as usize;
-        let Some(len) = ids.len().checked_mul(width) else { return Ok(false) };
-        if count != Some(ids.len()) || width == 0 || elements == 0 || !width.is_multiple_of(elements)
-            || (*height as usize).checked_mul(width / elements)
-                .and_then(|n| n.checked_mul(block_bytes)) != Some(bytes.len())
-            || ids.iter().any(|&id| id < 0 || id as u32 >= *height)
-        {
-            return Ok(false);
-        }
-        rows.resize(len, 0.0);
-        for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(width)) {
-            crate::cpu::dequantize_row(self.output, &table, id as usize, width, row)?;
-        }
-        Ok(true)
+        (expected == Some(count) && *width != 0).then_some((*height as usize, *width as usize))
     }
 }
 
