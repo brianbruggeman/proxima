@@ -9,8 +9,33 @@ fn rebuilt_expression(
 ) -> Option<(usize, NodeId, NodeId)> {
     let selected = root.checked_sub(usize::from(keep_rows.is_some()))?;
     let first = selected.checked_sub(EXPRESSION_LEN - 1)?;
-    let keep_count = *program.get(selected)?.dependencies().first()?;
-    let scores = *program.get(first + 1)?.dependencies().first()?;
+    // Check the fixed mask boundaries before rebuilding the reference.
+    // Most nodes are unrelated and must never allocate a graph-sized prefix.
+    let Op::Elementwise {
+        body: ScalarOp::Greater,
+        operands: select,
+        ..
+    } = program.get(selected)?
+    else {
+        return None;
+    };
+    let Op::Iota {
+        dtype: DType::FLOAT32,
+        extent: crate::Extent::Symbolic(0),
+    } = program.get(first)?
+    else {
+        return None;
+    };
+    let Op::Elementwise {
+        body: ScalarOp::Greater,
+        operands: compare,
+        ..
+    } = program.get(first + 1)?
+    else {
+        return None;
+    };
+    let keep_count = select.first()?.0;
+    let scores = compare.first()?.0;
     let mut reference = alloc::vec![
         Op::Constant {
             dtype: DType::FLOAT32,
@@ -23,7 +48,11 @@ fn rebuilt_expression(
     (reference.get(first..)? == program.get(first..=root)?).then_some((first, scores, keep_count))
 }
 
-fn expression_leaks(program: &[Op], inside: &[usize], absorbed: &BTreeSet<NodeId>) -> bool {
+fn expression_leaks(
+    program: &[Op],
+    inside: core::ops::RangeInclusive<usize>,
+    absorbed: &BTreeSet<NodeId>,
+) -> bool {
     program.iter().enumerate().any(|(position, operation)| {
         !inside.contains(&position)
             && operation
@@ -74,7 +103,7 @@ pub fn top_fraction_candidates(
         let absorbed: BTreeSet<NodeId> = (first..root)
             .map(|position| NodeId(position as u32))
             .collect();
-        let inside: Vec<usize> = (first..=root).collect();
+        let inside = first..=root;
         let sources = [Some(scores), Some(keep_count), union_keep];
         let operands = sources
             .into_iter()
@@ -84,7 +113,7 @@ pub fn top_fraction_candidates(
         let Some(operands) = operands.filter(|_| {
             shapes.of(scores).len() == 1
                 && rows >= min_rows
-                && !expression_leaks(program, &inside, &absorbed)
+                && !expression_leaks(program, inside, &absorbed)
                 && !absorbed.iter().any(|node| effective_outputs.contains(node))
         }) else {
             continue;
