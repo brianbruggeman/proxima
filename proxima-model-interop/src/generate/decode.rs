@@ -3365,6 +3365,7 @@ impl<'file> LoadedModel<'file> {
         let mut weight_blocks = Vec::new();
         let mut roots: Vec<NodeId> = Vec::new();
         let mut delta_program = None;
+        let mut delta_symbols = None;
         let mut delta_nodes = Vec::new();
         let mut gdn_prefill_zero_scratch: Vec<f32> = Vec::new();
         let mut moe_pre_gather_plan: Option<PreGatherPlan> = None;
@@ -4591,36 +4592,33 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             }
                         }));
                         delta_program = Some(active_program_hash);
+                        delta_symbols = None;
                     }
-                    for (node, length) in &mut delta_nodes {
-                        let Op::Input { shape: declared_shape, .. } = &active_program[*node] else {
-                            continue;
-                        };
-                        let extents = proxima_tensor::shape::resolve_leaf_shape(
-                            declared_shape,
-                            &symbols,
-                        )
-                        .map_err(|error| InteropError::PreGatherExecutionUnsupported {
-                            architecture: String::from(self.family()),
-                            reason: alloc::format!(
-                                "gdn prefill zero input extents failed to resolve: {error}"
-                            ),
-                        })?;
-                        let element_count = extents
-                            .iter()
-                            .try_fold(1usize, |product, extent| {
-                                product.checked_mul(*extent as usize)
-                            })
-                            .ok_or_else(|| InteropError::PreGatherExecutionUnsupported {
+                    // Repeated verifier batches bind the same reserved slots.
+                    // Stream extended bindings instead of copying their vector.
+                    let reserved = match &symbols {
+                        crate::lowering::StepSymbols::Reserved(slots) => Some(*slots),
+                        crate::lowering::StepSymbols::Extended(_) => None,
+                    };
+                    if reserved.is_none() || delta_symbols != reserved {
+                        let mut longest = 0;
+                        for (node, length) in &mut delta_nodes {
+                            let Op::Input { shape, .. } = &active_program[*node] else {
+                                continue;
+                            };
+                            *length = proxima_tensor::shape::resolve_leaf_elements(
+                                NodeId(*node as u32), shape, &symbols,
+                            )
+                            .map_err(|error| InteropError::PreGatherExecutionUnsupported {
                                 architecture: String::from(self.family()),
-                                reason: String::from(
-                                    "gdn prefill zero input shape is unavailable",
-                                ),
+                                reason: alloc::format!("gdn prefill zero input shape: {error}"),
                             })?;
-                        if gdn_prefill_zero_scratch.len() < element_count {
-                            gdn_prefill_zero_scratch.resize(element_count, 0.0);
+                            longest = longest.max(*length);
                         }
-                        *length = element_count;
+                        if gdn_prefill_zero_scratch.len() < longest {
+                            gdn_prefill_zero_scratch.resize(longest, 0.0);
+                        }
+                        delta_symbols = reserved;
                     }
                     for &(node, element_count) in &delta_nodes {
                         let Op::Input { name: Some(name), .. } = &active_program[node] else {

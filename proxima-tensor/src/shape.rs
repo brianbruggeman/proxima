@@ -771,6 +771,23 @@ fn split_outer_extent(
     Ok(whole_tiles.then_some((outer, operand_extent / width)))
 }
 
+/// Count a leaf's host elements without building a resolved shape.
+///
+/// # Errors
+/// Reports unbound symbols and products outside the host address space.
+pub fn resolve_leaf_elements(
+    node: NodeId,
+    shape: &[Extent],
+    symbols: &[u64],
+) -> Result<usize, TensorError> {
+    shape.iter().try_fold(1usize, |count, axis| {
+        usize::try_from(resolve_extent(axis, symbols)?)
+            .ok()
+            .and_then(|width| count.checked_mul(width))
+            .ok_or(TensorError::HostTensorSizeOverflow { node })
+    })
+}
+
 /// The extents shape inference gives a leaf (`Op::Input`/`Op::Constant`) at `symbols`.
 pub fn resolve_leaf_shape(
     shape: &[crate::op::Extent],
@@ -1111,6 +1128,19 @@ mod tests {
     use crate::op::{Extent, ReduceInit, ScalarOp, append};
     use proxima_numeric::DType;
     use smallvec::SmallVec;
+
+    #[test]
+    fn leaf_elements_stream_static_and_symbolic_dimensions() {
+        let node = NodeId(7);
+        let count = |symbols: &[u64]| {
+            resolve_leaf_elements(node, &[Extent::Symbolic(0), Extent::Static(3)], symbols)
+        };
+        assert_eq!(resolve_leaf_elements(node, &[], &[]).unwrap(), 1);
+        assert_eq!(count(&[0]).unwrap(), 0);
+        assert_eq!(count(&[5]).unwrap(), 15);
+        assert!(matches!(count(&[]), Err(TensorError::UnboundSymbol { symbol: 0 })));
+        assert!(matches!(count(&[u64::MAX]), Err(TensorError::HostTensorSizeOverflow { node: NodeId(7) })));
+    }
 
     fn shifted_axis(offset: i32) -> AxisIndex {
         AxisIndex {
