@@ -174,6 +174,12 @@ fn run_bits(
             temp_env::with_var("PROXIMA_MULTI_ROW_UNROLL", unroll_env, || {
                 let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::default())
                     .expect("metal plans the multi-token packed matmul");
+                if tokens == 3 && matches!(codec, TestCodec::Q4K) {
+                    let keys = plan.kernel_keys().expect("resolve the verifier kernel");
+                    let has = |field: &str| keys.iter().any(|key| key.split('_').any(|s| s == field));
+                    assert!(has("ac3"), "missing live verifier rows: {keys:?}");
+                    assert_eq!(has("u"), unroll_env == Some("1"), "{keys:?}");
+                }
                 omega::execute_plan(&plan, &blocks).expect("metal runs the matmul on a real device")
             })
         },
