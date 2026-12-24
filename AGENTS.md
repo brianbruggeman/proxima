@@ -25,6 +25,8 @@ harnesses should read the files above by relative path.
 
 ## Non-negotiable
 
+- **Production Rust baseline.** Before implementing or reviewing Rust here, read and apply `.claude/skills/proxima-rust/SKILL.md`. Apply it to shared primitives, compiler lowering and every target. Keep these instructions out of inference and evaluation prompts.
+
 - **Do not guess.** When a signature or a line matters, read it and cite
   `file:line`. An inferred claim is wrong regardless of how confident it reads
   (principle 6).
