@@ -666,7 +666,7 @@ pub(crate) fn bind_hf_configured<'file>(
     } else {
         None
     };
-    let mut weights = bind_configured_shards(shards, &forward.program, binding, precision, advise)?;
+    let mut weights = bind_configured_shards(shards, &forward.program, binding, precision, None, advise)?;
     if let Some((leaf, _)) = table
         && weights.precision.iter().any(|rule| rule.matches(leaf))
     {

@@ -115,7 +115,7 @@ fn hf_inout_view_rank_three_f32_weight_transposes_with_the_stored_extents() {
     let mut weights = BoundWeights::new(&[]);
     let binding = binding_profile("granitemoe").expect("granitemoe parses");
 
-    bind_safetensors_leaf(&manifest, &file, data_start, &binding, &view, &mut weights)
+    bind_safetensors_leaf(&manifest, &file, data_start, &binding, &view, &mut weights, None)
         .expect("the leaf binds");
 
     let (_, values) = weights

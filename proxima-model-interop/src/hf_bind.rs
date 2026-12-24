@@ -293,7 +293,7 @@ pub fn bind_safetensors_program_leaves<'file>(
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
 ) -> Result<BoundWeights<'file>, InteropError> {
-    bind_sources(&[], (manifest, file_bytes, data_start), &consumers_of(program), binding, runtime_inputs, weight_precision)
+    bind_sources(&[], (manifest, file_bytes, data_start), &consumers_of(program), binding, runtime_inputs, weight_precision, crate::weight_store::PackedStore::configured().as_ref())
 }
 
 fn bind_sources<'file>(
@@ -303,6 +303,7 @@ fn bind_sources<'file>(
     binding: &BindingProfile,
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
+    store: Option<&crate::weight_store::PackedStore>,
 ) -> Result<BoundWeights<'file>, InteropError> {
     let bound = bind_program_leaves_reusing(
         shards,
@@ -314,6 +315,7 @@ fn bind_sources<'file>(
         runtime_inputs,
         weight_precision,
         &mut Materialized::new(),
+        store,
     )?;
     let materialized = bound
         .owned
@@ -339,6 +341,7 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
     reuse: &mut Materialized,
+    store: Option<&crate::weight_store::PackedStore>,
 ) -> Result<BoundWeights<'file>, InteropError> {
     let mut weights = BoundWeights::new(weight_precision);
     weights.resident_bytes = file_bytes.len();
@@ -356,7 +359,7 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
                     return Ok(());
                 }
                 let before = (weights.owned.len(), weights.packed_owned.len());
-                bind_safetensors_leaf(manifest, file_bytes, data_start, binding, &view, &mut weights)?;
+                bind_safetensors_leaf(manifest, file_bytes, data_start, binding, &view, &mut weights, store)?;
                 tally.note_leaf(view.leaf.as_str(), view.bytes.len(), &weights, before);
                 Ok(())
             }
@@ -898,6 +901,7 @@ fn bind_safetensors_leaf<'file>(
     binding: &BindingProfile,
     view: &SafetensorsTensorView<'_, 'file>,
     weights: &mut BoundWeights<'file>,
+    store: Option<&crate::weight_store::PackedStore>,
 ) -> Result<(), InteropError> {
     // Only transform the actual selected source. A native graph-name match
     // always takes precedence over the physical directory's aliases.
@@ -922,7 +926,7 @@ fn bind_safetensors_leaf<'file>(
         });
     }
     if let Some(groups) = &view.affine {
-        return groups.bind(view, weights, None);
+        return groups.bind(view, weights, None, store);
     }
     let leaf = view.leaf.as_str();
     let role = view.role;
@@ -1274,6 +1278,7 @@ pub(crate) fn safetensors_has_qk_norm(manifest: &Manifest) -> bool {
 // carries its own `#[allow(clippy::too_many_arguments)]` for.
 #[allow(clippy::too_many_arguments)]
 fn hf_bind_rope_weight<'file>(
+    store: Option<&crate::weight_store::PackedStore>,
     manifest: &Manifest,
     file_bytes: &'file [u8],
     data_start: u64,
@@ -1286,6 +1291,7 @@ fn hf_bind_rope_weight<'file>(
     state: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
     if affine_gate::matrix(
+        store,
         (manifest, file_bytes, data_start),
         (&lookup_name, &store_name),
         [head_count.saturating_mul(head_dim), in_dim],
@@ -1365,6 +1371,7 @@ fn hf_bind_rope_weight<'file>(
 // (`bind.rs`) carries for the identical reason.
 #[allow(clippy::too_many_arguments)]
 fn hf_bind_matmul_weight<'file>(
+    store: Option<&crate::weight_store::PackedStore>,
     manifest: &Manifest,
     file_bytes: &'file [u8],
     data_start: u64,
@@ -1375,6 +1382,7 @@ fn hf_bind_matmul_weight<'file>(
     state: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
     if affine_gate::matrix(
+        store,
         (manifest, file_bytes, data_start),
         (&lookup_name, &store_name),
         [out_dim, in_dim],
@@ -1656,7 +1664,9 @@ fn bind_dense_decoder_weights<'file>(
 
     let embed = names::embed_tokens();
     let token = node_names::token_embd();
+    let store = crate::weight_store::PackedStore::configured();
     if !affine_gate::matrix(
+        store.as_ref(),
         (manifest, file_bytes, data_start),
         (&embed, &token),
         [vocab, embedding],
@@ -1728,6 +1738,7 @@ fn bind_dense_decoder_weights<'file>(
             )?;
         }
         hf_bind_rope_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1740,6 +1751,7 @@ fn bind_dense_decoder_weights<'file>(
             &mut state,
         )?;
         hf_bind_rope_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1752,6 +1764,7 @@ fn bind_dense_decoder_weights<'file>(
             &mut state,
         )?;
         hf_bind_matmul_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1762,6 +1775,7 @@ fn bind_dense_decoder_weights<'file>(
             &mut state,
         )?;
         hf_bind_matmul_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1772,6 +1786,7 @@ fn bind_dense_decoder_weights<'file>(
             &mut state,
         )?;
         hf_bind_matmul_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1782,6 +1797,7 @@ fn bind_dense_decoder_weights<'file>(
             &mut state,
         )?;
         hf_bind_matmul_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1792,6 +1808,7 @@ fn bind_dense_decoder_weights<'file>(
             &mut state,
         )?;
         hf_bind_matmul_weight(
+            store.as_ref(),
             manifest,
             file_bytes,
             data_start,
@@ -1827,6 +1844,7 @@ fn bind_dense_decoder_weights<'file>(
         names::lm_head()
     };
     hf_bind_matmul_weight(
+        store.as_ref(),
         manifest,
         file_bytes,
         data_start,
@@ -2445,7 +2463,7 @@ mod tests {
         let view = part_view(&file_bytes, &manifest, data_start, &binding, &[4, 2], Role::InOut)
             .expect("rows 2..4 of the [6, 4] tensor are a [2, 4] part");
         let mut weights = BoundWeights::new(&[]);
-        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights)
+        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights, None)
             .expect("the part binds");
 
         let row_bytes = 4 * 2;
@@ -2486,7 +2504,7 @@ mod tests {
         let view = part_view(&file_bytes, &manifest, data_start, &binding, &[4, 2, 2], Role::Pointwise)
             .expect("[4, 2, 2] re-views the stored [4, 4]");
         let mut weights = BoundWeights::new(&[]);
-        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights)
+        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights, None)
             .expect("the re-viewed leaf binds");
 
         let whole = &file_bytes[data_start as usize..];
@@ -2504,7 +2522,7 @@ mod tests {
             .expect("[4, 4] is the stored matrix");
         let mut weights = BoundWeights::new(&[]);
 
-        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights)
+        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights, None)
             .expect("the leaf binds");
 
         let whole = &file_bytes[data_start as usize..];
@@ -2545,6 +2563,7 @@ mod tests {
             &binding,
             &view,
             &mut weights,
+            None,
         )
         .expect("the rule-matched leaf recodes");
         tally.note_leaf(
@@ -2585,6 +2604,7 @@ mod tests {
             &binding,
             &view,
             &mut weights,
+            None,
         )
         .expect("the unruled leaf binds");
         tally.note_leaf(PART_LEAF, view.bytes.len(), &weights, (0, 0));
@@ -2600,7 +2620,7 @@ mod tests {
             .expect("[4, 4] is the stored matrix");
         let mut weights = BoundWeights::new(&[]);
 
-        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights)
+        bind_safetensors_leaf(&manifest, &file_bytes, data_start, &binding, &view, &mut weights, None)
             .expect("the leaf binds");
 
         let stored = &file_bytes[data_start as usize..];
@@ -2773,6 +2793,7 @@ mod tests {
             }
 
             let outcome = hf_bind_matmul_weight(
+                None,
                 &manifest,
                 &file_bytes,
                 data_start,
@@ -2886,6 +2907,7 @@ mod tests {
             precision: Vec::new(),
         };
         hf_bind_matmul_weight(
+            None,
             &manifest,
             &file_bytes,
             data_start,

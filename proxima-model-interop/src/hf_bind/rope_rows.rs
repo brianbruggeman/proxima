@@ -35,6 +35,7 @@ fn bound_rows(permute: bool) -> Vec<f32> {
     let (bytes, manifest, start) = width_four_projection();
     let mut weights = BoundWeights::new(&[]);
     hf_bind_rope_weight(
+        None,
         &manifest,
         &bytes,
         start,

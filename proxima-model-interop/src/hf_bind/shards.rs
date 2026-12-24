@@ -85,6 +85,7 @@ struct ValidatedConfig<'a, 'file> {
 /// The consumer owns this cursor. No task, queue or lock is needed to
 /// pause between requests. The checkpoint bytes remain borrowed.
 struct ShardPipe<'a, 'file> {
+    store: Option<crate::weight_store::PackedStore>,
     precision: &'a [crate::serving::WeightPrecisionRule<'a>],
     shards: &'a [HfShard<'file>],
     remaining: core::cell::Cell<&'a [HfShard<'file>]>,
@@ -168,6 +169,7 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 shard_count: self.shards.len(),
             },
             ShardPipe {
+                store: None,
                 precision: &[],
                 shards: self.shards,
                 remaining: core::cell::Cell::new(self.shards),
@@ -213,6 +215,7 @@ impl<'file> Pipe for ShardPipe<'_, 'file> {
             self.binding,
             &[],
             self.precision,
+            self.store.as_ref(),
         )?;
         self.remaining.set(rest);
         Ok(Some(bound))
@@ -241,7 +244,7 @@ pub(crate) fn bind_with_advice<'file>(
     binding: &BindingProfile,
     advise: impl FnMut(&[u8]),
 ) -> Result<BoundWeights<'file>, InteropError> {
-    bind_configured_shards(shards, program, binding, &[], advise)
+    bind_configured_shards(shards, program, binding, &[], None, advise)
 }
 
 pub(crate) fn bind_configured_shards<'file>(
@@ -249,12 +252,17 @@ pub(crate) fn bind_configured_shards<'file>(
     program: &[Op],
     binding: &BindingProfile,
     precision: &[crate::serving::WeightPrecisionRule<'_>],
+    prior: Option<&BoundWeights<'_>>,
     mut advise: impl FnMut(&[u8]),
 ) -> Result<BoundWeights<'file>, InteropError> {
     proxima_primitives::driver::block_on(async {
         let config = ReadDirectory(shards).call(()).await?;
         let (validated, mut pipe) = config.validate(program, binding)?;
         pipe.precision = precision;
+        pipe.store = crate::weight_store::PackedStore::configured();
+        if let (Some(store), Some(weights)) = (&pipe.store, prior) {
+            store.account_for(weights.packed_owned().iter().map(|(_, bytes, _)| bytes));
+        }
         let mut merged = BoundWeights::new(precision);
         super::affine_gate::bind_constants(shards, program, binding, &mut merged)?;
         for join in validated.joins {

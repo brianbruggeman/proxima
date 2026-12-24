@@ -89,6 +89,7 @@ impl core::fmt::Debug for PackedBytes {
 pub(crate) struct PackedStore {
     dir: PathBuf,
     budget: u64,
+    admitted: core::cell::Cell<u64>,
     age: Duration,
 }
 
@@ -104,6 +105,7 @@ impl PackedStore {
         Some(Self {
             dir: settings.weight_store_dir()?,
             budget: settings.weight_store_budget_bytes,
+            admitted: core::cell::Cell::new(0),
             age: Duration::from_secs(settings.weight_store_torn_age_secs),
         })
     }
@@ -145,9 +147,27 @@ impl PackedStore {
         bytes.into()
     }
 
-    pub(crate) fn allocation(&self, len: usize) -> Option<usize> {
-        len.checked_add(TRAILER)
-            .filter(|&total| total as u64 <= self.budget)
+    /// A dependent graph shares the same disk budget as its bound inputs.
+    /// Count only file-backed payloads, including their integrity trailers.
+    pub(crate) fn account_for<'a>(&self, prior: impl Iterator<Item = &'a PackedBytes>) {
+        for bytes in prior.filter(|bytes| bytes.is_mapped()) {
+            if self.admit(bytes.len()).is_none() {
+                self.admitted.set(self.budget);
+                break;
+            }
+        }
+    }
+
+    /// Reserve the same entries on every traversal, counting hits and misses
+    /// alike. Later shards must not churn the earlier ones out of the store.
+    pub(crate) fn admit(&self, len: usize) -> Option<usize> {
+        let total = len.checked_add(TRAILER)?;
+        let next = self.admitted.get().checked_add(u64::try_from(total).ok()?)?;
+        if next > self.budget {
+            return None;
+        }
+        self.admitted.set(next);
+        Some(total)
     }
 }
 
@@ -193,6 +213,7 @@ mod tests {
         let store = PackedStore {
             dir: dir.path().to_owned(),
             budget: 1024,
+            admitted: core::cell::Cell::new(0),
             age: Duration::from_secs(60),
         };
         let key = 17;
@@ -215,8 +236,44 @@ mod tests {
         assert!(hit().is_none());
         assert!(store.publish(key, data.to_vec()).is_mapped());
         assert_eq!(hit().as_deref(), Some(data.as_slice()));
-        assert!(store.allocation(usize::MAX).is_none());
-        assert!(store.allocation(store.budget as usize).is_none());
+        assert!(store.admit(usize::MAX).is_none());
+        assert!(store.admit(store.budget as usize).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_store_keeps_hits_and_skips_oversize_entries() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = b"first";
+        let last = b"end";
+        let capacity = first.len() + last.len() + 2 * TRAILER;
+        for warm in [false, true] {
+            let store = PackedStore {
+                dir: dir.path().to_owned(),
+                budget: capacity as u64,
+                admitted: core::cell::Cell::new(0),
+                age: Duration::ZERO,
+            };
+            for (key, data) in [(1, first.as_slice()), (2, first.as_slice()), (3, last.as_slice())] {
+                if store.admit(data.len()).is_none() {
+                    assert_eq!(key, 2);
+                    continue;
+                }
+                assert_ne!(key, 2);
+                let hit = block_on(store.call((key, data.len()))).unwrap();
+                assert_eq!(hit.is_some(), warm);
+                let bytes = hit.unwrap_or_else(|| store.publish(key, data.to_vec()));
+                assert_eq!(bytes.as_slice(), data);
+            }
+            assert_eq!(store.admitted.get(), store.budget);
+            assert!(store.admit(0).is_none());
+            let mapped = store.read(1, first.len()).unwrap();
+            let owned = PackedBytes::from(first.to_vec());
+            let dependent = PackedStore { admitted: core::cell::Cell::new(0), ..store };
+            dependent.account_for([&owned, &mapped].into_iter());
+            assert_eq!(dependent.admit(first.len()), None);
+            assert_eq!(dependent.admit(last.len()), Some(last.len() + TRAILER));
+        }
         Ok(())
     }
 
@@ -226,6 +283,7 @@ mod tests {
         let store = PackedStore {
             dir: occupied.path().to_owned(),
             budget: 1024,
+            admitted: core::cell::Cell::new(0),
             age: Duration::ZERO,
         };
         let data = store.publish(0, b"original".to_vec());

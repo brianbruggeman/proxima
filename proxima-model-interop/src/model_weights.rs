@@ -257,6 +257,7 @@ impl ModelWeights {
             runtime_inputs,
             weight_precision,
             &mut reuse,
+            crate::weight_store::PackedStore::configured().as_ref(),
         );
         {
             let mut held = self.held.lock();

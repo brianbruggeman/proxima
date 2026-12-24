@@ -117,7 +117,8 @@ impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
         let profile = crate::profiles::binding_profile(family)?;
         let weights = match self.1 {
             Some((shards, directory)) => crate::hf_bind::shards::bind_configured_shards(
-                shards, &draft.program, directory.unwrap_or(&profile), bind.precision, |_| {},
+                shards, &draft.program, directory.unwrap_or(&profile), bind.precision,
+                self.2.map(|(_, weights)| weights), |_| {},
             ),
             None => bind_program_leaves(
                 bind.header, bind.bytes, &draft.program, &profile, bind.precision,

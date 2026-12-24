@@ -420,6 +420,7 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
 
 /// Dense descriptors already supply the logical matrix axes.
 pub(super) fn matrix(
+    store: Option<&crate::weight_store::PackedStore>,
     (manifest, file_bytes, data_start): (&Manifest, &[u8], u64),
     (name, leaf): (&str, &str),
     [rows, columns]: [usize; 2],
@@ -457,7 +458,7 @@ pub(super) fn matrix(
     let Some(groups) = &view.affine else {
         return Ok(false);
     };
-    groups.bind(&view, weights, interleave)?;
+    groups.bind(&view, weights, interleave, store)?;
     Ok(true)
 }
 
@@ -513,6 +514,7 @@ impl Groups<'_> {
         view: &SafetensorsTensorView<'_, '_>,
         weights: &mut BoundWeights<'_>,
         interleave: Option<usize>,
+        store: Option<&crate::weight_store::PackedStore>,
     ) -> Result<(), InteropError> {
         let invalid = |feature: &'static str| InteropError::SafetensorsBindingUnsupported {
             leaf: view.leaf.as_str().into(),
@@ -534,8 +536,8 @@ impl Groups<'_> {
             return Err(invalid("invalid rotary head geometry"));
         }
         let len = view.bytes.len() + self.scales.len() + self.biases.len();
-        let store = crate::weight_store::PackedStore::configured().and_then(|store| {
-            let capacity = store.allocation(len)?;
+        let store = store.and_then(|store| {
+            let capacity = store.admit(len)?;
             Some((store, self.store_key(view.bytes, rows, interleave), capacity))
         });
         let codec = Codec::Block(self.layout);
@@ -878,6 +880,7 @@ pub(crate) mod tests {
         let (manifest, file, start) = shard(&bytes);
         let mut weights = BoundWeights::new(&[]);
         hf_bind_rope_weight(
+            None,
             &manifest,
             file,
             start,

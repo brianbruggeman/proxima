@@ -357,9 +357,10 @@ pub struct ServingSettings {
     #[setting(default = false)]
     #[builder(default = false)]
     pub map_affine_weights: bool,
-    /// Largest total size of the `.safetensors` entries the weight store keeps; a publish evicts the least recently used
-    /// entries (by file mtime, touched on every hit) past it and never the entry it just wrote. The starting value, 16 GiB,
-    /// holds a few large checkpoints; raise it on a host with a big cache disk. `0` evicts every other entry on each publish.
+    /// Shared disk budget for checkpoint and packed weight entries. Each affine
+    /// bind admits matrices in traversal order, counting hits and trailers.
+    /// Matrices that do not fit stay in memory. Zero disables packed admissions.
+    /// Publishing evicts least recently used files while keeping the new entry.
     #[setting(default = 17_179_869_184)]
     #[builder(default = DEFAULT_WEIGHT_STORE_BUDGET_BYTES)]
     pub weight_store_budget_bytes: u64,
