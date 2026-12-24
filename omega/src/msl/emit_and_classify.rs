@@ -1466,29 +1466,7 @@ pub(super) fn packed_row_block_grouped_axes(
         .then_some((selected_axis, out_axis)))
 }
 
-/// Whether [`push_packed_row_multi_row_body`] renders the `Q4_0` pair-lane
-/// arm for this op -- the cache-key twin of [`fast_q4_0_pair_lane_active`],
-/// split from it only because a key is built without `expert_source_mode`
-/// (see [`fast_q4_0_active`]'s own doc for why `!weight_gathered`
-/// stands in for it).
-fn q4_0_multi_row_pair_lane_active(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-) -> bool {
-    let Some(block) = resolved.packed_row_block.as_ref() else {
-        return false;
-    };
-    if packed_row_block_token_total(block, &resolved.extents) <= 1 {
-        return false;
-    }
-    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
-        return false;
-    };
-    fast_q4_0_pair_lane_active(resolved, quantized, block, *reduce_op, knobs, false)
-}
-
-/// The multi-row-experiment family's ONE shared admission prefix -- every
+/// Shared admission for generic multi-row kernels. Each
 /// experiment built on the generic multi-row arm calls this rather than
 /// re-deriving it, so they can never disagree on
 /// which ops even reach their own, arm-specific gate. Returns the
@@ -1545,36 +1523,13 @@ fn multi_row_generic_arm_current<'a>(
     Some((block, codec))
 }
 
-/// admission for `PROXIMA_MULTI_ROW_UNROLL` (default on): changes only the
-/// generic arm's body text (literal `q`/`s` indices instead of a dynamic
-/// loop), never dispatch geometry.
-pub(super) fn multi_row_unroll_active(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-    expert_source_mode: bool,
-) -> bool {
-    multi_row_generic_arm_current(resolved, quantized, expert_source_mode).is_some()
-        && knobs.multi_row_unroll
-}
-
 /// admission for `PROXIMA_MULTI_ROW_INDEX32` (default on): narrows
 /// `weight_base[q] + k` to `uint` so the weight decode's block/nibble
 /// division is 32-bit.
 /// fit proof: `Σ(extent-1)×stride` plus `k`'s max bounds the narrowed value
 /// via `checked_mul`/`checked_add`, rejecting overflow and negative strides.
 /// alignment contract: `operand_base` must be a whole number of blocks.
-pub(super) fn multi_row_index32_active(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    knobs: &EmitKnobs,
-    expert_source_mode: bool,
-) -> bool {
-    let Some((block, codec)) =
-        multi_row_generic_arm_current(resolved, quantized, expert_source_mode)
-    else {
-        return false;
-    };
+fn multi_row_index32_active(resolved: &BoundOp, block: &PackedRowBlock, codec: Codec) -> bool {
     let weight_layout = &resolved.operands()[block.weight].1;
     if weight_layout.stride(block.reduce_dim as u16) < 0 {
         return false;
@@ -1624,10 +1579,7 @@ pub(super) fn multi_row_index32_active(
     else {
         return false;
     };
-    if scaled > u64::from(u32::MAX) {
-        return false;
-    }
-    knobs.multi_row_index32
+    scaled <= u64::from(u32::MAX)
 }
 
 /// the one 32-bit index predicate and the `_c32` cache-key bit: the generic
@@ -1756,21 +1708,19 @@ pub(super) fn fast_q4_0_active(resolved: &BoundOp, expert_source_mode: bool) -> 
 /// blocks from the block-origin pointer with `uint` indices, because the same
 /// loop over 64-bit absolute indices measured 79.5 us against 44.6 us for a
 /// `[2, 1536, 6144]` projection.
-pub(super) fn fast_q4_0_pair_lane_active(
+fn fast_q4_0_pair_lane_active(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     block: &PackedRowBlock,
-    reduce_op: ScalarOp,
-    knobs: &EmitKnobs,
-    expert_source_mode: bool,
 ) -> bool {
-    fast_q4_0_admitted(resolved, quantized, block, reduce_op, expert_source_mode)
+    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
+        return false;
+    };
+    fast_q4_0_admitted(resolved, quantized, block, *reduce_op, false)
         && resolved.operands()[block.other]
             .1
             .stride(block.reduce_dim as u16)
             == 1
-        && knobs.q4_0_multi_row_pair_lane
-        && multi_row_index32_active(resolved, quantized, knobs, expert_source_mode)
 }
 
 pub(super) fn fast_q4_0_admitted(
@@ -1958,6 +1908,14 @@ pub(super) fn metal_specialization(
         }
         _ => None,
     };
+    // The generic arm excludes gathered weights, including routed experts.
+    // Share its layout and the index reach proof across all three key bits.
+    let multi_row = multi_row_generic_arm_current(resolved, &quantized, false);
+    let multi_row_index32 = knobs.multi_row_index32
+        && multi_row.is_some_and(|(block, codec)| multi_row_index32_active(resolved, block, codec));
+    let q4_0_multi_row_pair_lane = multi_row_index32
+        && knobs.q4_0_multi_row_pair_lane
+        && multi_row.is_some_and(|(block, _)| fast_q4_0_pair_lane_active(resolved, &quantized, block));
     Ok(crate::identity::MetalOnlyExtras {
         dense_mma_input_layout: Some(dense_mma_input_layout),
         cooperative_width: grid.threadgroup_width,
@@ -1993,13 +1951,9 @@ pub(super) fn metal_specialization(
         }),
         packed_row_level_stage_words: packed_row_level_stage_words(resolved, &quantized, knobs),
         q4_0_multi_row_hoist: resolved.packed_row_header_hoist,
-        q4_0_multi_row_pair_lane: q4_0_multi_row_pair_lane_active(resolved, &quantized, knobs),
-        // no real `expert_source_mode` at cache-key time -- see
-        // `multi_row_generic_arm_current`'s own doc for why `false` is safe
-        // here (the `!weight_gathered` check inside already excludes a
-        // routed expert's weight).
-        multi_row_unroll: multi_row_unroll_active(resolved, &quantized, knobs, false),
-        multi_row_index32: multi_row_index32_active(resolved, &quantized, knobs, false),
+        q4_0_multi_row_pair_lane,
+        multi_row_unroll: knobs.multi_row_unroll && multi_row.is_some(),
+        multi_row_index32,
         // no real `expert_source_mode` at cache-key time -- see
         // `coord_index32_active`'s own doc; the same `!weight_gathered`-style
         // reasoning does not apply here (this seam never gathers), but this

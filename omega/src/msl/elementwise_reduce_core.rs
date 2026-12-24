@@ -1440,7 +1440,7 @@ pub(super) fn push_packed_row_multi_row_q4_0_body(
 /// same per-`k` body with `q`/`s` fully unrolled to literal integers instead
 /// of loop induction variables, so `sumf`/`weight_base`/`other_base` promote
 /// out of private memory. Never reached when the weight is gathered (the
-/// caller's `!weight_gathered` guard mirrors [`multi_row_unroll_active`]'s
+/// caller's `!weight_gathered` guard mirrors [`multi_row_generic_arm_current`]'s
 /// admission, so key and body can never disagree).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_packed_row_multi_row_unroll_body(
