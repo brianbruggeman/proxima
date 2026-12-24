@@ -57,7 +57,7 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
     long blk_step = (long)ib_step * 144;
     device const uchar *blk_ptr[4];
     for (int q = 0; q < 4; ++q) {
-        blk_ptr[q] = in0 + ((long)((int)weight_base[q] / 256) + (long)ib_first) * 144;
+        blk_ptr[q] = in0 + (weight_base[q] / 256UL + ix) * 144UL;
     }
     uint code_offset = 16u + ir * 8u + iq * 32u;
     uint word_offset0 = (iq == 0u ? 4u : 6u);
