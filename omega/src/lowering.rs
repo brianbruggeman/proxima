@@ -2069,6 +2069,18 @@ pub(crate) fn shared_route_axes(op: &BoundOp) -> Option<&[u16]> {
     Some(output_axes)
 }
 
+/// Distribute the shared activation sum over adjacent affine features only
+/// when both the addressing proof and the numeric rewrite grant hold.
+pub(crate) fn factor_routed_affine(op: &BoundOp, policy: NumericPolicy) -> bool {
+    use proxima_numeric::run_plan::AffineRun;
+    op.packed_row_simdgroup_rows.is_some_and(|rows| rows > 1)
+        && shared_route_axes(op).is_some()
+        && op.packed_row_block.as_ref().is_some_and(|block| {
+            AffineRun::layout(block.codec).is_some()
+        })
+        && AffineRun::permits_factoring(policy)
+}
+
 /// Physical distance between adjacent features within one proven route.
 /// A partial block changes phase, so it cannot use pointer increments.
 pub(crate) fn routed_row_bytes(op: &BoundOp) -> Option<u64> {

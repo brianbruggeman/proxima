@@ -72,15 +72,25 @@ pub(super) fn push_affine_runs(
         && sweep_for(basic * 4).is_some();
     let width = if wide { basic * 4 } else { basic };
     let exact = sweep_for(width);
+    let shared = tokens.is_none() && crate::lowering::shared_route_axes(resolved).is_some();
     // Keep the checkpoint address wide. When each wave consumes complete
     // blocks, the header and payload offsets are invariant across passes.
     if let Some(sweep) = exact {
+        source.push_str(&format!("device const uchar *planes[{rows}];\n"));
+        if let Some(stride) = crate::lowering::routed_row_bytes(resolved) {
+            source.push_str(&format!(
+                "device const uchar *origin_plane = {base} + (weight_base[0] / {group}L + (lane * {width}u) / {group}u) * {bytes}L;\n\
+                 for (uint q = 0; q < {rows}u; ++q) planes[q] = origin_plane + q * {stride}ul;\n"
+            ));
+        } else {
+            source.push_str(&format!(
+                "for (uint q = 0; q < {rows}u; ++q) {{\n\
+                    planes[q] = {base} + (weight_base[q] / {group}L + (lane * {width}u) / {group}u) * {bytes}L;\n\
+                 }}\n"
+            ));
+        }
         source.push_str(&format!(
-            "device const uchar *planes[{rows}];\n\
-             for (uint q = 0; q < {rows}u; ++q) {{\n\
-                planes[q] = {base} + (weight_base[q] / {group}L + (lane * {width}u) / {group}u) * {bytes}L;\n\
-             }}\n\
-             uint code_offset = ((lane * {width}u) % {group}u) / {basic}u * {step}u;\n\
+            "uint code_offset = ((lane * {width}u) % {group}u) / {basic}u * {step}u;\n\
              for (uint pass = 0; pass < {}u; ++pass) {{\n\
                 uint wave = {first} + pass * {k_split}u;\n\
                 uint r = lane * {width}u + wave * {}u;\n\
@@ -104,7 +114,19 @@ pub(super) fn push_affine_runs(
     } else {
         ""
     };
-    if wide {
+    let factor = shared && metal.factor_affine;
+    if shared {
+        source.push_str(&format!(
+            "device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[0] + r);\n"
+        ));
+        if factor {
+            source.push_str(&format!("{element_type} xsum = 0;\n"));
+            for i in 0..width / basic {
+                source.push_str(&format!("xsum += dot({element_type}4(x[{i}]), {element_type}4(1));\n"));
+            }
+        }
+    }
+    if wide || shared {
         source.push_str("#pragma unroll\n");
     }
     source.push_str(&format!("for (uint q = 0; q < {rows}u; ++q) {{\n"));
@@ -124,9 +146,16 @@ pub(super) fn push_affine_runs(
     }
     if wide {
         source.push_str(&format!(
-            "uint{step} words = uint{step}(*(device const packed_uint{step} *)codes);\n\
-             device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[q] + r);\n"
+            "uint{step} words = uint{step}(*(device const packed_uint{step} *)codes);\n"
         ));
+        if !shared {
+            source.push_str(&format!(
+                "device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[q] + r);\n"
+            ));
+        }
+        if factor {
+            source.push_str(&format!("{element_type} product = 0;\n"));
+        }
         for i in 0..width / basic {
             let start = i * step * u8::BITS;
             let word = start / u32::BITS;
@@ -138,9 +167,16 @@ pub(super) fn push_affine_runs(
             };
             source.push_str(&format!(
                 "{{ uint bits = {bits};\n\
-                 {element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
-                 sumf[q] += dot({element_type}4(x[{i}]), values * {scale} + {bias}); }}\n"
+                 {element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n"
             ));
+            if factor {
+                source.push_str(&format!("product += dot({element_type}4(x[{i}]), values); }}\n"));
+            } else {
+                source.push_str(&format!("sumf[q] += dot({element_type}4(x[{i}]), values * {scale} + {bias}); }}\n"));
+            }
+        }
+        if factor {
+            source.push_str(&format!("sumf[q] += product * {scale} + xsum * {bias};\n"));
         }
         source.push_str("}\n}\n");
         return Ok(());
@@ -163,11 +199,19 @@ pub(super) fn push_affine_runs(
         }
     }
     source.push_str(&format!(
-        "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
-         values = values * {scale} + {bias};\n"
+        "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n"
     ));
+    if factor {
+        source.push_str(&format!("sumf[q] += dot({element_type}4(x[0]), values) * {scale} + xsum * {bias};\n}}\n}}\n"));
+        return Ok(());
+    }
+    source.push_str(&format!("values = values * {scale} + {bias};\n"));
     if routed {
         source.push_str("sumf[s][q] += dot(x, values);\n}\n}\n}\n");
+        return Ok(());
+    }
+    if shared {
+        source.push_str(&format!("sumf[q] += dot({element_type}4(x[0]), values);\n}}\n}}\n"));
         return Ok(());
     }
     // Dense rows share each decoded weight across the activation rows.

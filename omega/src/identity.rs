@@ -264,6 +264,8 @@ pub(crate) struct MetalOnlyExtras {
     /// admitted only when the max reachable byte offset fits `u32` and the
     /// operand base is block-aligned.
     pub multi_row_index32: bool,
+    /// Numeric policy permits sharing the activation sum across feature rows.
+    pub factor_affine: bool,
     /// narrows the cooperative-reduce coordinate decomposition's divisors to
     /// `uint` only when every output extent fits `u32`. Feeds the `_c32`
     /// suffix.
@@ -1048,6 +1050,9 @@ mod gated {
         }
         if metal.multi_row_index32 {
             identity.push_str("_i32");
+        }
+        if metal.factor_affine {
+            identity.push_str("_factor_affine");
         }
         if metal.coord_index32 {
             identity.push_str("_c32");

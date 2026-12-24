@@ -1959,6 +1959,7 @@ pub(super) fn metal_specialization(
         q4_0_multi_row_pair_lane,
         multi_row_unroll: knobs.multi_row_unroll && multi_row.is_some(),
         multi_row_index32,
+        factor_affine: crate::lowering::factor_routed_affine(resolved, numeric_policy),
         // no real `expert_source_mode` at cache-key time -- see
         // `coord_index32_active`'s own doc; the same `!weight_gathered`-style
         // reasoning does not apply here (this seam never gathers), but this

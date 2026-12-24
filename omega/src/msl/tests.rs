@@ -909,6 +909,33 @@ pub(super) fn stacked_gathered_matmul_op(
 }
 
 #[test]
+fn affine_route_reuses_only_a_proven_shared_activation() {
+    use proxima_numeric::{block_layout::BlockLayout, float_layout::FloatLayout};
+    let policy = NumericPolicy::llama_relaxed();
+    for bits in [6, 8] {
+        let layout = BlockLayout::group_affine(bits, 64, FloatLayout::BF16).unwrap();
+        for (routes, shared) in [(8, true), (3, false)] {
+            let op = stacked_gathered_matmul_op(3, routes, 16, 2048, 512, true);
+            let weight = op.operands()[0].0;
+            let codec = crate::lowering::Codec::Block(layout);
+            let mut packed = crate::fixture_format::reading_packed(op, weight, codec);
+            lower(core::slice::from_mut(&mut packed), policy, &executes());
+            let source = emit(&packed, policy).expect("affine projection").source;
+            assert_eq!(crate::lowering::factor_routed_affine(&packed, policy), shared);
+            assert!(!crate::lowering::factor_routed_affine(
+                &packed, policy.with_reassociation(false)
+            ));
+            assert!(!crate::lowering::factor_routed_affine(&packed, NumericPolicy::bit_exact()));
+            assert_eq!(source.contains("other_base[0] + r"), shared);
+            assert_eq!(source.contains("xsum +="), shared);
+            if shared && source.contains("uint wave =") {
+                assert!(source.contains("origin_plane + q *"));
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_route_only_for_complete_power_of_two_feature_groups() {
     let policy = NumericPolicy::llama_relaxed();
     for per_route in [false, true] {
