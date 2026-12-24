@@ -276,10 +276,10 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
         let host_planes = session.kv.prepare(runtime, &call, self.capacity, self.bucket)?;
         let eval = {
             let host = &mut session.kv.host[..host_planes];
-            for ((_, _, width), data) in head.planes.iter().zip(host.iter_mut()) {
-                data.resize(extent * width, 0.);
+            for ((_, _, width), data) in call.edges.iter().zip(host.iter_mut()) {
+                data.resize(call.extent * width, 0.);
             }
-            let planes = head.planes.into_iter().zip(session.kv.host[..host_planes].iter())
+            let planes = call.edges.iter().copied().zip(session.kv.host[..host_planes].iter())
                 .map(|((name, _, _), data)| (name, QuantizedBlock::Float32(data)));
             // Budget the binding descriptors in bytes. Payloads stay borrowed.
             // Larger graphs retain the growable path without limiting model size.
@@ -331,18 +331,18 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 .hidden
                 .extend_from_slice(&rows[(n - 1) * head.width..]);
         }
-        for ((_, root, width), data) in head.planes.iter().zip(&mut session.kv.host)
+        for ((_, root, width), data) in call.edges.iter().zip(&mut session.kv.host)
             .take(host_planes)
         {
             let rows = read(*root)?;
             if rows.len() != n * width {
                 return Err(invalid("prediction cache row width"));
             }
-            let end = (start + n) * width;
+            let end = (call.start + call.count) * width;
             if data.len() < end {
                 data.resize(end, 0.);
             }
-            data[start * width..end].copy_from_slice(rows);
+            data[call.start * width..end].copy_from_slice(rows);
         }
         session.committed += n;
         Ok(proposal)

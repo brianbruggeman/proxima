@@ -88,10 +88,13 @@ fn is_stored(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool 
         || binding
             .aliases_for(name)
             .any(|(alias, prefix)| match alias {
-                TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => {
+                TensorAlias::Rename { from, .. }
+                | TensorAlias::UnitOffset { from, .. }
+                | TensorAlias::NegativeExp { from, .. }
+                | TensorAlias::Part { from, .. } => {
                     manifest.tensor(&format!("{prefix}{from}")).is_some()
                 }
-                TensorAlias::Join { .. } => false,
+                TensorAlias::Join { .. } | TensorAlias::Columns { .. } => false,
             })
 }
 

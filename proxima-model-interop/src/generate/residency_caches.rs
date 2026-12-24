@@ -890,7 +890,6 @@ fn submission_for(
     projection_tuning: omega::backend::ProjectionTuning,
     #[cfg(all(feature = "metal", target_os = "macos"))]
     dispatch_type: omega::metal::DispatchType,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
     command_buffer_chunks: u32,
     symbols: &[u64],
 ) -> omega::backend::Submission {
@@ -898,7 +897,6 @@ fn submission_for(
         projection_tuning,
         #[cfg(all(feature = "metal", target_os = "macos"))]
         dispatch_type,
-        #[cfg(all(feature = "metal", target_os = "macos"))]
         command_buffer_chunks,
         decode_shaped: symbols.get(usize::from(crate::lowering::symbols::NEW_COUNT)) == Some(&1),
         #[cfg(all(feature = "metal", target_os = "macos", feature = "metal-attn-variants"))]
@@ -920,11 +918,11 @@ fn projection_tuning_survives_each_submission_shape() {
             tuning,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             omega::metal::DispatchType::Concurrent,
-            #[cfg(all(feature = "metal", target_os = "macos"))]
             16,
             &symbols,
         );
         assert_eq!(submission.projection_tuning, tuning);
+        assert_eq!(submission.command_buffer_chunks, 16);
         assert_eq!(submission.decode_shaped, count == 1);
     }
 }
@@ -4257,11 +4255,7 @@ pub struct BackendRuntime {
     /// [`Self::build_placed_plan`] reads it.
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(super) plan_time_constants: bool,
-    /// `ServingConfig::command_buffer_chunks`, read once at construction and
-    /// threaded into every freshly-built placed [`omega::metal::Plan`]
-    /// through [`PlanNumerics`] -- same pattern as `plan_time_constants`
-    /// immediately above.
-    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+    /// Retain the serving split count for all GPU plan submissions.
     pub(super) command_buffer_chunks: u32,
 }
 
@@ -4464,7 +4458,6 @@ impl BackendRuntime {
             exact_activations: config.exact_activations,
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             plan_time_constants: config.plan_time_constants,
-            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             command_buffer_chunks: config.command_buffer_chunks,
         }
     }
@@ -4893,7 +4886,6 @@ impl BackendRuntime {
                         self.projection_tuning,
                         #[cfg(all(feature = "metal", target_os = "macos"))]
                         self.dispatch_type,
-                        #[cfg(all(feature = "metal", target_os = "macos"))]
                         self.command_buffer_chunks,
                         symbols,
                     );
@@ -5469,7 +5461,6 @@ impl BackendRuntime {
                     self.projection_tuning,
                     #[cfg(all(feature = "metal", target_os = "macos"))]
                     self.dispatch_type,
-                    #[cfg(all(feature = "metal", target_os = "macos"))]
                     self.command_buffer_chunks,
                     symbols,
                 );
@@ -5669,7 +5660,6 @@ impl BackendRuntime {
                     self.projection_tuning,
                     #[cfg(all(feature = "metal", target_os = "macos"))]
                     omega::metal::DispatchType::Serial,
-                    #[cfg(all(feature = "metal", target_os = "macos"))]
                     self.command_buffer_chunks,
                     symbols,
                 );
