@@ -452,6 +452,23 @@ pub(super) fn matrix(
 }
 
 impl Groups<'_> {
+    // Streaming the flat order avoids indexing three planes for each group.
+    // Fixed-width headers let the compiler inline both small copies. Payload
+    // width still comes from the numeric layout, including sub-byte codes.
+    fn append_ordered<const WIDTH: usize>(&self, codes: &[u8], out: &mut Vec<u8>) {
+        let payload = usize::from(self.layout.block_bytes) - WIDTH * 2;
+        let (scales, scale_tail) = self.scales.as_chunks::<WIDTH>();
+        let (biases, bias_tail) = self.biases.as_chunks::<WIDTH>();
+        debug_assert!(scale_tail.is_empty() && bias_tail.is_empty());
+        debug_assert_eq!(scales.len(), biases.len());
+        debug_assert_eq!(scales.len() * payload, codes.len());
+        for ((scale, bias), code) in scales.iter().zip(biases).zip(codes.chunks_exact(payload)) {
+            out.extend_from_slice(scale);
+            out.extend_from_slice(bias);
+            out.extend_from_slice(code);
+        }
+    }
+
     fn block_parts<'a>(&'a self, codes: &'a [u8], index: usize) -> [&'a [u8]; 3] {
         let payload = usize::from(self.layout.block_bytes) - self.width * 2;
         let header = index * self.width;
@@ -501,6 +518,10 @@ impl Groups<'_> {
                     }
                 }
             }
+        } else if self.width == size_of::<u16>() {
+            self.append_ordered::<{ size_of::<u16>() }>(view.bytes, &mut packed);
+        } else if self.width == size_of::<u32>() {
+            self.append_ordered::<{ size_of::<u32>() }>(view.bytes, &mut packed);
         } else {
             (0..count).for_each(append);
         }
@@ -517,6 +538,28 @@ mod tests {
     use super::*;
     use proxima_primitives::pipe::sans_io::Outcome;
     use proxima_safetensors::{SafetensorsModel, SafetensorsParser, TensorPayload, write_complete};
+
+    #[test]
+    fn ordered_planes_match_indexed_blocks() {
+        fn check<const WIDTH: usize>(dtype: DType) {
+            let DType::Layout(float) = dtype else { panic!() };
+            let scales = core::array::from_fn::<_, 24, _>(|i| i as u8);
+            let biases = scales.map(|v| !v);
+            for bits in [4, 6, 8] {
+                let layout = BlockLayout::group_affine(bits, 32, float).unwrap();
+                let groups = Groups { layout, scales: &scales, biases: &biases, width: WIDTH };
+                let count = scales.len() / WIDTH;
+                let len = count * (usize::from(layout.block_bytes) - WIDTH * 2);
+                let codes = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+                let mut packed = Vec::new();
+                groups.append_ordered::<WIDTH>(&codes, &mut packed);
+                assert!(packed.iter().eq((0..count)
+                    .flat_map(|i| groups.block_parts(&codes, i)).flatten()));
+            }
+        }
+        check::<{ size_of::<u16>() }>(DType::FLOAT16);
+        check::<{ size_of::<u32>() }>(DType::FLOAT32);
+    }
 
     fn shard(bytes: &[u8]) -> HfShard<'_> {
         let start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap());

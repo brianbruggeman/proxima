@@ -490,6 +490,7 @@ fn streaming_matches_same_cache_greedy() {
 #[cfg(all(test, feature = "std"))]
 #[allow(clippy::expect_used)]
 fn replay_completion(same_cache: bool) {
+    let startup = std::time::Instant::now();
     #[derive(serde::Deserialize)]
     struct Completion {
         prompt: String,
@@ -563,6 +564,7 @@ fn replay_completion(same_cache: bool) {
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")
     };
+    eprintln!("oracle setup including model load={:?}", startup.elapsed());
     let mut completion = completion;
     if same_cache {
         let (reference, _, _) = model
@@ -631,6 +633,11 @@ fn replay_completion(same_cache: bool) {
             eprintln!("reused={} prompt={}", report.reused_tokens, completion.tokens_evaluated);
         }
         assert_eq!(prefill, Some(completion.tokens_evaluated - prefix_len));
+        eprintln!("request={request} prefill={} prefix={prefix_len}",
+            completion.tokens_evaluated - prefix_len);
+        if request == "first" && !same_cache && prefix_len == 0 {
+            eprintln!("setup_to_first={:?}", start.duration_since(startup) + first.expect("first token"));
+        }
         assert_eq!(delivered, completion.tokens.len());
         assert_eq!(ids, completion.tokens);
         assert!(stats.draft_mtp.drafted > 0);
