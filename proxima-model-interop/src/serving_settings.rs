@@ -572,6 +572,8 @@ impl ServingSettings {
             dispatch_type: self.dispatch_type.as_dispatch_type(),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: self.wavefront_schedule,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             #[cfg(all(
                 feature = "metal",
                 feature = "metal-attn-variants",

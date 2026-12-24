@@ -876,6 +876,7 @@ fn submission_for(
         dispatch_type,
         command_buffer_chunks,
         decode_shaped: symbols.first().copied() == Some(1),
+        projection_tuning: Default::default(),
         #[cfg(feature = "metal-attn-variants")]
         attention_variant: None,
     }
@@ -3855,6 +3856,7 @@ pub(super) struct PlanNumerics<'config> {
     /// `omega_runtime` supplies its own.
     pub(super) wavefront_schedule: bool,
     pub(super) omega_runtime: Option<&'config RuntimeConfig>,
+    pub(super) projection_tuning: omega::backend::ProjectionTuning,
 }
 
 /// The placed-input/placed-output slice pair `build_placed_plan` needs, grouped so the signature
@@ -3892,6 +3894,8 @@ pub(crate) type HandoffNames<'names> = &'names [(NodeId, &'names str)];
 #[cfg(feature = "gpu")]
 pub struct BackendRuntime {
     pub(super) omega_runtime: Option<omega::config::RuntimeConfig>,
+    #[cfg(feature = "gpu")]
+    pub(super) projection_tuning: omega::backend::ProjectionTuning,
     #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
     cuda_plans: alloc::collections::BTreeMap<(usize, usize, Vec<NodeId>, bool, u64), PlanLease>,
     #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
@@ -4207,6 +4211,8 @@ impl BackendRuntime {
         debug!(launched = warm_up.launched(), "backend runtime warm-up");
         Self {
             omega_runtime: config.omega_runtime.cloned(),
+            #[cfg(feature = "gpu")]
+            projection_tuning: config.projection_tuning,
             #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
             cuda_plans: alloc::collections::BTreeMap::new(),
             #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
@@ -5643,6 +5649,7 @@ impl BackendRuntime {
             command_buffer_chunks: self.command_buffer_chunks,
             fuse_cached_attention: true,
             wavefront_schedule: self.wavefront_schedule,
+            projection_tuning: self.projection_tuning,
             omega_runtime: self.omega_runtime.as_ref(),
         };
         let plan = Self::resolve_segment_plan(
@@ -5746,6 +5753,7 @@ impl BackendRuntime {
             command_buffer_chunks: self.command_buffer_chunks,
             fuse_cached_attention: true,
             wavefront_schedule: self.wavefront_schedule,
+            projection_tuning: self.projection_tuning,
             omega_runtime: self.omega_runtime.as_ref(),
         };
         let plan = Self::resolve_segment_plan(
@@ -5840,6 +5848,7 @@ impl BackendRuntime {
             command_buffer_chunks: self.command_buffer_chunks,
             fuse_cached_attention: true,
             wavefront_schedule: self.wavefront_schedule,
+            projection_tuning: self.projection_tuning,
             omega_runtime: self.omega_runtime.as_ref(),
         };
         let decode_shaped = probe.0 == 1;
@@ -6091,6 +6100,10 @@ impl BackendRuntime {
         );
         #[cfg(feature = "metal-attn-variants")]
         let submission = with_attention_variant(submission, numerics.attention_variant, symbols);
+        let submission = omega::backend::Submission {
+            projection_tuning: numerics.projection_tuning,
+            ..submission
+        };
         let mut plan = if let Some(config) = numerics.omega_runtime {
             omega::metal::plan_named_with_config_and_placed_inputs(
                 program,
@@ -6176,6 +6189,7 @@ impl BackendRuntime {
             command_buffer_chunks: self.command_buffer_chunks,
             fuse_cached_attention: true,
             wavefront_schedule: self.wavefront_schedule,
+            projection_tuning: self.projection_tuning,
             omega_runtime: self.omega_runtime.as_ref(),
         };
         let plan = Self::resolve_cached_plan(
@@ -6269,6 +6283,7 @@ impl BackendRuntime {
             command_buffer_chunks: self.command_buffer_chunks,
             fuse_cached_attention: true,
             wavefront_schedule: self.wavefront_schedule,
+            projection_tuning: self.projection_tuning,
             omega_runtime: self.omega_runtime.as_ref(),
         };
         let plan = Self::resolve_cached_plan(

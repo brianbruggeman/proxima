@@ -2557,6 +2557,7 @@ pub(super) mod placed_plan_mode_tests {
                 command_buffer_chunks: 1,
                 fuse_cached_attention: true,
                 wavefront_schedule: false,
+                projection_tuning: Default::default(),
                 omega_runtime: None,
             },
         )
@@ -2620,6 +2621,7 @@ pub(super) mod placed_plan_mode_tests {
                 command_buffer_chunks: 1,
                 fuse_cached_attention: true,
                 wavefront_schedule: false,
+                projection_tuning: Default::default(),
                 omega_runtime: None,
             },
         )
@@ -2666,6 +2668,7 @@ pub(super) mod placed_plan_mode_tests {
                 command_buffer_chunks: 1,
                 fuse_cached_attention: true,
                 wavefront_schedule: false,
+                projection_tuning: Default::default(),
                 omega_runtime: None,
             },
         ) {

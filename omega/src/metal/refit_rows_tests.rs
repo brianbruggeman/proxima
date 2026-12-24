@@ -227,6 +227,42 @@ fn a_plan_outside_the_wide_class_primes_nothing() {
 }
 
 #[test]
+fn projection_tuning_reaches_lowering_and_survives_a_row_refit() {
+    let (program, output) = projection_program();
+    let owned = inputs(BUILD_ROWS);
+    let submission = crate::backend::Submission {
+        projection_tuning: crate::backend::ProjectionTuning {
+            split: core::num::NonZeroU64::new(2),
+            lane_bytes: core::num::NonZeroUsize::new(4),
+            literal_decode: true,
+        },
+        ..Default::default()
+    };
+    let mut plan = temp_env::with_var("PROXIMA_PACKED_K_SPLIT", Some("1"), || {
+        plan_named_with_placed_inputs_laid_out(
+            &program,
+            &[BUILD_ROWS],
+            &named(&owned),
+            &[output],
+            (NumericPolicy::default(), None),
+            &[],
+            (true, false),
+            submission,
+        )
+        .expect("plan the projection from typed hints")
+    });
+    assert_eq!(plan.rebind.facts.packed_k_split_max, Some(2));
+    assert_eq!(plan.rebind.facts.packed_lane_run_bytes, Some(4));
+    assert_eq!(plan.emit_knobs.reduction_literal, crate::ReductionLiteral::DecodeOnly);
+    assert_eq!(plan.rebind.facts, executes_for(&plan.emit_knobs));
+    let rows = BUILD_ROWS - 1;
+    assert!(plan.refit_symbols(&[rows]).expect("refit the projection"));
+    let fresh = plan_at(&program, output, rows);
+    assert_eq!(run_bits(&plan, output, rows), run_bits(&fresh, output, rows));
+    assert_eq!(plan.rebind.facts, executes_for(&plan.emit_knobs));
+}
+
+#[test]
 fn a_plan_built_under_the_k_split_env_lowers_under_facts_carrying_that_split() {
     let (program, output) = projection_program();
 

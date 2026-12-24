@@ -939,6 +939,9 @@ pub struct ServingConfig<'model> {
     /// `omega_runtime` reads that config's own `wavefront_schedule` instead.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub wavefront_schedule: bool,
+    /// Optional schedule for packed projections on refittable plans.
+    #[cfg(feature = "gpu")]
+    pub projection_tuning: omega::backend::ProjectionTuning,
     /// Not an upstream llama-server flag -- routes the CPU forward's
     /// `Q4_K`/`Q5_K`/`Q6_K` dots through their exact dequantize-then-fold
     /// kernels instead of the `q{4,5,6}k-int8-dot` activation-quantized
@@ -1328,6 +1331,8 @@ impl Default for ServingConfig<'static> {
             dispatch_type: DispatchType::Serial,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: false,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             // Correctness-first default: CPU uses the scalar/dequantized
             // reference path so its oracle is comparable with GPU kernels.
             // `PROXIMA_RELAXED_ACTIVATIONS` is an explicit performance
@@ -1992,6 +1997,8 @@ mod tests {
             dispatch_type: DispatchType::Serial,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: false,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             exact_activations: true,
             weight_precision: &[],
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
@@ -2187,6 +2194,8 @@ mod tests {
             dispatch_type: DispatchType::Serial,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: false,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             exact_activations: true,
             weight_precision: &[],
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
@@ -2327,6 +2336,8 @@ mod tests {
             dispatch_type: DispatchType::Serial,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: false,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             exact_activations: true,
             weight_precision: &[],
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
@@ -2440,6 +2451,8 @@ mod tests {
             dispatch_type: DispatchType::Serial,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: false,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             exact_activations: true,
             weight_precision: &[],
             moe_pre_gather: false,
@@ -2543,6 +2556,8 @@ mod tests {
             dispatch_type: DispatchType::Serial,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: false,
+            #[cfg(feature = "gpu")]
+            projection_tuning: Default::default(),
             exact_activations: true,
             weight_precision: &[],
             moe_pre_gather: false,

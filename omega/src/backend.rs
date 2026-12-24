@@ -415,6 +415,18 @@ impl GpuDriver {
     }
 }
 
+/// Optional packed projection scheduling hints. They grant no numeric rewrites.
+/// Targets retain their own legality checks and may ignore unsupported hints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectionTuning {
+    /// Maximum cooperating groups for a packed reduction.
+    pub split: Option<core::num::NonZeroU64>,
+    /// Consecutive bytes handled by one lane.
+    pub lane_bytes: Option<core::num::NonZeroUsize>,
+    /// Specialize decode reductions at compilation.
+    pub literal_decode: bool,
+}
+
 /// What a plan is created with for submission, read once at creation by the backend that has the
 /// setting and ignored by one that does not. It rides every plan entry
 /// (`plan_named_submitted`, `plan_named_exact_submitted`, `plan_named_with_config_submitted`),
@@ -423,6 +435,8 @@ impl GpuDriver {
 /// file the unconfigured entries never see.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Submission {
+    /// Scheduling hints for ordinary, refittable plans. Explicit runtime settings take precedence.
+    pub projection_tuning: ProjectionTuning,
     /// Metal compute-encoder dispatch type; `Concurrent` unless the caller names `Serial`.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub dispatch_type: metal::DispatchType,
@@ -1764,7 +1778,19 @@ pub(crate) fn lower_front<'program>(
     submission: Submission,
 ) -> Result<Front<'program>, BackendError> {
     let driver = driver.into();
-    let facts = submission.facts_for(driver, driver_facts(driver, config)?)?;
+    let mut facts = submission.facts_for(driver, driver_facts(driver, config)?)?;
+    // Resolve scheduling before lowering. Only tune axes the driver exposes.
+    if config.is_none() {
+        let tuning = submission.projection_tuning;
+        if let (Some(limit), Some(split)) = (&mut facts.packed_k_split_max, tuning.split) {
+            *limit = split.get();
+        }
+        if let (Some(run), Some(bytes)) = (&mut facts.packed_lane_run_bytes, tuning.lane_bytes)
+            && let Ok(width) = u32::try_from(bytes.get())
+        {
+            *run = width;
+        }
+    }
     let lowered = lower_under(
         &facts,
         config,

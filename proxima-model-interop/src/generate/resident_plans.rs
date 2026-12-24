@@ -203,6 +203,7 @@ pub(super) struct PlanIdentity {
     dispatch_type: DispatchType,
     /// Plan-time level schedule applied to the bound program.
     wavefront_schedule: bool,
+    projection_tuning: omega::backend::ProjectionTuning,
     /// Cached-attention source and grid selection applied to the plan.
     #[cfg(feature = "metal-attn-variants")]
     attention_variant: Option<omega::AttentionVariant>,
@@ -288,6 +289,7 @@ impl PlanIdentity {
             numeric_policy,
             dispatch_type,
             wavefront_schedule,
+            projection_tuning,
             #[cfg(feature = "metal-attn-variants")]
             attention_variant,
             // CPU reference path only; a resident plan is a Metal plan
@@ -340,6 +342,7 @@ impl PlanIdentity {
             math_mode,
             dispatch_type,
             wavefront_schedule,
+            projection_tuning,
             #[cfg(feature = "metal-attn-variants")]
             attention_variant,
             plan_time_constants,
@@ -1046,6 +1049,14 @@ mod tests {
         };
 
         assert_ne!(PlanIdentity::of(&f16_values), PlanIdentity::of(&bf16_values));
+    }
+
+    #[test]
+    fn identity_separates_projection_schedules() {
+        let mut config = ServingConfig::default();
+        let plain = PlanIdentity::of(&config);
+        config.projection_tuning.literal_decode = true;
+        assert_ne!(plain, PlanIdentity::of(&config));
     }
 
     #[test]

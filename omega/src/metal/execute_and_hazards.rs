@@ -85,7 +85,17 @@ pub(crate) fn plan_lowered_for_entry(
     let (requested_policy, layout) = numeric;
     let (placed_input_nodes, options) = placement_and_options;
     let (facts, lowered) = front;
-    let knobs = crate::msl::ambient_knobs();
+    let mut knobs = crate::msl::ambient_knobs();
+    let tuning = submission.projection_tuning;
+    if let Some(split) = tuning.split {
+        knobs.packed_k_split = split.get();
+    }
+    if let Some(bytes) = tuning.lane_bytes {
+        knobs.packed_lane_run_bytes = bytes.get();
+    }
+    if tuning.literal_decode {
+        knobs.reduction_literal = crate::ReductionLiteral::DecodeOnly;
+    }
     let numeric_policy = layout.map_or(requested_policy, |layout| {
         crate::bind_plan::configured_policy(requested_policy, layout, &facts)
     });

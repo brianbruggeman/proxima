@@ -185,6 +185,8 @@ impl CacheKey {
             // a reorder of independent ops: same values
             #[cfg(all(feature = "metal", target_os = "macos"))]
                 wavefront_schedule: _,
+            #[cfg(feature = "gpu")]
+                projection_tuning: _,
             exact_activations,
             // bind-time recode is applied once at load; the decode path
             // never reads this field
