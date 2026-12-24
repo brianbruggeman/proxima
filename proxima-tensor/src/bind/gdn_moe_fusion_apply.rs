@@ -686,6 +686,12 @@ pub(super) fn gated_delta_net_candidates(
             );
             continue;
         }
+        // A position sliced out of a sequence already contains every
+        // repeated head. Materialize these operands in logical order, as
+        // a consumer may see a broadcast or a window into another row.
+        let expanded = !found.key_was_repeated
+            && !found.query_was_repeated
+            && matches!(strip_leading_unit_axis(shapes.of(found.key)), [_, _, _]);
         let source_nodes = [
             (found.query, found.query_was_repeated),
             (found.key, found.key_was_repeated),
@@ -708,7 +714,7 @@ pub(super) fn gated_delta_net_candidates(
             // outputs so it is actually materialized that way), so its own
             // extents fully determine a natural layout whether or not a
             // repeat was actually present.
-            if bind_natural {
+            if bind_natural || expanded {
                 operands.push((source, natural_layout(shapes.of(source)), None, None));
                 continue;
             }
@@ -745,6 +751,7 @@ pub(super) fn gated_delta_net_candidates(
         let normalize_query_or_key = |shape: &[u64], was_repeated: bool| -> Option<[u64; 2]> {
             match (shape, was_repeated) {
                 (&[heads, key_dim], true) => Some([heads, key_dim]),
+                (&[key_dim, heads, _], false) if expanded => Some([heads, key_dim]),
                 (&[key_dim, heads], false) => Some([heads, key_dim]),
                 _ => None,
             }
@@ -766,6 +773,14 @@ pub(super) fn gated_delta_net_candidates(
         let value_shape = shapes.of(found.value);
         let gate_shape = shapes.of(found.gate);
         let state_shape = shapes.of(found.state_in);
+        if expanded
+            && (strip_leading_unit_axis(shapes.of(found.key))
+                != strip_leading_unit_axis(shapes.of(found.query))
+                || &strip_leading_unit_axis(shapes.of(found.key))[1..] != gate_shape
+                || shapes.of(found.beta) != gate_shape)
+        {
+            continue;
+        }
         // This slice's supported shapes: `append_delta_net_step`'s own
         // `head` split, either the single-letter axis (`[heads, dim]`, no GQA
         // broadcast) or the real recurrent-routed two-letter `head = "ug"` split --
@@ -823,6 +838,7 @@ pub(super) fn gated_delta_net_candidates(
         let head_k_dim = key_shape[1];
         let head_v_dim = value_shape[0];
         let num_v_heads = kv_heads * group;
+        let kv_heads = if expanded { num_v_heads } else { kv_heads };
         // The executor reads `query`/`key` by explicit stride rather than by
         // assuming one fixed axis order (`gdn::GdnPrefillScan`'s own doc) --
         // `key_was_repeated` and `query_was_repeated` agree by construction

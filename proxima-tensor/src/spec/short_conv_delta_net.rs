@@ -2312,44 +2312,22 @@ pub fn append_delta_net_mixer_with_taps(
     )
 }
 
-/// Reads one literal position `p` out of a `[s, ..rest]` sequence-preserving
-/// tensor and squeezes the resulting size-1 `s` back off, the same
-/// slice-then-sum-of-one technique [`channel_slice`] already uses on a
-/// channel axis, applied here to the leading position axis instead: a
-/// caller-known-at-build-time `p` (this exists only inside the M>1 branch
-/// [`append_delta_net_mixer_with_taps_and_layout`] unrolls, never on the
-/// symbolic architecture-level graph), so it is a plain affine offset, not a
-/// gather.
+/// The unrolled step already knows its position. A constant coordinate
+/// selects the row directly and leaves the remaining axes in storage order.
 pub(super) fn delta_net_sequence_position(
     program: &mut Vec<Op>,
     node: NodeId,
     rest_letters: &str,
     position: u32,
 ) -> Result<NodeId, TensorError> {
-    let rest_terms = rest_letters
-        .chars()
-        .map(|letter| letter.to_string())
-        .collect::<alloc::vec::Vec<_>>()
-        .join(",");
-    let iteration = alloc::format!("s{rest_letters}");
-    let sliced = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Identity,
-        &[(
-            node,
-            alloc::format!("s+{position}@1,{rest_terms}->{iteration}").as_str(),
-        )],
-    )?;
-    reduce(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        sliced,
-        alloc::format!("{iteration}->{iteration}").as_str(),
-        alloc::format!("{rest_letters}->{iteration}").as_str(),
-    )
+    let mut map = alloc::format!("{position}");
+    for axis in rest_letters.chars() {
+        map.push(',');
+        map.push(axis);
+    }
+    map.push_str("->");
+    map.push_str(rest_letters);
+    elementwise(program, DType::FLOAT32, ScalarOp::Identity, &[(node, &map)])
 }
 
 /// One position's outputs from the M>1 branch

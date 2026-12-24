@@ -5359,10 +5359,25 @@ mod gated_delta_net_tests {
         head_k_dim: usize,
         head_v_dim: usize,
     ) -> SyntheticProgram {
+        grouped_step(kv_heads, group, head_k_dim, head_v_dim, false)
+    }
+
+    fn grouped_step(
+        kv_heads: usize,
+        group: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+        expanded: bool,
+    ) -> SyntheticProgram {
         let mut program = Vec::new();
         let num_v_heads = kv_heads * group;
-        let query_pre = leaf(&mut program, &[kv_heads, head_k_dim]);
-        let key_pre = leaf(&mut program, &[kv_heads, head_k_dim]);
+        let shape: &[usize] = if expanded {
+            &[head_k_dim, kv_heads, group]
+        } else {
+            &[kv_heads, head_k_dim]
+        };
+        let query_pre = leaf(&mut program, shape);
+        let key_pre = leaf(&mut program, shape);
         let value = leaf(&mut program, &[head_v_dim, kv_heads, group]);
         let gate = leaf(&mut program, &[kv_heads, group]);
         let beta = leaf(&mut program, &[kv_heads, group]);
@@ -5375,8 +5390,15 @@ mod gated_delta_net_tests {
                 value: 1.0 / (head_k_dim as f32).sqrt(),
             },
         );
-        let query = broadcast_kv_heads(&mut program, query_pre, kv_heads as u32, group as u32);
-        let key = broadcast_kv_heads(&mut program, key_pre, kv_heads as u32, group as u32);
+        let mut project = |node| {
+            if expanded {
+                node
+            } else {
+                broadcast_kv_heads(&mut program, node, kv_heads as u32, group as u32)
+            }
+        };
+        let query = project(query_pre);
+        let key = project(key_pre);
 
         let (out, state_out) = append_delta_net_step(
             &mut program,
@@ -5394,8 +5416,8 @@ mod gated_delta_net_tests {
         let mut lcg = crate::test_support::Lcg(7);
         let mut fill = |count: usize| -> Vec<f32> { (0..count).map(|_| lcg.next_unit()).collect() };
         let inputs = alloc::vec![
-            (query_pre, fill(head_k_dim * kv_heads)),
-            (key_pre, fill(head_k_dim * kv_heads)),
+            (query_pre, fill(shape.iter().product())),
+            (key_pre, fill(shape.iter().product())),
             (value, fill(head_v_dim * num_v_heads)),
             (gate, fill(num_v_heads)),
             (beta, fill(num_v_heads)),
@@ -5614,7 +5636,15 @@ mod gated_delta_net_tests {
     /// could hide behind coincidental symmetry.
     #[test]
     fn fused_and_unfused_gated_delta_net_agree_bit_for_bit_at_small_gqa_shape() {
-        let synthetic = synthetic_gated_delta_net_gqa_program(2, 3, 2, 2);
+        assert_grouped_step(synthetic_gated_delta_net_gqa_program(2, 3, 2, 2), true);
+    }
+
+    #[test]
+    fn gated_delta_net_expanded_heads_preserve_output_and_state() {
+        assert_grouped_step(grouped_step(2, 3, 2, 2, true), false);
+    }
+
+    fn assert_grouped_step(synthetic: SyntheticProgram, exact_readout: bool) {
         let shapes = shape::infer(&synthetic.program, &[])
             .expect("small GQA gated-delta-net program infers");
         let requested = [synthetic.out, synthetic.state_out];
@@ -5660,10 +5690,16 @@ mod gated_delta_net_tests {
         let fused_out = fused_buffers[synthetic.out.0 as usize]
             .as_ref()
             .expect("fused out present");
-        assert_eq!(
-            fused_out, unfused_out,
-            "fused small-shape GQA BoundOpKind::GatedDeltaNet must be bit-identical to the unfused chain"
-        );
+        if exact_readout {
+            assert_eq!(fused_out, unfused_out);
+        } else {
+            // Expanded heads have independent inputs. The state rounding
+            // below also reaches the readout for this fixture.
+            assert_eq!(fused_out.len(), unfused_out.len());
+            for (actual, expected) in fused_out.iter().zip(unfused_out) {
+                assert!((actual - expected).abs() <= 1e-6 * expected.abs().max(1e-6));
+            }
+        }
 
         let unfused_with_state = bind_plain(
             &synthetic.program,
