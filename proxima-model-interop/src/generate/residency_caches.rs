@@ -1928,7 +1928,30 @@ pub(super) struct KvPadScratch {
     packed: [PackedRows; 3],
     /// The padded rows decoded to binary32, held for a plane whose kernel reads wide values.
     wide: [Vec<f32>; 3],
+    // Per request and layer. Only rows committed before a step can be
+    // reused. Rejected draft rows never enter this prefix.
+    decoded: [usize; 3],
     read_packed: [bool; 3],
+}
+
+#[test]
+fn kv_pad_committed_prefix_survives_speculative_rollback() {
+    let formats = KvFormats::binary32();
+    let mut cache = LayerCache::new(&formats).unwrap();
+    let mut scratch = KvPadScratch::new(&formats).unwrap();
+    let shape = KvPadShape::for_cache(&cache, 4, 1, 2);
+    cache.append(&[1.], &[2.], &[3., 4.]).unwrap();
+    scratch.fill(&cache, &shape, 0, 1, (false, false)).unwrap();
+    assert_eq!(scratch.decoded, [1, 1, 2]);
+    cache.append(&[5., 9.], &[6., 9.], &[7., 8., 9., 9.]).unwrap();
+    cache.try_truncate(2, 1, 2).unwrap();
+    scratch.fill(&cache, &shape, 0, 2, (false, false)).unwrap();
+    assert_eq!(scratch.decoded, [2, 2, 4]);
+    assert_eq!(&scratch.wide[0][..2], &[1., 5.]);
+    assert_eq!(&scratch.wide[1][..2], &[2., 6.]);
+    assert_eq!(&scratch.wide[2][..4], &[3., 4., 7., 8.]);
+    scratch.fill(&cache, &shape, 0, 2, (true, false)).unwrap();
+    assert_eq!(scratch.decoded, [0, 0, 4]);
 }
 
 impl KvPadScratch {
@@ -1942,6 +1965,7 @@ impl KvPadScratch {
                 PackedRows::new(&formats.value)?,
             ],
             wide: [Vec::new(), Vec::new(), Vec::new()],
+            decoded: [0; 3],
             read_packed: [false; 3],
         })
     }
@@ -1993,6 +2017,7 @@ impl KvPadScratch {
                 });
             }
             self.read_packed[index] = flags[index];
+            let previous = core::mem::take(&mut self.decoded[index]);
             if flags[index] {
                 self.packed[index].grow_zeroed(len)?;
                 self.packed[index].overwrite_from(0, plane, 0, found)?;
@@ -2000,7 +2025,20 @@ impl KvPadScratch {
                 if self.wide[index].len() < len {
                     self.wide[index].resize(len, 0.0);
                 }
-                plane.decode_range(0, &mut self.wide[index][..found])?;
+                // A ring can rotate even at constant length. Linear caches
+                // only append between steps, after speculative rollback.
+                let linear = source.ring.is_none();
+                let start = if linear && previous <= found {
+                    previous
+                } else {
+                    0
+                };
+                if start < found {
+                    plane.decode_range(start, &mut self.wide[index][start..found])?;
+                }
+                if linear {
+                    self.decoded[index] = found;
+                }
             }
         }
         #[cfg(feature = "instrument")]

@@ -126,6 +126,24 @@ fn prepared_verification_borrows_across_requests_and_builds_only_short_tails() {
     }
 }
 
+// Uniform chunks need at most one additional program for the short tail.
+const PREFILL_WIDTHS: usize = 2;
+
+fn prefill_chunk_widths(len: usize, width: usize) -> impl Iterator<Item = usize> {
+    let full = width.min(len);
+    let tail = len % full.max(1);
+    [full, tail].into_iter().filter(|&n| n != 0)
+}
+
+#[test]
+fn prefill_chunk_widths_cover_only_distinct_shapes() {
+    assert_eq!(prefill_chunk_widths(0, 1).next(), None);
+    assert!(prefill_chunk_widths(4, 8).eq([4]));
+    assert!(prefill_chunk_widths(16, 8).eq([8]));
+    assert!(prefill_chunk_widths(87, 8).eq([8, 7]));
+    assert!(prefill_chunk_widths(usize::MAX, 1).eq([1]));
+}
+
 /// One chunk width's program with its logits root, cache roots and content hash.
 type ChunkWidthProgram = (
     usize,
@@ -3407,37 +3425,18 @@ impl<'file> LoadedModel<'file> {
         // for-byte the prior behavior. `cached_len` (below) already carries
         // KV state across these chunks the same way it carries it across
         // the one-position split loop.
-        let one_evaluation_chunks: Vec<(usize, usize)> = if self.single_position_step
+        let chunk_width = match serving_config.prefill_chunk_positions {
+            0 => prompt_token_count.max(1),
+            width => width,
+        };
+        let mut one_evaluation_prefill_programs =
+            arrayvec::ArrayVec::<ChunkWidthProgram, PREFILL_WIDTHS>::new();
+        if self.single_position_step
             && prompt_token_count > 1
             && one_evaluation_prefill_requested
-        {
-            let chunk_width = serving_config.prefill_chunk_positions;
-            if chunk_width > 0 && chunk_width < prompt_token_count {
-                let mut chunks = Vec::new();
-                let mut offset = 0;
-                while offset < prompt_token_count {
-                    let width = chunk_width.min(prompt_token_count - offset);
-                    chunks.push((offset, width));
-                    offset += width;
-                }
-                chunks
-            } else {
-                alloc::vec![(0, prompt_token_count)]
-            }
-        } else {
-            Vec::new()
-        };
-        let mut one_evaluation_prefill_programs: Vec<ChunkWidthProgram> = Vec::new();
-        if self.single_position_step
             && let Some(hparams) = self.recurrent_routed_interval_hparams.as_ref()
         {
-            for &(_offset, width) in &one_evaluation_chunks {
-                if one_evaluation_prefill_programs
-                    .iter()
-                    .any(|(built_width, ..)| *built_width == width)
-                {
-                    continue;
-                }
+            for width in prefill_chunk_widths(prompt_token_count, chunk_width) {
                 let (program, roots, layer_roots, _moe_sites, diagnostics) =
                     crate::recurrent_routed_interval::recurrent_routed_interval_forward_program_at_width(
                         hparams,
@@ -3901,7 +3900,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     (self.single_position_step && next_ids.len() > 1 && !one_evaluation_prefill)
                         || chunked_prefill;
                 let batch_count = if one_evaluation_prefill {
-                    one_evaluation_chunks.len()
+                    next_ids.len().div_ceil(chunk_width)
                 } else if chunked_prefill {
                     ubatch_chunks
                 } else if split_prefill {
@@ -3916,8 +3915,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     let ids_for_step: &[u32] = if speculative_step {
                         decoding_from.as_slice()
                     } else if one_evaluation_prefill {
-                        let (offset, width) = one_evaluation_chunks[batch_index];
-                        &next_ids[offset..offset + width]
+                        let offset = batch_index * chunk_width;
+                        &next_ids[offset..offset.saturating_add(chunk_width).min(next_ids.len())]
                     } else if chunked_prefill {
                         let chunk_start = batch_index * serving_config.ubatch_size as usize;
                         let chunk_end =
@@ -3969,9 +3968,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             self.speculative_verify_program_hash,
                         )
                     } else if one_evaluation_prefill {
-                        let (_offset, width) = one_evaluation_chunks[batch_index];
-                        // every width in `one_evaluation_chunks` was built into
-                        // `one_evaluation_prefill_programs` above, in the same loop.
+                        let width = ids_for_step.len();
                         let (_, program, _logits_root, layer_roots, prefill_hash, _) =
                             one_evaluation_prefill_programs
                                 .iter()
@@ -4051,9 +4048,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             .expect("speculative_step only set true when this is Some")
                             .1
                     } else if one_evaluation_prefill {
-                        let (_offset, width) = one_evaluation_chunks[batch_index];
-                        // every width in `one_evaluation_chunks` was built into
-                        // `one_evaluation_prefill_programs` above, in the same loop.
+                        let width = ids_for_step.len();
                         one_evaluation_prefill_programs
                             .iter()
                             .find(|(built_width, ..)| *built_width == width)
