@@ -318,7 +318,8 @@ impl PackedRows {
     /// Subsequent appends consume the padding. Rollback drops the entire tail.
     ///
     /// # Errors
-    /// Rejects a shorter bucket, partial blocks or an unsupported encoding.
+    /// Rejects a shorter bucket, partial blocks, an unsupported encoding,
+    /// or a bucket whose storage cannot be reserved.
     pub fn padded_bytes(&mut self, elements: usize) -> Result<&[u8], NumericError> {
         if elements < self.elements {
             return Err(NumericError::OutputSizeMismatch {
@@ -331,13 +332,33 @@ impl PackedRows {
             .packed_len(elements)
             .ok_or_else(|| Self::not_whole_blocks(&codec, elements))?;
         if end > self.bytes.len() {
-            // A block of encoded zeroes can have nonzero storage bits.
-            let mut zero = alloc::vec![0; codec.block_bytes()];
-            codec.encode(&alloc::vec![0.; codec.elements()], &mut zero)?;
+            // Zero can have nonzero storage bits. Encode one block in the
+            // destination, then double the initialized prefix of the tail.
+            static ZERO: [crate::decode::HostElement; CONVERT_WINDOW_ELEMENTS] =
+                [0.; CONVERT_WINDOW_ELEMENTS];
             let old = self.bytes.len();
+            self.bytes.try_reserve(end - old).map_err(|_| NumericError::OutputSizeMismatch {
+                found: end,
+                expected: self.bytes.capacity(),
+            })?;
+            let overflow;
+            let input = if let Some(slice) = ZERO.get(..codec.elements()) {
+                slice
+            } else {
+                overflow = alloc::vec![0.; codec.elements()];
+                &overflow
+            };
             self.bytes.resize(end, 0);
-            for block in self.bytes[old..].chunks_exact_mut(zero.len()) {
-                block.copy_from_slice(&zero);
+            let tail = &mut self.bytes[old..];
+            let mut filled = codec.block_bytes();
+            if let Err(error) = codec.encode(input, &mut tail[..filled]) {
+                self.bytes.truncate(old);
+                return Err(error);
+            }
+            while filled < tail.len() {
+                let count = filled.min(tail.len() - filled);
+                tail.copy_within(..count, filled);
+                filled += count;
             }
             self.padding += end - old;
         }
@@ -347,13 +368,15 @@ impl PackedRows {
     /// Grows to `elements` with encoded zeros; never shrinks.
     ///
     /// # Errors
-    /// Whatever [`Self::extend`] reports.
+    /// Whatever [`Self::padded_bytes`] reports.
     pub fn grow_zeroed(&mut self, elements: usize) -> Result<(), NumericError> {
         if elements <= self.elements {
             return Ok(());
         }
-        let zeros = alloc::vec![0.0f32; elements - self.elements];
-        self.extend(&zeros)
+        let end = self.padded_bytes(elements)?.len();
+        self.padding = self.bytes.len() - end;
+        self.elements = elements;
+        Ok(())
     }
 
     /// Drops everything past `elements`; a no-op when no more than that is held.
@@ -533,6 +556,17 @@ mod tests {
             .chain(NumericFormat::ALL)
     }
 
+    fn row_formats(width: usize) -> impl Iterator<Item = NumericFormat> {
+        every_format().filter(move |format| {
+            (format.is_float() || usize::from(format.elements_per_block()) == width)
+                && PackedRows::new(format).is_ok()
+        })
+    }
+
+    fn compact_scalar(bytes: usize) -> NumericFormat {
+        row_formats(1).find(|f| f.is_float() && f.size_bytes() == bytes).expect("compact scalar")
+    }
+
     fn activations(count: usize) -> Vec<f32> {
         (0..count)
             .map(|index| ((index as f32) * 0.37).sin() * 3.1 + ((index as f32) * 0.011).cos())
@@ -541,7 +575,7 @@ mod tests {
 
     #[test]
     fn packed_ranges_reject_overflow_before_mutation() -> Result<(), NumericError> {
-        let mut rows = PackedRows::from_values(&NumericFormat::Float16, &[1.0, 2.0])?;
+        let mut rows = PackedRows::from_values(&compact_scalar(size_of::<u16>()), &[1.0, 2.0])?;
         let original = rows.clone();
         let prefix = rows.prefix();
         rows.padded_bytes(8)?;
@@ -555,16 +589,12 @@ mod tests {
 
     #[test]
     fn padded_reads_preserve_history_and_reuse_the_tail() -> Result<(), NumericError> {
-        for format in [
-            NumericFormat::Float16,
-            NumericFormat::BFloat16,
-            NumericFormat::Q4_0,
-        ] {
+        for format in row_formats(32) {
             let mut rows = PackedRows::from_values(&format, &[1.; 32])?;
             let original = rows.clone();
             let witness = rows.prefix();
             let mut expected = original.clone();
-            expected.grow_zeroed(128)?;
+            expected.extend(&[0.; 96])?;
             let padded = rows.padded_bytes(128)?;
             assert_eq!(padded, expected.as_bytes());
             let ptr = padded.as_ptr();
@@ -573,6 +603,13 @@ mod tests {
             assert_eq!(rows.clone(), original);
             assert!(rows.padded_bytes(31).is_err());
             assert!(rows.padded_bytes(usize::MAX).is_err());
+            assert!(rows.grow_zeroed(usize::MAX).is_err());
+            assert_eq!(rows, original);
+            let mut promoted = rows.clone();
+            promoted.padded_bytes(128)?;
+            promoted.grow_zeroed(64)?;
+            assert_eq!(promoted.as_bytes(), expected.bytes_of(64)?);
+            assert_eq!(promoted.padded_bytes(128)?, expected.as_bytes());
             rows.extend(&[2.; 32])?;
             rows.extend_from(&original, 0, 32)?;
             assert!(witness.matches(&rows));
@@ -595,11 +632,7 @@ mod tests {
 
     #[test]
     fn packed_prefix_tracks_only_unmodified_history() -> Result<(), NumericError> {
-        for format in [
-            NumericFormat::Float32,
-            NumericFormat::Float16,
-            NumericFormat::Q8_0,
-        ] {
+        for format in row_formats(32) {
             let data = activations(64);
             let mut rows = PackedRows::from_values(&format, &data)?;
             let fork = rows.clone();
@@ -633,7 +666,7 @@ mod tests {
     fn a_binary32_run_is_four_bytes_a_value_and_reads_back_exactly() {
         let values = activations(64);
         let rows =
-            PackedRows::from_values(&NumericFormat::Float32, &values).expect("binary32 encodes");
+            PackedRows::from_values(&NumericFormat::host_element(), &values).expect("host encodes");
         let mut back = Vec::new();
         rows.decode_all(&mut back).expect("binary32 decodes");
 
@@ -645,7 +678,7 @@ mod tests {
     fn release_frees_the_allocation_where_clear_keeps_it_and_the_run_refills() {
         let values = activations(4096);
         let mut cleared =
-            PackedRows::from_values(&NumericFormat::Float16, &values).expect("binary16 encodes");
+            PackedRows::from_values(&compact_scalar(size_of::<u16>()), &values).expect("compact scalar encodes");
         let mut released = cleared.clone();
         let held = cleared.capacity_bytes();
 
@@ -727,7 +760,7 @@ mod tests {
     #[test]
     fn bytes_of_another_format_are_not_a_run_of_this_one() {
         let donor =
-            PackedRows::from_values(&NumericFormat::Float16, &activations(32)).expect("encodes");
+            PackedRows::from_values(&compact_scalar(size_of::<u16>()), &activations(32)).expect("encodes");
         let mut rows = PackedRows::new(&NumericFormat::Float32).expect("encodes");
 
         assert!(rows.extend_from(&donor, 0, 32).is_err());

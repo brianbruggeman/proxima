@@ -427,11 +427,20 @@ impl AffineRun {
 mod affine_run_tests {
     use super::*;
     use crate::{NumericPolicy, float_layout::FloatLayout};
+    use crate::decode::HostElement;
+
+    fn scale_layouts(host: NumericFormat) -> impl Iterator<Item = FloatLayout> {
+        let word = host.element_layout().expect("scalar accumulator");
+        crate::float_layout::NAMED_LAYOUTS.iter()
+            .map(|&(layout, _)| layout)
+            .filter(move |layout| layout.is_mantissa_prefix_of(&word))
+    }
 
     #[test]
     fn affine_sweep_checks_both_address_spaces_and_every_partition() {
         for bits in [4, 6, 8] {
-            let layout = BlockLayout::group_affine(bits, 64, FloatLayout::BF16).unwrap();
+            let scale = scale_layouts(NumericFormat::host_element()).min_by_key(FloatLayout::width).unwrap();
+            let layout = BlockLayout::group_affine(bits, 64, scale).unwrap();
             let codec = NumericFormat::Block(layout);
             for lanes in [8, 16, 32, 64] {
                 for groups in [1, 2, 4, 8] {
@@ -468,7 +477,9 @@ mod affine_run_tests {
     fn affine_stripes_cover_every_code_once() {
         for width in [32u16, 64, 128] {
             let codec = NumericFormat::Block(
-                BlockLayout::group_affine(8, width, FloatLayout::BF16).unwrap(),
+                BlockLayout::group_affine(8, width,
+                    scale_layouts(NumericFormat::host_element()).min_by_key(FloatLayout::width).unwrap()
+                ).unwrap(),
             );
             for lanes in [8u32, 16, 32, 64] {
                 for (run, rounds) in [(4, 4), (8, 2), (16, 1)] {
@@ -510,7 +521,7 @@ mod affine_run_tests {
 
     #[test]
     fn affine_runs_cover_exactly_the_payload() {
-        for scale in [FloatLayout::BF16, FloatLayout::BF32] {
+        for scale in scale_layouts(NumericFormat::host_element()) {
             for elements in [32, 64, 128] {
                 for bits in [2, 3, 4, 5, 6, 8] {
                     let Ok(layout) = BlockLayout::group_affine(bits, elements, scale) else {
@@ -558,8 +569,8 @@ mod affine_run_tests {
                                     assert!(word < 2);
                                     (window >> offset) as u32
                                 };
-                                let scaled = (value & (run.mask << exp)) as f32;
-                                assert_eq!(scaled * 2f32.powi(-(exp as i32)), code as f32);
+                                let scaled = (value & (run.mask << exp)) as HostElement;
+                                assert_eq!(scaled * HostElement::powi(2., -(exp as i32)), code as HostElement);
                             }
                         }
                     }

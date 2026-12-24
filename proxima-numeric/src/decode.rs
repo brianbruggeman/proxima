@@ -16,6 +16,10 @@
 //! is checked against bit for bit.
 
 use crate::block_layout::{BlockLayout, Coded, Plane};
+
+/// Native element written by the slice decoders. Stored weights retain
+/// their own format until the host explicitly requests a decoded view.
+pub type HostElement = f32;
 #[cfg(test)]
 use crate::block_layout::{Field, PlaneCursor};
 use crate::error::NumericError;
@@ -50,7 +54,7 @@ macro_rules! host_ops {
 /// # Errors
 /// [`NumericError::WidthUnsupported`] for a layout wider than 32 bits, and
 /// [`NumericError::NoDecoder`] for a block or codebook format.
-pub fn decode_scalar(format: &NumericFormat, bytes: &[u8]) -> Result<f32, NumericError> {
+pub fn decode_scalar(format: &NumericFormat, bytes: &[u8]) -> Result<HostElement, NumericError> {
     let NumericFormat::Scalar(layout) = format else {
         return Err(NumericError::NoDecoder {
             format: format_name(format),
@@ -148,7 +152,7 @@ where
 pub fn decode_blocks(
     format: &NumericFormat,
     data: &[u8],
-    out: &mut [f32],
+    out: &mut [HostElement],
 ) -> Result<usize, NumericError> {
     if let NumericFormat::Scalar(layout) = format {
         float_layout_codec::decode_slice(layout, data, out)
