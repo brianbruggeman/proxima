@@ -795,3 +795,138 @@ fn sum_op_keeping(outputs: u32, reduce_len: u32, kept: &[u16]) -> BoundOp {
     .next()
     .expect("one bound emitted")
 }
+
+pub(super) fn stacked_gathered_matmul_op(
+    sequence: u32,
+    selected: u32,
+    experts: u32,
+    rows: u32,
+    k: u32,
+    activation_per_selected: bool,
+) -> BoundOp {
+    let mut program = Vec::new();
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![
+                Extent::Static(experts),
+                Extent::Static(rows),
+                Extent::Static(k),
+            ],
+            name: None,
+        },
+    );
+    let route = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(sequence), Extent::Static(selected)],
+            name: None,
+        },
+    );
+    let activation_shape = if activation_per_selected {
+        vec![
+            Extent::Static(sequence),
+            Extent::Static(selected),
+            Extent::Static(k),
+        ]
+    } else {
+        vec![Extent::Static(sequence), Extent::Static(k)]
+    };
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: activation_shape,
+            name: None,
+        },
+    );
+    let activation_map = if activation_per_selected {
+        map::projection(4, &[0, 1, 3])
+    } else {
+        map::projection(4, &[0, 3])
+    };
+    let product = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Multiply,
+            operands: vec![
+                (
+                    weight,
+                    IndexMap::Computed {
+                        indices: route,
+                        index_map: map::projection(4, &[0, 1]),
+                        base: map::IndexPattern {
+                            iter_rank: 4,
+                            axes: vec![
+                                map::AxisIndex::default(),
+                                map::AxisIndex {
+                                    terms: core::iter::once(AxisTerm::projection(2)).collect(),
+                                    offset: 0,
+                                    len: None,
+                                },
+                                map::AxisIndex {
+                                    terms: core::iter::once(AxisTerm::projection(3)).collect(),
+                                    offset: 0,
+                                    len: None,
+                                },
+                            ],
+                        },
+                        gathered_dim: 0,
+                    },
+                ),
+                (activation, IndexMap::Affine(activation_map)),
+            ],
+            name: None,
+        },
+    );
+    append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: product,
+            in_map: IndexMap::Affine(map::projection(4, &[0, 1, 2, 3])),
+            out_map: IndexMap::Affine(map::projection(4, &[0, 1, 2])),
+            keep: Keep::Reduce,
+            name: None,
+        }),
+    );
+    let shapes = infer(&program, &[]).expect("stacked gathered matmul infers");
+    bind(
+        &program,
+        &shapes,
+        &[terminal(&program)],
+        NumericPolicy::default(),
+    )
+    .expect("stacked gathered matmul lowers")
+    .into_iter()
+    .next()
+    .expect("one fused bound emitted")
+}
+
+#[test]
+fn shared_route_only_for_complete_power_of_two_feature_groups() {
+    let policy = NumericPolicy::llama_relaxed();
+    for per_route in [false, true] {
+        for (routes, rows, shared) in [(8, 512, true), (4, 512, true), (8, 510, false), (3, 512, false)] {
+            let op = stacked_gathered_matmul_op(3, routes, 16, rows, 512, per_route);
+            let weight = op.operands()[0].0;
+            let mut packed = crate::fixture_format::reading_packed(op, weight, crate::lowering::Codec::Q5K);
+            lower(core::slice::from_mut(&mut packed), policy, &executes());
+            assert_eq!(crate::lowering::shared_route_axes(&packed).is_some(), shared, "{routes}x{rows}");
+            let source = emit(&packed, policy).expect("routed projection").source;
+            assert_eq!(source.contains("long origin["), shared);
+            if shared {
+                let (_, setup) = source.split_once("long origin[").expect("shared coordinates");
+                let (before, after) = setup.split_once("for (int q = 0;").expect("row loop");
+                assert!(before.contains("gather_idx0"));
+                assert!(before.contains("u.gather_extent[0]"));
+                assert!(!after.contains("gather_idx0"));
+            }
+        }
+    }
+}

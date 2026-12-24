@@ -1619,6 +1619,26 @@ pub(super) fn push_packed_row_group_bases(
     other: usize,
 ) {
     let gather_slots = gather_slots(resolved);
+    if let Some(axes) = crate::lowering::shared_route_axes(resolved)
+        && let Some(slot) = gather_slots[weight]
+        && let Some(&last) = axes.last()
+    {
+        source.push_str(&format!("    long origin[{rank}] = {{0}};\n    long remaining = group_first;\n"));
+        for &axis in axes[1..].iter().rev() {
+            let extent = resolved.extents[axis as usize];
+            let mask = extent - 1;
+            let shift = extent.trailing_zeros();
+            source.push_str(&format!("    origin[{axis}] = remaining & {mask}L; remaining >>= {shift};\n"));
+        }
+        source.push_str(&format!("    origin[{}] = remaining;\n", axes[0]));
+        source.push_str(&format!("    long wb = u.operand_base[{weight}];\n    long ob = u.operand_base[{other}];\n"));
+        for &axis in axes {
+            source.push_str(&format!("    wb += origin[{axis}] * u.operand_strides[{weight}][{axis}];\n    ob += origin[{axis}] * u.operand_strides[{other}][{axis}];\n"));
+        }
+        push_cooperative_gather_fetch(source, weight, slot, rank, "origin", "wb");
+        source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n        for (int d = 0; d < {rank}; ++d) coord_q_cache[q][d] = origin[d];\n        coord_q_cache[q][{last}] += q;\n        weight_base[q] = wb + q * u.operand_strides[{weight}][{last}];\n        other_base[q] = ob;\n    }}\n"));
+        return;
+    }
     if let Some(axis) = packed_row_direct_output_axis(resolved, output_axes) {
         source.push_str(&format!(
             "    long weight_row_stride = u.operand_strides[{weight}][{axis}];\n"

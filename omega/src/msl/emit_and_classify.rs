@@ -915,6 +915,7 @@ pub(super) fn emit_with_expert_sources_mode(
             .filter(|(_, _, lookup, _)| lookup.is_some())
             .count();
         let row_block_source = kernel.source.contains("long weight_base[");
+        let shared_route = row_block_source && crate::lowering::shared_route_axes(&described).is_some();
         let offset = format!("off{weight_index}");
         // The base render read this operand with exactly one codec: none on the mixed path (the
         // source operand is stripped above) and `uniform_codec` on the uniform path. Take it from
@@ -1027,7 +1028,9 @@ pub(super) fn emit_with_expert_sources_mode(
                     let missing_expert_guard = format!(
                         "        if (expert_descriptors[(uint)fetched{weight_index}].byte_length == 0u) {{\n            atomic_fetch_max_explicit(&fault[{gather_slot}], 0x80000000u | min((uint)fetched{weight_index} + 1u, 0x7fffffffu), memory_order_relaxed);\n            return;\n        }}"
                     );
-                    if row_block_source {
+                    if shared_route {
+                        format!("{line}\n{missing_expert_guard}")
+                    } else if row_block_source {
                         format!(
                             "{line}\n{missing_expert_guard}\n        uint expert_codec{weight_index} = expert_descriptors[(uint)fetched{weight_index}].codec;\n        device const uchar *expert_base{weight_index} = expert_payloads + expert_descriptors[(uint)fetched{weight_index}].byte_offset;\n        expert_route_index[q] = fetched{weight_index};"
                         )
@@ -1087,6 +1090,8 @@ pub(super) fn emit_with_expert_sources_mode(
                     format!(
                         "{line}\n        walk{weight_index} -= fetched{weight_index} * u.gather_element_stride[{gather_slot}];"
                     )
+                } else if shared_route && line.trim().starts_with("weight_base[q] = wb +") {
+                    format!("{line}\n        expert_route_index[q] = fetched{weight_index};\n        expert_row_base[q] = weight_base[q];")
                 } else if line.trim() == "weight_base[q] = wb;" {
                     format!("{line}\n        expert_row_base[q] = wb;")
                 } else if line.trim().starts_with("weight_base[q] += fetched") {
@@ -2108,6 +2113,12 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
         numeric_policy,
     );
     use core::fmt::Write as _;
+    if let Some(axes) = crate::lowering::shared_route_axes(resolved) {
+        identity.push_str("_route_axes");
+        for &axis in axes {
+            let _ = write!(identity, "_{axis}x{}", resolved.extents[axis as usize]);
+        }
+    }
     if let Some(axis) = crate::lowering::flat_feature_axis(resolved) {
         let _ = write!(identity, "_flat_feature{axis}");
     } else if let Some(axis) = crate::lowering::flat_store_axis(resolved) {

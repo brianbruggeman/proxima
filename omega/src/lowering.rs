@@ -1947,6 +1947,33 @@ pub(crate) fn flat_feature_axis(op: &BoundOp) -> Option<u16> {
     Some(axis)
 }
 
+/// A complete feature group shares its route and activation. Only the leading
+/// coordinate may have a non-power-of-two extent. The caller can decode the
+/// other coordinates with masks and shifts and reuse one checked lookup.
+pub(crate) fn shared_route_axes(op: &BoundOp) -> Option<&[u16]> {
+    let BoundOpKind::Reduce { output_axes, operands, .. } = &op.kind else {
+        return None;
+    };
+    let block = op.packed_row_block.as_ref()?;
+    let rows = u64::from(op.packed_row_simdgroup_rows?);
+    let last = *output_axes.last()?;
+    let lookup = operands.get(block.weight)?.2.as_ref()?;
+    let (_, activation, other_lookup, _) = operands.get(block.other)?;
+    if rows == 0
+        || output_axes.len() < 3
+        || op.contraction_tile.is_some()
+        || !op.extents[last as usize].is_multiple_of(rows)
+        || packed_row_block_token_total(block, &op.extents) != 1
+        || lookup.index_layout.stride(last) != 0
+        || other_lookup.is_some()
+        || activation.stride(last) != 0
+        || !output_axes[1..].iter().all(|&axis| op.extents[axis as usize].is_power_of_two())
+    {
+        return None;
+    }
+    Some(output_axes)
+}
+
 /// A single token tile writes complete rows in dispatch order. The input
 /// may still need separate feature and route coordinates. A split writes
 /// partial results, so its store is not covered by the output layout.
