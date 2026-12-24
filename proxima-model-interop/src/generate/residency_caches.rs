@@ -884,20 +884,48 @@ fn plan_with_omega_config(
     debug!(candidates = ?candidates, "configured plan built through shared omega lowering");
     Ok(plan)
 }
-/// The submission settings of a plan about to be created; a plan is decode-shaped when its new-token count (`symbols[0]`) is one.
-#[cfg(all(feature = "metal", target_os = "macos"))]
+/// Keep the same lowering policy on whole programs, segments and placed plans.
+#[cfg(feature = "gpu")]
 fn submission_for(
+    projection_tuning: omega::backend::ProjectionTuning,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     dispatch_type: omega::metal::DispatchType,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     command_buffer_chunks: u32,
     symbols: &[u64],
 ) -> omega::backend::Submission {
     omega::backend::Submission {
+        projection_tuning,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
         dispatch_type,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
         command_buffer_chunks,
-        decode_shaped: symbols.first().copied() == Some(1),
-        projection_tuning: Default::default(),
-        #[cfg(feature = "metal-attn-variants")]
+        decode_shaped: symbols.get(usize::from(crate::lowering::symbols::NEW_COUNT)) == Some(&1),
+        #[cfg(all(feature = "metal", target_os = "macos", feature = "metal-attn-variants"))]
         attention_variant: None,
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
+fn projection_tuning_survives_each_submission_shape() {
+    let tuning = omega::backend::ProjectionTuning {
+        split: core::num::NonZeroU64::new(2),
+        lane_bytes: core::num::NonZeroUsize::new(4),
+        literal_decode: true,
+    };
+    for count in [0, 1, 2, 3, 4, 128] {
+        let symbols = crate::lowering::symbols::reserved(count, 128);
+        let submission = submission_for(
+            tuning,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            omega::metal::DispatchType::Concurrent,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            16,
+            &symbols,
+        );
+        assert_eq!(submission.projection_tuning, tuning);
+        assert_eq!(submission.decode_shaped, count == 1);
     }
 }
 
@@ -4861,11 +4889,14 @@ impl BackendRuntime {
                             return Ok(near);
                         }
                     }
-                    #[cfg(all(feature = "metal", target_os = "macos"))]
-                    let submission =
-                        submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
-                    #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                    let submission = omega::backend::Submission::default();
+                    let submission = submission_for(
+                        self.projection_tuning,
+                        #[cfg(all(feature = "metal", target_os = "macos"))]
+                        self.dispatch_type,
+                        #[cfg(all(feature = "metal", target_os = "macos"))]
+                        self.command_buffer_chunks,
+                        symbols,
+                    );
                     #[cfg(all(
                         feature = "metal",
                         feature = "metal-attn-variants",
@@ -5435,11 +5466,14 @@ impl BackendRuntime {
             &mut self.plan_misses,
             shape,
             || {
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                let submission =
-                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
-                #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                let submission = omega::backend::Submission::default();
+                let submission = submission_for(
+                    self.projection_tuning,
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    self.dispatch_type,
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    self.command_buffer_chunks,
+                    symbols,
+                );
                 #[cfg(all(
                     feature = "metal",
                     feature = "metal-attn-variants",
@@ -5632,14 +5666,14 @@ impl BackendRuntime {
                 self.numeric_policy.epilogue_sources,
             ),
             || {
-                #[cfg(all(feature = "metal", target_os = "macos"))]
                 let submission = submission_for(
+                    self.projection_tuning,
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
                     omega::metal::DispatchType::Serial,
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
                     self.command_buffer_chunks,
                     symbols,
                 );
-                #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                let submission = omega::backend::Submission::default();
                 #[cfg(all(
                     feature = "metal",
                     feature = "metal-attn-variants",
@@ -6212,16 +6246,13 @@ impl BackendRuntime {
         let placed_input_nodes: Vec<NodeId> =
             input_placements.iter().map(|(node, _, _)| *node).collect();
         let submission = submission_for(
+            numerics.projection_tuning,
             numerics.dispatch_type,
             numerics.command_buffer_chunks,
             symbols,
         );
         #[cfg(feature = "metal-attn-variants")]
         let submission = with_attention_variant(submission, numerics.attention_variant, symbols);
-        let submission = omega::backend::Submission {
-            projection_tuning: numerics.projection_tuning,
-            ..submission
-        };
         let mut plan = if let Some(config) = numerics.omega_runtime {
             omega::metal::plan_named_with_config_and_placed_inputs(
                 program,
@@ -6885,8 +6916,12 @@ impl BackendRuntime {
             &mut self.plan_misses,
             shape,
             || {
-                let submission =
-                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                let submission = submission_for(
+                    self.projection_tuning,
+                    self.dispatch_type,
+                    self.command_buffer_chunks,
+                    symbols,
+                );
                 #[cfg(feature = "metal-attn-variants")]
                 let submission =
                     with_attention_variant(submission, self.attention_variant, symbols);
@@ -6957,8 +6992,12 @@ impl BackendRuntime {
             &mut self.plan_misses,
             shape,
             || {
-                let submission =
-                    submission_for(self.dispatch_type, self.command_buffer_chunks, symbols);
+                let submission = submission_for(
+                    self.projection_tuning,
+                    self.dispatch_type,
+                    self.command_buffer_chunks,
+                    symbols,
+                );
                 #[cfg(feature = "metal-attn-variants")]
                 let submission =
                     with_attention_variant(submission, self.attention_variant, symbols);

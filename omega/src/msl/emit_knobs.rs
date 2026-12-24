@@ -831,7 +831,7 @@ fn geometry_count(raw: &str) -> Option<usize> {
     raw.trim()
         .parse::<usize>()
         .ok()
-        .filter(|count| (1..=8).contains(count))
+        .filter(|count| (1..=crate::backend::ProjectionTuning::MAX_SPLIT).contains(count))
 }
 
 #[cfg(feature = "std")]
@@ -850,7 +850,11 @@ fn parse_packed_lane_run_bytes(raw: &str) -> Result<usize, Infallible> {
         .trim()
         .parse::<usize>()
         .ok()
-        .filter(|bytes| *bytes == 0 || (bytes.is_power_of_two() && *bytes <= 32))
+        .filter(|bytes| {
+            *bytes == 0
+                || (bytes.is_power_of_two()
+                    && *bytes <= crate::backend::ProjectionTuning::MAX_LANE_BYTES)
+        })
         .unwrap_or(crate::sized::PACKED_ROW_LANE_RUN_BYTES))
 }
 

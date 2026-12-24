@@ -427,6 +427,23 @@ pub struct ProjectionTuning {
     pub literal_decode: bool,
 }
 
+impl ProjectionTuning {
+    pub(crate) const MAX_SPLIT: usize = 8;
+    pub(crate) const MAX_LANE_BYTES: usize = 32;
+
+    /// Keep untrusted serving hints within the same geometry envelope as
+    /// the runtime settings. Unsupported hints leave the target default intact.
+    #[must_use]
+    pub fn from_hints(split: u64, lane_bytes: usize, literal_decode: bool) -> Self {
+        Self {
+            split: core::num::NonZeroU64::new(split).filter(|n| n.get() <= Self::MAX_SPLIT as u64),
+            lane_bytes: core::num::NonZeroUsize::new(lane_bytes)
+                .filter(|n| n.get().is_power_of_two() && n.get() <= Self::MAX_LANE_BYTES),
+            literal_decode,
+        }
+    }
+}
+
 /// What a plan is created with for submission, read once at creation by the backend that has the
 /// setting and ignored by one that does not. It rides every plan entry
 /// (`plan_named_submitted`, `plan_named_exact_submitted`, `plan_named_with_config_submitted`),

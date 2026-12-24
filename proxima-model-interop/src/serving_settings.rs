@@ -412,6 +412,18 @@ pub struct ServingSettings {
     #[setting(default = 1)]
     #[builder(default = 1)]
     pub command_buffer_chunks: u32,
+    /// Packed projection split hint. Zero leaves the target schedule unchanged.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    pub projection_split: u8,
+    /// Consecutive packed bytes per lane. Zero uses the target default.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    pub projection_lane_bytes: u8,
+    /// Request literal reduction lengths for single-row projections.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    pub projection_literal_decode: bool,
     /// `ServingConfig::speculative_verify_override`: arm or disarm the speculative verify program regardless of the architecture's measured arming; absent keeps the measured value.
     #[setting(resolve_with = "from_json", default)]
     pub speculative_verify: Option<bool>,
@@ -573,7 +585,11 @@ impl ServingSettings {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             wavefront_schedule: self.wavefront_schedule,
             #[cfg(feature = "gpu")]
-            projection_tuning: Default::default(),
+            projection_tuning: omega::backend::ProjectionTuning::from_hints(
+                u64::from(self.projection_split),
+                usize::from(self.projection_lane_bytes),
+                self.projection_literal_decode,
+            ),
             #[cfg(all(
                 feature = "metal",
                 feature = "metal-attn-variants",
@@ -768,6 +784,33 @@ mod tests {
     fn long_context_gpu_settings_survive_a_serde_round_trip() {
         let settings = long_context_gpu_settings();
         assert_eq!(round_trip_through_json(&settings), settings);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn projection_tuning_reaches_serving_from_env_and_toml() {
+        let settings = temp_env::with_vars(
+            [
+                ("PROXIMA_SERVING_PROJECTION_SPLIT", Some("8")),
+                ("PROXIMA_SERVING_PROJECTION_LANE_BYTES", Some("4")),
+                ("PROXIMA_SERVING_PROJECTION_LITERAL_DECODE", Some("true")),
+            ],
+            || ServingSettings::from_env().expect("projection hints"),
+        );
+        let table: ServingSettings = conflaguration::from_toml_str(
+            "projection_split = 8\nprojection_lane_bytes = 4\nprojection_literal_decode = true",
+        ).expect("projection settings");
+        for source in [settings, table] {
+            let tuning = source.as_serving_config(&[]).projection_tuning;
+            assert_eq!(tuning.split.map(core::num::NonZeroU64::get), Some(8));
+            assert_eq!(tuning.lane_bytes.map(core::num::NonZeroUsize::get), Some(4));
+            assert!(tuning.literal_decode);
+        }
+        let unsupported = ServingSettings::builder()
+            .projection_split(u8::MAX)
+            .projection_lane_bytes(3)
+            .build();
+        assert_eq!(unsupported.as_serving_config(&[]).projection_tuning, Default::default());
     }
 
     #[test]
