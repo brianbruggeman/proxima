@@ -347,6 +347,13 @@ mod tests {
         assert!(block_on(AffineRows::bind(&parts, b"x", 5, 32)).is_err());
         assert!(block_on(AffineRows::bind(&parts[..5], b"x", 4, 32)).is_err());
         let table = block_on(AffineRows::bind(&parts, b"x", 4, 32)).unwrap();
+        let separate = file("x.shards.1.weight", DType::UINT32, 6, &[255; 48]);
+        let mut descriptors = Vec::from(files.each_ref().map(|bytes| shard(bytes)));
+        descriptors.push(shard(&separate));
+        let (device, host) = table.partition_shards(&mut descriptors);
+        assert_eq!(host.len(), files.len());
+        assert_eq!(device.len(), 1);
+        assert!(core::ptr::eq(device[0].1, separate.as_slice()));
         let mut scratch = [0; 4 * 28];
         for invalid in [[1, 0, 3, 4], [1, -1, 3, 2]] {
             assert!(block_on(table.gather().call((&invalid, &mut scratch))).is_err());
@@ -369,7 +376,7 @@ mod tests {
             .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
             .map(|path| crate::CheckpointMapping::open_file(&path).unwrap())
             .collect::<Vec<_>>();
-        let shards = mappings.iter().map(|m| shard(m.bytes())).collect::<Vec<_>>();
+        let mut shards = mappings.iter().map(|m| shard(m.bytes())).collect::<Vec<_>>();
         let name = std::env::var("PROXIMA_TABLE_SOURCE").unwrap();
         let height = std::env::var("PROXIMA_TABLE_ROWS").unwrap().parse::<u32>().unwrap();
         let width = std::env::var("PROXIMA_TABLE_WIDTH").unwrap().parse::<u32>().unwrap();
@@ -407,6 +414,21 @@ mod tests {
             index += 1;
         }
         assert_eq!(start, height);
+        let total: usize = shards.iter().map(|s| s.1.len()).sum();
+        let (device, host) = table.partition_shards(&mut shards);
+        let device_bytes: usize = device.iter().map(|s| s.1.len()).sum();
+        assert_eq!(device_bytes + host.iter().map(|s| s.1.len()).sum::<usize>(), total);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            let facts = omega::metal::system_memory_facts().unwrap();
+            let limit = crate::memory_fit::HostMemoryLimit {
+                limit_bytes: facts.recommended_max_working_set_size.min(facts.physical_memory_bytes),
+                os_headroom_bytes: omega::sized::LOAD_TIME_FIT_OS_HEADROOM_BYTES,
+            };
+            crate::memory_fit::fit_mapping_bytes(device_bytes as u64, limit).unwrap();
+        }
+        assert!(block_on(table.gather().call((&[0], &mut scratch))).is_ok());
+        eprintln!("device_bytes={device_bytes} total={total} host_files={}", host.len());
         eprintln!("VERIFY-PASS: {index} affine parts, {height} rows, both boundaries matched, {} scratch bytes", scratch.len());
     }
 

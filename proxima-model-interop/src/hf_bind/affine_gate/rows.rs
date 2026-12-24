@@ -88,6 +88,32 @@ impl<'f> AffineRows<'f> {
         self.row_bytes
     }
 
+    /// Partition borrowed descriptors into device and row-only files, in
+    /// that order. Mixed files stay in the device budget in full. Only exact
+    /// source slices already owned by this row plan qualify for exclusion.
+    /// The caller retains the row plan for every gather in the lowered graph.
+    pub fn partition_shards<'s>(
+        &self,
+        shards: &'s mut [HfShard<'f>],
+    ) -> (&'s [HfShard<'f>], &'s [HfShard<'f>]) {
+        let mut device = 0;
+        for i in 0..shards.len() {
+            let (manifest, file, offset) = &shards[i];
+            let only_rows = !manifest.tensors.is_empty() && manifest.tensors.iter().all(|entry| {
+                let Ok(bytes) = tensor_bytes(file, *offset, entry) else { return false };
+                !bytes.is_empty() && self.parts.iter().any(|part| {
+                    [part.codes, part.groups.scales, part.groups.biases]
+                        .into_iter().any(|plane| core::ptr::eq(plane, bytes))
+                })
+            });
+            if !only_rows {
+                shards.swap(i, device);
+                device += 1;
+            }
+        }
+        shards.split_at(device)
+    }
+
     /// Validate the entire request before writing any bytes. The result
     /// borrows only caller scratch and can be bound on any target.
     pub fn gather<'a>(&'a self) -> impl Pipe<
