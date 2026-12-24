@@ -434,7 +434,7 @@ fn kquant_gather_parity<Q>(
 
     let symbols: Vec<u64> = Vec::new();
     let weight_block = match codec_name {
-        "q4_k" => QuantizedBlock::Packed {
+        Q4_K_NAME => QuantizedBlock::Packed {
             codec: Codec::Q4K,
             bytes: &stacked_weight,
         },
@@ -504,7 +504,7 @@ fn kquant_gather_parity<Q>(
 fn broadcast_route_q4_k_reuses_each_tokens_activation_on_metal() {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, quantize};
     kquant_gather_parity(
-        "q4_k",
+        Q4_K_NAME,
         BLOCK_BYTES,
         |row, blocks| quantize(row, blocks).expect("one Q4_K block"),
         1e-6,
@@ -517,7 +517,7 @@ fn broadcast_route_q4_k_reuses_each_tokens_activation_on_metal() {
 fn moe_gather_parity_q4_k_within_tolerance_on_metal() {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, quantize};
     kquant_gather_parity(
-        "q4_k",
+        Q4_K_NAME,
         BLOCK_BYTES,
         |row, blocks| quantize(row, blocks).expect("row length is one q4_k super-block"),
         1e-6,
@@ -544,7 +544,7 @@ fn one_token_moe_gather_q4_k_uses_the_routed_expert_on_metal() {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, quantize};
 
     kquant_gather_parity(
-        "q4_k",
+        Q4_K_NAME,
         BLOCK_BYTES,
         |row, blocks| quantize(row, blocks).expect("row length is one q4_k super-block"),
         1e-6,
@@ -552,3 +552,5 @@ fn one_token_moe_gather_q4_k_uses_the_routed_expert_on_metal() {
         &[1.0],
     );
 }
+
+const Q4_K_NAME: &str = "q4_k";

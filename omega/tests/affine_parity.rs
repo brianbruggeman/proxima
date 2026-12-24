@@ -1,6 +1,9 @@
 //! Exercise the checkpoint import through Omega's normal plan and execution APIs.
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "fixture_format/scale.rs"]
+mod scale;
+use proxima_numeric::decode::HostElement;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::{
     Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map,
@@ -14,7 +17,7 @@ fn build(rows: u32, k: u32, tokens: u32, experts: Option<u32>) -> (Vec<Op>, Node
     let weights = append(
         &mut program,
         Op::Input {
-            dtype: DType::UINT8,
+            dtype: DType::integer_word(u8::BITS, false).unwrap(),
             shape,
             name: None,
         },
@@ -22,7 +25,7 @@ fn build(rows: u32, k: u32, tokens: u32, experts: Option<u32>) -> (Vec<Op>, Node
     let activation = append(
         &mut program,
         Op::Input {
-            dtype: DType::FLOAT32,
+            dtype: proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(),
             shape: vec![Extent::Static(tokens), Extent::Static(k)],
             name: None,
         },
@@ -45,7 +48,7 @@ fn append_product(
             indices: append(
                 program,
                 Op::Input {
-                    dtype: DType::INT32,
+                    dtype: DType::integer_word(i32::BITS, true).unwrap(),
                     shape: vec![Extent::Static(tokens)],
                     name: None,
                 },
@@ -60,7 +63,7 @@ fn append_product(
     let product = append(
         program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype: proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(),
             body: ScalarOp::Multiply,
             operands: vec![
                 (weights, weight_map),
@@ -72,7 +75,7 @@ fn append_product(
     append(
         program,
         Op::Reduce(Reduce {
-            dtype: DType::FLOAT32,
+            dtype: proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(),
             body: ScalarOp::Add,
             init: ReduceInit::Zero,
             operand: product,
@@ -100,9 +103,7 @@ fn first_and_last_repeated_routes_preserve_distinct_activations() {
 
 fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
     use proxima_numeric::{NumericFormat, block_layout::BlockLayout};
-    let DType::Layout(scale) = DType::BFLOAT16 else {
-        unreachable!()
-    };
+    let scale = scale::prefix(size_of::<u16>());
     let layout = BlockLayout::group_affine(bits as u8, 128, scale).unwrap();
     // One bit per output row, one expert per bit position.
     // Distinct odd activations identify every column across headers.
@@ -128,13 +129,13 @@ fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
     } else {
         (0..bits).map(|i| ((i * 5 + 1) % bits) as i32).collect()
     };
-    let activations: Vec<_> = (0..routes.len() * columns).map(|i| (2 * i + 1) as f32).collect();
+    let activations: Vec<_> = (0..routes.len() * columns).map(|i| (2 * i + 1) as HostElement).collect();
     let args = [
         QuantizedBlock::Packed {
             codec: NumericFormat::Block(layout),
             bytes: &weights,
         },
-        QuantizedBlock::Float32(&activations),
+        QuantizedBlock::from(activations.as_slice()),
         QuantizedBlock::Int32(&routes),
     ];
     let (mut ops, out) = build(
@@ -162,18 +163,18 @@ fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
     assert_eq!(result.root().len(), activations.len());
     for (row, &expert) in routes.iter().enumerate() {
         let start = row * columns;
-        let bias: f32 = activations[start..start + columns]
+        let bias: HostElement = activations[start..start + columns]
             .chunks_exact(128)
             .enumerate()
             .map(|(group, chunk)| {
-                let sum = chunk.iter().sum::<f32>();
+                let sum = chunk.iter().sum::<HostElement>();
                 if group % 2 == 0 { sum } else { -sum }
             })
             .sum();
         for i in start..start + columns {
             assert_eq!(
                 result.root()[i],
-                activations[i] * (1u32 << expert) as f32 + bias
+                activations[i] * (1u32 << expert) as HostElement + bias
             );
         }
     }

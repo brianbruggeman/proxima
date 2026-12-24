@@ -14,6 +14,7 @@ mod fixture_format;
 
 use std::path::PathBuf;
 
+use proxima_numeric::{block_layout::BlockLayout, decode::HostElement};
 use omega::Codec;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::{
@@ -293,7 +294,7 @@ fn invalid_lane_width_uses_the_compiled_default_and_zero_disables_it() {
         );
     });
     temp_env::with_var(LANE_RUN_ENV, Some("0"), || {
-        let disabled = emit_op(Codec::Q8_0, false, OUT_ROWS, IN_DIM, NumericPolicy::llama_relaxed());
+        let disabled = emit_op(Codec::Block(BlockLayout::Q8_0), false, OUT_ROWS, IN_DIM, NumericPolicy::llama_relaxed());
         assert!(!disabled.key().contains("_lr"), "{}", disabled.key());
         assert_eq!(disabled.source, fixture("q8_0_plain.msl"));
     });
@@ -323,14 +324,14 @@ fn a_layout_without_a_whole_byte_code_read_takes_no_lane_run_even_when_the_polic
 
 #[test]
 fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
-    let codec = Codec::Q8_0;
+    let codec = Codec::Block(BlockLayout::Q8_0);
     let layout = codec.block_layout().unwrap();
     let stride = usize::from(layout.block_bytes);
     let width = usize::from(layout.elements);
     let columns = IN_DIM as usize;
-    // Integer products small enough for an exact f32 oracle in either reduction order.
+    // Integer products small enough for an exact HostElement oracle in either reduction order.
     let code = |row: usize, k: usize| (row + k % width) as i8 - width as i8;
-    let input = |token: usize, k: usize| ((token + k) % (width + 1)) as f32;
+    let input = |token: usize, k: usize| ((token + k) % (width + 1)) as HostElement;
     let mut weights = vec![0; OUT_ROWS as usize * (columns / width) * stride];
     for (index, block) in weights.chunks_exact_mut(stride).enumerate() {
         let scale = 0x3c00u16.to_le_bytes(); // binary16 unity
@@ -355,7 +356,7 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
                 codec,
                 bytes: &weights,
             },
-            QuantizedBlock::Float32(&activation),
+            QuantizedBlock::from(activation.as_slice()),
         ];
         for setting in ["0", "8"] {
             temp_env::with_var(LANE_RUN_ENV, Some(setting), || {
@@ -380,8 +381,8 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
                 for (index, &value) in evaluated.root().iter().enumerate() {
                     let row = index % OUT_ROWS as usize;
                     let token = index / OUT_ROWS as usize;
-                    let expected: f32 = (0..columns)
-                        .map(|k| f32::from(code(row, k)) * input(token, k))
+                    let expected: HostElement = (0..columns)
+                        .map(|k| HostElement::from(code(row, k)) * input(token, k))
                         .sum();
                     assert_eq!(value, expected);
                 }
@@ -393,7 +394,7 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
 #[cfg(feature = "metal-reduction-literal")]
 #[test]
 fn short_packed_walk_preserves_both_code_planes_and_policy() {
-    for codec in [Codec::Q4K, Codec::Q5K] {
+    for codec in [Codec::Block(BlockLayout::Q4_K), Codec::Block(BlockLayout::Q5_K)] {
         let layout = codec.block_layout().unwrap();
         for count in [1, 2, 4] {
             let k = u32::from(layout.elements) * count;
@@ -407,8 +408,8 @@ fn short_packed_walk_preserves_both_code_planes_and_policy() {
                 }
                 block[..4].copy_from_slice(&[0, 60, 0, 60]);
             }
-            let input: Vec<_> = (0..k).map(|i| (i % 5) as f32 - 2.0).collect();
-            let blocks = [QuantizedBlock::Packed { codec, bytes: &weights }, QuantizedBlock::Float32(&input)];
+            let input: Vec<_> = (0..k).map(|i| (i % 5) as HostElement - 2.0).collect();
+            let blocks = [QuantizedBlock::Packed { codec, bytes: &weights }, QuantizedBlock::from(input.as_slice())];
             let run = |policy| {
                 let plan = omega::plan(&program, &[], &blocks, &[sum], policy).unwrap();
                 omega::execute_plan(&plan, &blocks).unwrap()
@@ -421,7 +422,7 @@ fn short_packed_walk_preserves_both_code_planes_and_policy() {
                 for (policy, allowed) in [(NumericPolicy::default(), false), (NumericPolicy::llama_relaxed(), count <= 2)] {
                     let source = emit_op(codec, false, OUT_ROWS, k, policy).source;
                     assert_eq!(source.contains("uchar4 low_run0"), allowed, "{codec:?}, K={k}");
-                    assert_eq!(source.contains("uchar4 high_run"), allowed && codec == Codec::Q5K);
+                    assert_eq!(source.contains("uchar4 high_run"), allowed && codec == Codec::Block(BlockLayout::Q5_K));
                 }
             });
         }

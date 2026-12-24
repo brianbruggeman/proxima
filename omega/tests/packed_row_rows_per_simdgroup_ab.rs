@@ -13,6 +13,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod fixture_format;
+#[path = "fixture_format/scale.rs"]
+mod scale;
+use proxima_numeric::decode::HostElement;
 
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::test_support::Lcg;
@@ -22,7 +25,7 @@ use proxima_tensor::{
 };
 
 #[test]
-fn affine_runs_match_integer_dot_on_device() {
+fn affine_runs_match_integer_products_on_device() {
     for tokens in [1, 3] {
         affine_product::<1536, 256>(tokens);
         temp_env::with_var("PROXIMA_PACKED_K_SPLIT", Some("8"), || {
@@ -32,12 +35,12 @@ fn affine_runs_match_integer_dot_on_device() {
 }
 
 fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
-    use proxima_numeric::{block_layout::BlockLayout, float_layout::FloatLayout};
+    use proxima_numeric::block_layout::BlockLayout;
     const GROUP: usize = 128;
     let (program, sum) = projection_program(K as u32, ROWS as u32, tokens as u32);
-    let activation: Vec<_> = (0..K * tokens).map(|i| (i % 7) as f32 - 3.).collect();
+    let activation: Vec<_> = (0..K * tokens).map(|i| (i % 7) as HostElement - 3.).collect();
     for bits in [4u8, 6, 8] {
-        let layout = BlockLayout::group_affine(bits, GROUP as u16, FloatLayout::BF16).unwrap();
+        let layout = BlockLayout::group_affine(bits, GROUP as u16, scale::prefix(size_of::<u16>())).unwrap();
         let codec = omega::Codec::Block(layout);
         let shapes = proxima_tensor::infer(&program, &[]).unwrap();
         let mut bound: Vec<_> = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::llama_relaxed())
@@ -74,7 +77,7 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
         assert!(!strict.source.contains(run) && !strict.source.contains(wide), "strict fold reordered");
         let mut packed = Vec::new();
-        let mut expected = vec![0f32; ROWS * tokens];
+        let mut expected = vec![HostElement::default(); ROWS * tokens];
         for row in 0..ROWS {
             for index in 0..K {
                 if index % GROUP == 0 {
@@ -83,7 +86,7 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
                 }
                 let code = (index * 11 + row) % (1 << bits);
                 for token in 0..tokens {
-                    expected[token * ROWS + row] += activation[token * K + index] * (code as f32 - 1.);
+                    expected[token * ROWS + row] += activation[token * K + index] * (code as HostElement - 1.);
                 }
                 for bit in 0..usize::from(bits) {
                     let shift = (index * usize::from(bits) + bit) % 8;
@@ -96,7 +99,7 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         }
         let blocks = [
             QuantizedBlock::Packed { codec, bytes: &packed },
-            QuantizedBlock::Float32(&activation),
+            QuantizedBlock::from(activation.as_slice()),
         ];
         let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::llama_relaxed()).unwrap();
         let output = omega::execute_plan(&plan, &blocks).unwrap();
@@ -110,13 +113,13 @@ fn dense_cooperative_folds_match_integer_products_on_device() {
     const M: usize = 3;
     for (k, n, marker) in [
         (16, 257, "out[dest] = sum;"),
-        (128, 132, "float4 part = simd_sum(sum)"),
+        (128, 132, "part = simd_sum(sum)"),
         (2048, 256, "uint stripe = lane %"),
     ] {
         let (mut program, sum) = projection_program(k as u32, n as u32, M as u32);
         let [Op::Input { shape, dtype, .. }, _, Op::Elementwise { operands, .. }, Op::Reduce(reduce)] =
             program.as_mut_slice() else { unreachable!() };
-        *dtype = DType::FLOAT32;
+        *dtype = proxima_numeric::NumericFormat::host_element().to_dtype().unwrap();
         shape.swap(0, 1);
         operands[1].1 = IndexMap::Affine(projection(3, &[0, 1]));
         reduce.out_map = IndexMap::Affine(projection(3, &[0, 2]));
@@ -126,14 +129,14 @@ fn dense_cooperative_folds_match_integer_products_on_device() {
         let kernel = omega::emit(op, policy).unwrap();
         assert!(kernel.source.contains(marker), "missing {marker} for {k}x{n}");
         assert!(!omega::emit(op, NumericPolicy::bit_exact()).unwrap().source.contains(marker));
-        let w: Vec<_> = (0..k * n).map(|i| (i % 11) as f32 - 5.).collect();
-        let x: Vec<_> = (0..M * k).map(|i| (i % 7) as f32 - 3.).collect();
-        let inputs = [QuantizedBlock::Float32(&w), QuantizedBlock::Float32(&x)];
+        let w: Vec<_> = (0..k * n).map(|i| (i % 11) as HostElement - 5.).collect();
+        let x: Vec<_> = (0..M * k).map(|i| (i % 7) as HostElement - 3.).collect();
+        let inputs = [QuantizedBlock::from(w.as_slice()), QuantizedBlock::from(x.as_slice())];
         let plan = omega::plan(&program, &[], &inputs, &[sum], policy).unwrap();
         let output = omega::execute_plan(&plan, &inputs).unwrap();
         assert_eq!(output.root().len(), M * n);
         for (i, &actual) in output.root().iter().enumerate() {
-            let expected: f32 = (0..k).map(|j| x[i / n * k + j] * w[j * n + i % n]).sum();
+            let expected: HostElement = (0..k).map(|j| x[i / n * k + j] * w[j * n + i % n]).sum();
             assert_eq!(actual, expected, "output {i} for {k}x{n}");
         }
     }

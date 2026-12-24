@@ -1496,16 +1496,16 @@ fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
                 continue;
             }
             let format = if name.ends_with(".v") {
-                NumericFormat::Q4_0
+                NumericFormat::Block(proxima_numeric::block_layout::BlockLayout::Q4_0)
             } else {
-                NumericFormat::Q2_0
+                NumericFormat::Levels(proxima_numeric::LevelFormat::ladder_of(&proxima_numeric::block_layout::BlockLayout::Q2_0))
             };
             let mut values = Vec::new();
             input.decode_all(&mut values).unwrap();
             let encoded = PackedRows::from_values(&format, &values).unwrap();
             values.clear();
             encoded.decode_all(&mut values).unwrap();
-            *input = PackedRows::from_values(&NumericFormat::Float32, &values).unwrap();
+            *input = PackedRows::from_values(&NumericFormat::host_element(), &values).unwrap();
             packed.push((index, encoded));
         }
         assert_eq!(packed.len(), 6);
@@ -1533,7 +1533,7 @@ fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
         }
         // Keep values intact so an implementation ignoring K cannot pass.
         for (_, bytes) in &mut packed {
-            if bytes.format() == &NumericFormat::Q2_0 {
+            if bytes.format() == &NumericFormat::Levels(proxima_numeric::LevelFormat::ladder_of(&proxima_numeric::block_layout::BlockLayout::Q2_0)) {
                 let len = bytes.elements();
                 bytes.clear();
                 bytes.grow_zeroed(len).unwrap();

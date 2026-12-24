@@ -26,6 +26,7 @@ enum TestCodec {
     Q4K,
     Q6K,
 }
+use TestCodec::{Q4K, Q6K, Q8_0};
 
 impl TestCodec {
     fn codec(self) -> omega::Codec {
@@ -174,7 +175,7 @@ fn run_bits(
             temp_env::with_var("PROXIMA_MULTI_ROW_UNROLL", unroll_env, || {
                 let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::default())
                     .expect("metal plans the multi-token packed matmul");
-                if tokens == 3 && matches!(codec, TestCodec::Q4K) {
+                if tokens == 3 && matches!(codec, Q4K) {
                     let keys = plan.kernel_keys().expect("resolve the verifier kernel");
                     let has = |field: &str| keys.iter().any(|key| key.split('_').any(|s| s == field));
                     assert!(has("ac3"), "missing live verifier rows: {keys:?}");
@@ -189,22 +190,23 @@ fn run_bits(
 
 #[test]
 fn narrow_multi_run_matches_unsplit_on_device() {
+    let disabled = Q8_0.codec().name().unwrap().to_ascii_lowercase();
     const K: usize = 4096;
     const FEATURES: usize = 65;
     const TOKENS: usize = 3;
     let rows: Vec<_> = (0..FEATURES).map(|i| random_vec(i as u64 + 1, K)).collect();
-    let packed = pack_rows(TestCodec::Q8_0, &rows, K);
+    let packed = pack_rows(Q8_0, &rows, K);
     let activation = random_vec(991, TOKENS * K);
     let (program, sum) = matmul_program(TOKENS as u32, K as u32, FEATURES as u32);
     let blocks = [
-        QuantizedBlock::Packed { codec: omega::Codec::Q8_0, bytes: &packed },
-        QuantizedBlock::Float32(&activation),
+        QuantizedBlock::Packed { codec: Q8_0.codec(), bytes: &packed },
+        QuantizedBlock::from(activation.as_slice()),
     ];
     let run = |limit| temp_env::with_vars(
         [
             ("PROXIMA_PACKED_K_SPLIT", Some(limit)),
             ("PROXIMA_PACKED_LANE_RUN_BYTES", Some("4")),
-            ("PROXIMA_TILED_GEMM_DISABLE", Some("q8_0")),
+            ("PROXIMA_TILED_GEMM_DISABLE", Some(disabled.as_str())),
         ],
         || {
             let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::llama_relaxed())
@@ -249,8 +251,8 @@ macro_rules! unroll_ab_case {
     };
 }
 
-unroll_ab_case!(q4k_verify_three_rows, TestCodec::Q4K, 3, 2048, 257, 509);
-unroll_ab_case!(q6k_verify_three_rows, TestCodec::Q6K, 3, 2048, 257, 510);
+unroll_ab_case!(q4k_verify_three_rows, Q4K, 3, 2048, 257, 509);
+unroll_ab_case!(q6k_verify_three_rows, Q6K, 3, 2048, 257, 510);
 
 unroll_ab_case!(
     q4_0_tokens27_k1536_rows12288,
