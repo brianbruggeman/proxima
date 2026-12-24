@@ -49,7 +49,7 @@ fn weight_source(weights: &BoundWeights<'_>, name: &str) -> Option<SourceIdentit
 
 /// Bytes of one f32 row of a `[vocab, row...]` table; `None` when a row
 /// extent is symbolic (the rule needs a static row to compare against).
-fn row_f32_bytes(shape: &[Extent]) -> Option<usize> {
+fn row_host_bytes(shape: &[Extent]) -> Option<usize> {
     shape.iter().skip(1).try_fold(core::mem::size_of::<f32>(), |bytes, extent| match extent {
         Extent::Static(count) => bytes.checked_mul(*count as usize),
         Extent::Symbolic(_) => None,
@@ -152,7 +152,7 @@ pub(crate) fn host_rows(
             continue;
         };
         if deferred != Some(name.as_str()) {
-            let (Some(source), Some(row_bytes)) = (weight_source(weights, name), row_f32_bytes(shape)) else {
+            let (Some(source), Some(row_bytes)) = (weight_source(weights, name), row_host_bytes(shape)) else {
                 continue;
             };
             let step_bytes = max_new_count.saturating_mul(row_bytes as u64);
@@ -287,10 +287,12 @@ mod tests {
 
     #[test]
     fn unified_narrow_word_hoists_even_when_transfer_would_cost_more() {
-        use proxima_numeric::float_layout::FloatLayout;
+        use proxima_numeric::float_layout::NAMED_LAYOUTS;
         let (per_layer, tied) = (q6k_table(0x313_0001), q6k_table(0x313_0002));
         let weights = bound(&per_layer, &tied);
-        let target = Executes::BASE.with_word_layout(Some(FloatLayout::BF8));
+        let narrow = NAMED_LAYOUTS.iter().map(|&(layout, _)| layout)
+            .find(|layout| layout.width() == u8::BITS as u8 && layout.is_float()).unwrap();
+        let target = Executes::BASE.with_word_layout(Some(narrow));
         let rows = host_rows(&gemma4_shaped_program(), &target, &weights, u64::from(VOCAB), None)
             .expect("rewrite succeeds")
             .expect("target cannot index the entire table");
@@ -299,15 +301,15 @@ mod tests {
         assert_eq!(rows.device_program[0].name(), Some("ids"));
 
         let mut program = Vec::new();
-        let ids = input_leaf(&mut program, DType::INT32, vec![Extent::Static(SEQ)], "ids");
-        let table = input_leaf(&mut program, DType::UINT8, table_shape(), PER_LAYER);
+        let ids = input_leaf(&mut program, DType::integer_word(i32::BITS, true).unwrap(), vec![Extent::Static(SEQ)], "ids");
+        let table = input_leaf(&mut program, DType::integer_word(u8::BITS, false).unwrap(), table_shape(), PER_LAYER);
         let gathered = embedding_lookup(&mut program, table, ids);
         let rows = host_rows(&program, &target, &weights, u64::from(VOCAB), None)
             .expect("rewrite succeeds")
             .expect("index input moves with the table");
         assert!(matches!(rows.device_program[ids.0 as usize], Op::Constant { .. }));
         assert_eq!(rows.hoisted[0].producer[0].name(), Some("ids"));
-        assert_eq!(rows.device_program[gathered.0 as usize].dtype(), DType::FLOAT32);
+        assert_eq!(rows.device_program[gathered.0 as usize].dtype(), proxima_numeric::NumericFormat::host_element().to_dtype().unwrap());
     }
 
     #[test]

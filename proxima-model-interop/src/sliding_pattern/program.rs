@@ -28,17 +28,17 @@ use crate::rope_scaling::rope_cos_sin;
 #[must_use]
 pub fn sliding_rope_table(
     positions: &[usize],
-    freq_base: f32,
+    freq_base: proxima_numeric::decode::HostElement,
     dimension_count: u32,
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<proxima_numeric::decode::HostElement>, Vec<proxima_numeric::decode::HostElement>) {
     sliding_rope_rows(positions.iter().copied(), freq_base, dimension_count)
 }
 
 pub(crate) fn sliding_rope_rows(
     positions: impl ExactSizeIterator<Item = usize>,
-    freq_base: f32,
+    freq_base: proxima_numeric::decode::HostElement,
     dimension_count: u32,
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<proxima_numeric::decode::HostElement>, Vec<proxima_numeric::decode::HostElement>) {
     let pairs = dimension_count as usize / 2;
     let mut cos = alloc::vec![0.0f32; positions.len() * pairs];
     let mut sin = alloc::vec![0.0f32; positions.len() * pairs];

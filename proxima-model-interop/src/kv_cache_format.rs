@@ -314,7 +314,8 @@ mod tests {
     #[test]
     fn history_drafts_account_for_both_cache_conversions() {
         let full = graph_output_format();
-        let narrow = NumericFormat::Float16;
+        use crate::hf_bind::affine_gate::tests::{UNIT_SCALE, scale_dtype};
+        let narrow = scale_dtype(UNIT_SCALE).numeric_format();
         assert_eq!(history_draft_limit(&full, &full), usize::MAX);
         assert_eq!(history_draft_limit(&narrow, &full), 2);
         assert_eq!(history_draft_limit(&full, &narrow), 2);

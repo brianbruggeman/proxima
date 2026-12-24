@@ -31,7 +31,7 @@ impl PreparedRows {
         *blocks.get_mut(self.slot).ok_or(TensorError::NotLowerable {
             node: self.producer.output,
             reason: "missing table binding",
-        })? = (&self.producer.leaf, QuantizedBlock::Float32(rows));
+        })? = (&self.producer.leaf, QuantizedBlock::from(&rows[..]));
         Ok(())
     }
 }
@@ -182,36 +182,39 @@ impl LowerRows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxima_numeric::{DType, float_layout::FloatLayout};
+    use proxima_numeric::{DType, NumericFormat, decode::HostElement};
+    use crate::hf_bind::affine_gate::tests::{UNIT_SCALE, scale_dtype};
     use proxima_tensor::spec::{embedding_lookup, input_leaf};
 
     #[test]
     fn only_the_target_with_a_narrow_index_word_receives_rows() -> Result<(), TensorError> {
-        let limit = FloatLayout::F16.exact_integer_limit() as u32;
+        let narrow = scale_dtype(UNIT_SCALE).numeric_format().element_layout().unwrap();
+        let native = NumericFormat::host_element();
+        let limit = narrow.exact_integer_limit() as u32;
         let count = limit + 2;
-        let data: Vec<f32> = (0..count).map(|i| i as f32).collect();
+        let data: Vec<HostElement> = (0..count).map(|i| i as HostElement).collect();
         let indices = [(limit + 1) as i32, 0];
         let inputs = [
             ("indices", QuantizedBlock::Int32(&indices)),
-            ("table", QuantizedBlock::Float32(&data)),
+            ("table", QuantizedBlock::from(data.as_slice())),
         ];
         let mut graph = Vec::new();
-        let ids = input_leaf(&mut graph, DType::INT32, vec![Extent::Static(2)], "indices");
+        let ids = input_leaf(&mut graph, DType::integer_word(i32::BITS, true).unwrap(), vec![Extent::Static(2)], "indices");
         let table = input_leaf(
             &mut graph,
-            DType::FLOAT32,
+            native.to_dtype().unwrap(),
             vec![Extent::Static(count), Extent::Static(1)],
             "table",
         );
         let output = embedding_lookup(&mut graph, table, ids);
-        for word in [None, Some(FloatLayout::BF32), Some(FloatLayout::F16)] {
+        for word in [None, native.element_layout(), Some(narrow)] {
             let stage = LowerRows {
                 target: Executes::CPU.with_word_layout(word),
                 symbols: &[],
                 blocks: &inputs,
             };
             let device = stage.lower(graph.clone(), output)?;
-            assert_eq!(device.transient(1), word == Some(FloatLayout::F16));
+            assert_eq!(device.transient(1), word == Some(narrow));
             assert!(!device.transient(0));
             let mut bindings = inputs;
             device.bind(&mut bindings)?;
@@ -221,7 +224,7 @@ mod tests {
                 &bindings,
                 &[device.root],
             )?;
-            assert_eq!(result.root(), &[(limit + 1) as f32, 0.0]);
+            assert_eq!(result.root(), &[(limit + 1) as HostElement, 0.0]);
         }
         Ok(())
     }

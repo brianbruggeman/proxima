@@ -193,6 +193,7 @@ pub use metal::{
     execute_plan_named_with_placements_overlapping, execute_plan_with_placements,
     move_placed_buffer_bytes, placed_buffer_len, plan_named_with_placed_inputs,
     plan_named_with_placed_inputs_laid_out, plan_named_with_placed_inputs_scheduled,
+    read_placed_buffer_host_into, try_read_placed_buffer_host, try_write_placed_buffer_host,
     read_placed_buffer, read_placed_buffer_f32_into, try_read_placed_buffer_f32,
     try_write_placed_buffer_f32, write_placed_buffer, zero_placed_buffer, zero_placed_buffer_range,
 };

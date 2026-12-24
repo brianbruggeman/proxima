@@ -963,13 +963,15 @@ fn uniform_u32_array(key: &str, values: impl Iterator<Item = u32>) -> Result<u32
 /// both float widths and nothing in the format's own spec forbids a
 /// writer choosing `F64`, so this reads whichever the checkpoint actually
 /// declares.
-pub fn metadata_f32_optional(parsed: &ParsedGguf, key: &str, default: f32) -> f32 {
+pub fn metadata_host_optional(parsed: &ParsedGguf, key: &str, default: f32) -> f32 {
     match parsed.metadata_value(key) {
         Some(MetadataValue::F32(value)) => *value,
         Some(MetadataValue::F64(value)) => *value as f32,
         _ => default,
     }
 }
+
+pub use metadata_host_optional as metadata_f32_optional;
 
 pub fn vocab_from_token_embedding(
     parsed: &ParsedGguf,
@@ -1619,11 +1621,9 @@ fn bind_dense_with<'file>(
                 bytes,
             }
             | proxima_tensor::cpu::QuantizedBlock::Packed {
-                codec: Codec::Iq4Nl,
-                bytes,
-            }
-            | proxima_tensor::cpu::QuantizedBlock::Packed {
-                codec: Codec::Iq4Xs,
+                codec: Codec::Levels(proxima_numeric::LevelFormat {
+                    levels: proxima_numeric::LevelTable::Explicit(_), ..
+                }),
                 bytes,
             }
             | proxima_tensor::cpu::QuantizedBlock::Packed {

@@ -1221,10 +1221,10 @@ mod tests {
                 .0;
             let ids = [i32::try_from(next).expect("token")];
             let family = metadata_str(&header, "general.architecture").expect("family");
-            let eps = crate::metadata_f32_optional(
+            let eps = crate::bind::metadata_host_optional(
                 &header,
                 &format!("{family}.attention.layer_norm_rms_epsilon"),
-                f32::NAN,
+                proxima_numeric::decode::HostElement::NAN,
             );
             assert!(eps.is_finite());
             let mut runtime = crate::generate::BackendRuntime::new(&config);
@@ -1264,11 +1264,11 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .expect("weights");
             inputs.push(("ids", QuantizedBlock::Int32(&ids)));
-            inputs.push(("prediction_hidden", QuantizedBlock::Float32(&rows[1])));
+            inputs.push(("prediction_hidden", QuantizedBlock::from(&rows[1][..])));
             inputs.extend(
                 planes
                     .iter()
-                    .map(|(name, data)| (*name, QuantizedBlock::Float32(data))),
+                    .map(|(name, data)| (*name, QuantizedBlock::from(&data[..]))),
             );
             let result = runtime
                 .evaluate_segment(
@@ -1485,12 +1485,12 @@ mod tests {
         let sum = program.pop().unwrap();
         let mut product = program.pop().unwrap();
         let ones = append(&mut program, Op::Constant {
-            dtype: DType::FLOAT32, shape: vec![Extent::Static(3)], value: 1.0,
+            dtype: proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(), shape: vec![Extent::Static(3)], value: 1.0,
         });
         let Op::Elementwise { operands, .. } = &mut product else { panic!() };
         let leaf = operands[1].0;
         operands[1].0 = append(&mut program, Op::Elementwise {
-            dtype: DType::FLOAT32, body: ScalarOp::Multiply, name: None,
+            dtype: proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(), body: ScalarOp::Multiply, name: None,
             operands: vec![
                 (leaf, IndexMap::Affine(map::projection(2, &[0, 1]))),
                 (ones, IndexMap::Affine(map::projection(2, &[0]))),

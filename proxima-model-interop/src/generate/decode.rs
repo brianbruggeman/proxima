@@ -949,7 +949,7 @@ impl<'file> LoadedModel<'file> {
         hoisted: &Hoisted,
         symbols: &[u64],
         named_blocks: &[(&str, QuantizedBlock<'_>)],
-        scratch: &mut Vec<f32>,
+        scratch: &mut Vec<proxima_numeric::decode::HostElement>,
         packed: &mut Vec<u8>,
     ) -> Result<Option<Evaluated>, InteropError> {
         let table = host_rows::table_name(hoisted);
@@ -3379,7 +3379,7 @@ impl<'file> LoadedModel<'file> {
                 } else if let LayerCacheState::Ssm(cache) = layer
                     && cache.state.len() == *state_len
                 {
-                    omega::try_write_placed_buffer_f32(input, 0, &cache.state)?;
+                    omega::try_write_placed_buffer_host(input, 0, &cache.state)?;
                 } else {
                     return Err(InteropError::UnsupportedServingConfig(
                         String::from("missing recurrent state for the supplied prefix"),
@@ -3412,7 +3412,7 @@ impl<'file> LoadedModel<'file> {
         let mut host_rewrites: BTreeMap<u64, Option<HostRewrite>> = BTreeMap::new();
         let mut host_runtime = None;
         // Each host producer owns one reusable row buffer for this request.
-        let mut host_row_results: Vec<(Vec<f32>, Option<Evaluated>)> = Vec::new();
+        let mut host_row_results: Vec<(Vec<proxima_numeric::decode::HostElement>, Option<Evaluated>)> = Vec::new();
         let mut packed_row_scratch = Vec::<u8>::new();
         if let Some(executes) = &host_rows_executes {
             host_rows::rewrite_cached(&mut host_rewrites, self.program_hash, || {
@@ -4685,7 +4685,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         };
                         named_blocks.push((
                             name.as_str(),
-                            QuantizedBlock::Float32(&gdn_prefill_zero_scratch[..element_count]),
+                            QuantizedBlock::from(&gdn_prefill_zero_scratch[..element_count]),
                         ));
                     }
                     #[cfg(feature = "instrument")]
@@ -6377,9 +6377,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 ))]
                                 let placed = device
                                     .map(|held| {
-                                        omega::try_read_placed_buffer_f32(
+                                        omega::try_read_placed_buffer_host(
                                             &held.logits,
-                                            start * core::mem::size_of::<f32>(),
+                                            start * core::mem::size_of::<proxima_numeric::decode::HostElement>(),
                                             vocab_size,
                                         )
                                     })
@@ -6388,7 +6388,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     feature = "metal-output-placement",
                                     target_os = "macos"
                                 )))]
-                                let placed: Option<Vec<f32>> = None;
+                                let placed: Option<Vec<proxima_numeric::decode::HostElement>> = None;
                                 let row = if let Some(row) = placed.as_deref() {
                                     row
                                 } else {
@@ -6626,7 +6626,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             match (greedy_step, &greedy_program, greedy_device_token) {
                                 (true, _, Some(_)) => &[],
                                 (true, Some(held), None) => {
-                                    placed_logits = omega::try_read_placed_buffer_f32(
+                                    placed_logits = omega::try_read_placed_buffer_host(
                                         &held.logits,
                                         0,
                                         vocab_size,
@@ -7192,7 +7192,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 for (buffers, layer) in ssm_state_buffers.iter().zip(&mut layer_caches) {
                     if let (Some((first, second)), LayerCacheState::Ssm(cache)) = (buffers, layer) {
                         let current = if second_is_input { second } else { first };
-                        omega::read_placed_buffer_f32_into(current, 0, &mut cache.state)?;
+                        omega::read_placed_buffer_host_into(current, 0, &mut cache.state)?;
                     }
                 }
             }

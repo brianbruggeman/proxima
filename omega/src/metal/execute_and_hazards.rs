@@ -1270,7 +1270,7 @@ pub fn zero_placed_buffer_range(
 /// Returns [`MetalError::PlacedBufferRange`] when the requested byte range
 /// overflows or extends past the buffer's allocated length.
 #[cfg(feature = "metal-output-placement")]
-pub fn try_write_placed_buffer_f32(
+pub fn try_write_placed_buffer_host(
     buffer: &PlacedBuffer,
     byte_offset: usize,
     source: &[f32],
@@ -1296,7 +1296,7 @@ pub fn try_write_placed_buffer_f32(
 /// Returns [`MetalError::PlacedBufferRange`] when the requested byte range
 /// overflows or extends past the buffer's allocated length.
 #[cfg(feature = "metal-output-placement")]
-pub fn read_placed_buffer_f32_into(
+pub fn read_placed_buffer_host_into(
     buffer: &PlacedBuffer,
     byte_offset: usize,
     dest: &mut [f32],
@@ -1375,7 +1375,7 @@ pub fn placed_buffer_identity(buffer: &PlacedBuffer) -> usize {
 /// [`MetalError::PlacedBufferRange`] when the requested byte range overflows or extends past the
 /// buffer's allocated length.
 #[cfg(feature = "metal-output-placement")]
-pub fn try_read_placed_buffer_f32(
+pub fn try_read_placed_buffer_host(
     buffer: &PlacedBuffer,
     byte_offset: usize,
     element_count: usize,
@@ -2700,3 +2700,9 @@ mod placed_format_tests {
             .collect()
     }
 }
+
+pub use try_write_placed_buffer_host as try_write_placed_buffer_f32;
+
+pub use read_placed_buffer_host_into as read_placed_buffer_f32_into;
+
+pub use try_read_placed_buffer_host as try_read_placed_buffer_f32;
