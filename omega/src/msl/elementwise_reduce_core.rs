@@ -782,8 +782,12 @@ pub(super) fn push_packed_row_multi_row_body(
     source.push_str(&format!(
         "    long feature_base = (feature_total + {rows} - 1) / {rows};\n"
     ));
-    source.push_str("    long token_group = output_index / feature_base;\n");
-    source.push_str("    long feature_group = output_index % feature_base;\n");
+    // A single activation tile spans every token in decode. Only split
+    // the linear group index when there are multiple tiles.
+    source.push_str("    long token_group = 0;\n    long feature_group = output_index;\n");
+    source.push_str(&format!("    if (token_total > {cap}) {{\n"));
+    source.push_str("        token_group = output_index / feature_base;\n");
+    source.push_str("        feature_group = output_index % feature_base;\n    }\n");
     source.push_str(&format!(
         "    long feature_first = feature_group * {rows};\n"
     ));
@@ -843,7 +847,7 @@ pub(super) fn push_packed_row_multi_row_body(
     let flat_axis = crate::lowering::flat_feature_axis(resolved);
     let addressed_features = flat_axis.as_ref().map_or(feature_axes.as_slice(), core::slice::from_ref);
     for (index_from_end, &dim) in addressed_features.iter().enumerate().rev() {
-        if flat_axis.is_some() {
+        if index_from_end == 0 {
             source.push_str(&format!("        feature_coord[q][{dim}] = remaining;\n"));
             break;
         }
@@ -880,6 +884,12 @@ pub(super) fn push_packed_row_multi_row_body(
         source.push_str(&format!("        token_coord[s][{dim}] = 0;\n"));
     }
     for (index, &dim) in token_axes.iter().enumerate().rev() {
+        // The clamped flat offset already fits the outermost extent
+        // after dividing out the inner axes.
+        if index == 0 {
+            source.push_str(&format!("        token_coord[s][{dim}] = remaining;\n"));
+            break;
+        }
         source.push_str(&format!(
             "        token_coord[s][{dim}] = remaining % u.output_extents[{index}]; remaining /= u.output_extents[{index}];\n"
         ));

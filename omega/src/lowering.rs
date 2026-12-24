@@ -280,7 +280,27 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split = k_split;
         op.packed_row_lane_run_bytes = lane_run_bytes;
         let (rows, block, refusal) = packed_row_admission(op, executes);
-        op.packed_row_rows = rows;
+        op.packed_row_rows = rows.map(|preferred| {
+            // Every feature adds an accumulator for each live activation.
+            // Keep narrow byte runs spread across at least two waves of work.
+            let (Some(block), Some(wave), Some(_)) =
+                (block.as_ref(), executes.wave_width, lane_run_bytes)
+            else {
+                return preferred;
+            };
+            let features = block.feature_axes.iter().fold(1_u64, |count, &axis| {
+                count.saturating_mul(op.extents[axis as usize])
+            });
+            const MIN_WAVES: u64 = 2;
+            const PAIRED_FEATURES: u32 = 2;
+            if features <= u64::from(wave) * u64::from(preferred) * MIN_WAVES {
+                1
+            } else if packed_row_block_token_total(block, &op.extents) > 1 {
+                preferred.min(PAIRED_FEATURES)
+            } else {
+                preferred
+            }
+        });
         op.packed_row_block = block;
         op.cooperative_dispatch = cooperative_dispatch(op, executes);
         op.packed_row_header_hoist = packed_row_header_hoist(op, executes);
@@ -3843,6 +3863,21 @@ pub(crate) mod tests {
             }
             let facts = unroll_facts(Some(8)).with_unsafe_expert_sources(unsafe_sources);
             lowered(op, NumericPolicy::llama_relaxed(), &facts).reduce_lane_run
+        }
+
+        #[test]
+        fn packed_lane_run_bounds_live_features_before_dispatch() {
+            let facts = crate::msl::executes()
+                .with_activation_rows_per_fold(Some(8))
+                .with_packed_lane_run_bytes(Some(4));
+            for (features, expected) in [(64, 1), (2048, 2)] {
+                let op = tiled_gemm_op(3, 256, features);
+                let weight = op.operands()[0].0;
+                let packed = reading_packed(op, weight, Codec::Q8_0);
+                let plan = lowered(packed, NumericPolicy::llama_relaxed(), &facts);
+                assert_eq!(plan.packed_row_rows, Some(expected));
+                assert_eq!(plan.packed_row_simdgroup_rows, Some(expected));
+            }
         }
 
         #[test]
