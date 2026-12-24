@@ -97,7 +97,7 @@ use crate::bind_plan::{Lowered, lower_for};
 #[cfg(proxima_lower_front)]
 use crate::block_contract::BlockContractError;
 #[cfg(proxima_lower_front)]
-use crate::lowered_cache::{self, LoweredKey, block_shapes};
+use crate::lowered_cache::{self, LoweredKey, LoweringPolicy};
 #[cfg(feature = "cpu")]
 use crate::{
     cpu_step::{cpu_step_binder, cpu_step_plan},
@@ -1847,19 +1847,21 @@ pub(crate) fn lower_under<'program>(
     );
     let checked =
         (config.is_some() || facts.forms.contains(Form::BlocksPairedAtBind)).then_some(placed);
-    let key = block_shapes(blocks).map(|shapes| LoweredKey {
-        program: program.to_vec(),
-        symbols: symbols.to_vec(),
-        blocks: shapes,
-        outputs: outputs.to_vec(),
-        numeric,
-        layout,
-        fusion,
-        activation_storage,
-        placed: checked.map(<[NodeId]>::to_vec),
-        facts: *facts,
-    });
-    lowered_cache::through(key, program, || {
+    let key = LoweredKey {
+        program,
+        symbols,
+        blocks,
+        outputs,
+        placed: checked,
+        policy: LoweringPolicy {
+            numeric,
+            layout,
+            fusion,
+            activation_storage,
+            facts: *facts,
+        },
+    };
+    lowered_cache::through(key, || {
         lower_for(
             program,
             symbols,
