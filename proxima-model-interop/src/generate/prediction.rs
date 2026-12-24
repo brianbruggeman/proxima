@@ -521,7 +521,11 @@ fn replay_completion(same_cache: bool) {
     config.speculative.speculative_types =
         crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
     config.speculative.mtp_pair = true;
-    config.speculative.mtp_byte_suffix = 8;
+    // Preserve the historical replay unless the caller configured a suffix.
+    // Zero explicitly selects a second learned pass for the control.
+    if std::env::var_os("PROXIMA_SPECULATIVE_MTP_BYTE_SUFFIX").is_none() {
+        config.speculative.mtp_byte_suffix = 8;
+    }
     let mappings;
     let table_leaf = std::env::var("PROXIMA_TABLE_GRAPH_LEAF").ok();
     let mut model = if let Some(directory) = std::env::var_os("PROXIMA_MLX_DIRECTORY") {
@@ -631,13 +635,15 @@ fn replay_completion(same_cache: bool) {
         assert_eq!(ids, completion.tokens);
         assert!(stats.draft_mtp.drafted > 0);
         eprintln!(
-            "VERIFY-PASS: {request} {delivered} streamed IDs matched, wall={:.2} tok/s first={:?} passes={} accepted={}/{} bytes={}",
+            "VERIFY-PASS: {request} {delivered} streamed IDs matched, wall={:.2} tok/s first={:?} passes={} accepted={}/{} bytes={} byte_accepted={} suffix={}",
             delivered as f64 / elapsed.as_secs_f64(),
             first.expect("first token"),
             stats.verify_steps,
             stats.accepted_total,
             stats.drafted_total,
-            stats.mtp_bytes.drafted
+            stats.mtp_bytes.drafted,
+            stats.mtp_bytes.accepted,
+            config.speculative.mtp_byte_suffix
         );
     }
 }
