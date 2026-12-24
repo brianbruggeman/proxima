@@ -3183,6 +3183,7 @@ impl<'file> LoadedModel<'file> {
                     trunk,
                     config,
                     weight_precision,
+                    (&bound.program, &bound.weights),
                 )?)
             } else {
                 None

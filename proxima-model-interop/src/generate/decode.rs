@@ -3495,7 +3495,7 @@ impl<'file> LoadedModel<'file> {
                 .ok_or(InteropError::InvalidRecurrentConfig {
                     reason: "load with prediction enabled before requesting drafts",
                 })?;
-            Some(prediction::Session::new(head, seed_cached_len))
+            Some(prediction::Session::new(head, &self.weights, seed_cached_len))
         } else {
             None
         };

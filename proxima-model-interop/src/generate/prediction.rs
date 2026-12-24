@@ -23,6 +23,7 @@ pub(super) struct Head<'file> {
     pick: (NodeId, NodeId),
     vocab: usize,
     weights: BoundWeights<'file>,
+    shared: Vec<usize>,
     width: usize,
     planes: [(&'static str, NodeId, usize); 4],
 }
@@ -35,6 +36,7 @@ impl<'file> Head<'file> {
         trunk: &ModelDescriptor,
         config: &ServingConfig<'_>,
         precision: &[crate::serving::WeightPrecisionRule<'_>],
+        target: (&[Op], &BoundWeights<'file>),
     ) -> Result<Self, InteropError> {
         let bind = crate::BindPrediction {
             header,
@@ -49,8 +51,8 @@ impl<'file> Head<'file> {
         let stage = crate::bind_leaves::PredictionRows(&bind, match source {
             WeightSource::Directory { shards, binding, .. } => Some((*shards, *binding)),
             WeightSource::Gguf => None,
-        });
-        let (mut graph, weights) = proxima_primitives::driver::block_on(stage.call(rows))?;
+        }, Some(target));
+        let (mut graph, weights, shared) = proxima_primitives::driver::block_on(stage.call(rows))?;
         let pick = proxima_tensor::spec::greedy_argmax(&mut graph.program, graph.logits, rows)?;
         let hash = program_hash(&graph.program);
         let [LayerCacheRoots::DenseAttention((first, second, pass, value))] =
@@ -91,6 +93,7 @@ impl<'file> Head<'file> {
             pick,
             vocab: rows as usize,
             weights,
+            shared,
             width,
             planes,
         })
@@ -99,6 +102,7 @@ impl<'file> Head<'file> {
 
 pub(super) struct Session<'m, 'file> {
     head: &'m Head<'file>,
+    target: &'m BoundWeights<'file>,
     resident: BTreeSet<&'m str>,
     inputs: PositionInputs,
     /// Absolute position of row zero in the proposal-only KV planes.
@@ -109,10 +113,13 @@ pub(super) struct Session<'m, 'file> {
 }
 
 impl<'m, 'file> Session<'m, 'file> {
-    pub(super) fn new(head: &'m Head<'file>, origin: usize) -> Self {
+    pub(super) fn new(head: &'m Head<'file>, target: &'m BoundWeights<'file>, origin: usize) -> Self {
+        let mut resident = head.weights.names();
+        resident.extend(head.shared.iter().map(|&slot| target.packed_owned[slot].0.as_str()));
         Self {
             head,
-            resident: head.weights.names(),
+            target,
+            resident,
             inputs: PositionInputs::default(),
             origin,
             committed: 0,
@@ -271,6 +278,12 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             let bindings = head
                 .weights
                 .iter_blocks()
+                .chain(head.shared.iter().map(|&slot| {
+                    let (name, bytes, codec) = &session.target.packed_owned[slot];
+                    let block = crate::bind::as_block(*codec, bytes)
+                        .ok_or_else(|| invalid("unsupported shared prediction weight"))?;
+                    Ok((name.as_str(), block))
+                }))
                 .chain(step.into_iter().chain(planes).map(Ok));
             let mut inline = arrayvec::ArrayVec::<_, INLINE>::new();
             let mut spill;

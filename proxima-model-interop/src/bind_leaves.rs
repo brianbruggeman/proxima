@@ -71,18 +71,20 @@ impl<'file> proxima_primitives::pipe::Pipe for BindPrediction<'_, 'file> {
     type Err = InteropError;
 
     async fn call(&self, (): ()) -> Result<Self::Out, Self::Err> {
-        PredictionRows(self, None).call(self.trunk.vocab).await
+        let (graph, weights, _) = PredictionRows(self, None, None).call(self.trunk.vocab).await?;
+        Ok((graph, weights))
     }
 }
 
 pub(crate) struct PredictionRows<'a, 'file>(
     pub(crate) &'a BindPrediction<'a, 'file>,
     pub(crate) Option<(&'a [crate::HfShard<'file>], Option<&'a crate::profiles::BindingProfile>)>,
+    pub(crate) Option<(&'a [Op], &'a BoundWeights<'file>)>,
 );
 
 impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
     type In = u32;
-    type Out = (proxima_tensor::spec::ForwardProgram, BoundWeights<'file>);
+    type Out = (proxima_tensor::spec::ForwardProgram, BoundWeights<'file>, Vec<usize>);
     type Err = InteropError;
 
     async fn call(&self, rows: u32) -> Result<Self::Out, Self::Err> {
@@ -95,6 +97,22 @@ impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
             });
         }
         let mut draft = proxima_tensor::spec::prediction_prefix_forward(bind.trunk, rows)?;
+        // Identical inputs from the same directory already have a validated
+        // packed allocation. Bind only the remaining leaves, then restore the
+        // graph names. A narrowed vocabulary must keep its own view.
+        let mut reused = Vec::new();
+        if let (Some(_), Some((program, weights))) = (self.1, self.2) {
+            for (node, op) in draft.program.iter_mut().enumerate() {
+                let Op::Input { name: Some(name), .. } = op else { continue };
+                let Some(slot) = weights.packed_owned.iter().position(|(key, _, _)| key == name)
+                    else { continue };
+                if program.iter().any(|input| input == op)
+                    && let Op::Input { name, .. } = op
+                {
+                    reused.push((node, slot, name.take()));
+                }
+            }
+        }
         let family = metadata_str(bind.header, "general.architecture")?;
         let profile = crate::profiles::binding_profile(family)?;
         let weights = match self.1 {
@@ -105,8 +123,15 @@ impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
                 bind.header, bind.bytes, &draft.program, &profile, bind.precision,
             ),
         }?;
+        let mut slots = Vec::with_capacity(reused.len());
+        for (node, slot, original) in reused {
+            if let Op::Input { name, .. } = &mut draft.program[node] {
+                *name = original;
+                slots.push(slot);
+            }
+        }
         crate::retarget_recoded_leaves(&mut draft.program, &weights);
-        Ok((draft, weights))
+        Ok((draft, weights, slots))
     }
 }
 
