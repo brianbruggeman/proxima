@@ -2516,10 +2516,8 @@ pub(super) fn resolve_named_blocks_with_placed_inputs<'blocks>(
     named: &[(&str, QuantizedBlock<'blocks>)],
     input_placements: &[(NodeId, &PlacedBuffer, usize)],
 ) -> Result<Vec<QuantizedBlock<'blocks>>, MetalError> {
-    resolve_named_blocks_with_placed_nodes(&plan.program, named, |node| {
-        input_placements
-            .iter()
-            .any(|(placed, _, _)| *placed == node)
+    bind_placed_nodes(&plan.program, &plan.prepared.block_nodes, named, |node| {
+        input_placements.iter().any(|(placed, _, _)| *placed == node)
     })
 }
 
@@ -2531,21 +2529,18 @@ pub(super) fn resolve_named_blocks_with_placed_nodes<'blocks, IsPlaced>(
 where
     IsPlaced: Fn(NodeId) -> bool,
 {
-    let block_nodes = block_node_ids(program);
-    let mut blocks = Vec::with_capacity(block_nodes.len());
-    for node in &block_nodes {
-        let name = program[node.0 as usize]
-            .name()
-            .ok_or(TensorError::UnnamedInput(*node))?;
-        if let Some(block) = named.iter().find(|(candidate, _)| *candidate == name) {
-            blocks.push(block.1.host_view());
-        } else if is_placed(*node) {
-            blocks.push(QuantizedBlock::Float32(&[]));
-        } else {
-            return Err(TensorError::UnboundInputName(String::from(name)).into());
-        }
-    }
-    Ok(blocks)
+    bind_placed_nodes(program, &block_node_ids(program), named, is_placed)
+}
+
+fn bind_placed_nodes<'blocks>(
+    program: &[Op],
+    nodes: &[NodeId],
+    named: &[(&str, QuantizedBlock<'blocks>)],
+    is_placed: impl Fn(NodeId) -> bool,
+) -> Result<Vec<QuantizedBlock<'blocks>>, MetalError> {
+    Ok(proxima_tensor::cpu::BlockBindings::new(named).resolve(program, nodes, |node, host| {
+        host.or_else(|| is_placed(node).then_some(QuantizedBlock::Float32(&[])))
+    })?)
 }
 
 /// [`execute_plan`] with the WHOLE program's own single command buffer's

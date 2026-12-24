@@ -1581,6 +1581,106 @@ fn cpu_tensor_envelope(
     checked_tensor_add(owned_bytes, maximum_workspace, NodeId(0))
 }
 
+/// Borrowed input bindings shared by the interpreter and compiled drivers.
+/// Keep only offsets on the stack. Larger sets fall back to the original
+/// scan so a scratch budget never becomes a model limit.
+pub struct BlockBindings<'call, 'data> {
+    entries: &'call [(&'call str, QuantizedBlock<'data>)],
+    slots: [u16; BINDING_SLOTS],
+}
+
+const INDEX_BYTES: usize = 8 * 1024;
+const BINDING_SLOTS: usize = INDEX_BYTES / size_of::<u16>();
+const EMPTY_SLOT: u16 = u16::MAX;
+const _: () = assert!(BINDING_SLOTS <= EMPTY_SLOT as usize);
+
+impl<'call, 'data> BlockBindings<'call, 'data> {
+    /// Index each name once. The first binding wins even for duplicate keys.
+    pub fn new(entries: &'call [(&'call str, QuantizedBlock<'data>)]) -> Self {
+        let mut index = Self { entries, slots: [EMPTY_SLOT; BINDING_SLOTS] };
+        if index.indexed() {
+            for (position, &(name, _)) in entries.iter().enumerate() {
+                let slot = index.slot(name.as_bytes());
+                if index.slots[slot] == EMPTY_SLOT {
+                    index.slots[slot] = position as u16;
+                }
+            }
+        }
+        index
+    }
+
+    // Leave at least half the table empty to bound probing on misses.
+    fn indexed(&self) -> bool {
+        self.entries.len() <= BINDING_SLOTS / 2
+    }
+
+    fn slot(&self, key: &[u8]) -> usize {
+        use core::hash::Hasher;
+        let mut hash = rustc_hash::FxHasher::default();
+        hash.write(key);
+        let mut slot = hash.finish() as usize % BINDING_SLOTS;
+        loop {
+            let position = self.slots[slot];
+            if position == EMPTY_SLOT || self.entries[usize::from(position)].0.as_bytes() == key {
+                return slot;
+            }
+            slot = (slot + 1) % BINDING_SLOTS;
+        }
+    }
+
+    /// Resolve a borrowed byte name without copying the underlying tensor.
+    pub fn get(&self, key: &[u8]) -> Option<QuantizedBlock<'data>> {
+        if !self.indexed() {
+            return self.entries.iter().find(|(name, _)| name.as_bytes() == key).map(|entry| entry.1);
+        }
+        let position = self.slots[self.slot(key)];
+        self.entries.get(usize::from(position)).map(|entry| entry.1)
+    }
+
+    /// Bind an ordered list of input nodes, applying any source or placement
+    /// overrides supplied by the caller.
+    ///
+    /// # Errors
+    /// Reports the first unnamed or unbound input in program order.
+    pub fn resolve(
+        &self,
+        program: &[Op],
+        nodes: &[NodeId],
+        mut select: impl FnMut(NodeId, Option<QuantizedBlock<'data>>) -> Option<QuantizedBlock<'data>>,
+    ) -> Result<Vec<QuantizedBlock<'data>>, TensorError> {
+        let mut blocks = Vec::with_capacity(nodes.len());
+        for &node in nodes {
+            let name = program.get(node.0 as usize).and_then(Op::name)
+                .ok_or(TensorError::UnnamedInput(node))?;
+            let host = self.get(name.as_bytes()).map(|block| block.host_view());
+            blocks.push(select(node, host)
+                .ok_or_else(|| TensorError::UnboundInputName(String::from(name)))?);
+        }
+        Ok(blocks)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn block_bindings_preserve_first_match_and_misses_across_capacity() {
+    let limit = BINDING_SLOTS / 2;
+    let keys: Vec<_> = (0..limit).map(|row| alloc::format!("layer.{row}.input")).collect();
+    let mut entries = vec![("first", QuantizedBlock::Int32(&[1])), ("first", QuantizedBlock::Int32(&[2]))];
+    entries.extend(keys.iter().enumerate().map(|(i, key)| {
+        (key.as_str(), QuantizedBlock::Int32(if i % 2 == 0 { &[3] } else { &[4] }))
+    }));
+    for count in [limit, limit + 1] {
+        let bindings = BlockBindings::new(&entries[..count]);
+        assert!(matches!(bindings.get(b"first"), Some(QuantizedBlock::Int32([1]))));
+        assert!(bindings.get(b"missing").is_none());
+        for (i, key) in keys.iter().enumerate().take(count - 2) {
+            let expected = if i % 2 == 0 { 3 } else { 4 };
+            assert!(matches!(bindings.get(key.as_bytes()), Some(QuantizedBlock::Int32([v])) if *v == expected));
+        }
+        assert!(bindings.get(keys[count - 2].as_bytes()).is_none());
+    }
+}
+
 /// Resolves a name-keyed block set into the positional order a program's
 /// [`Op::Input`] nodes appear in.
 ///
@@ -1597,20 +1697,7 @@ pub fn resolve_named_blocks<'block>(
     program: &[Op],
     named: &[(&str, QuantizedBlock<'block>)],
 ) -> Result<Vec<QuantizedBlock<'block>>, TensorError> {
-    let block_nodes = block_node_ids(program);
-    let mut blocks: Vec<QuantizedBlock<'block>> = Vec::with_capacity(block_nodes.len());
-    for node in &block_nodes {
-        let name = program[node.0 as usize]
-            .name()
-            .ok_or(TensorError::UnnamedInput(*node))?;
-        let data = named
-            .iter()
-            .find(|(candidate, _)| *candidate == name)
-            .map(|(_, data)| *data)
-            .ok_or_else(|| TensorError::UnboundInputName(String::from(name)))?;
-        blocks.push(data.host_view());
-    }
-    Ok(blocks)
+    BlockBindings::new(named).resolve(program, &block_node_ids(program), |_, host| host)
 }
 
 pub fn resolve_named_blocks_with_experts<'block>(
@@ -1618,12 +1705,7 @@ pub fn resolve_named_blocks_with_experts<'block>(
     named: &[(&str, QuantizedBlock<'block>)],
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'block>>>,
 ) -> Result<Vec<QuantizedBlock<'block>>, TensorError> {
-    let block_nodes = block_node_ids(program);
-    let mut blocks = Vec::with_capacity(block_nodes.len());
-    for node in block_nodes {
-        let name = program[node.0 as usize]
-            .name()
-            .ok_or(TensorError::UnnamedInput(node))?;
+    BlockBindings::new(named).resolve(program, &block_node_ids(program), |node, host| {
         // A source-backed expert node must win over any stale or placeholder
         // named binding: its codec and per-expert layout are the data the
         // gathered reducer actually executes.
@@ -1632,18 +1714,11 @@ pub fn resolve_named_blocks_with_experts<'block>(
                 .entries()
                 .first()
                 .map_or(QuantizedBlock::Float32(&[]), |entry| entry.block);
-            blocks.push(block);
-        } else if let Some(data) = named
-            .iter()
-            .find(|(candidate, _)| *candidate == name)
-            .map(|(_, data)| *data)
-        {
-            blocks.push(data.host_view());
+            Some(block)
         } else {
-            return Err(TensorError::UnboundInputName(String::from(name)));
+            host
         }
-    }
-    Ok(blocks)
+    })
 }
 
 /// evaluator's body a third time.

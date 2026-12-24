@@ -229,6 +229,7 @@ proxima-gguf = { workspace = true, default-features = false, features = ["alloc"
 # proxima-primitives/src/pipe/mod.rs), so `default-features = false` already
 # reaches them at every tier this crate has, alloc included.
 proxima-primitives = { workspace = true }
+rustc-hash = { workspace = true, default-features = false }
 proxima-numeric = { version = "0.1.0", path = "../proxima-numeric", default-features = false }
 proxima-telemetry = { workspace = true, optional = true }
 serde = { workspace = true, features = ["alloc", "derive"] }

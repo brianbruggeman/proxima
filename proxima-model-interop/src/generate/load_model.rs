@@ -1308,10 +1308,11 @@ pub(super) fn missing_program_input(
     program: &[Op],
     named: &[(&str, QuantizedBlock<'_>)],
 ) -> Option<String> {
+    let bindings = proxima_tensor::cpu::BlockBindings::new(named);
     program.iter().find_map(|op| match op {
         Op::Input {
             name: Some(name), ..
-        } if !named.iter().any(|(bound_name, _)| bound_name == name) => Some(name.clone()),
+        } if bindings.get(name.as_bytes()).is_none() => Some(name.clone()),
         _ => None,
     })
 }

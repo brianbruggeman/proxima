@@ -5446,6 +5446,7 @@ dependencies = [
  "proxima-primitives",
  "proxima-telemetry",
  "proxima-tensor",
+ "rustc-hash 2.1.3",
  "serde",
  "smallvec",
  "syn 2.0.119",
