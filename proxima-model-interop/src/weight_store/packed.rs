@@ -7,7 +7,7 @@ use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 pub(super) const EXTENSION: &str = "packed";
 const TRAILER: usize = size_of::<u128>();
-const STORE_SETTING: &str = "PROXIMA_SERVING_WEIGHT_STORE";
+const MAP_SETTING: &str = "PROXIMA_SERVING_MAP_AFFINE_WEIGHTS";
 
 /// Packed bytes backed by a private buffer or an immutable weight-store entry.
 pub struct PackedBytes(Storage);
@@ -76,10 +76,13 @@ pub(crate) struct PackedStore {
 
 impl PackedStore {
     pub(crate) fn configured() -> Option<Self> {
-        if std::env::var_os(STORE_SETTING)?.is_empty() {
+        if std::env::var_os(MAP_SETTING)?.is_empty() {
             return None;
         }
         let settings = crate::ServingSettings::from_env().ok()?;
+        if !settings.map_affine_weights {
+            return None;
+        }
         Some(Self {
             dir: settings.weight_store_dir()?,
             budget: settings.weight_store_budget_bytes,

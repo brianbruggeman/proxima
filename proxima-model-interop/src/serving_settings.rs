@@ -352,6 +352,11 @@ pub struct ServingSettings {
     /// store off. Entries are keyed on the mapped source file's device, inode, length, mtime and ctime, its header and the
     /// `weight_precision` rules, so a replaced or edited checkpoint or a changed rule never reads a stale entry.
     pub weight_store: Option<String>,
+    /// Opt in to mapping packed affine matrices across processes. Verification
+    /// touches both the source and packed pages. Leave off on memory-limited hosts.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    pub map_affine_weights: bool,
     /// Largest total size of the `.safetensors` entries the weight store keeps; a publish evicts the least recently used
     /// entries (by file mtime, touched on every hit) past it and never the entry it just wrote. The starting value, 16 GiB,
     /// holds a few large checkpoints; raise it on a host with a big cache disk. `0` evicts every other entry on each publish.
@@ -1458,6 +1463,10 @@ target = "q8_0"
         assert_eq!(from_toml, built, "toml and builder agree");
         assert_eq!(from_env, built, "env and builder agree");
         assert_eq!(ServingSettings::default().weight_store, None);
+        assert!(!from_env.map_affine_weights);
+        temp_env::with_var("PROXIMA_SERVING_MAP_AFFINE_WEIGHTS", Some("true"), || {
+            assert!(ServingSettings::from_env().unwrap().map_affine_weights);
+        });
     }
 
     #[test]
