@@ -98,6 +98,41 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
     }
 }
 
+#[test]
+fn dense_cooperative_folds_match_integer_products_on_device() {
+    let policy = NumericPolicy::llama_relaxed();
+    const M: usize = 3;
+    for (k, n, marker) in [
+        (16, 257, "out[dest] = sum;"),
+        (128, 132, "float4 part = simd_sum(sum)"),
+        (2048, 256, "uint stripe = lane %"),
+    ] {
+        let (mut program, sum) = projection_program(k as u32, n as u32, M as u32);
+        let [Op::Input { shape, dtype, .. }, _, Op::Elementwise { operands, .. }, Op::Reduce(reduce)] =
+            program.as_mut_slice() else { unreachable!() };
+        *dtype = DType::FLOAT32;
+        shape.swap(0, 1);
+        operands[1].1 = IndexMap::Affine(projection(3, &[0, 1]));
+        reduce.out_map = IndexMap::Affine(projection(3, &[0, 2]));
+        let shapes = proxima_tensor::infer(&program, &[]).unwrap();
+        let bound = proxima_tensor::bind(&program, &shapes, &[sum], policy).unwrap();
+        let op = bound.iter().find(|op| op.node == sum).unwrap();
+        let kernel = omega::emit(op, policy).unwrap();
+        assert!(kernel.source.contains(marker), "missing {marker} for {k}x{n}");
+        assert!(!omega::emit(op, NumericPolicy::bit_exact()).unwrap().source.contains(marker));
+        let w: Vec<_> = (0..k * n).map(|i| (i % 11) as f32 - 5.).collect();
+        let x: Vec<_> = (0..M * k).map(|i| (i % 7) as f32 - 3.).collect();
+        let inputs = [QuantizedBlock::Float32(&w), QuantizedBlock::Float32(&x)];
+        let plan = omega::plan(&program, &[], &inputs, &[sum], policy).unwrap();
+        let output = omega::execute_plan(&plan, &inputs).unwrap();
+        assert_eq!(output.root().len(), M * n);
+        for (i, &actual) in output.root().iter().enumerate() {
+            let expected: f32 = (0..k).map(|j| x[i / n * k + j] * w[j * n + i % n]).sum();
+            assert_eq!(actual, expected, "output {i} for {k}x{n}");
+        }
+    }
+}
+
 fn random_vec(seed: u64, count: usize) -> Vec<f32> {
     let mut lcg = Lcg(seed);
     (0..count).map(|_| lcg.next_unit()).collect()

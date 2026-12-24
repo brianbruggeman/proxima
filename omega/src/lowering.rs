@@ -2156,6 +2156,104 @@ pub(crate) fn routed_feature_tile(op: &BoundOp) -> Option<(u32, u32, u32)> {
     Some((routes as u32, features as u32, tile as u32))
 }
 
+/// Single-axis folds small enough to unroll independently per lane.
+/// Only change grouping where the numeric policy already allows a tree.
+/// All trailing output extents become divisors in the target program.
+pub(crate) fn short_fold_axis(op: &BoundOp) -> Option<u16> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        reduce_op: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        out_scatter: None,
+        operands,
+        epilogue_operands,
+        epilogue_body,
+        epilogue_broadcast_axes,
+        accumulator,
+        ..
+    } = &op.kind else { return None };
+    if !op.reduce_folds_as_tree
+        || op.extents.len() != output_axes.len() + 1
+        || output_axes.is_empty()
+        || op.packed_row_block.is_some()
+        || *accumulator != op.dtype
+        // Keep unary sums under the existing serial_min_outputs policy.
+        || operands.len() < 2
+        || operands.iter().any(|(_, _, gather, format)| gather.is_some() || format.is_some())
+        || !epilogue_broadcast_axes.is_empty()
+        || !crate::identity::reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
+        || output_axes.iter().any(|&d| op.extents[d as usize] == 0)
+    {
+        return None;
+    }
+    let axis = (0..op.extents.len() as u16).find(|d| !output_axes.contains(d))?;
+    const MAX_UNROLLED_TERMS: u64 = 16;
+    (2..=MAX_UNROLLED_TERMS).contains(&op.extents[axis as usize]).then_some(axis)
+}
+
+/// Logical elements in a vector of adjacent output columns.
+pub(crate) const COLUMN_COMPONENTS: u64 = 4;
+
+/// A dense contraction whose output columns are adjacent in memory.
+/// Interleaving columns can regroup terms, so require a tree reduction.
+pub(crate) fn adjacent_columns(op: &BoundOp) -> Option<usize> {
+    const MIN_VECTOR_DEPTH: u64 = 128;
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        reduce_op,
+        init: ReduceInit::Zero,
+        out_scatter: None,
+        operands,
+        epilogue_operands,
+        epilogue_body,
+        epilogue_broadcast_axes,
+        accumulator,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let &[_, k, n] = op.extents.as_slice() else {
+        return None;
+    };
+    if !op.reduce_folds_as_tree
+        || op.dtype != *accumulator
+        || output_axes.as_slice() != [0, 2]
+        || n < COLUMN_COMPONENTS
+        || !n.is_multiple_of(COLUMN_COMPONENTS)
+        || k < MIN_VECTOR_DEPTH
+        || operands.len() != 2
+        || operands
+            .iter()
+            .any(|(_, _, gather, format)| gather.is_some() || format.is_some())
+        || !epilogue_broadcast_axes.is_empty()
+        || !crate::identity::reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
+        || !is_plain_product_reduce(op, *reduce_op, 0, 1)
+    {
+        return None;
+    }
+    (0..2).find(|&w| {
+        let matrix = &operands[w].1.strides;
+        let x = &operands[1 - w].1.strides;
+        matches!(matrix.as_slice(), [0, stride, 1] if *stride >= 4)
+            && matches!(x.as_slice(), [_, 1, 0])
+    })
+}
+
+/// Interleave four vectors so neighboring lanes read a contiguous
+/// cache line. Leave enough independent tiles for short projections.
+pub(crate) fn column_vectors_per_group(op: &BoundOp) -> u64 {
+    const VECTORS: u64 = 4;
+    const TILE: u64 = COLUMN_COMPONENTS * VECTORS;
+    const MIN_TILES: u64 = 16;
+    match op.extents.as_slice() {
+        &[_, _, n] if n >= MIN_TILES * TILE && n.is_multiple_of(TILE) => VECTORS,
+        _ => 1,
+    }
+}
+
 /// A single token tile writes complete rows in dispatch order. The input
 /// may still need separate feature and route coordinates. A split writes
 /// partial results, so its store is not covered by the output layout.

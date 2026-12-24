@@ -2611,6 +2611,132 @@ pub(super) fn cooperative_reduce_width(resolved: &BoundOp) -> u64 {
     resolved.reduce_width.map_or(SIMD_WIDTH, u64::from)
 }
 
+pub(super) fn short_fold(op: &BoundOp, knobs: &EmitKnobs) -> Option<u16> {
+    if op.dtype != proxima_numeric::DType::FLOAT32
+        || !op.operands().iter().all(|o| knobs.operand_dtype(o.0, op.dtype) == op.dtype)
+    {
+        return None;
+    }
+    // The signed literal for i64::MIN cannot be spelled as a negated long.
+    if op.operands().iter().any(|(_, layout, _, _)| {
+        layout.strides.len() != op.extents.len() || layout.strides.contains(&i64::MIN)
+    }) {
+        return None;
+    }
+    crate::lowering::short_fold_axis(op)
+}
+
+fn push_short_fold(
+    source: &mut String,
+    op: &BoundOp,
+    output_axes: &[u16],
+    axis: u16,
+    scalar: &str,
+) -> Result<(), EmitError> {
+    let count = op.operands().len();
+    let length = op.extents[axis as usize];
+    source.push_str("    if (gid >= u.output_total) return;\n    long rem = gid;\n    long dest = u.out_base;\n");
+    for i in 0..count {
+        source.push_str(&format!("    long base{i} = u.operand_base[{i}];\n"));
+    }
+    for &d in output_axes.iter().rev() {
+        let extent = op.extents[d as usize];
+        source.push_str(&format!(
+            "    long index{d} = rem % {extent}L; rem /= {extent}L;\n    dest += index{d} * u.out_strides[{d}];\n"
+        ));
+        for (i, (_, layout, _, _)) in op.operands().iter().enumerate() {
+            let stride = layout.strides[d as usize];
+            if stride != 0 {
+                source.push_str(&format!("    base{i} += index{d} * {stride}L;\n"));
+            }
+        }
+    }
+    source.push_str(&format!(
+        "    {scalar} sum = 0;\n    #pragma clang loop unroll(full)\n    for (int k = 0; k < {length}; ++k) {{\n        {scalar} scratch[{count}];\n"
+    ));
+    for (i, (_, layout, _, _)) in op.operands().iter().enumerate() {
+        let stride = layout.strides[axis as usize];
+        source.push_str(&format!(
+            "        scratch[{i}] = in{i}[base{i} + k * {stride}L];\n"
+        ));
+    }
+    let term = render::body_steps(&Msl, source, op.element_body(), "        ", scalar)
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+    source.push_str(&format!("        sum += {term};\n    }}\n    out[dest] = sum;\n"));
+    Ok(())
+}
+
+pub(super) fn column_vector(op: &BoundOp, knobs: &EmitKnobs) -> Option<(usize, u64)> {
+    let w = crate::lowering::adjacent_columns(op)?;
+    let width = cooperative_reduce_width(op);
+    (op.dtype == proxima_numeric::DType::FLOAT32
+        && width.is_multiple_of(SIMD_WIDTH)
+        && width >= SIMD_WIDTH
+        && width <= SIMD_WIDTH * SIMD_WIDTH
+        && op
+            .operands()
+            .iter()
+            .all(|o| knobs.operand_dtype(o.0, op.dtype) == op.dtype))
+    .then_some((w, crate::lowering::column_vectors_per_group(op)))
+}
+
+fn push_column_vector(source: &mut String, w: usize, width: u64, vectors: u64) {
+    let x = 1 - w;
+    let groups = width / SIMD_WIDTH;
+    if vectors > 1 {
+        let columns = vectors * crate::lowering::COLUMN_COMPONENTS;
+        let step = width / vectors;
+        source.push_str(&format!(r#"    long first = (long)(gid / {width}u) * {columns}L;
+    uint lane = gid % {width}u;
+    uint stripe = lane % {vectors}u;
+    long row = first / u.output_extents[1];
+    long col = first % u.output_extents[1] + 4L * stripe;
+    device const float *a = in{x} + u.operand_base[{x}] + row * u.operand_strides[{x}][0];
+    device const float *b = in{w} + u.operand_base[{w}] + col;
+    float4 sum = 0.0f;
+    for (long k = lane / {vectors}u; k < u.reduction_total; k += {step}L) {{
+        sum += a[k] * float4(*(device const packed_float4 *)(b + k * u.operand_strides[{w}][1]));
+    }}
+"#));
+        let mut distance = SIMD_WIDTH / 2;
+        while distance >= vectors {
+            source.push_str(&format!("    sum += simd_shuffle_down(sum, {distance});\n"));
+            distance /= 2;
+        }
+        source.push_str(&format!(r#"    threadgroup float4 partials[{groups}][{vectors}];
+    if (lane % {SIMD_WIDTH}u < {vectors}u) partials[lane / {SIMD_WIDTH}u][stripe] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < {columns}u) {{
+        uint component = lane / {vectors}u;
+        float result = 0.0f;
+        for (uint g = 0; g < {groups}u; ++g) result += partials[g][stripe][component];
+        out[u.out_base + row * u.out_strides[0] + (col + component) * u.out_strides[2]] = result;
+    }}
+"#));
+        return;
+    }
+    source.push_str(&format!(r#"    long first = (long)(gid / {width}u) * 4L;
+    if (first >= u.output_total) return;
+    uint lane = gid % {width}u;
+    long row = first / u.output_extents[1];
+    long col = first % u.output_extents[1];
+    device const float *a = in{x} + u.operand_base[{x}] + row * u.operand_strides[{x}][0];
+    device const float *b = in{w} + u.operand_base[{w}] + col;
+    float4 sum = 0.0f;
+    for (long k = lane; k < u.reduction_total; k += {width}L) {{
+        sum += a[k] * float4(*(device const packed_float4 *)(b + k * u.operand_strides[{w}][1]));
+    }}
+    threadgroup float4 partials[{groups}];
+    float4 part = simd_sum(sum);
+    if (lane % {SIMD_WIDTH}u == 0u) partials[lane / {SIMD_WIDTH}u] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < {SIMD_WIDTH}u) {{
+        float4 result = simd_sum(lane < {groups}u ? partials[lane] : float4(0));
+        if (lane < 4u) out[u.out_base + row * u.out_strides[0] + (col + lane) * u.out_strides[2]] = result[lane];
+    }}
+"#));
+}
+
 /// [`tiled_gemm_threadgroup_width`]'s own nsg multiplier for the packed
 /// row-blocked path -- `PACKED_ROW_NSG` with either nsg2 feature on, `1`
 /// otherwise. Two functions, not a `cfg!()` branch inline, so a feature-off
@@ -2767,6 +2893,13 @@ pub(super) fn push_cooperative_reduce_body(
     // `cooperative_reduce_width`'s return for this exact op, or the grid
     // launched and the lane math emitted below disagree.
     let width = cooperative_reduce_width(resolved);
+    if let Some(axis) = short_fold(resolved, knobs) {
+        return push_short_fold(source, resolved, output_axes, axis, element_type);
+    }
+    if let Some((weight, vectors)) = column_vector(resolved, knobs) {
+        push_column_vector(source, weight, width, vectors);
+        return Ok(());
+    }
     source.push_str(&format!("    long output_index = (long)gid / {width};\n"));
     source.push_str("    if (output_index >= u.output_total) { return; }\n");
     source.push_str(&format!("    uint lane = gid % {width}u;\n"));

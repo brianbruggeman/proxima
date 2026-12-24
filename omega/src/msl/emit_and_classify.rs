@@ -2124,6 +2124,25 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
         numeric_policy,
     );
     use core::fmt::Write as _;
+    if let Some(axis) = short_fold(resolved, knobs) {
+        let _ = write!(identity, "_short{axis}");
+        for (_, layout, _, _) in resolved.operands() {
+            identity.push_str("_steps");
+            for stride in &layout.strides {
+                let _ = write!(identity, "_{stride:x}");
+            }
+        }
+        identity.push_str("_shape");
+        for extent in &resolved.extents {
+            let _ = write!(identity, "_{extent}");
+        }
+    }
+    if let Some((w, vectors)) = column_vector(resolved, knobs) {
+        identity.push_str(if w == 0 { "_cols4w0" } else { "_cols4w1" });
+        if vectors > 1 {
+            let _ = write!(identity, "_vectors{vectors}");
+        }
+    }
     if let Some(axes) = crate::lowering::shared_route_axes(resolved) {
         if let Some(bytes) = crate::lowering::routed_row_bytes(resolved) {
             let _ = write!(identity, "_row_bytes{bytes}");

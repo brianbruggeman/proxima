@@ -221,12 +221,14 @@ pub(super) fn grid_threads_with_schedule(
                 let (base, split) = packed_row_dispatch(resolved, block)?;
                 checked_product(resolved.node, [base, SIMD_WIDTH, split])?
             } else if lowered_cooperative_dispatch(resolved)? {
-                // one cooperative-reduce threadgroup per output element,
-                // `cooperative_reduce_width` lanes wide (SIMD_WIDTH when the
-                // facts grant no widening) — see that function's own doc
-                // for the scaling policy.
                 let lanes = cooperative_reduce_width(resolved);
-                checked_product(resolved.node, [output_total, lanes])?
+                if short_fold(resolved, knobs).is_some() {
+                    output_total
+                } else {
+                    let columns = column_vector(resolved, knobs)
+                        .map_or(1, |(_, count)| crate::lowering::COLUMN_COMPONENTS * count);
+                    checked_product(resolved.node, [output_total / columns, lanes])?
+                }
             } else {
                 output_total
             }
