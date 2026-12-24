@@ -84,6 +84,22 @@ impl KvRing {
     fn read_row(&self, position: usize) -> usize {
         position % self.capacity
     }
+
+    /// Only the last lap survives. Split at the physical wrap so each
+    /// plane needs at most two contiguous transfers, including rollback.
+    fn spans(&self, start: usize, rows: usize, writing: bool) -> impl Iterator<Item = (usize, usize, usize)> {
+        let mut row = rows.saturating_sub(self.capacity);
+        core::iter::from_fn(move || {
+            if row == rows {
+                return None;
+            }
+            let slot = if writing { self.write_row(start + row) } else { self.read_row(start + row) };
+            let count = (rows - row).min(self.capacity - slot);
+            let span = (row, slot, count);
+            row += count;
+            Some(span)
+        })
+    }
 }
 
 impl LayerCache {
@@ -133,12 +149,20 @@ impl LayerCache {
             return self.append(even, odd, value);
         };
         let rows = even.len() / ring.even_odd_row.max(1);
-        let skipped = rows.saturating_sub(ring.capacity);
-        for row in skipped..rows {
-            let slot = ring.write_row(start_position + row);
-            copy_row(&mut self.k_even, slot, ring.even_odd_row, even, row)?;
-            copy_row(&mut self.k_odd, slot, ring.even_odd_row, odd, row)?;
-            copy_row(&mut self.v, slot, ring.v_row, value, row)?;
+        for (row, slot, count) in ring.spans(start_position, rows, true) {
+            for (plane, source, width) in [
+                (&mut self.k_even, even, ring.even_odd_row),
+                (&mut self.k_odd, odd, ring.even_odd_row),
+                (&mut self.v, value, ring.v_row),
+            ] {
+                let values = &source[row * width..(row + count) * width];
+                if slot * width == plane.elements() {
+                    plane.extend(values)?;
+                } else {
+                    plane.grow_zeroed((slot + count) * width)?;
+                    plane.overwrite(slot * width, values)?;
+                }
+            }
         }
         Ok(())
     }
@@ -165,9 +189,8 @@ impl LayerCache {
             (&self.k_odd, ring.even_odd_row),
             (&self.v, ring.v_row),
         ]) {
-            for offset in 0..live {
-                let slot = ring.read_row(first + offset);
-                plane.extend_from(source, slot * width, width)?;
+            for (_, slot, count) in ring.spans(first, live, false) {
+                plane.extend_from(source, slot * width, count * width)?;
             }
             plane.shrink_to_fit();
         }
@@ -187,16 +210,18 @@ impl LayerCache {
             return Ok(());
         };
         let rows = even.elements() / ring.even_odd_row.max(1);
-        let skipped = rows.saturating_sub(ring.capacity);
-        for row in skipped..rows {
-            let slot = ring.write_row(start_position + row);
+        for (row, slot, count) in ring.spans(start_position, rows, true) {
             for (plane, source, width) in [
                 (&mut self.k_even, even, ring.even_odd_row),
                 (&mut self.k_odd, odd, ring.even_odd_row),
                 (&mut self.v, value, ring.v_row),
             ] {
-                plane.grow_zeroed((slot + 1) * width)?;
-                plane.overwrite_from(slot * width, source, row * width, width)?;
+                if slot * width == plane.elements() {
+                    plane.extend_from(source, row * width, count * width)?;
+                } else {
+                    plane.grow_zeroed((slot + count) * width)?;
+                    plane.overwrite_from(slot * width, source, row * width, count * width)?;
+                }
             }
         }
         Ok(())
@@ -376,18 +401,6 @@ pub(super) fn rings_cover_speculation(
     })
 }
 
-fn copy_row(
-    destination: &mut PackedRows,
-    slot: usize,
-    width: usize,
-    source: &[f32],
-    row: usize,
-) -> Result<(), InteropError> {
-    destination.grow_zeroed((slot + 1) * width)?;
-    destination.overwrite(slot * width, &source[row * width..(row + 1) * width])?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -407,8 +420,51 @@ mod tests {
         )
     }
 
-    /// Position `position`'s three leaves, each element a distinct value so a
-    /// misplaced row cannot pass by coincidence.
+    #[test]
+    fn packed_spans_match_individual_writes_across_wrap_and_rewind() {
+        for slack in [0, 1, WINDOW] {
+            for offset in [0, 1] {
+                let mut scalar = ring_cache(slack, offset, 0);
+                let mut batched = ring_cache(slack, offset, 0);
+                let mut packed = ring_cache(slack, offset, 0);
+                for (start, count) in [(0, 3), (3, 2), (4, 19), (21, 3), (24, 0)] {
+                    let (even, odd, value) = expected_rows(start, count);
+                    for position in start..start + count {
+                        append_positions(&mut scalar, position..position + 1);
+                    }
+                    batched.append_at(start, &even, &odd, &value).unwrap();
+                    let keys = packed.k_even.format();
+                    let planes = [
+                        PackedRows::from_values(keys, &even).unwrap(),
+                        PackedRows::from_values(keys, &odd).unwrap(),
+                        PackedRows::from_values(packed.v.format(), &value).unwrap(),
+                    ];
+                    packed.append_packed_at(start, planes.each_ref()).unwrap();
+                    for actual in [&batched, &packed] {
+                        assert_eq!(actual.k_even, scalar.k_even);
+                        assert_eq!(actual.k_odd, scalar.k_odd);
+                        assert_eq!(actual.v, scalar.v);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_sliding_checkpoint_uses_at_most_two_spans() {
+        let ring = KvRing::new(2048, 8, EVEN_ODD_ROW, V_ROW, 0);
+        for start in 0..ring.capacity {
+            let mut spans = ring.spans(start, ring.window, false);
+            let (_, slot, first) = spans.next().unwrap();
+            assert_eq!(slot, start);
+            assert_eq!(first, ring.window.min(ring.capacity - start));
+            if first < ring.window {
+                assert_eq!(spans.next(), Some((first, 0, ring.window - first)));
+            }
+            assert!(spans.next().is_none());
+        }
+    }
+
     fn allocated_rows(cache: &LayerCache) -> usize {
         cache.k_even.elements() / EVEN_ODD_ROW
     }
