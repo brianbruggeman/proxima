@@ -3239,10 +3239,10 @@ mod chunk_boundary_tests {
 
     #[test]
     fn same_multirow_plan_can_alternate_prompt_and_verification_submission() {
-        use proxima_numeric::{DType, NumericPolicy};
+        use proxima_numeric::{NumericFormat, NumericPolicy};
         use proxima_tensor::{Extent, NodeId, Op};
         let program = [Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype: NumericFormat::host_element().to_dtype().unwrap(),
             shape: vec![Extent::Symbolic(0)],
             value: 1.0,
         }];

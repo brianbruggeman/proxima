@@ -35,6 +35,11 @@ pub(crate) const SCALAR_SPELLINGS: [Option<(&str, Option<&str>)>; HARDWARE_COUNT
 /// first, `float`. Stated once as a position beside the table it indexes.
 pub(crate) const WORD: HardwareScalar = HardwareScalar::row(0);
 
+/// Scalar spelling shared by kernels operating on the native accumulation word.
+pub(super) fn accumulation_word() -> &'static str {
+    SCALAR_SPELLINGS[WORD.index()].expect("native Metal word").0
+}
+
 /// The rows of [`SCALAR_SPELLINGS`] a Metal device buffer holds at their own width, `float` (the
 /// word) and `half`; every other layout binds as the word. `device_scalar_token` and the
 /// `Executes::buffer_rows` fact both read this one list.

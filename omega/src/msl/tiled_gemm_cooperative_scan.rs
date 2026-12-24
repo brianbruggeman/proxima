@@ -2612,7 +2612,7 @@ pub(super) fn cooperative_reduce_width(resolved: &BoundOp) -> u64 {
 }
 
 pub(super) fn short_fold(op: &BoundOp, knobs: &EmitKnobs) -> Option<u16> {
-    if op.dtype != proxima_numeric::DType::FLOAT32
+    if !op.dtype.numeric_format().is_host_element()
         || !op.operands().iter().all(|o| knobs.operand_dtype(o.0, op.dtype) == op.dtype)
     {
         return None;
@@ -2669,7 +2669,7 @@ fn push_short_fold(
 pub(super) fn column_vector(op: &BoundOp, knobs: &EmitKnobs) -> Option<(usize, u64)> {
     let w = crate::lowering::adjacent_columns(op)?;
     let width = cooperative_reduce_width(op);
-    (op.dtype == proxima_numeric::DType::FLOAT32
+    (op.dtype.numeric_format().is_host_element()
         && width.is_multiple_of(SIMD_WIDTH)
         && width >= SIMD_WIDTH
         && width <= SIMD_WIDTH * SIMD_WIDTH

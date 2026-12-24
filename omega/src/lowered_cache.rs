@@ -160,7 +160,7 @@ mod tests {
         let mut key = LoweredKey {
             program: &[],
             symbols: &[1],
-            blocks: &[QuantizedBlock::Float32(&[1., 2.])],
+            blocks: &[QuantizedBlock::from(&[1., 2.][..])],
             outputs: &[],
             placed: None,
             policy: LoweringPolicy {
@@ -177,7 +177,8 @@ mod tests {
         }
         .into_stored()
         .unwrap();
-        key.blocks = &[QuantizedBlock::Float32(&[3., 4.])];
+        let replacement = [QuantizedBlock::from(&[3., 4.][..])];
+        key.blocks = &replacement;
         assert!(key.matches(&stored));
         key.placed = Some(&[]);
         assert!(!key.matches(&stored));
@@ -189,7 +190,8 @@ mod tests {
         assert!(!key.matches(&stored));
         key.policy.fusion.0 = true;
         assert!(key.matches(&stored));
-        key.blocks = &[QuantizedBlock::Float32(&[1.])];
+        let resized = [QuantizedBlock::from(&[1.][..])];
+        key.blocks = &resized;
         assert!(!key.matches(&stored));
         key.blocks = &[];
         assert!(!key.matches(&stored));

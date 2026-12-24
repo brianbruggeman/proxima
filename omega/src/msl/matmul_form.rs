@@ -210,6 +210,7 @@ impl FlatBlockForm {
         let bytes = self.block_bytes;
         let offset = codes.base_byte;
         let scale = &self.scale_read;
+        let scalar = super::layout_render::accumulation_word();
         let mut source = format!("    int il = (int)(lane % {per}u) * {n};\n");
         // Compute the block-aligned bases once. Keep the original long
         // offsets even when the row starts beyond the 32-bit address range.
@@ -220,7 +221,7 @@ impl FlatBlockForm {
         }
         for s in 0..cap {
             source.push_str(&format!(
-                "    device const float *acts{s} = in{x} + other_base[{s}] + (long)il{stride};\n"
+                "    device const {scalar} *acts{s} = in{x} + other_base[{s}] + (long)il{stride};\n"
             ));
         }
         source.push_str(&format!(
@@ -235,34 +236,36 @@ impl FlatBlockForm {
             if vectors {
                 for j in (0..n).step_by(4) {
                     source.push_str(&format!(
-                        "        float4 a{s}_{j} = float4(*(device const packed_float4 *)(acts{s} + (long)(ib * {width} + {j})));\n"
+                        "        {scalar}4 a{s}_{j} = {scalar}4(*(device const packed_{scalar}4 *)(acts{s} + (long)(ib * {width} + {j})));\n"
                     ));
                 }
                 continue;
             }
             for j in 0..n {
                 source.push_str(&format!(
-                    "        float a{s}_{j} = acts{s}[(long)(ib * {width} + {j}){stride}];\n"
+                    "        {scalar} a{s}_{j} = acts{s}[(long)(ib * {width} + {j}){stride}];\n"
                 ));
             }
         }
         for q in 0..rows {
             source.push_str(&format!(
-                "        {{\n            device const uchar *blk = blocks{q} + ib * {bytes}L;\n            float d = {scale};\n"
+                "        {{\n            device const uchar *blk = blocks{q} + ib * {bytes}L;\n            {scalar} d = {scale};\n"
             ));
             for j in (0..n).step_by(if vectors { 4 } else { 1 }) {
                 if vectors {
                     source.push_str(&format!(
-                        "            float4 v{j} = float4(*(device const packed_{cast}4 *)(blk + {offset} + il + {j}));\n"
+                        "            {scalar}4 v{j} = {scalar}4(*(device const packed_{cast}4 *)(blk + {offset} + il + {j}));\n"
                     ));
                     continue;
                 }
                 source.push_str(&format!(
-                    "            float v{j} = (float)(({cast})blk[{offset} + il + {j}]);\n"
+                    "            {scalar} v{j} = ({scalar})(({cast})blk[{offset} + il + {j}]);\n"
                 ));
             }
             for s in 0..cap {
-                source.push_str("            {\n                float sumq = 0.0f;\n");
+                source.push_str("            {\n                ");
+                source.push_str(scalar);
+                source.push_str(" sumq = 0.0f;\n");
                 for j in (0..n).step_by(if vectors { 4 } else { 1 }) {
                     if vectors {
                         source.push_str(&format!("                sumq += dot(v{j}, a{s}_{j});\n"));

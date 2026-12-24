@@ -3885,7 +3885,7 @@ pub(crate) mod tests {
 
             let facts = metal_facts().with_wave_width(Some(32));
             for (fold, width, cooperative) in [(8, 1024, false), (9, 1024, true), (8, 1023, true)] {
-                let op = middle_axis_sum(DType::FLOAT32, 2, fold, width);
+                let op = middle_axis_sum(proxima_numeric::NumericFormat::host_element().to_dtype().unwrap(), 2, fold, width);
                 for source in [round_batched(op.clone()), op] {
                     let bound = lowered(source, NumericPolicy::llama_relaxed(), &facts);
                     assert_eq!(bound.reduce_folds_as_tree, cooperative);
@@ -4059,7 +4059,7 @@ pub(crate) mod tests {
             for (k, features, expected) in [(4096, 256, Some(4)), (256, 256, None), (4096, 2048, None)] {
                 let op = tiled_gemm_op(3, k, features);
                 let weight = op.operands()[0].0;
-                let packed = reading_packed(op, weight, Codec::Q8_0);
+                let packed = reading_packed(op, weight, Codec::Block(proxima_numeric::block_layout::BlockLayout::Q8_0));
                 let plan = lowered(packed, NumericPolicy::llama_relaxed(), &facts);
                 assert_eq!(plan.packed_row_k_split, expected);
             }
@@ -4073,7 +4073,7 @@ pub(crate) mod tests {
             for (features, expected) in [(64, 1), (2048, 2)] {
                 let op = tiled_gemm_op(3, 256, features);
                 let weight = op.operands()[0].0;
-                let packed = reading_packed(op, weight, Codec::Q8_0);
+                let packed = reading_packed(op, weight, Codec::Block(proxima_numeric::block_layout::BlockLayout::Q8_0));
                 let plan = lowered(packed, NumericPolicy::llama_relaxed(), &facts);
                 assert_eq!(plan.packed_row_rows, Some(expected));
                 assert_eq!(plan.packed_row_simdgroup_rows, Some(expected));
@@ -4089,7 +4089,7 @@ pub(crate) mod tests {
             let schedule = |policy, facts: &Executes| {
                 let op = tiled_gemm_op(3, 256, 64);
                 let weight = op.operands()[0].0;
-                let packed = reading_packed(op, weight, Codec::Q8_0);
+                let packed = reading_packed(op, weight, Codec::Block(proxima_numeric::block_layout::BlockLayout::Q8_0));
                 lowered(packed, policy, facts).packed_row_lane_run_bytes
             };
             let relaxed = NumericPolicy::llama_relaxed();

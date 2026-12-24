@@ -151,7 +151,11 @@ pub(super) fn push_affine_runs(
         ));
     }
     if paired_header {
-        source.push_str("float2 header = as_type<float2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
+        let scalar = super::layout_render::accumulation_word();
+        source.push_str(scalar);
+        source.push_str("2 header = as_type<");
+        source.push_str(scalar);
+        source.push_str("2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
     }
     if wide && let Some(cap) = tokens {
         source.push_str(&format!(

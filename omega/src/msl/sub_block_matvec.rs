@@ -462,6 +462,7 @@ pub(super) fn sub_block_matvec_msl(
     other_stride_is_one: bool,
     reduction_bound: &str,
 ) -> Result<String, SubBlockMatvecRefusal> {
+    let scalar = super::layout_render::accumulation_word();
     if layout.min.is_none() {
         return assembled_matvec_msl(layout, geometry, weight, other, other_stride_is_one, reduction_bound);
     }
@@ -557,7 +558,7 @@ pub(super) fn sub_block_matvec_msl(
             for nibble in 0..nibbles {
                 let at = y_offset(nibble, group);
                 source.push_str(&format!(
-                    "        float4 act{group}_{nibble} = float4(*(device const packed_float4 *)(y4 + {at}u));\n"
+                    "        {scalar}4 act{group}_{nibble} = {scalar}4(*(device const packed_{scalar}4 *)(y4 + {at}u));\n"
                 ));
             }
         }
@@ -624,7 +625,7 @@ pub(super) fn sub_block_matvec_msl(
                     format!(" | select(uchar4(0), uchar4({}u), (high_run & uchar4(hm{group}_{nibble})) != uchar4(0))", p.weight)
                 });
                 source.push_str(&format!(
-                    "            {} = dot(float4(((low_run{group} >> {shift}u) & uchar4({mask}u)){high}), float4(y{group}[{slot}], y{group}[{}], y{group}[{}], y{group}[{}]));\n",
+                    "            {} = dot({scalar}4(((low_run{group} >> {shift}u) & uchar4({mask}u)){high}), {scalar}4(y{group}[{slot}], y{group}[{}], y{group}[{}], y{group}[{}]));\n",
                     accumulator(group, nibble, 0), slot + 1, slot + 2, slot + 3
                 ));
             }
@@ -644,7 +645,7 @@ pub(super) fn sub_block_matvec_msl(
                     let mask = ((1u32 << walk.bits) - 1) << (lane_shift(lane) + nibble_shift(nibble));
                     let mask = if read_lanes == 1 { format!("{mask:#04x}") } else { format!("{mask:#06x}") };
                     source.push_str(&format!(
-                        "                {} += y{group}[{}u * i + {}u] * (float)(code_word{group} & ({read_type}){mask}u);\n",
+                        "                {} += y{group}[{}u * i + {}u] * ({scalar})(code_word{group} & ({read_type}){mask}u);\n",
                         accumulator(group, nibble, lane),
                         read_lanes,
                         nibble * run + lane

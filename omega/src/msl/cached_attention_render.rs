@@ -1197,12 +1197,16 @@ mod whole_plane_tests {
 
     #[test]
     fn row_tiles_read_linear_ladders_only_at_whole_plane_boundaries() {
-        let key = Codec::Q2_0;
+        use proxima_numeric::{LevelFormat, LevelTable, block_layout::BlockLayout};
+        let key = Codec::Levels(LevelFormat::ladder_of(&BlockLayout::Q2_0));
+        let nonlinear = Codec::ALL.into_iter().find(|codec| matches!(codec,
+            Codec::Levels(LevelFormat { levels: LevelTable::Explicit(_), layout })
+                if layout == &BlockLayout::IQ4_NL)).unwrap();
         let block = u64::from(key.block_layout_ref().unwrap().elements);
         assert!(cached_attention_row_tiled_reads(&key, block * 2).is_ok());
         assert!(cached_attention_row_tiled_reads(&key, block).is_err());
-        assert!(cached_attention_row_tiled_reads(&Codec::Iq4Nl, block * 2).is_err());
-        assert!(cached_attention_kv_codecs_for(&key, &Codec::Q4_0).is_ok());
+        assert!(cached_attention_row_tiled_reads(&nonlinear, block * 2).is_err());
+        assert!(cached_attention_kv_codecs_for(&key, &Codec::Block(BlockLayout::Q4_0)).is_ok());
     }
 
     const ENCODER_ROWS: u64 = 1500;

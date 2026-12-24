@@ -613,9 +613,10 @@ pub(super) fn render_cached_attention_row_tiled_with(
             },
         )?;
         source.push_str(&block_element_msl(layout, "omega_key_block"));
+        let scalar = super::layout_render::accumulation_word();
         writeln!(
             source,
-            "inline float omega_key_element(device const uchar* base, long element) {{ return omega_key_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}",
+            "inline {scalar} omega_key_element(device const uchar* base, long element) {{ return omega_key_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}",
             elements = layout.elements,
             bytes = layout.block_bytes,
         ).expect("writing to shader source");
