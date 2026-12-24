@@ -2636,9 +2636,18 @@ fn empty_rows_elementwise_program(dtype: DType) -> Vec<Op> {
 }
 
 fn middle_axis_reduce_program(dtype: DType, middle: u32, fold: (ScalarOp, ReduceInit)) -> Vec<Op> {
+    middle_axis_reduce_width(dtype, middle, 4, fold)
+}
+
+fn middle_axis_reduce_width(
+    dtype: DType,
+    middle: u32,
+    width: u32,
+    fold: (ScalarOp, ReduceInit),
+) -> Vec<Op> {
     let (body, init) = fold;
     let mut program = Vec::new();
-    let shape = vec![Extent::Static(2), Extent::Static(middle), Extent::Static(4)];
+    let shape = vec![Extent::Static(2), Extent::Static(middle), Extent::Static(width)];
     let source = append(&mut program, named_input(dtype, shape));
     let reduce = Reduce {
         dtype,
@@ -2652,6 +2661,29 @@ fn middle_axis_reduce_program(dtype: DType, middle: u32, fold: (ScalarOp, Reduce
     };
     append(&mut program, Op::Reduce(reduce));
     program
+}
+
+#[test]
+fn short_middle_sum_matches_cpu_at_dispatch_boundaries() {
+    for (fold, width) in [(8, 1024), (9, 1024), (8, 1023)] {
+        let program = middle_axis_reduce_width(
+            DType::FLOAT32,
+            fold,
+            width,
+            (ScalarOp::Add, ReduceInit::Zero),
+        );
+        let data: Vec<_> = (0..2 * fold * width).map(|i| (i % 127) as f32).collect();
+        let cpu = evaluate(&program, &[], &[&data], &[]).expect("CPU middle sum");
+        let metal = omega::execute(
+            &program,
+            &[],
+            &[QuantizedBlock::from(data.as_slice())],
+            &[],
+            NumericPolicy::llama_relaxed(),
+        )
+        .expect("Metal middle sum");
+        assert_eq!(metal.root(), cpu.root(), "fold={fold}, width={width}");
+    }
 }
 
 fn bits_of(evaluated: &proxima_tensor::cpu::Evaluated) -> Vec<u32> {

@@ -208,7 +208,8 @@ pub(crate) fn reduce_shape_is_cooperative(resolved: &BoundOp) -> bool {
 ///
 /// Writes the reduce schedule onto every op in `ops`:[`BoundOp::reduce_admits_tree`] from the
 /// shape and the device's fold-length limits, [`BoundOp::reduce_folds_as_tree`] from that plus
-/// `policy` and the device's tree width. A `RoundBatchedReduce` is scheduled as its per-round fold
+/// `policy`, tree width and the cost of splitting short strided sums across lanes.
+/// A `RoundBatchedReduce` is scheduled as its per-round fold
 /// (round 0's extents and axes), so a backend that renders it as round 0's `Reduce` copies the
 /// two fields. Pure in its inputs and idempotent; run it after the last
 /// rewrite of `ops`' extents, or the stored decision goes stale.
@@ -218,7 +219,10 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
     for op in ops {
         let admits = reduce_shape_is_cooperative(op) && fold_length_admits(op, limits.as_ref());
         op.reduce_admits_tree = admits;
-        op.reduce_folds_as_tree = admits && granted && tree_width_admits(limits.as_ref());
+        op.reduce_folds_as_tree = admits
+            && granted
+            && tree_width_admits(limits.as_ref())
+            && !prefer_adjacent_outputs(op, executes);
         op.reduce_width = reduce_width(op, executes, admits);
         op.reduce_unit_stride = op.reduce_is_unit_stride();
         op.reduce_unroll = reduce_unroll(op, limits.as_ref());
@@ -323,6 +327,55 @@ fn cooperative_dispatch(op: &BoundOp, executes: &Executes) -> Option<bool> {
     } else {
         op.reduce_folds_as_tree
     })
+}
+
+/// For a sum using at most a quarter of a wave, let adjacent lanes own
+/// adjacent outputs when the trailing axis supplies at least one full
+/// wave of outputs per lane. This avoids a cross-lane sum for each output.
+fn prefer_adjacent_outputs(op: &BoundOp, executes: &Executes) -> bool {
+    const MAX_ACTIVE_LANE_FRACTION_DENOMINATOR: u64 = 4;
+    let Some(wave) = executes.wave_width.map(u64::from) else {
+        return false;
+    };
+    let Some(limits) = executes.reduce else {
+        return false;
+    };
+    let &[_, fold, width] = op.extents.as_slice() else {
+        return false;
+    };
+    if limits.serial_min_outputs == 0
+        || fold == 0
+        || fold >= limits.serial_below_len
+        || fold > wave / MAX_ACTIVE_LANE_FRACTION_DENOMINATOR
+        || width < wave * wave
+    {
+        return false;
+    }
+    let Some((Keep::Reduce, ScalarOp::Add, [0, 2])) = fold_fields(op) else {
+        return false;
+    };
+    let (BoundOpKind::Reduce {
+        init: ReduceInit::Zero,
+        out_scatter: None,
+        out_layout,
+        epilogue_broadcast_axes,
+        ..
+    }
+    | BoundOpKind::RoundBatchedReduce {
+        init: ReduceInit::Zero,
+        out_scatter: None,
+        out_layout,
+        epilogue_broadcast_axes,
+        ..
+    }) = &op.kind
+    else {
+        return false;
+    };
+    epilogue_broadcast_axes.is_empty()
+        && out_layout.stride(2) == 1
+        && op.operands().iter().all(|(_, layout, gather, format)| {
+            gather.is_none() && format.is_none() && matches!(layout.stride(2), 0 | 1)
+        })
 }
 
 /// Lanes that cooperate on one output of an admitted `Keep::Reduce` fold or one attention row of
@@ -3507,6 +3560,23 @@ pub(crate) mod tests {
                 let bound = lowered(op.clone(), relaxed, &executes);
                 assert!(bound.reduce_admits_tree);
                 assert!(!bound.reduce_folds_as_tree);
+            }
+        }
+
+        #[cfg(any(feature = "cuda", feature = "wgpu-backend"))]
+        #[test]
+        fn short_middle_sum_uses_adjacent_outputs_only_with_enough_parallel_work() {
+            use crate::reduce_golden_cases_tests::middle_axis_sum;
+            use proxima_numeric::DType;
+
+            let facts = metal_facts().with_wave_width(Some(32));
+            for (fold, width, cooperative) in [(8, 1024, false), (9, 1024, true), (8, 1023, true)] {
+                let op = middle_axis_sum(DType::FLOAT32, 2, fold, width);
+                for source in [round_batched(op.clone()), op] {
+                    let bound = lowered(source, NumericPolicy::llama_relaxed(), &facts);
+                    assert_eq!(bound.reduce_folds_as_tree, cooperative);
+                    assert_eq!(bound.cooperative_dispatch, Some(cooperative));
+                }
             }
         }
 
