@@ -86,12 +86,19 @@ fn append_product(
 #[test]
 fn routed_affine_sweep_preserves_all_six_bit_positions() {
     for columns in [256, 512] {
-        check_routed_sweep(columns, 6);
-        check_routed_sweep(columns, 8);
+        check_routed_sweep(columns, 6, false);
+        check_routed_sweep(columns, 8, false);
     }
 }
 
-fn check_routed_sweep(columns: usize, bits: usize) {
+#[test]
+fn first_and_last_repeated_routes_preserve_distinct_activations() {
+    for bits in [6, 8] {
+        check_routed_sweep(512, bits, true);
+    }
+}
+
+fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
     use proxima_numeric::{NumericFormat, block_layout::BlockLayout};
     let DType::Layout(scale) = DType::BFLOAT16 else {
         unreachable!()
@@ -116,8 +123,12 @@ fn check_routed_sweep(columns: usize, bits: usize) {
             }
         }
     }
-    let routes: Vec<i32> = (0..bits).map(|i| ((i * 5 + 1) % bits) as i32).collect();
-    let activations: Vec<_> = (0..bits * columns).map(|i| (2 * i + 1) as f32).collect();
+    let routes: Vec<i32> = if stacked {
+        vec![1, 2, 3, 4, 3, 1, 0, 2, 2, 4, 1, 5]
+    } else {
+        (0..bits).map(|i| ((i * 5 + 1) % bits) as i32).collect()
+    };
+    let activations: Vec<_> = (0..routes.len() * columns).map(|i| (2 * i + 1) as f32).collect();
     let args = [
         QuantizedBlock::Packed {
             codec: NumericFormat::Block(layout),
@@ -126,12 +137,26 @@ fn check_routed_sweep(columns: usize, bits: usize) {
         QuantizedBlock::Float32(&activations),
         QuantizedBlock::Int32(&routes),
     ];
-    let (ops, out) = build(
+    let (mut ops, out) = build(
         columns as u32,
         columns as u32,
         bits as u32,
         Some(bits as u32),
     );
+    if stacked {
+        let [_, Op::Input { shape: x, .. }, Op::Input { shape: ids, .. },
+            Op::Elementwise { operands, .. }, Op::Reduce(reduce)] = ops.as_mut_slice()
+        else { unreachable!() };
+        *ids = vec![Extent::Static(3), Extent::Static(4)];
+        *x = vec![Extent::Static(3), Extent::Static(4), Extent::Static(columns as u32)];
+        let IndexMap::Computed { index_map, base, .. } = &mut operands[0].1 else { unreachable!() };
+        *index_map = map::projection(4, &[0, 1]);
+        *base = map::projection(4, &[2, 3]);
+        base.axes.insert(0, map::AxisIndex::default());
+        operands[1].1 = IndexMap::Affine(map::projection(4, &[0, 1, 3]));
+        reduce.in_map = IndexMap::Affine(map::projection(4, &[0, 1, 2, 3]));
+        reduce.out_map = IndexMap::Affine(map::projection(4, &[0, 1, 2]));
+    }
     let plan = omega::plan(&ops, &[], &args, &[out], NumericPolicy::llama_relaxed()).unwrap();
     let result = omega::execute_plan(&plan, &args).unwrap();
     assert_eq!(result.root().len(), activations.len());
@@ -153,8 +178,8 @@ fn check_routed_sweep(columns: usize, bits: usize) {
         }
     }
     eprintln!(
-        "VERIFY-PASS: Metal recovered {} routed bit positions across {} {bits}-bit affine groups",
-        columns * bits,
-        columns / 128
+        "VERIFY-PASS: Metal matched {} outputs across {} routes with {bits}-bit affine weights",
+        activations.len(),
+        routes.len()
     );
 }
