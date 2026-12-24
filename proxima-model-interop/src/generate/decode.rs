@@ -145,7 +145,7 @@ fn prefill_chunk_widths_cover_only_distinct_shapes() {
 }
 
 /// One chunk width's program with its logits root, cache roots and content hash.
-type ChunkWidthProgram = (
+pub(super) type ChunkWidthProgram = (
     usize,
     Vec<Op>,
     NodeId,
@@ -153,6 +153,82 @@ type ChunkWidthProgram = (
     u64,
     Option<NodeId>,
 );
+
+/// The model fixes the descriptor. Only the chunk width varies. Retain at
+/// most a full chunk and a tail, never prompt contents or backend buffers.
+pub(super) type PrefillGraphs =
+    [proxima_primitives::sync::OnceCell<ChunkWidthProgram>; PREFILL_WIDTHS];
+
+struct PrefillWidth<'a> {
+    graphs: &'a PrefillGraphs,
+    hparams: &'a crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams,
+}
+
+impl<'a> Pipe for PrefillWidth<'a> {
+    type In = usize;
+    type Out = Cow<'a, ChunkWidthProgram>;
+    type Err = InteropError;
+
+    async fn call(&self, width: usize) -> Result<Self::Out, Self::Err> {
+        let compile = || {
+            let count = u32::try_from(width).ok().filter(|&n| n != 0)
+                .ok_or(InteropError::InvalidRecurrentConfig {
+                    reason: "prefill width outside graph extent",
+                })?;
+            let (program, roots, layer_roots, _, diagnostics) =
+                crate::recurrent_routed_interval::recurrent_routed_interval_forward_program_at_width(
+                    self.hparams,
+                    Some(count),
+                )
+                .map_err(|error| InteropError::PreGatherExecutionUnsupported {
+                    architecture: String::from(self.hparams.family.as_str()),
+                    reason: alloc::format!(
+                        "one-evaluation prefill program at width {width} failed to build: {error}"
+                    ),
+                })?;
+            let hash = program_hash(&program);
+            Ok::<_, InteropError>((
+                width,
+                program,
+                roots.logits,
+                layer_roots,
+                hash,
+                diagnostics.last().map(|layer| layer.stream_residual),
+            ))
+        };
+        for slot in self.graphs {
+            // A concurrent first caller may publish a different width.
+            let graph = slot.get_or_try_init(|| async { compile() }).await?;
+            if graph.0 == width {
+                return Ok(Cow::Borrowed(graph));
+            }
+        }
+        compile().map(Cow::Owned)
+    }
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn prefill_graphs_reuse_exact_widths_and_bound_retention() {
+    use proxima_primitives::driver::block_on;
+    let bytes = super::recurrent_checkpoint_fixture::recurrent_checkpoint(true);
+    let parsed = proxima_gguf::pipe::parse_complete(&bytes).expect("header");
+    let hparams = crate::recurrent_routed_interval::hparams::from_metadata(&parsed)
+        .expect("recurrent parameters");
+    let graphs = PrefillGraphs::default();
+    let stage = PrefillWidth { graphs: &graphs, hparams: &hparams };
+    assert!(block_on(stage.call(0)).is_err());
+    assert!(graphs.iter().all(|slot| slot.get().is_none()));
+    let full = block_on(stage.call(4)).expect("full");
+    let tail = block_on(stage.call(3)).expect("tail");
+    let other = block_on(stage.call(2)).expect("overflow");
+    assert!(matches!(other, Cow::Owned(_)));
+    for graph in [full, tail] {
+        let reused = block_on(stage.call(graph.0)).expect("reuse");
+        assert!(core::ptr::eq(graph.as_ref(), reused.as_ref()));
+        assert_eq!(reused.4, program_hash(&reused.1));
+    }
+}
 
 /// Whether the step must build a per-step expert table. A GPU accepts one
 /// only when a per-expert plan installed slab copies; a per-layer contiguous
@@ -3431,36 +3507,17 @@ impl<'file> LoadedModel<'file> {
             width => width,
         };
         let mut one_evaluation_prefill_programs =
-            arrayvec::ArrayVec::<ChunkWidthProgram, PREFILL_WIDTHS>::new();
+            arrayvec::ArrayVec::<Cow<'_, ChunkWidthProgram>, PREFILL_WIDTHS>::new();
         if self.single_position_step
             && prompt_token_count > 1
             && one_evaluation_prefill_requested
             && let Some(hparams) = self.recurrent_routed_interval_hparams.as_ref()
         {
+            let stage = PrefillWidth { graphs: &self.prefill_graphs, hparams };
             for width in prefill_chunk_widths(prompt_token_count, chunk_width) {
-                let (program, roots, layer_roots, _moe_sites, diagnostics) =
-                    crate::recurrent_routed_interval::recurrent_routed_interval_forward_program_at_width(
-                        hparams,
-                        Some(width as u32),
-                    )
-                    .map_err(|error| {
-                        InteropError::PreGatherExecutionUnsupported {
-                            architecture: String::from(self.family()),
-                            reason: alloc::format!(
-                                "one-evaluation prefill program at width {width} failed to build: \
-                                 {error}"
-                            ),
-                        }
-                    })?;
-                let prefill_hash = program_hash(&program);
-                one_evaluation_prefill_programs.push((
-                    width,
-                    program,
-                    roots.logits,
-                    layer_roots,
-                    prefill_hash,
-                    diagnostics.last().map(|layer| layer.stream_residual),
-                ));
+                one_evaluation_prefill_programs.push(
+                    proxima_primitives::driver::block_on(stage.call(width))?,
+                );
             }
         }
 
@@ -3974,6 +4031,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         let (_, program, _logits_root, layer_roots, prefill_hash, _) =
                             one_evaluation_prefill_programs
                                 .iter()
+                                .map(Cow::as_ref)
                                 .find(|(built_width, ..)| *built_width == width)
                                 .expect("chunk width program built above for every chunk width");
                         (program, layer_roots, false, *prefill_hash)
@@ -4053,6 +4111,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         let width = ids_for_step.len();
                         one_evaluation_prefill_programs
                             .iter()
+                            .map(Cow::as_ref)
                             .find(|(built_width, ..)| *built_width == width)
                             .expect("chunk width program built above for every chunk width")
                             .2

@@ -3282,6 +3282,7 @@ impl<'file> LoadedModel<'file> {
             single_position_step: bound.single_position_step,
             recurrent: bound.recurrent,
             recurrent_readouts: bound.readouts,
+            prefill_graphs: Default::default(),
             recurrent_routed_interval_hparams: has_experts
                 .then(|| crate::recurrent_routed_interval::hparams::from_metadata(parsed).ok())
                 .flatten()
@@ -3595,6 +3596,7 @@ impl<'file> LoadedModel<'file> {
             single_position_step: false,
             recurrent,
             recurrent_readouts: readouts,
+            prefill_graphs: Default::default(),
             recurrent_routed_interval_hparams: None,
             ple_rows: None,
             affine_rows: None,

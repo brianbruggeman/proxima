@@ -954,6 +954,7 @@ pub struct LoadedModel<'file> {
     pub(super) recurrent_readouts: Option<proxima_tensor::spec::RecurrentReadoutRoots>,
     pub(super) recurrent_routed_interval_hparams:
         Option<crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams>,
+    pub(super) prefill_graphs: super::decode::PrefillGraphs,
     /// The header's `{family}.ple.*` hashed n-gram constants
     /// (`super::hashed_ngram_rows::HashedNgramRows`) -- `None` for every
     /// checkpoint that declares no `ple.ngram_size`.
