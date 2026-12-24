@@ -33,8 +33,22 @@ pub(super) fn push_affine_runs(
         .ok_or_else(|| refused("affine run"))?;
     let read = |field| sub_block_matvec::typed_field_read(field)
         .map_err(|err| refused(err.0));
-    let scale = read(&layout.scale)?;
-    let bias = read(layout.min.as_ref().ok_or_else(|| refused("affine bias"))?)?;
+    let bias_field = layout.min.as_ref().ok_or_else(|| refused("affine bias"))?;
+    // Canonical affine groups with adjacent mantissa prefixes can widen
+    // both fields with one vector load. Other fields retain typed reads.
+    use crate::render::Dialect;
+    let word = Msl.word().layout();
+    let paired_header = layout.scale.layout.width() == u16::BITS as u8
+        && word.width() == u32::BITS as u8
+        && layout.scale.layout.is_mantissa_prefix_of(&word)
+        && layout.scale.byte_offset == 0
+        && bias_field.layout == layout.scale.layout
+        && bias_field.byte_offset == size_of::<u16>() as u16;
+    let (scale, bias) = if paired_header {
+        ("header.x".into(), "header.y".into())
+    } else {
+        (read(&layout.scale)?, read(bias_field)?)
+    };
     let group = layout.elements;
     let bytes = layout.block_bytes;
     let payload = run.payload;
@@ -43,8 +57,7 @@ pub(super) fn push_affine_runs(
     let step = u32::from(run.unit.bytes) * run.unit.count;
     let bound = packed_row_reduction_bound_token(metal);
     let first = if k_split > 1 { "sgitg" } else { "0u" };
-    // A lane reads one complete run. No widened read may straddle
-    // the final group (in particular the three-byte six-bit run).
+    // One complete run per lane, with group-aligned bases.
     source.push_str(&format!(
         "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n",
         SIMD_WIDTH as usize * k_split * run.shifts.len(),
@@ -63,12 +76,27 @@ pub(super) fn push_affine_runs(
     source.push_str(&format!(
         "for (uint q = 0; q < {rows}u; ++q) {{\n\
          device const uchar *blk = {base} + ((weight_base[q] + {offset}r) / {group}L) * {bytes}L;\n\
-         device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n\
-         uint bits = uint(codes[0]);\n",
+         device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n",
     ));
-    for index in 1..step {
-        let shift = index * u8::BITS;
-        source.push_str(&format!("bits |= uint(codes[{index}]) << {shift}u;\n"));
+    if paired_header {
+        source.push_str("float2 header = as_type<float2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
+    }
+    match (run.unit.bytes, run.unit.count) {
+        (1, 3) if run.paired_word(group, bytes) => {
+            // Two adjacent runs occupy six bytes. Read [0,4) or [2,6)
+            // according to the run parity, including the last pair.
+            source.push_str("uint odd = lane & 1u;\n\
+                uint bits = as_type<uint>(ushort2(*(device const packed_ushort2 *)(codes - odd))) >> (odd * 8u);\n");
+        }
+        (4, 1) => source.push_str("uint bits = *(device const uint *)codes;\n"),
+        (2, 1) => source.push_str("uint bits = uint(*(device const ushort *)codes);\n"),
+        _ => {
+            source.push_str("uint bits = uint(codes[0]);\n");
+            for index in 1..step {
+                let shift = index * u8::BITS;
+                source.push_str(&format!("bits |= uint(codes[{index}]) << {shift}u;\n"));
+            }
+        }
     }
     source.push_str(&format!(
         "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\

@@ -47,7 +47,12 @@ fn affine_product(tokens: usize) {
         proxima_tensor::correct_packed_matmul_layouts(&mut bound).unwrap();
         let reduce = bound.iter().find(|op| op.node == sum).unwrap();
         let kernel = omega::emit(reduce, NumericPolicy::llama_relaxed()).unwrap();
-        let run = "uint bits = uint(codes[0])";
+        let run = match bits {
+            4 => "uint bits = uint(*(device const ushort *)codes)",
+            6 => "packed_ushort2 *)(codes - odd)",
+            8 => "uint bits = *(device const uint *)codes",
+            _ => unreachable!(),
+        };
         assert!(kernel.source.contains(run), "{bits}-bit run missing");
         assert_eq!(kernel.source.contains("sumf[s][q] += dot"), tokens > 1);
         let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
