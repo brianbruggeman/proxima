@@ -29,6 +29,7 @@ pub(super) struct Head<'file> {
 
 impl<'file> Head<'file> {
     pub(super) fn load(
+        source: &WeightSource<'_, 'file>,
         header: &ParsedGguf,
         bytes: &'file [u8],
         trunk: &ModelDescriptor,
@@ -45,7 +46,10 @@ impl<'file> Head<'file> {
             0 => trunk.vocab,
             limit => limit.min(trunk.vocab),
         };
-        let stage = crate::bind_leaves::PredictionRows(&bind);
+        let stage = crate::bind_leaves::PredictionRows(&bind, match source {
+            WeightSource::Directory { shards, .. } => Some(*shards),
+            WeightSource::Gguf => None,
+        });
         let (mut graph, weights) = proxima_primitives::driver::block_on(stage.call(rows))?;
         let pick = proxima_tensor::spec::greedy_argmax(&mut graph.program, graph.logits, rows)?;
         let hash = program_hash(&graph.program);
@@ -505,7 +509,26 @@ fn replay_completion(same_cache: bool) {
         crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
     config.speculative.mtp_pair = true;
     config.speculative.mtp_byte_suffix = 8;
-    let mut model = LoadedModel::load_with_serving(&header, &source, &config).expect("load");
+    let mappings;
+    let mut model = if let Some(directory) = std::env::var_os("PROXIMA_MLX_DIRECTORY") {
+        mappings = std::fs::read_dir(directory).expect("checkpoint directory")
+            .map(|entry| entry.expect("directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+            .map(|path| crate::CheckpointMapping::open_file(&path).expect("map shard"))
+            .collect::<Vec<_>>();
+        let shards = mappings.iter().map(|file| {
+            let bytes = file.bytes();
+            let manifest = proxima_safetensors::parse_complete(bytes).expect("manifest");
+            const PREFIX: usize = proxima_safetensors::HEADER_LEN_BYTES;
+            let start = PREFIX as u64 + u64::from_le_bytes(bytes[..PREFIX].try_into().expect("length prefix"));
+            (manifest, bytes, start)
+        }).collect::<Vec<_>>();
+        let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocabulary");
+        LoadedModel::load_from_hf_directory_with_serving(&header, &source, &shards, vocab, &config)
+            .expect("directory load")
+    } else {
+        LoadedModel::load_with_serving(&header, &source, &config).expect("load")
+    };
     let mut completion = completion;
     if same_cache {
         let (reference, _, _) = model

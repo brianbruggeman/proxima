@@ -83,6 +83,7 @@ struct ValidatedConfig {
 /// The consumer owns this cursor. No task, queue or lock is needed to
 /// pause between requests. The checkpoint bytes remain borrowed.
 struct ShardPipe<'a, 'file> {
+    precision: &'a [crate::serving::WeightPrecisionRule<'a>],
     shards: &'a [HfShard<'file>],
     remaining: core::cell::Cell<&'a [HfShard<'file>]>,
     program: &'a [Op],
@@ -149,6 +150,7 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 shard_count: self.shards.len(),
             },
             ShardPipe {
+                precision: &[],
                 shards: self.shards,
                 remaining: core::cell::Cell::new(self.shards),
                 program,
@@ -192,7 +194,7 @@ impl<'file> Pipe for ShardPipe<'_, 'file> {
             self.program,
             self.binding,
             &[],
-            &[],
+            self.precision,
         )?;
         self.remaining.set(rest);
         Ok(Some(bound))
@@ -219,12 +221,23 @@ pub(crate) fn bind_with_advice<'file>(
     shards: &[HfShard<'file>],
     program: &[Op],
     binding: &BindingProfile,
+    advise: impl FnMut(&[u8]),
+) -> Result<BoundWeights<'file>, InteropError> {
+    bind_configured_shards(shards, program, binding, &[], advise)
+}
+
+pub(crate) fn bind_configured_shards<'file>(
+    shards: &[HfShard<'file>],
+    program: &[Op],
+    binding: &BindingProfile,
+    precision: &[crate::serving::WeightPrecisionRule<'_>],
     mut advise: impl FnMut(&[u8]),
 ) -> Result<BoundWeights<'file>, InteropError> {
     proxima_primitives::driver::block_on(async {
         let config = ReadDirectory(shards).call(()).await?;
-        let (validated, pipe) = config.validate(program, binding)?;
-        let mut merged = BoundWeights::new(&[]);
+        let (validated, mut pipe) = config.validate(program, binding)?;
+        pipe.precision = precision;
+        let mut merged = BoundWeights::new(precision);
         let mut consumed = 0;
         while let Some((manifest, bytes, _)) = pipe.remaining.get().first() {
             if program.iter().any(|op| {

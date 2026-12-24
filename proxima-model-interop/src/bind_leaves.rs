@@ -71,11 +71,14 @@ impl<'file> proxima_primitives::pipe::Pipe for BindPrediction<'_, 'file> {
     type Err = InteropError;
 
     async fn call(&self, (): ()) -> Result<Self::Out, Self::Err> {
-        PredictionRows(self).call(self.trunk.vocab).await
+        PredictionRows(self, None).call(self.trunk.vocab).await
     }
 }
 
-pub(crate) struct PredictionRows<'a, 'file>(pub(crate) &'a BindPrediction<'a, 'file>);
+pub(crate) struct PredictionRows<'a, 'file>(
+    pub(crate) &'a BindPrediction<'a, 'file>,
+    pub(crate) Option<&'a [crate::HfShard<'file>]>,
+);
 
 impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
     type In = u32;
@@ -93,13 +96,15 @@ impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
         }
         let mut draft = proxima_tensor::spec::prediction_prefix_forward(bind.trunk, rows)?;
         let family = metadata_str(bind.header, "general.architecture")?;
-        let weights = bind_program_leaves(
-            bind.header,
-            bind.bytes,
-            &draft.program,
-            &crate::profiles::binding_profile(family)?,
-            bind.precision,
-        )?;
+        let profile = crate::profiles::binding_profile(family)?;
+        let weights = match self.1 {
+            Some(shards) => crate::hf_bind::shards::bind_configured_shards(
+                shards, &draft.program, &profile, bind.precision, |_| {},
+            ),
+            None => bind_program_leaves(
+                bind.header, bind.bytes, &draft.program, &profile, bind.precision,
+            ),
+        }?;
         crate::retarget_recoded_leaves(&mut draft.program, &weights);
         Ok((draft, weights))
     }

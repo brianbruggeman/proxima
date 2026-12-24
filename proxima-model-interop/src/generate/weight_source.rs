@@ -13,9 +13,8 @@ use proxima_tensor::spec::ModelDescriptor;
 use crate::error::InteropError;
 use crate::hf_bind::HfShard;
 use crate::lowering::{
-    BoundProgram, KvLayout, bind_checkpoint_with_kv_layout_and_precision, bind_hf_checkpoint,
+    BoundProgram, KvLayout, bind_checkpoint_with_kv_layout_and_precision, bind_hf_configured,
     bind_prefill_row_cut_with_precision, bind_speculative_verify_with_precision,
-    recurrent_speculative_verify,
 };
 use crate::serving::WeightPrecisionRule;
 
@@ -53,7 +52,7 @@ impl<'file> WeightSource<'_, 'file> {
                 header_bytes,
                 shards,
                 ..
-            } => bind_hf_checkpoint(parsed, header_bytes, kv_layout, shards),
+            } => bind_hf_configured(parsed, header_bytes, kv_layout, shards, descriptor, weight_precision),
         }
     }
 
@@ -97,18 +96,6 @@ impl<'file> WeightSource<'_, 'file> {
         }
     }
 
-    pub(super) fn recurrent_speculative_verify(
-        &self,
-        parsed: &ParsedGguf,
-        kv_layout: KvLayout,
-        descriptor: Option<&ModelDescriptor>,
-    ) -> Result<Option<ModelDescriptor>, InteropError> {
-        match self {
-            Self::Gguf => recurrent_speculative_verify(parsed, kv_layout, descriptor),
-            Self::Directory { .. } => Ok(None),
-        }
-    }
-
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(super) fn mapped_bytes(&self, file_bytes: &[u8]) -> u64 {
         match self {
@@ -135,4 +122,56 @@ impl<'file> WeightSource<'_, 'file> {
             Self::Directory { shards, .. } => shards.iter().map(|shard| shard.1.len()).sum(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::expect_used)]
+fn directory_and_gguf_share_configured_recurrent_verification() {
+    use super::{LoadedModel, ServingConfig, recurrent_checkpoint_fixture::recurrent_checkpoint};
+    use proxima_safetensors::{HEADER_LEN_BYTES, SafetensorsModel, TensorPayload};
+    let source = recurrent_checkpoint(false);
+    let header = proxima_gguf::parse_complete(&source).expect("fixture");
+    let files = header.tensors.chunks(header.tensors.len().div_ceil(2)).map(|chunk| {
+        let tensors = chunk.iter().map(|tensor| {
+            let start = (header.data_offset + tensor.offset) as usize;
+            let len = tensor.nbytes().expect("tensor bytes") as usize;
+            assert_eq!(len, tensor.element_count() as usize * size_of::<f32>());
+            TensorPayload {
+                name: tensor.name.clone(),
+                dtype: proxima_numeric::DType::FLOAT32,
+                shape: tensor.dims.iter().rev().copied().collect(),
+                data: &source[start..start + len],
+            }
+        }).collect();
+        proxima_safetensors::write_complete(&SafetensorsModel {
+            tensors, metadata: Default::default(),
+        }).expect("write shard")
+    }).collect::<Vec<_>>();
+    let shards = files.iter().map(|file| {
+        let manifest = proxima_safetensors::parse_complete(file).expect("shard");
+        let start = HEADER_LEN_BYTES as u64
+            + u64::from_le_bytes(file[..HEADER_LEN_BYTES].try_into().expect("header length"));
+        (manifest, file.as_slice(), start)
+    }).collect::<Vec<_>>();
+    let config = ServingConfig {
+        speculative_verify_override: Some(true),
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocab");
+    let model = LoadedModel::load_from_hf_directory_with_serving(
+        &header, &[], &shards, vocab, &config,
+    ).expect("directory with no GGUF payload");
+    assert!(model.recurrent_speculative_verify.is_some());
+    let reference = LoadedModel::load_with_serving(&header, &source, &config).expect("gguf");
+    let mut stats = crate::SpeculativeDecodeStats::default();
+    let (ids, ..) = model.generate_streaming_with_speculative_stats(
+        "test", 5, config, &mut |_| core::ops::ControlFlow::Continue(()),
+        &mut stats, Some(2),
+    ).expect("verify two draft rows");
+    assert!(stats.verify_steps > 0);
+    assert!(!ids.is_empty());
+    let expected = reference.generate_with_serving_config("test", 5, config).expect("greedy").0;
+    assert_eq!(ids, expected);
 }

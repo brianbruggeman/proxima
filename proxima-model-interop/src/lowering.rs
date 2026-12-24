@@ -28,7 +28,7 @@ use proxima_tensor::spec::{
 use crate::bind::{BoundWeights, ModelHparams, bind_native_f32, metadata_str};
 use crate::bind_leaves::{bind_census, bind_missing_leaves, bind_program_leaves};
 use crate::error::InteropError;
-use crate::hf_bind::{HfShard, shards::bind_with_advice};
+use crate::hf_bind::{HfShard, shards::bind_configured_shards};
 use crate::inferred_profile::resolved_profile;
 use crate::key_inference::with_inferred_keys;
 use crate::profiles::{BindingProfile, binding_profile};
@@ -616,14 +616,27 @@ pub fn bind_hf_checkpoint<'file>(
     layout: KvLayout,
     shards: &[HfShard<'file>],
 ) -> Result<BoundProgram<'file>, InteropError> {
-    let (descriptor, architecture) = header(header_source, layout)?;
-    let forward = build_forward(&descriptor)?;
+    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[])
+}
+
+pub(crate) fn bind_hf_configured<'file>(
+    header_source: &ParsedGguf,
+    header_bytes: &'file [u8],
+    layout: KvLayout,
+    shards: &[HfShard<'file>],
+    config: Option<&ModelDescriptor>,
+    precision: &[crate::serving::WeightPrecisionRule<'_>],
+) -> Result<BoundProgram<'file>, InteropError> {
+    let (default, architecture) = header(header_source, layout)?;
+    let descriptor = config.unwrap_or(&default);
+    let mut forward = build_forward(descriptor)?;
     let binding = binding_profile(&architecture.family)?;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     let advise = crate::mapping_residency::advise_will_need;
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     let advise = |_: &[u8]| {};
-    let mut weights = bind_with_advice(shards, &forward.program, &binding, advise)?;
+    let mut weights = bind_configured_shards(shards, &forward.program, &binding, precision, advise)?;
+    crate::retarget_recoded_leaves(&mut forward.program, &weights);
     let carried_optional = binding.optional.iter().filter(|name| {
         header_source
             .tensors
@@ -641,7 +654,7 @@ pub fn bind_hf_checkpoint<'file>(
             )?;
         }
     }
-    Ok(bound_program(weights, architecture, forward, &descriptor))
+    Ok(bound_program(weights, architecture, forward, descriptor))
 }
 
 /// The all-positions counterpart of [`bind_checkpoint_with_kv_layout`] for

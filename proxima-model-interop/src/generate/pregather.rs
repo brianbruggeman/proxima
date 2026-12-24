@@ -2871,8 +2871,7 @@ impl<'file> LoadedModel<'file> {
     /// Compose the primitives directly when the checkpoint is a GGUF
     /// ([`Self::load`]) or a single-buffer uniform dense safetensors file
     /// ([`Self::load_from_safetensors`]); this is the one that reads a sharded
-    /// export of a mixture-of-experts or sliding-pattern family. Speculative
-    /// verify stays off, as it does for [`Self::load_from_safetensors`].
+    /// export. For prediction use [`Self::load_from_hf_directory_with_serving`].
     ///
     /// # Errors
     ///
@@ -2884,11 +2883,7 @@ impl<'file> LoadedModel<'file> {
         shards: &[HfShard<'file>],
         vocab: Vocab,
     ) -> Result<Self, InteropError> {
-        let registered = shards
-            .iter()
-            .map(|shard| shard.1)
-            .max_by_key(|bytes| bytes.len())
-            .unwrap_or(&[]);
+        let registered = Self::largest_shard(shards);
         Self::load_inner(
             header_source,
             registered,
@@ -2935,6 +2930,36 @@ impl<'file> LoadedModel<'file> {
         file_bytes: &'file [u8],
         serving_config: &ServingConfig<'_>,
     ) -> Result<Self, InteropError> {
+        Self::load_configured(parsed, file_bytes, WeightSource::Gguf, None, serving_config)
+    }
+
+    /// Bind both trunk and requested prediction weights from the supplied shards.
+    ///
+    /// # Errors
+    /// Fails if the descriptor, shard layout or requested head cannot bind.
+    pub fn load_from_hf_directory_with_serving(
+        parsed: &ParsedGguf,
+        header_bytes: &'file [u8],
+        shards: &[HfShard<'file>],
+        vocab: Vocab,
+        config: &ServingConfig<'_>,
+    ) -> Result<Self, InteropError> {
+        let registered = Self::largest_shard(shards);
+        let source = WeightSource::Directory { header_bytes, shards };
+        Self::load_configured(parsed, registered, source, Some(vocab), config)
+    }
+
+    fn largest_shard(shards: &[HfShard<'file>]) -> &'file [u8] {
+        shards.iter().map(|s| s.1).max_by_key(|b| b.len()).unwrap_or(&[])
+    }
+
+    fn load_configured(
+        parsed: &ParsedGguf,
+        file_bytes: &'file [u8],
+        source: WeightSource<'_, 'file>,
+        vocab: Option<Vocab>,
+        serving_config: &ServingConfig<'_>,
+    ) -> Result<Self, InteropError> {
         let family = metadata_str(parsed, "general.architecture")?;
         let measured = measured_serving_defaults(family)?;
         let mut effective = measured.with_overrides(serving_config);
@@ -2949,8 +2974,8 @@ impl<'file> LoadedModel<'file> {
                 file_bytes,
                 KvLayout::SlidingRing,
                 None,
-                WeightSource::Gguf,
-                None,
+                source,
+                vocab,
                 Some(serving_config),
             );
         }
@@ -2966,8 +2991,8 @@ impl<'file> LoadedModel<'file> {
             file_bytes,
             kv_layout,
             Some(&descriptor),
-            WeightSource::Gguf,
-            None,
+            source,
+            vocab,
             Some(serving_config),
         )
     }
@@ -3076,7 +3101,7 @@ impl<'file> LoadedModel<'file> {
                 .map(|prefill| (prefill.program, prefill.logits_root, prefill.layer_roots))
         };
         let recurrent_speculative_verify =
-            source.recurrent_speculative_verify(parsed, kv_layout, descriptor)?;
+            crate::lowering::recurrent_speculative_verify(parsed, kv_layout, descriptor)?;
         let prediction =
             if let Some(config) = serving_config.filter(|config| prediction::requested(config)) {
                 let trunk = recurrent_speculative_verify.as_ref().ok_or(
@@ -3085,6 +3110,7 @@ impl<'file> LoadedModel<'file> {
                     },
                 )?;
                 Some(prediction::Head::load(
+                    &source,
                     parsed,
                     file_bytes,
                     trunk,
