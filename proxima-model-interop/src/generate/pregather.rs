@@ -3087,21 +3087,32 @@ impl<'file> LoadedModel<'file> {
         // Armed by the descriptor ([`ModelDescriptor::verify`]), never by a
         // name: a config decides directly, and without one the family's
         // header descriptor does.
-        let speculative_verify_program = source
-            .speculative_verify(parsed, file_bytes, kv_layout, descriptor, weight_precision)?
-            .map(|verify| (verify.program, verify.logits_root, verify.layer_roots));
+        let header;
+        let decode = match descriptor {
+            Some(config) => config,
+            None => {
+                header = crate::lowering::header_descriptor(parsed, kv_layout)?;
+                &header
+            }
+        };
+        // These variants change row extents only. Reuse the validated decode
+        // bindings, including any precision overrides, for both sources.
+        let lower_rows = |config: &ModelDescriptor, cut| {
+            let mut forward = proxima_tensor::spec::build_forward_with_row_cut(config, cut)?;
+            crate::retarget_recoded_leaves(&mut forward.program, &bound.weights);
+            Ok::<_, InteropError>((forward.program, forward.logits, forward.layer_roots))
+        };
+        let speculative_verify_program = decode.verify()
+            .map(|verify| lower_rows(&verify, false))
+            .transpose()?;
         // expert prefill slices its pre-gather plan from `program`'s own node
         // ids, which a second graph does not share, so a model with experts
         // keeps one prefill program
-        let prefill_row_cut_program = if has_experts {
-            None
-        } else {
-            source
-                .prefill_row_cut(parsed, file_bytes, kv_layout, descriptor, weight_precision)?
-                .map(|prefill| (prefill.program, prefill.logits_root, prefill.layer_roots))
-        };
+        let prefill_row_cut_program = (!has_experts && decode.has_prefill_row_cut())
+            .then(|| lower_rows(decode, true))
+            .transpose()?;
         let recurrent_speculative_verify =
-            crate::lowering::recurrent_speculative_verify(parsed, kv_layout, descriptor)?;
+            crate::lowering::recurrent_speculative_verify(parsed, kv_layout, Some(decode))?;
         let prediction =
             if let Some(config) = serving_config.filter(|config| prediction::requested(config)) {
                 let trunk = recurrent_speculative_verify.as_ref().ok_or(

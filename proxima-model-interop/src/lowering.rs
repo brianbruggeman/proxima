@@ -777,13 +777,19 @@ pub fn recurrent_speculative_verify(
     layout: KvLayout,
     config: Option<&ModelDescriptor>,
 ) -> Result<Option<ModelDescriptor>, InteropError> {
-    let (header_descriptor, _) = header(parsed, layout)?;
-    let decode = config.unwrap_or(&header_descriptor);
+    let header_descriptor;
+    let decode = match config {
+        Some(config) => config,
+        None => {
+            header_descriptor = self::header_descriptor(parsed, layout)?;
+            &header_descriptor
+        }
+    };
     let recurrent = decode
         .layers
         .iter()
         .any(|layer| layer.kind == LayerKind::Gdn);
-    Ok((recurrent && decode.verify_at_width(1).is_some()).then(|| decode.clone()))
+    Ok((recurrent && decode.can_verify()).then(|| decode.clone()))
 }
 
 /// The per-decode-step scratch shape a recurrent layer needs sized ahead of

@@ -480,7 +480,15 @@ impl ModelDescriptor {
     #[must_use]
     pub fn verify(&self) -> Option<Self> {
         let recurrent = self.layers.iter().any(|layer| layer.kind == LayerKind::Gdn);
-        self.verify_at_width(1).filter(|_| !recurrent)
+        if recurrent { None } else { self.verify_at_width(1) }
+    }
+
+    /// Whether every layer can roll back a rejected proposal and the
+    /// descriptor requests verification of a last-row prediction.
+    #[must_use]
+    pub fn can_verify(&self) -> bool {
+        self.speculative_verify && self.last_row_only && self.layers.iter()
+            .all(|layer| matches!(layer.kind, LayerKind::Attention | LayerKind::Gdn))
     }
 
     /// The descriptor of the verify program for exactly `width` new rows (the
@@ -495,12 +503,11 @@ impl ModelDescriptor {
     /// short-convolution layer carries state with no such row.
     #[must_use]
     pub fn verify_at_width(&self, width: u32) -> Option<Self> {
-        let rewinds = self
-            .layers
-            .iter()
-            .all(|layer| matches!(layer.kind, LayerKind::Attention | LayerKind::Gdn));
+        if width == 0 || !self.can_verify() {
+            return None;
+        }
         let recurrent = self.layers.iter().any(|layer| layer.kind == LayerKind::Gdn);
-        (self.speculative_verify && self.last_row_only && rewinds && width > 0).then(|| Self {
+        Some(Self {
             last_row_only: false,
             prefill_width: if recurrent {
                 Some(width)

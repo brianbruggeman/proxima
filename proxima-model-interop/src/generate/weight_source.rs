@@ -14,7 +14,6 @@ use crate::error::InteropError;
 use crate::hf_bind::HfShard;
 use crate::lowering::{
     BoundProgram, KvLayout, bind_checkpoint_with_kv_layout_and_precision, bind_hf_configured,
-    bind_prefill_row_cut_with_precision, bind_speculative_verify_with_precision,
 };
 use crate::serving::WeightPrecisionRule;
 
@@ -53,46 +52,6 @@ impl<'file> WeightSource<'_, 'file> {
                 shards,
                 ..
             } => bind_hf_configured(parsed, header_bytes, kv_layout, shards, descriptor, weight_precision),
-        }
-    }
-
-    pub(super) fn speculative_verify(
-        &self,
-        parsed: &ParsedGguf,
-        file_bytes: &'file [u8],
-        kv_layout: KvLayout,
-        descriptor: Option<&ModelDescriptor>,
-        weight_precision: &[WeightPrecisionRule<'_>],
-    ) -> Result<Option<BoundProgram<'file>>, InteropError> {
-        match self {
-            Self::Gguf => bind_speculative_verify_with_precision(
-                parsed,
-                file_bytes,
-                kv_layout,
-                descriptor,
-                weight_precision,
-            ),
-            Self::Directory { .. } => Ok(None),
-        }
-    }
-
-    pub(super) fn prefill_row_cut(
-        &self,
-        parsed: &ParsedGguf,
-        file_bytes: &'file [u8],
-        kv_layout: KvLayout,
-        descriptor: Option<&ModelDescriptor>,
-        weight_precision: &[WeightPrecisionRule<'_>],
-    ) -> Result<Option<BoundProgram<'file>>, InteropError> {
-        match self {
-            Self::Gguf => bind_prefill_row_cut_with_precision(
-                parsed,
-                file_bytes,
-                kv_layout,
-                descriptor,
-                weight_precision,
-            ),
-            Self::Directory { .. } => Ok(None),
         }
     }
 
