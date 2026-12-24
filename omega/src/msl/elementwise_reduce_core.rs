@@ -943,7 +943,9 @@ pub(super) fn push_packed_row_multi_row_body(
     // can never disagree about which body renders.
     let fast_q4_0 = fast_q4_0_active(resolved, expert_source_mode);
     let fast_q6k = fast_q6k_active(resolved, quantized, block, reduce_op, expert_source_mode);
-    if let Some(run) = flat_lane_run(resolved, block) {
+    if proxima_numeric::run_plan::AffineRun::layout(block.codec).is_some() {
+        push_affine_runs(source, resolved, block, metal, element_type, Some(cap))?;
+    } else if let Some(run) = flat_lane_run(resolved, block) {
         let layout = block
             .codec
             .block_layout()

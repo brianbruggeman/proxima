@@ -3,6 +3,81 @@ use super::*;
 use crate::render;
 use proxima_tensor::{PackedRowBody, PackedRowReference};
 
+pub(super) fn push_affine_runs(
+    source: &mut String,
+    resolved: &BoundOp,
+    block: &PackedRowBlock,
+    metal: &MetalOnlyExtras,
+    element_type: &str,
+    tokens: Option<usize>,
+) -> Result<(), EmitError> {
+    let codec = block.codec;
+    let weight = block.weight;
+    let other = block.other;
+    let rows = recorded_packed_rows(resolved)?;
+    let k_split = resolved.packed_row_k_split.unwrap_or(1) as usize;
+    let layout = codec.block_layout().ok_or(EmitError::PackedCodecNotSupported {
+        node: resolved.node,
+        codec: "missing affine layout",
+    })?;
+    let base = if tokens.is_some() && metal.multi_row_index32 {
+        format_args!("wblk0")
+    } else {
+        format_args!("in{weight}")
+    };
+    let refused = |reason| EmitError::PackedCodecNotSupported {
+        node: resolved.node, codec: reason,
+    };
+    let run = proxima_numeric::run_plan::AffineRun::derive(codec, |_| true)
+        .ok_or_else(|| refused("affine run"))?;
+    let read = |field| sub_block_matvec::typed_field_read(field)
+        .map_err(|err| refused(err.0));
+    let scale = read(&layout.scale)?;
+    let bias = read(layout.min.as_ref().ok_or_else(|| refused("affine bias"))?)?;
+    let group = layout.elements;
+    let bytes = layout.block_bytes;
+    let payload = run.payload;
+    let [a, b, c, d] = run.shifts;
+    let mask = run.mask;
+    let step = u32::from(run.unit.bytes) * run.unit.count;
+    let bound = packed_row_reduction_bound_token(metal);
+    let first = if k_split > 1 { "sgitg" } else { "0u" };
+    // A lane reads one complete run. No widened read may straddle
+    // the final group (in particular the three-byte six-bit run).
+    source.push_str(&format!(
+        "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n\
+         for (uint q = 0; q < {rows}u; ++q) {{\n\
+         device const uchar *blk = {base} + ((weight_base[q] + r) / {group}L) * {bytes}L;\n\
+         device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n\
+         uint bits = uint(codes[0]);\n",
+        SIMD_WIDTH as usize * k_split * run.shifts.len(),
+    ));
+    for index in 1..step {
+        let shift = index * u8::BITS;
+        source.push_str(&format!("bits |= uint(codes[{index}]) << {shift}u;\n"));
+    }
+    source.push_str(&format!(
+        "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
+         values = values * {scale} + {bias};\n"
+    ));
+    // The feature tile shares each decoded weight across the activation rows.
+    let (activation, sum) = if let Some(cap) = tokens {
+        source.push_str(&format!("for (uint s = 0; s < {cap}u; ++s) {{\n"));
+        ("s", "sumf[s][q]")
+    } else {
+        ("q", "sumf[q]")
+    };
+    source.push_str(&format!(
+        "{element_type}4 x = *(device const packed_{element_type}4 *)(in{other} + other_base[{activation}] + r);\n\
+         {sum} += dot(x, values);\n"
+    ));
+    if tokens.is_some() {
+        source.push_str("}\n");
+    }
+    source.push_str("}\n    }\n");
+    Ok(())
+}
+
 /// the float-only scale-deferred shape the K-quant pair-dot bodies need; shared by the emitter and
 /// the body selection so both select the body from the same inputs
 pub(super) fn packed_row_plain_product(
@@ -271,44 +346,8 @@ pub(super) fn push_packed_row_blocked_body(
                     })?,
             );
             }
-            PackedRowBody::Planes if let Some(layout) = proxima_numeric::run_plan::AffineRun::layout(codec) => {
-                let refused = |reason| EmitError::PackedCodecNotSupported {
-                    node: resolved.node, codec: reason,
-                };
-                let run = proxima_numeric::run_plan::AffineRun::derive(codec, |_| true)
-                    .ok_or_else(|| refused("affine run"))?;
-                let read = |field| sub_block_matvec::typed_field_read(field)
-                    .map_err(|err| refused(err.0));
-                let scale = read(&layout.scale)?;
-                let bias = read(layout.min.as_ref().ok_or_else(|| refused("affine bias"))?)?;
-                let group = layout.elements;
-                let bytes = layout.block_bytes;
-                let payload = run.payload;
-                let [a, b, c, d] = run.shifts;
-                let mask = run.mask;
-                let step = u32::from(run.unit.bytes) * run.unit.count;
-                let bound = packed_row_reduction_bound_token(metal);
-                let first = if k_split > 1 { "sgitg" } else { "0u" };
-                // A lane reads one complete run. No widened read may straddle
-                // the final group (in particular the three-byte six-bit run).
-                source.push_str(&format!(
-                    "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n\
-                     for (uint q = 0; q < {rows}u; ++q) {{\n\
-                     device const uchar *blk = in{weight} + ((weight_base[q] + r) / {group}L) * {bytes}L;\n\
-                     device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n\
-                     uint bits = uint(codes[0]);\n",
-                    SIMD_WIDTH as usize * k_split * run.shifts.len(),
-                ));
-                for index in 1..step {
-                    let shift = index * u8::BITS;
-                    source.push_str(&format!("bits |= uint(codes[{index}]) << {shift}u;\n"));
-                }
-                source.push_str(&format!(
-                    "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
-                     {element_type}4 x = *(device const packed_{element_type}4 *)(in{other} + other_base[q] + r);\n\
-                     sumf[q] += dot(x, values * {scale} + {bias});\n\
-                     }}\n    }}\n"
-                ));
+            PackedRowBody::Planes if proxima_numeric::run_plan::AffineRun::layout(codec).is_some() => {
+                push_affine_runs(source, resolved, block, metal, element_type, None)?;
             }
             PackedRowBody::Planes => {
             let refused = |refusal: sub_block_matvec::SubBlockMatvecRefusal| {

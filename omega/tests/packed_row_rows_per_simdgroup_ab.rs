@@ -23,12 +23,18 @@ use proxima_tensor::{
 
 #[test]
 fn affine_runs_match_integer_dot_on_device() {
+    for tokens in [1, 3] {
+        affine_product(tokens);
+    }
+}
+
+fn affine_product(tokens: usize) {
     use proxima_numeric::{block_layout::BlockLayout, float_layout::FloatLayout};
     const K: usize = 1536;
     const ROWS: usize = 256;
     const GROUP: usize = 128;
-    let (program, sum) = matvec_program(K as u32, ROWS as u32);
-    let activation = core::array::from_fn::<_, K, _>(|i| (i % 7) as f32 - 3.);
+    let (program, sum) = projection_program(K as u32, ROWS as u32, tokens as u32);
+    let activation: Vec<_> = (0..K * tokens).map(|i| (i % 7) as f32 - 3.).collect();
     for bits in [4u8, 6, 8] {
         let layout = BlockLayout::group_affine(bits, GROUP as u16, FloatLayout::BF16).unwrap();
         let codec = omega::Codec::Block(layout);
@@ -43,18 +49,21 @@ fn affine_runs_match_integer_dot_on_device() {
         let kernel = omega::emit(reduce, NumericPolicy::llama_relaxed()).unwrap();
         let run = "uint bits = uint(codes[0])";
         assert!(kernel.source.contains(run), "{bits}-bit run missing");
+        assert_eq!(kernel.source.contains("sumf[s][q] += dot"), tokens > 1);
         let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
         assert!(!strict.source.contains(run), "strict fold reordered");
         let mut packed = Vec::new();
-        let mut expected = [0f32; ROWS];
-        for (row, dot) in expected.iter_mut().enumerate() {
-            for (index, &x) in activation.iter().enumerate() {
+        let mut expected = vec![0f32; ROWS * tokens];
+        for row in 0..ROWS {
+            for index in 0..K {
                 if index % GROUP == 0 {
                     packed.extend(0x3f80u16.to_le_bytes());
                     packed.extend(0xbf80u16.to_le_bytes());
                 }
                 let code = (index * 11 + row) % (1 << bits);
-                *dot += x * (code as f32 - 1.);
+                for token in 0..tokens {
+                    expected[token * ROWS + row] += activation[token * K + index] * (code as f32 - 1.);
+                }
                 for bit in 0..usize::from(bits) {
                     let shift = (index * usize::from(bits) + bit) % 8;
                     if shift == 0 {
@@ -84,6 +93,10 @@ fn random_vec(seed: u64, count: usize) -> Vec<f32> {
 /// builds, single activation row so the plain row-blocked arm (not the
 /// multi-activation fold) is what dispatches.
 fn matvec_program(in_dim: u32, out_dim: u32) -> (Vec<Op>, NodeId) {
+    projection_program(in_dim, out_dim, 1)
+}
+
+fn projection_program(in_dim: u32, out_dim: u32, tokens: u32) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let weight = append(
         &mut program,
@@ -97,7 +110,7 @@ fn matvec_program(in_dim: u32, out_dim: u32) -> (Vec<Op>, NodeId) {
         &mut program,
         Op::Input {
             dtype: DType::FLOAT32,
-            shape: vec![Extent::Static(1), Extent::Static(in_dim)],
+            shape: vec![Extent::Static(tokens), Extent::Static(in_dim)],
             name: None,
         },
     );
