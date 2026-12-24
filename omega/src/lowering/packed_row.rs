@@ -230,8 +230,7 @@ pub(crate) fn classify_packed_row_block_facts(
             let activation = &resolved.operands()[block.other];
             let shared = packed_row_block_token_total(&block, &resolved.extents) > 1;
             if !resolved.reduce_folds_as_tree
-                || (shared && (lookup.is_some()
-                    || block.feature_axes.iter().any(|&axis| activation.1.stride(axis) != 0)))
+                || (shared && block.feature_axes.iter().any(|&axis| activation.1.stride(axis) != 0))
                 || weight.base % group != 0
                 || lookup.as_ref().is_some_and(|map| map.element_stride % group != 0)
                 || block.feature_axes.iter().any(|&axis| weight.stride(axis) % group != 0)

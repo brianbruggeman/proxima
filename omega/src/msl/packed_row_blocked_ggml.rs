@@ -20,7 +20,8 @@ pub(super) fn push_affine_runs(
         node: resolved.node,
         codec: "missing affine layout",
     })?;
-    let base = if tokens.is_some() && metal.multi_row_index32 {
+    let routed = tokens.is_some() && crate::lowering::gather_slot(resolved, weight).is_some();
+    let base = if tokens.is_some() && metal.multi_row_index32 && !routed {
         format_args!("wblk0")
     } else {
         format_args!("in{weight}")
@@ -45,12 +46,25 @@ pub(super) fn push_affine_runs(
     // A lane reads one complete run. No widened read may straddle
     // the final group (in particular the three-byte six-bit run).
     source.push_str(&format!(
-        "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n\
-         for (uint q = 0; q < {rows}u; ++q) {{\n\
-         device const uchar *blk = {base} + ((weight_base[q] + r) / {group}L) * {bytes}L;\n\
+        "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n",
+        SIMD_WIDTH as usize * k_split * run.shifts.len(),
+    ));
+    // Routed rows have different weight bases. Keep the activation outside
+    // the feature loop and apply the expert offset in logical elements.
+    let offset = if let Some(cap) = tokens.filter(|_| routed) {
+        source.push_str(&format!(
+            "for (uint s = 0; s < {cap}u; ++s) {{\n\
+             {element_type}4 x = *(device const packed_{element_type}4 *)(in{other} + other_base[s] + r);\n"
+        ));
+        "weight_expert_base[s] + "
+    } else {
+        ""
+    };
+    source.push_str(&format!(
+        "for (uint q = 0; q < {rows}u; ++q) {{\n\
+         device const uchar *blk = {base} + ((weight_base[q] + {offset}r) / {group}L) * {bytes}L;\n\
          device const uchar *codes = blk + {payload}u + ((r % {group}L) / 4L) * {step}L;\n\
          uint bits = uint(codes[0]);\n",
-        SIMD_WIDTH as usize * k_split * run.shifts.len(),
     ));
     for index in 1..step {
         let shift = index * u8::BITS;
@@ -60,7 +74,11 @@ pub(super) fn push_affine_runs(
         "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n\
          values = values * {scale} + {bias};\n"
     ));
-    // The feature tile shares each decoded weight across the activation rows.
+    if routed {
+        source.push_str("sumf[s][q] += dot(x, values);\n}\n}\n}\n");
+        return Ok(());
+    }
+    // Dense rows share each decoded weight across the activation rows.
     let (activation, sum) = if let Some(cap) = tokens {
         source.push_str(&format!("for (uint s = 0; s < {cap}u; ++s) {{\n"));
         ("s", "sumf[s][q]")
