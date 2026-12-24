@@ -24,7 +24,7 @@ Each line carries the llama.cpp source it came from in a comment (`proxima-model
 
 **The serving config.** `ServingSettings` (`proxima-model-interop/src/serving_settings.rs:188`) is llama.cpp's flags as a config, in four groups: how much runs and where (`-c`, `-np`, `-ngl`, `--fit`), how the KV cache is stored (`--cache-type-k`/`-v`), how execution is shaped (`-fa`, `-b`, `-ub`), and how a token is sampled. It derives `Builder`, `Settings` and `Validate`, its env prefix is `PROXIMA_SERVING` (`:185`), and `as_serving_config` lowers it to the `Copy` shape the decode loop reads.
 
-The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:764`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
+The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:771`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
 
 ## 2. Load, then generate
 
@@ -32,10 +32,10 @@ The four generation entry points are all in `proxima-model-interop/src/generate/
 
 | entry point | line | shape |
 |---|---|---|
-| `generate_with_serving_config` | `:1495` | prompt text in, `(ids, text, stopped_by_eos)` out |
-| `generate_from_prefix` | `:1750` | continue from a token prefix |
-| `generate_from_ids` | `:1806` | exact ids in, no tokenizer round trip |
-| `generate_streaming` | `:2409` | yields tokens as they are produced |
+| `generate_with_serving_config` | `:1680` | prompt text in, `(ids, text, stopped_by_eos)` out |
+| `generate_from_prefix` | `:1935` | continue from a token prefix |
+| `generate_from_ids` | `:1991` | exact ids in, no tokenizer round trip |
+| `generate_streaming` | `:2594` | yields tokens as they are produced |
 
 `generate_from_ids` is the one a parity harness uses: it removes the tokenizer from the comparison and leaves only the graph.
 
