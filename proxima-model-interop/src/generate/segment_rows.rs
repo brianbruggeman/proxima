@@ -4,8 +4,8 @@ use super::*;
 
 type Edge = (&'static str, NodeId, usize);
 
-pub(super) struct SegmentRows<const N: usize> {
-    pub(super) host: [Vec<f32>; N],
+pub(super) struct SegmentRows<T, const N: usize> {
+    pub(super) host: [Vec<T>; N],
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     buffers: arrayvec::ArrayVec<(NodeId, PlacedBuffer, usize), N>,
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -19,7 +19,7 @@ fn geometry() -> InteropError {
     }
 }
 
-impl<const N: usize> Default for SegmentRows<N> {
+impl<T, const N: usize> Default for SegmentRows<T, N> {
     fn default() -> Self {
         Self {
             host: core::array::from_fn(|_| Vec::new()),
@@ -41,7 +41,7 @@ pub(super) struct SegmentCall<'a, const N: usize> {
     pub resident: &'a BTreeSet<&'a str>,
 }
 
-impl<const N: usize> SegmentRows<N> {
+impl<T, const N: usize> SegmentRows<T, N> {
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(super) fn prepare(
         &mut self,
@@ -65,21 +65,22 @@ impl<const N: usize> SegmentRows<N> {
                 .ok_or_else(geometry)?;
             let mut buffers = arrayvec::ArrayVec::new();
             for &(name, _, width) in call.edges {
-                let input = call
+                let (input, dtype) = call
                     .program
                     .iter()
-                    .position(|op| {
-                        matches!(
-                            op,
-                            Op::Input {
-                                dtype: proxima_numeric::DType::FLOAT32,
-                                ..
-                            }
-                        ) && op.name() == Some(name)
+                    .enumerate()
+                    .find_map(|(i, op)| {
+                        let Op::Input { dtype, .. } = op else {
+                            return None;
+                        };
+                        (op.name() == Some(name)).then_some((i, *dtype))
                     })
-                    .and_then(|i| u32::try_from(i).ok())
                     .ok_or_else(geometry)?;
-                let stride = width.checked_mul(size_of::<f32>()).ok_or_else(geometry)?;
+                if !dtype.is_float() || dtype.size_bytes() != size_of::<T>() {
+                    return Err(geometry());
+                }
+                let input = u32::try_from(input).map_err(|_| geometry())?;
+                let stride = width.checked_mul(dtype.size_bytes()).ok_or_else(geometry)?;
                 let bytes = capacity.checked_mul(stride).ok_or_else(geometry)?;
                 let buffer = allocate_placed_buffer(bytes)?;
                 omega::zero_placed_buffer(&buffer, bytes)?;

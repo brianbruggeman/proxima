@@ -111,7 +111,7 @@ pub(super) struct Session<'m, 'file> {
     origin: usize,
     committed: usize,
     hidden: Vec<f32>,
-    kv: segment_rows::SegmentRows<CACHE_PLANES>,
+    kv: segment_rows::SegmentRows<f32, CACHE_PLANES>,
 }
 
 impl<'m, 'file> Session<'m, 'file> {
