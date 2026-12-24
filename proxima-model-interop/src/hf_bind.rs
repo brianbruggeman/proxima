@@ -1806,6 +1806,7 @@ fn bind_dense_decoder_weights<'file>(
 }
 
 mod affine_gate;
+pub use affine_gate::AffineRows;
 mod mlx_refusal;
 
 pub(crate) mod shards;

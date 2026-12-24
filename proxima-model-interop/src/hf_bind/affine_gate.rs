@@ -7,6 +7,9 @@ const WEIGHT: &[u8] = b".weight";
 const SCALES: &[u8] = b".scales";
 const BIASES: &[u8] = b".biases";
 
+mod rows;
+pub use rows::AffineRows;
+
 pub(super) struct ReadGate<'m, 'f, 's> {
     pub manifest: &'m Manifest,
     pub file_bytes: &'f [u8],
@@ -240,6 +243,17 @@ pub(super) fn matrix(
 }
 
 impl Groups<'_> {
+    fn block_parts<'a>(&'a self, codes: &'a [u8], index: usize) -> [&'a [u8]; 3] {
+        let payload = usize::from(self.layout.block_bytes) - self.width * 2;
+        let header = index * self.width;
+        let code = index * payload;
+        [
+            &self.scales[header..header + self.width],
+            &self.biases[header..header + self.width],
+            &codes[code..code + payload],
+        ]
+    }
+
     pub(super) fn bind(
         &self,
         view: &SafetensorsTensorView<'_, '_>,
@@ -257,16 +271,13 @@ impl Groups<'_> {
         {
             return Err(invalid("explicit recode of grouped affine weights"));
         }
-        let payload = usize::from(self.layout.block_bytes) - self.width * 2;
         let count = self.scales.len() / self.width;
         let mut packed =
             Vec::with_capacity(view.bytes.len() + self.scales.len() + self.biases.len());
         let mut append = |index: usize| {
-            let header = index * self.width;
-            let code = index * payload;
-            packed.extend_from_slice(&self.scales[header..header + self.width]);
-            packed.extend_from_slice(&self.biases[header..header + self.width]);
-            packed.extend_from_slice(&view.bytes[code..code + payload]);
+            for bytes in self.block_parts(view.bytes, index) {
+                packed.extend_from_slice(bytes);
+            }
         };
         if let Some(dim) = interleave {
             let rows = view.shape[0] as usize;
@@ -319,6 +330,84 @@ mod tests {
             metadata: Default::default(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn numbered_parts_preserve_row_order_and_reject_invalid_requests_before_writing() {
+        use proxima_primitives::driver::block_on;
+        let files = [
+            file("x.shards.1.weight", DType::UINT32, 6, &[255; 48]),
+            file("x.shards.0.weight", DType::UINT32, 6, &[0; 48]),
+            file("x.shards.0.scales", DType::FLOAT16, 1, &[0, 60, 0, 64]),
+            file("x.shards.1.scales", DType::FLOAT16, 1, &[0, 60, 0, 64]),
+            file("x.shards.0.biases", DType::FLOAT16, 1, &[0, 60, 0, 64]),
+            file("x.shards.1.biases", DType::FLOAT16, 1, &[0; 4]),
+        ];
+        let parts = files.each_ref().map(|bytes| shard(bytes));
+        assert!(block_on(AffineRows::bind(&parts, b"x", 5, 32)).is_err());
+        assert!(block_on(AffineRows::bind(&parts[..5], b"x", 4, 32)).is_err());
+        let table = block_on(AffineRows::bind(&parts, b"x", 4, 32)).unwrap();
+        let mut scratch = [0; 4 * 28];
+        for invalid in [[1, 0, 3, 4], [1, -1, 3, 2]] {
+            assert!(block_on(table.gather().call((&invalid, &mut scratch))).is_err());
+            assert_eq!(scratch, [0; 4 * 28]);
+        }
+        let block = block_on(table.gather().call((&[3, 1, 2, 1], &mut scratch))).unwrap();
+        let mut decoded = [0.; 4 * 32];
+        block.dequantize(block.packed_bytes().unwrap(), &mut decoded).unwrap().unwrap();
+        for (row, expected) in decoded.chunks_exact(32).zip([126., 2., 63., 2.]) {
+            assert_eq!(row, [expected; 32]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a sharded affine table and its logical dimensions"]
+    fn mapped_affine_rows_match_every_physical_part_boundary() {
+        use proxima_primitives::driver::block_on;
+        let mappings = std::fs::read_dir(std::env::var_os("PROXIMA_MLX_DIRECTORY").unwrap()).unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+            .map(|path| crate::CheckpointMapping::open_file(&path).unwrap())
+            .collect::<Vec<_>>();
+        let shards = mappings.iter().map(|m| shard(m.bytes())).collect::<Vec<_>>();
+        let name = std::env::var("PROXIMA_TABLE_SOURCE").unwrap();
+        let height = std::env::var("PROXIMA_TABLE_ROWS").unwrap().parse::<u32>().unwrap();
+        let width = std::env::var("PROXIMA_TABLE_WIDTH").unwrap().parse::<u32>().unwrap();
+        let table = block_on(AffineRows::bind(&shards, name.as_bytes(), height, width)).unwrap();
+        let mut scratch = vec![0; table.row_bytes()];
+        let mut start = 0;
+        let mut index = 0;
+        while start < height {
+            let plane = |suffix| {
+                let key = format!("{name}.shards.{index}.{suffix}");
+                let (m, file, offset) = shards.iter().find(|(m, ..)| m.tensor(&key).is_some()).unwrap();
+                let entry = m.tensor(&key).unwrap();
+                (entry.shape[0] as u32, tensor_bytes(file, *offset, entry).unwrap())
+            };
+            let (count, codes) = plane("weight");
+            let (_, scales) = plane("scales");
+            let (_, biases) = plane("biases");
+            for local in [0, count - 1] {
+                let ids = [(start + local) as i32];
+                let block = block_on(table.gather().call((&ids, &mut scratch))).unwrap();
+                let (bytes, elements) = block.block_layout().unwrap();
+                let groups = width as usize / elements;
+                for (g, packed) in block.packed_bytes().unwrap().chunks_exact(bytes).enumerate() {
+                    let mut rest = packed;
+                    for data in [scales, biases, codes] {
+                        let size = data.len() / count as usize / groups;
+                        let pos = (local as usize * groups + g) * size;
+                        assert_eq!(&rest[..size], &data[pos..pos + size]);
+                        rest = &rest[size..];
+                    }
+                    assert!(rest.is_empty());
+                }
+            }
+            start += count;
+            index += 1;
+        }
+        assert_eq!(start, height);
+        eprintln!("VERIFY-PASS: {index} affine parts, {height} rows, both boundaries matched, {} scratch bytes", scratch.len());
     }
 
     #[test]
