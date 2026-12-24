@@ -97,17 +97,20 @@ pub(super) struct Session<'m, 'file> {
     head: &'m Head<'file>,
     resident: BTreeSet<&'m str>,
     inputs: PositionInputs,
+    /// Absolute position of row zero in the proposal-only KV planes.
+    origin: usize,
     committed: usize,
     hidden: Vec<f32>,
     kv: [Vec<f32>; 4],
 }
 
 impl<'m, 'file> Session<'m, 'file> {
-    pub(super) fn new(head: &'m Head<'file>) -> Self {
+    pub(super) fn new(head: &'m Head<'file>, origin: usize) -> Self {
         Self {
             head,
             resident: head.weights.names(),
             inputs: PositionInputs::default(),
+            origin,
             committed: 0,
             hidden: Vec::new(),
             kv: core::array::from_fn(|_| Vec::new()),
@@ -121,7 +124,8 @@ impl<'m, 'file> Session<'m, 'file> {
     // A rejected verification tail can be overwritten. Never append it to KV.
     pub(super) fn observe(&mut self, start: usize, rows: &[f32]) -> Result<(), InteropError> {
         let offset = start
-            .checked_sub(self.committed)
+            .checked_sub(self.origin)
+            .and_then(|local| local.checked_sub(self.committed))
             .and_then(|n| n.checked_mul(self.head.width))
             .filter(|&i| i <= self.hidden.len())
             .ok_or_else(|| invalid("noncontiguous prediction rows"))?;
@@ -184,11 +188,14 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
     async fn call(&self, (session, runtime): Self::In) -> Result<u32, InteropError> {
         let head = session.head;
         let start = session.committed;
+        // History and rotary positions are absolute. Cache bindings and
+        // writes are relative to the newly observed suffix.
+        let absolute = session.origin + start;
         let ids = match &self.pass {
             Pass::Last(id) => core::slice::from_ref(id),
             _ => self
                 .history
-                .get(start + 1..)
+                .get(absolute + 1..)
                 .filter(|ids| !ids.is_empty())
                 .ok_or_else(|| invalid("missing shifted token"))?,
         };
@@ -199,7 +206,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             .ok_or_else(|| invalid("missing shifted residual"))?;
         let Ok(()) = self
             .positions
-            .batch(ids, &[], start, self.factors)
+            .batch(ids, &[], absolute, self.factors)
             .call(&mut session.inputs)
             .await;
         let position = &session.inputs;
@@ -480,17 +487,25 @@ fn replay_completion(same_cache: bool) {
     let settings = crate::ServingSettings::from_env().expect("serving settings");
     let precision = settings.weight_precision_rules().expect("precision rules");
     let (source, header) = crate::test_support::prediction_checkpoint();
+    let prefix_len = std::env::var("PROXIMA_PROBE_PREFIX_TOKENS")
+        .map(|value| value.parse::<usize>().expect("prefix length"))
+        .unwrap_or_default();
+    assert!(prefix_len < completion.tokens_evaluated);
     let mut config = ServingConfig {
         temperature: 0.0,
         gpu_layers: crate::GPU_LAYERS_ALL,
-        prompt_cache: crate::PromptCacheConfig::off(),
+        prompt_cache: if prefix_len == 0 {
+            crate::PromptCacheConfig::off()
+        } else {
+            settings.as_serving_config(&precision).prompt_cache
+        },
         ..settings.as_serving_config(&precision)
     };
     config.speculative.speculative_types =
         crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
     config.speculative.mtp_pair = true;
     config.speculative.mtp_byte_suffix = 8;
-    let model = LoadedModel::load_with_serving(&header, &source, &config).expect("load");
+    let mut model = LoadedModel::load_with_serving(&header, &source, &config).expect("load");
     let mut completion = completion;
     if same_cache {
         let (reference, _, _) = model
@@ -510,6 +525,17 @@ fn replay_completion(same_cache: bool) {
         completion.tokens = reference;
     }
     for request in ["first", "warm"] {
+        if prefix_len > 0 {
+            model.clear_prompt_cache();
+            let ids = proxima_tokenizer::encode_with_bos_eos(
+                &completion.prompt,
+                &model.vocab,
+                wants_bos(&model.vocab),
+                model.vocab.add_eos_token().unwrap_or(false),
+            ).expect("tokenize prefix source");
+            assert_eq!(ids.len(), completion.tokens_evaluated);
+            model.prewarm(&ids[..prefix_len], &config).expect("prewarm");
+        }
         let mut stats = crate::SpeculativeDecodeStats::default();
         let mut first = None;
         let mut delivered = 0;
@@ -523,7 +549,7 @@ fn replay_completion(same_cache: bool) {
                 &mut |event| {
                     match event.phase {
                         Phase::Prefill { prompt_tokens } => {
-                            assert_eq!(prompt_tokens, completion.tokens_evaluated);
+                            assert_eq!(prompt_tokens, completion.tokens_evaluated - prefix_len);
                             prefill = Some(prompt_tokens);
                         }
                         Phase::Token => {
@@ -542,7 +568,12 @@ fn replay_completion(same_cache: bool) {
             )
             .expect("stream");
         let elapsed = start.elapsed();
-        assert_eq!(prefill, Some(completion.tokens_evaluated));
+        if prefix_len > 0 {
+            let report = model.last_prompt_cache_report().expect("cache report");
+            assert_eq!(report.reused_tokens, prefix_len, "{report:?}");
+            eprintln!("reused={} prompt={}", report.reused_tokens, completion.tokens_evaluated);
+        }
+        assert_eq!(prefill, Some(completion.tokens_evaluated - prefix_len));
         assert_eq!(delivered, completion.tokens.len());
         assert_eq!(ids, completion.tokens);
         assert!(stats.draft_mtp.drafted > 0);

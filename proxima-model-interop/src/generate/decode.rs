@@ -2945,9 +2945,8 @@ impl<'file> LoadedModel<'file> {
         // reads this parameter otherwise, and would warn on it as unused.
         let _ = force_two_range;
         let seed_cached_len = seed.as_ref().map_or(0, PrefixState::len);
-        let seed_ids: Vec<u32> = seed
-            .as_ref()
-            .map_or_else(Vec::new, |state| state.ids.clone());
+        // Reuse the owned prefix buffer for history and eventual handoff.
+        let mut seed = seed;
         // The repetition-penalty filter's own window: prompt tokens included,
         // matching upstream (`tools/main/main.cpp:725` feeds prompt tokens
         // through the same `common_sampler_accept` generated tokens use), grown
@@ -2957,11 +2956,11 @@ impl<'file> LoadedModel<'file> {
         // deterministic-by-seed pipe, drawn from progressively rather than
         // reseeded per token, mirroring upstream's own one-`std::mt19937`-per-
         // sampler-chain lifetime (`proxima_tokenizer::sample`'s own doc).
-        let mut token_history: Vec<u32> = {
-            let mut history = seed_ids.clone();
-            history.extend_from_slice(&ids);
-            history
-        };
+        let mut token_history = seed
+            .as_mut()
+            .map_or_else(Vec::new, |state| core::mem::take(&mut state.ids));
+        token_history.extend_from_slice(&ids);
+        let initial_history_len = token_history.len();
         let repeat_window = serving_config.repeat_last_n.max(0) as usize;
         let sample_config = SamplingConfig {
             temperature: serving_config.temperature,
@@ -3034,11 +3033,11 @@ impl<'file> LoadedModel<'file> {
             };
             let (generated_ids, text, stopped_by_eos) = self.run_decode_loop_placed_kv(
                 single_range,
-                ids.clone(),
-                token_history.clone(),
+                ids,
+                token_history,
                 repeat_window,
                 sample_config,
-                rng.clone(),
+                rng,
                 max_tokens,
                 serving_config,
                 runtime,
@@ -3457,15 +3456,16 @@ impl<'file> LoadedModel<'file> {
             moe_pre_gather_requested && ssm_state_buffers.iter().any(Option::is_some);
         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
         let unsupported_placement = false;
-        // A cached trunk alone cannot reconstruct the shifted prediction KV.
-        let mut prediction = if prediction::requested(serving_config) && seed_cached_len == 0 {
+        // The target retains the full prefix. Only the proposal head starts
+        // a fresh KV segment at the first newly evaluated residual.
+        let mut prediction = if prediction::requested(serving_config) && !ids.is_empty() {
             let head = self
                 .prediction
                 .as_ref()
                 .ok_or(InteropError::InvalidRecurrentConfig {
                     reason: "load with prediction enabled before requesting drafts",
                 })?;
-            Some(prediction::Session::new(head))
+            Some(prediction::Session::new(head, seed_cached_len))
         } else {
             None
         };
@@ -7065,8 +7065,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // so it is correct on every exit path `decode_until_stop_or_budget`
         // has (`max_tokens` exhaustion, model EOS, `ControlFlow::Break(())`
         // from either phase) without special-casing any of them.
-        let mut final_ids = seed_ids;
-        final_ids.extend_from_slice(&ids);
+        // Verification may have selected more tokens than the consumer took.
+        // Reconstruct only the forwarded tail from the delivered sequence.
+        let mut final_ids = token_history;
+        final_ids.truncate(initial_history_len);
         let forwarded_generated = cached_len
             .saturating_sub(final_ids.len())
             .min(generated_ids.len());
