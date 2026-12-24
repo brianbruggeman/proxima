@@ -328,6 +328,17 @@ pub struct ModelDescriptor {
     /// `H * (D * x)`, see [`HadamardFold`].
     #[serde(default)]
     pub hadamard_block: u32,
+    /// Signed rotation block of the routed trunk stacks. Zero leaves the
+    /// expert matrices in their ordinary layout.
+    #[cfg_attr(feature = "config", builder(default))]
+    #[cfg_attr(feature = "config", setting(skip))]
+    #[serde(default)]
+    pub routed_hadamard_block: u32,
+    /// Gate and up read the identical signed basis in every routed layer.
+    #[cfg_attr(feature = "config", builder(default))]
+    #[cfg_attr(feature = "config", setting(skip))]
+    #[serde(default)]
+    pub shared_gate_up_basis: bool,
     /// Whether a folded `ssm_out` was folded over value heads in grouped order
     /// (`prism.hadamard.gdn_v_grouped`).
     #[serde(default)]
@@ -872,6 +883,8 @@ pub fn gqa_descriptor_from_shape(
         ssm_out_head_major: false,
         recurrent_output_gate: GdnOutputGate::default(),
         hadamard_block: 0,
+        routed_hadamard_block: 0,
+        shared_gate_up_basis: false,
         hadamard_gdn_v_grouped: false,
         hadamard_latent_embedding: false,
         expert_shared_feed_forward: 0,

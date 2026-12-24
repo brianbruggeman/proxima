@@ -423,6 +423,8 @@ pub fn descriptor_from_architecture(
         ssm_out_head_major: architecture.v_head_reordered,
         recurrent_output_gate: profile.recurrent_output_gate,
         hadamard_block: architecture.hadamard_block,
+        routed_hadamard_block: 0,
+        shared_gate_up_basis: false,
         hadamard_gdn_v_grouped: architecture.hadamard_gdn_v_grouped,
         hadamard_latent_embedding: architecture.hadamard_latent_embedding,
         expert_shared_feed_forward: 0,

@@ -952,6 +952,8 @@ pub(super) fn append_shared_expert_moe_ffn(
     up_shexp: NodeId,
     down_shexp: NodeId,
     shared_activation: Activation,
+    rotation: u32,
+    shared_basis: bool,
 ) -> Result<(NodeId, MoeSite, NodeId, NodeId, NodeId, NodeId), TensorError> {
     // `append_moe_ffn`'s own leading two ops, shared with the batched GDN
     // prefill route so both paths select experts from the same algebra.
@@ -970,7 +972,11 @@ pub(super) fn append_shared_expert_moe_ffn(
         expert_bias: None,
         expert_scale: None,
         activation: Activation::Silu,
-        strategy: MoeProjectionStrategy::production(),
+        strategy: if rotation == 0 {
+            MoeProjectionStrategy::production()
+        } else {
+            MoeProjectionStrategy::Folded { block: rotation, shared_basis }
+        },
     };
     let (routed_out, moe_site) = append_moe_ffn(program, layer, normed, &moe_spec)?;
     let shared_out = match gate_inp_shexp {
@@ -2637,6 +2643,8 @@ fn routed_program(
             up_shexp,
             down_shexp,
             schedule.ffn.activation,
+            if prediction.is_none() { descriptor.routed_hadamard_block } else { 0 },
+            descriptor.shared_gate_up_basis,
         )?;
         let residual = match (&hyper, ffn_inject) {
             (Some(geometry), Some(inject)) => append_hyper_connection_combine(

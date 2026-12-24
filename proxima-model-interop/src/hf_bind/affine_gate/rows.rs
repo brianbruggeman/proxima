@@ -56,6 +56,7 @@ impl<'f> AffineRows<'f> {
                 let height = u32::try_from(*height).map_err(|_| invalid("oversized part"))?;
                 let shape = [Extent::Static(height), Extent::Static(columns)];
                 let view = gate.call(Request {
+                    folded: false,
                     leaf: &entry.name, shape: &shape, role: Role::Gathered, entry, part: None,
                 }).await?;
                 let groups = view.affine.ok_or_else(|| invalid("expected affine codes"))?;

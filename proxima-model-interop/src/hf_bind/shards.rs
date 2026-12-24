@@ -40,7 +40,7 @@ pub(crate) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) 
                 | TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. } => {
                     super::alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).is_some()
                 }
-                TensorAlias::Join { .. } => false,
+                TensorAlias::Join { .. } | TensorAlias::Columns { .. } => false,
             })
 }
 
@@ -121,12 +121,16 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 .iter()
                 .filter(|(m, _, _)| stores(m, binding, name));
             if self.tensors == 0 || owners.next().is_none() {
-                if let Some((TensorAlias::Join { from, .. }, prefix)) =
-                    binding.aliases_for(name).find(|(rule, _)| matches!(rule, TensorAlias::Join { .. }))
+                if let Some((from, prefix, columns)) =
+                    binding.aliases_for(name).find_map(|(rule, prefix)| match rule {
+                        TensorAlias::Join { from, .. } => Some((from, prefix, false)),
+                        TensorAlias::Columns { from, .. } => Some((from, prefix, true)),
+                        _ => None,
+                    })
                 {
                     let role = super::role_of(program, &consumers, index, name, shape)?;
                     joins.push(super::affine_gate::RowJoin::read(
-                        self.shards, name, shape, role, prefix, from,
+                        self.shards, name, shape, role, prefix, from, columns,
                     )?);
                     continue;
                 }
@@ -252,6 +256,10 @@ pub(crate) fn bind_configured_shards<'file>(
         let (validated, mut pipe) = config.validate(program, binding)?;
         pipe.precision = precision;
         let mut merged = BoundWeights::new(precision);
+        for (name, data) in super::affine_gate::constants(shards, program, binding)? {
+            merged.resident_bytes += core::mem::size_of_val(data.as_slice());
+            merged.owned.push((name, data));
+        }
         for join in validated.joins {
             join.bind(&mut merged)?;
         }

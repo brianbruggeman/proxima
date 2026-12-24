@@ -538,9 +538,12 @@ fn replay_completion(same_cache: bool) {
             (manifest, bytes, start)
         }).collect::<Vec<_>>();
         let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocabulary");
-        let aliases = std::env::var_os("PROXIMA_DIRECTORY_ALIASES").map(|path| {
+        let aliases: Vec<crate::profiles::TensorAlias> = std::env::var_os("PROXIMA_DIRECTORY_ALIASES").map(|path| {
             serde_json::from_slice(&std::fs::read(path).expect("binding file")).expect("binding profile")
         }).unwrap_or_default();
+        let layout = std::env::var_os("PROXIMA_DIRECTORY_LAYOUT").map(|path| {
+            serde_json::from_slice(&std::fs::read(path).expect("layout file")).expect("directory layout")
+        }).unwrap_or_else(|| DirectoryLayout::from(aliases));
         let table = table_leaf.as_deref().map(|leaf| {
             let module = std::env::var("PROXIMA_TABLE_SOURCE").expect("table source");
             let tensor = header.tensors.iter().find(|t| t.name == leaf).expect("table leaf");
@@ -551,7 +554,7 @@ fn replay_completion(same_cache: bool) {
             (leaf, table)
         });
         LoadedModel::load_from_hf_directory_with_binding(
-            &header, &source, &mut shards, vocab, &config, aliases, table,
+            &header, &source, &mut shards, vocab, &config, layout, table,
         ).expect("directory load")
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")

@@ -56,13 +56,16 @@ pub enum TensorAlias {
     /// The leaf is the in-order concatenation of several tensors, bound as one
     /// packed operand.
     Join { leaf: String, from: Vec<String> },
+    /// Concatenate complete equal-width group ranges within each output row.
+    Columns { leaf: String, from: Vec<String> },
 }
 
 impl TensorAlias {
     fn leaf(&self) -> &str {
         match self {
             Self::Rename { leaf, .. } | Self::Part { leaf, .. } | Self::Join { leaf, .. }
-            | Self::UnitOffset { leaf, .. } | Self::NegativeExp { leaf, .. } => leaf,
+            | Self::UnitOffset { leaf, .. } | Self::NegativeExp { leaf, .. }
+            | Self::Columns { leaf, .. } => leaf,
         }
     }
 }
@@ -126,7 +129,7 @@ fn alias_violation(alias: &TensorAlias) -> Option<&'static str> {
     match alias {
         TensorAlias::Part { of: 0, .. } => Some("`of` must be at least 1"),
         TensorAlias::Part { part, of, .. } if part >= of => Some("`part` must be less than `of`"),
-        TensorAlias::Join { from, .. } if from.is_empty() => Some("`from` must name a tensor"),
+        TensorAlias::Join { from, .. } | TensorAlias::Columns { from, .. } if from.is_empty() => Some("`from` must name a tensor"),
         _ => None,
     }
 }

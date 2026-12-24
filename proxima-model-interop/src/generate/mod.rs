@@ -228,6 +228,7 @@ pub(crate) fn event_enabled(target: &str, level: Level) -> bool {
 mod load_model;
 #[cfg(feature = "std")]
 mod weight_source;
+pub use weight_source::DirectoryLayout;
 use weight_source::WeightSource;
 #[macro_use]
 mod pregather;

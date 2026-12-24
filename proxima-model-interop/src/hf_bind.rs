@@ -225,7 +225,12 @@ fn visit_program_views<'manifest, 'file, 'program>(
         let entry = safetensors_source(manifest, binding, leaf, shape)?;
         let part = dense_part(binding, leaf, entry);
         let gate = affine_gate::ReadGate { manifest, file_bytes, data_start, shards };
-        let request = affine_gate::Request { leaf, shape, role, entry, part };
+        let folded = shape.len() == 3 && role == Role::Gathered
+            && matches!(operation, Op::Input { dtype: DType::UINT8, .. })
+            && entry.name.as_bytes().strip_suffix(affine_gate::WEIGHT).is_some_and(|base| {
+                shards.iter().any(|s| alias_entry(&s.0, base, affine_gate::FOLDED_SIGNS).is_some())
+            });
+        let request = affine_gate::Request { leaf, shape, role, entry, part, folded };
         use proxima_primitives::pipe::Pipe;
         let view = proxima_primitives::driver::block_on(gate.call(request))?;
         visit(ProgramView::Tensor(view))?;
@@ -465,7 +470,7 @@ fn moe_stack_source<'m>(
             let (from, part, of) = match alias {
                 TensorAlias::Part { from, part, of, .. } => (from, *part, *of),
                 TensorAlias::Rename { from, .. } => (from, 0, 1),
-            TensorAlias::Join { .. } | TensorAlias::UnitOffset { .. }
+            TensorAlias::Join { .. } | TensorAlias::Columns { .. } | TensorAlias::UnitOffset { .. }
             | TensorAlias::NegativeExp { .. } => return None,
             };
             alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).map(|entry| (entry, part, of))
@@ -684,7 +689,7 @@ fn safetensors_source<'manifest>(
                     return Ok(entry);
                 }
             }
-            TensorAlias::Join { .. } => {
+            TensorAlias::Join { .. } | TensorAlias::Columns { .. } => {
                 return Err(InteropError::SafetensorsBindingUnsupported {
                     leaf: leaf.into(),
                     feature: "join alias".into(),
@@ -903,7 +908,7 @@ fn bind_safetensors_leaf<'file>(
             let from = match alias {
                 TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. }
                 | TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => from,
-                TensorAlias::Join { .. } => return false,
+                TensorAlias::Join { .. } | TensorAlias::Columns { .. } => return false,
             };
             view.name.as_bytes().strip_prefix(prefix.as_bytes()) == Some(from.as_bytes())
         }).and_then(|(alias, _)| match alias {
@@ -1834,7 +1839,7 @@ fn bind_dense_decoder_weights<'file>(
     Ok(state)
 }
 
-mod affine_gate;
+pub(crate) mod affine_gate;
 pub use affine_gate::AffineRows;
 mod mlx_refusal;
 

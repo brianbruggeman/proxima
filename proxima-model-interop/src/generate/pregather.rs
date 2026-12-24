@@ -2933,7 +2933,7 @@ impl<'file> LoadedModel<'file> {
         file_bytes: &'file [u8],
         serving_config: &ServingConfig<'_>,
     ) -> Result<Self, InteropError> {
-        Self::load_configured(parsed, file_bytes, WeightSource::Gguf, None, serving_config)
+        Self::load_configured(parsed, file_bytes, WeightSource::Gguf, None, serving_config, None)
     }
 
     /// Bind both trunk and requested prediction weights from the supplied shards.
@@ -2951,7 +2951,7 @@ impl<'file> LoadedModel<'file> {
         let source = WeightSource::Directory {
             header_bytes, shards, table: None, binding: None, host_bytes: 0,
         };
-        Self::load_configured(parsed, registered, source, Some(vocab), config)
+        Self::load_configured(parsed, registered, source, Some(vocab), config, None)
     }
 
     /// Stream a named gather-only input from a validated affine row table.
@@ -2984,12 +2984,14 @@ impl<'file> LoadedModel<'file> {
         shards: &mut [HfShard<'file>],
         vocab: Vocab,
         config: &ServingConfig<'_>,
-        aliases: Vec<crate::profiles::TensorAlias>,
+        layout: impl Into<DirectoryLayout>,
         table: Option<(&'file str, crate::AffineRows<'file>)>,
     ) -> Result<Self, InteropError> {
+        let mut layout = layout.into();
         let mut profile = crate::profiles::binding_profile(metadata_str(parsed, "general.architecture")?)?;
-        if !aliases.is_empty() {
-            profile.aliases.splice(..0, aliases);
+        if !layout.aliases.is_empty() || !layout.decode_f32.is_empty() {
+            profile.decode_f32.append(&mut layout.decode_f32);
+            profile.aliases.splice(..0, core::mem::take(&mut layout.aliases));
             conflaguration::Validate::validate(&profile).map_err(|_| {
                 InteropError::InvalidRecurrentConfig { reason: "invalid directory binding profile" }
             })?;
@@ -3002,7 +3004,7 @@ impl<'file> LoadedModel<'file> {
             header_bytes, shards, table, binding: Some(&profile),
             host_bytes: host.iter().map(|file| file.1.len()).sum(),
         };
-        Self::load_configured(parsed, Self::largest_shard(shards), source, Some(vocab), config)
+        Self::load_configured(parsed, Self::largest_shard(shards), source, Some(vocab), config, Some(layout))
     }
 
     fn largest_shard(shards: &[HfShard<'file>]) -> &'file [u8] {
@@ -3015,6 +3017,7 @@ impl<'file> LoadedModel<'file> {
         source: WeightSource<'_, 'file>,
         vocab: Option<Vocab>,
         serving_config: &ServingConfig<'_>,
+        layout: Option<DirectoryLayout>,
     ) -> Result<Self, InteropError> {
         let family = metadata_str(parsed, "general.architecture")?;
         let measured = measured_serving_defaults(family)?;
@@ -3022,7 +3025,11 @@ impl<'file> LoadedModel<'file> {
         if prediction::requested(serving_config) {
             effective.speculative_verify = true;
         }
-        if effective.speculative_verify == measured.speculative_verify
+        let block = match &source {
+            WeightSource::Directory { shards, .. } => crate::hf_bind::affine_gate::routed_block(shards)?,
+            WeightSource::Gguf => 0,
+        };
+        if block == 0 && layout.is_none() && effective.speculative_verify == measured.speculative_verify
             && effective.activation == measured.activation
         {
             return Self::load_inner_serving(
@@ -3036,7 +3043,21 @@ impl<'file> LoadedModel<'file> {
             );
         }
         let header = crate::lowering::header_descriptor(parsed, KvLayout::SlidingRing)?;
-        let descriptor = effective.apply_to_descriptor(header);
+        let mut descriptor = effective.apply_to_descriptor(header);
+        if let Some(layout) = layout {
+            descriptor.v_head_reordered = layout.v_head_reordered.unwrap_or(descriptor.v_head_reordered);
+            descriptor.ssm_out_head_major = layout.ssm_out_head_major.unwrap_or(descriptor.ssm_out_head_major);
+            descriptor.fused_recurrent_projections = layout.fused_recurrent_projections
+                .unwrap_or(descriptor.fused_recurrent_projections);
+        }
+        if block != 0 {
+            descriptor.routed_hadamard_block = block;
+            if let WeightSource::Directory { shards, binding: Some(profile), .. } = &source {
+                descriptor.shared_gate_up_basis = crate::hf_bind::affine_gate::shares_basis(
+                    shards, profile, descriptor.block_count,
+                );
+            }
+        }
         let kv_layout = if descriptor.sliding_kv_ring {
             KvLayout::SlidingRing
         } else {
@@ -3263,7 +3284,16 @@ impl<'file> LoadedModel<'file> {
             recurrent_readouts: bound.readouts,
             recurrent_routed_interval_hparams: has_experts
                 .then(|| crate::recurrent_routed_interval::hparams::from_metadata(parsed).ok())
-                .flatten(),
+                .flatten()
+                .map(|mut params| {
+                    // Width-specialized prefill must read the same physical leaves as decode.
+                    params.v_head_reordered = decode.v_head_reordered;
+                    params.ssm_out_head_major = decode.ssm_out_head_major;
+                    params.fused_recurrent_projections = decode.fused_recurrent_projections;
+                    params.routed_hadamard_block = decode.routed_hadamard_block;
+                    params.shared_gate_up_basis = decode.shared_gate_up_basis;
+                    params
+                }),
             ple_rows: super::hashed_ngram_rows::HashedNgramRows::from_header(parsed)?,
             affine_rows: match source {
                 WeightSource::Directory { table, .. } => table,

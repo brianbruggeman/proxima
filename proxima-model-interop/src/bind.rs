@@ -1342,6 +1342,12 @@ pub(crate) fn as_block(
         | Codec::BFloat8
         | Codec::Bf8E5M2
         | Codec::Bf4E2M1 => None,
+        // Runtime group layouts have no GGML type number. Admit only the
+        // exact geometry accepted by the shared numeric reader.
+        Codec::Block(layout) if proxima_numeric::block_layout::BlockLayout::group_affine(
+            layout.element.code.width(), layout.elements, layout.scale.layout,
+        ).is_ok_and(|valid| valid == layout && bytes.len().is_multiple_of(usize::from(valid.block_bytes))) =>
+            Some(proxima_tensor::cpu::QuantizedBlock::Packed { codec, bytes }),
         _ => None,
     }
 }

@@ -825,6 +825,8 @@ pub fn append_moe_ffn(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoeProjectionStrategy {
+    /// Route an expert stack stored as signed, folded output rows.
+    Folded { block: u32, shared_basis: bool },
     PerRoute,
     GroupedGateUp,
     /// Gate, up and down each run once over a `[sequence, selected]` stack of
@@ -849,7 +851,7 @@ impl MoeProjectionStrategy {
     /// routes rather than once per selected expert.
     #[must_use]
     pub const fn stacks_routes(self) -> bool {
-        matches!(self, Self::Stacked | Self::StackedCombined)
+        matches!(self, Self::Stacked | Self::StackedCombined | Self::Folded { .. })
     }
 
     /// The strategy the model builders use: [`Self::StackedCombined`] when
@@ -1242,24 +1244,21 @@ fn append_moe_ffn_with_projection_strategy_from_logits(
     if projection_strategy.stacks_routes() {
         let routes = stack_selected_routes(program, &selected_routes)?;
         let stacked_weights = stack_selected_routes(program, &round_weights)?;
-        let gate_product = grouped_gathered_expert_product(program, expert_w_gate, routes, x);
-        let gate = reduce_like(
-            program,
-            ScalarOp::Add,
-            ReduceInit::Zero,
-            gate_product,
-            "skio->skio",
-            "sko->skio",
-        )?;
-        let up_product = grouped_gathered_expert_product(program, expert_w_up, routes, x);
-        let up = reduce_like(
-            program,
-            ScalarOp::Add,
-            ReduceInit::Zero,
-            up_product,
-            "skio->skio",
-            "sko->skio",
-        )?;
+        let mut gate_rotation = None;
+        let mut project = |program: &mut Vec<Op>, weight, input, slotwise: bool| {
+            if let MoeProjectionStrategy::Folded { block, shared_basis } = projection_strategy {
+                let reuse = (shared_basis && !slotwise).then_some(&mut gate_rotation);
+                return HadamardFold::append_routed(program, block, input, weight, routes, slotwise, reuse);
+            }
+            let product = if slotwise {
+                slotwise_gathered_expert_product(program, weight, routes, input)
+            } else {
+                grouped_gathered_expert_product(program, weight, routes, input)
+            };
+            reduce_like(program, ScalarOp::Add, ReduceInit::Zero, product, "skio->skio", "sko->skio")
+        };
+        let gate = project(program, expert_w_gate, x, false)?;
+        let up = project(program, expert_w_up, x, false)?;
         let activated_gate = append_activation(program, gate, ones, activation, "sko")?;
         let hidden = elementwise_like(
             program,
@@ -1292,16 +1291,7 @@ fn append_moe_ffn_with_projection_strategy_from_logits(
                     "so->skio",
                 )?
             } else {
-                let down_product =
-                    slotwise_gathered_expert_product(program, expert_w_down, routes, hidden);
-                let down = reduce_like(
-                    program,
-                    ScalarOp::Add,
-                    ReduceInit::Zero,
-                    down_product,
-                    "skio->skio",
-                    "sko->skio",
-                )?;
+                let down = project(program, expert_w_down, hidden, true)?;
                 let slot_weights =
                     stacked_slot_weights(program, expert_scale, routes, stacked_weights)?;
                 let weighted = elementwise_like(

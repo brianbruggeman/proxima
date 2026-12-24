@@ -62,6 +62,11 @@ pub struct RecurrentRoutedIntervalHparams {
     pub ssm_time_step_rank: u32,
     pub ssm_inner_size: u32,
     pub v_head_reordered: bool,
+    /// Physical output order can differ from the recurrent input order.
+    pub ssm_out_head_major: bool,
+    /// Signed rotation width of the routed weights, zero for plain rows.
+    pub routed_hadamard_block: u32,
+    pub shared_gate_up_basis: bool,
     pub expert_count: u32,
     pub expert_used_count: u32,
     pub expert_feed_forward: u32,
@@ -588,6 +593,9 @@ pub(crate) fn hparams_with_profile(
         ssm_time_step_rank: metadata_u32(parsed, &prefix("ssm.time_step_rank"))?,
         ssm_inner_size: metadata_u32(parsed, &prefix("ssm.inner_size"))?,
         v_head_reordered,
+        ssm_out_head_major: v_head_reordered,
+        routed_hadamard_block: 0,
+        shared_gate_up_basis: false,
         expert_count: metadata_u32(parsed, &prefix("expert_count"))?,
         expert_used_count: metadata_u32(parsed, &prefix("expert_used_count"))?,
         expert_feed_forward: metadata_u32(parsed, &prefix("expert_feed_forward_length"))?,

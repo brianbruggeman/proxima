@@ -17,6 +17,25 @@ use crate::lowering::{
 };
 use crate::serving::WeightPrecisionRule;
 
+/// Projection order belongs to the physical weight source. Absent settings
+/// inherit the header descriptor and are independent of the execution target.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DirectoryLayout {
+    /// Floating leaves to materialize in graph order, using the standard binding rules.
+    pub decode_f32: Vec<alloc::string::String>,
+    pub v_head_reordered: Option<bool>,
+    pub ssm_out_head_major: Option<bool>,
+    pub fused_recurrent_projections: Option<bool>,
+    pub aliases: Vec<crate::profiles::TensorAlias>,
+}
+
+impl From<Vec<crate::profiles::TensorAlias>> for DirectoryLayout {
+    fn from(aliases: Vec<crate::profiles::TensorAlias>) -> Self {
+        Self { aliases, ..Self::default() }
+    }
+}
+
 pub(super) enum WeightSource<'shards, 'file> {
     Gguf,
     Directory {
@@ -95,25 +114,31 @@ impl<'file> WeightSource<'_, 'file> {
 #[test]
 #[allow(clippy::expect_used)]
 fn directory_and_gguf_share_configured_recurrent_verification() {
-    exercise_directory(false);
+    exercise_directory(false, false);
 }
 
 #[cfg(test)]
 #[test]
 fn streamed_directory_rows_match_greedy_during_recurrent_verification() {
-    exercise_directory(true);
+    exercise_directory(true, false);
+}
+
+#[cfg(test)]
+#[test]
+fn folded_directory_matches_unfolded_recurrent_verification() {
+    exercise_directory(false, true);
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-fn exercise_directory(stream: bool) {
+fn exercise_directory(stream: bool, folded: bool) {
     use super::{LoadedModel, ServingConfig, recurrent_checkpoint_fixture::recurrent_checkpoint};
     use proxima_safetensors::{HEADER_LEN_BYTES, SafetensorsModel, TensorPayload};
     use proxima_numeric::DType;
     const LEAF: &str = "token_embd.weight";
     const OUTPUT: &str = "output.weight";
     const SOURCE: &str = "model.lm_head.weight";
-    let mut source = recurrent_checkpoint(false);
+    let mut source = recurrent_checkpoint(folded);
     let header = proxima_gguf::parse_complete(&source).expect("fixture");
     let embedding = header.tensors.iter().find(|t| t.name == LEAF).expect("embedding");
     let height = embedding.dims[1] as usize;
@@ -130,8 +155,44 @@ fn exercise_directory(stream: bool) {
             }
         }
     }
+    let mut stacks = Vec::new();
+    if folded {
+        // A constant folded row of 1/32 contracted against H16 D x is
+        // -x[0]/8 per block when D is all negative. Store those exact
+        // coefficients in the unrotated reference, independent of lowering.
+        const BLOCK: usize = 16;
+        for t in header.tensors.iter().filter(|t| t.name.ends_with("_exps.weight")) {
+            let [width, rows, experts] = t.dims.as_slice() else { panic!("stack") };
+            let start = (header.data_offset + t.offset) as usize;
+            let data = &mut source[start..start + t.nbytes().unwrap() as usize];
+            data.fill(0);
+            for block in data.chunks_exact_mut(BLOCK * size_of::<f32>()) {
+                block[..4].copy_from_slice(&(-0.125f32).to_le_bytes());
+            }
+            let module = t.name.strip_suffix(".weight").unwrap();
+            let count = (*experts * *rows * *width / 32) as usize;
+            let codes = vec![0u8; count * 24];
+            let scales = 0x3c00u16.to_le_bytes().repeat(count);
+            let biases = 0x2800u16.to_le_bytes().repeat(count);
+            let signs = 0xbc00u16.to_le_bytes().repeat(*width as usize);
+            let groups = vec![*experts, *rows, *width / 32];
+            let plane = |suffix, dtype, shape, data| TensorPayload {
+                name: format!("{module}.{suffix}"), dtype, shape, data,
+            };
+            stacks.push(proxima_safetensors::write_complete(&SafetensorsModel {
+                tensors: vec![
+                    plane("weight", DType::UINT32, vec![*experts, *rows, *width * 6 / 32], &codes),
+                    plane("oqh_scales", DType::FLOAT16, groups.clone(), &scales),
+                    plane("oqh_biases", DType::FLOAT16, groups, &biases),
+                    plane("oqh_signs", DType::FLOAT16, vec![*width / BLOCK as u64, BLOCK as u64], &signs),
+                ], metadata: Default::default(),
+            }).unwrap());
+        }
+        assert!(!stacks.is_empty());
+    }
     let mut files = header.tensors.chunks(header.tensors.len().div_ceil(2)).map(|chunk| {
-        let tensors = chunk.iter().filter(|t| !stream || t.name != LEAF).map(|tensor| {
+        let tensors = chunk.iter().filter(|t| (!stream || t.name != LEAF)
+            && (!folded || !t.name.ends_with("_exps.weight"))).map(|tensor| {
             let start = (header.data_offset + tensor.offset) as usize;
             let len = tensor.nbytes().expect("tensor bytes") as usize;
             assert_eq!(len, tensor.element_count() as usize * size_of::<f32>());
@@ -161,6 +222,7 @@ fn exercise_directory(stream: bool) {
             ], metadata: Default::default(),
         }).expect("write table"));
     }
+    files.append(&mut stacks);
     let mut shards = files.iter().map(|file| {
         let manifest = proxima_safetensors::parse_complete(file).expect("shard");
         let start = HEADER_LEN_BYTES as u64

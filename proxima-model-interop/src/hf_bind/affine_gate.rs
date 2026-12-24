@@ -3,9 +3,101 @@ use super::*;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_primitives::pipe::Pipe;
 
-const WEIGHT: &[u8] = b".weight";
+pub(super) const WEIGHT: &[u8] = b".weight";
 const SCALES: &[u8] = b".scales";
 const BIASES: &[u8] = b".biases";
+const FOLDED_SCALES: &[u8] = b".oqh_scales";
+const FOLDED_BIASES: &[u8] = b".oqh_biases";
+pub(super) const FOLDED_SIGNS: &[u8] = b".oqh_signs";
+
+pub(crate) fn routed_block(shards: &[HfShard<'_>]) -> Result<u32, InteropError> {
+    let mut block = None;
+    for entry in shards.iter().flat_map(|s| &s.0.tensors) {
+        if !entry.name.as_bytes().ends_with(FOLDED_SIGNS) {
+            continue;
+        }
+        let invalid = || InteropError::SafetensorsBindingUnsupported {
+            leaf: entry.name.as_str().into(), feature: "inconsistent signed rotation blocks".into(),
+        };
+        let [_, width] = entry.shape.as_slice() else { return Err(invalid()) };
+        let width = u32::try_from(*width).map_err(|_| invalid())?;
+        if !width.is_power_of_two() || block.replace(width).is_some_and(|old| old != width) {
+            return Err(invalid());
+        }
+    }
+    Ok(block.unwrap_or_default())
+}
+
+/// Compare the stored sign planes before sharing the gate's rotation.
+/// Missing, ambiguous or different planes keep independent projections.
+pub(crate) fn shares_basis(shards: &[HfShard<'_>], binding: &BindingProfile, layers: u32) -> bool {
+    let plane = |leaf: &str| {
+        let entry = shards.iter().find_map(|s| safetensors_source(&s.0, binding, leaf, &[]).ok())?;
+        let base = entry.name.as_bytes().strip_suffix(WEIGHT)?;
+        let mut matches = shards.iter().filter_map(|(manifest, file, start)| {
+            let signs = alias_entry(manifest, base, FOLDED_SIGNS)?;
+            Some((signs, file, start))
+        });
+        let (signs, file, start) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        Some((signs.dtype, signs.shape.as_slice(), tensor_bytes(file, *start, signs).ok()?))
+    };
+    layers != 0 && (0..layers).all(|layer| {
+        let gate = plane(&format!("blk.{layer}.ffn_gate_exps.weight"));
+        gate.is_some() && gate == plane(&format!("blk.{layer}.ffn_up_exps.weight"))
+    })
+}
+
+/// Bind each sign vector to the same physical module as its projection.
+pub(super) fn constants(
+    shards: &[HfShard<'_>],
+    program: &[Op],
+    binding: &BindingProfile,
+) -> Result<Vec<(String, Vec<f32>)>, InteropError> {
+    use proxima_tensor::spec::{HadamardFold, HADAMARD_ROTATION_LEAF_PREFIX};
+    let mut constants = Vec::new();
+    for op in program {
+        let Op::Input { name: Some(name), shape, .. } = op else { continue };
+        let Some(leaf) = name.strip_suffix(HadamardFold::SIGN_SUFFIX) else { continue };
+        let invalid = |reason: &'static str| InteropError::SafetensorsBindingUnsupported {
+            leaf: name.as_str().into(), feature: reason.into(),
+        };
+        let [Extent::Static(rows), Extent::Static(width)] = shape.as_slice() else {
+            return Err(invalid("expected static rotation matrix"));
+        };
+        let data = if let Some((rotation, _)) = leaf.split_once('@')
+            && let Some(size) = rotation.strip_prefix(HADAMARD_ROTATION_LEAF_PREFIX)
+        {
+            if rows != width || size.parse::<u32>().ok() != Some(*width) || !width.is_power_of_two() {
+                return Err(invalid("bad rotation extent"));
+            }
+            crate::prism_hadamard::sylvester(*width as usize)
+        } else {
+            let entry = shards.iter().find_map(|s| {
+                safetensors_source(&s.0, binding, leaf, &[]).ok()
+            }).ok_or_else(|| invalid("missing folded stack"))?;
+            let base = entry.name.as_bytes().strip_suffix(WEIGHT)
+                .ok_or_else(|| invalid("invalid folded source"))?;
+            let mut matches = shards.iter().filter_map(|(manifest, file, offset)| {
+                let signs = alias_entry(manifest, base, FOLDED_SIGNS)?;
+                Some((manifest, file, offset, signs))
+            });
+            let Some((manifest, file, offset, signs)) = matches.next() else {
+                return Err(invalid("missing folded signs"));
+            };
+            if matches.next().is_some() || signs.shape.as_slice() != [u64::from(*rows), u64::from(*width)] {
+                return Err(invalid("ambiguous or incompatible folded signs"));
+            }
+            let signs = safetensors_tensor_as_f32(manifest, file, *offset, &signs.name)?;
+            if signs.len() != *rows as usize * *width as usize || signs.iter().any(|x| x.abs() != 1.0) {
+                return Err(invalid("expected unit signs"));
+            }
+            signs
+        };
+        constants.push((name.as_str().into(), data));
+    }
+    Ok(constants)
+}
 
 mod rows;
 pub use rows::AffineRows;
@@ -17,6 +109,7 @@ pub(super) struct RowJoin<'a, 'f> {
     layout: BlockLayout,
     bytes: usize,
     parts: Vec<(&'f [u8], Groups<'f>)>,
+    stripes: usize,
 }
 
 impl<'a, 'f> RowJoin<'a, 'f> {
@@ -27,6 +120,7 @@ impl<'a, 'f> RowJoin<'a, 'f> {
         role: Role,
         prefix: &str,
         sources: &[String],
+        columns: bool,
     ) -> Result<Self, InteropError> {
         let invalid = |reason: &'static str| InteropError::SafetensorsBindingUnsupported {
             leaf: leaf.into(), feature: reason.into(),
@@ -40,6 +134,13 @@ impl<'a, 'f> RowJoin<'a, 'f> {
             Role::Gathered => return Err(invalid("row join of routed stacks")),
         };
         let mut parts = Vec::with_capacity(sources.len());
+        let part_width = if columns {
+            let n = u32::try_from(sources.len()).map_err(|_| invalid("too many columns"))?;
+            if n == 0 || !width.is_multiple_of(n) || rows == 0 {
+                return Err(invalid("incompatible column split"));
+            }
+            width / n
+        } else { width };
         let mut remaining = rows;
         let mut layout = None;
         for source in sources {
@@ -57,9 +158,13 @@ impl<'a, 'f> RowJoin<'a, 'f> {
                 return Err(invalid("expected matrix row group"));
             };
             let height = u32::try_from(*height).map_err(|_| invalid("oversized row group"))?;
-            remaining = remaining.checked_sub(height).ok_or_else(|| invalid("too many rows"))?;
-            let axes = [Extent::Static(height), Extent::Static(width)];
-            let view = gate.read(Request { leaf, shape: &axes, role: Role::Native, entry, part: None })?;
+            if columns {
+                if rows != height { return Err(invalid("column heights differ")); }
+            } else {
+                remaining = remaining.checked_sub(height).ok_or_else(|| invalid("too many rows"))?;
+            }
+            let axes = [Extent::Static(height), Extent::Static(part_width)];
+            let view = gate.read(Request { leaf, shape: &axes, role: Role::Native, entry, part: None, folded: false })?;
             let groups = view.affine.ok_or_else(|| invalid("expected grouped affine rows"))?;
             if layout.replace(groups.layout).is_some_and(|prior| prior != groups.layout) {
                 return Err(invalid("incompatible row formats"));
@@ -67,13 +172,14 @@ impl<'a, 'f> RowJoin<'a, 'f> {
             parts.push((view.bytes, groups));
         }
         let layout = layout.ok_or_else(|| invalid("empty row join"))?;
-        if remaining != 0 {
+        if !columns && remaining != 0 {
             return Err(invalid("incomplete row join"));
         }
         let bytes = (rows as usize).checked_mul(width as usize / usize::from(layout.elements))
             .and_then(|n| n.checked_mul(usize::from(layout.block_bytes)))
             .ok_or_else(|| invalid("row join size overflow"))?;
-        Ok(Self { leaf, layout, bytes, parts })
+        let stripes = if columns { rows as usize } else { 1 };
+        Ok(Self { leaf, layout, bytes, parts, stripes })
     }
 
     pub(super) fn bind(self, weights: &mut BoundWeights<'_>) -> Result<(), InteropError> {
@@ -83,10 +189,13 @@ impl<'a, 'f> RowJoin<'a, 'f> {
             });
         }
         let mut packed = Vec::with_capacity(self.bytes);
-        for (codes, groups) in self.parts {
-            for index in 0..groups.scales.len() / groups.width {
-                for plane in groups.block_parts(codes, index) {
-                    packed.extend_from_slice(plane);
+        for row in 0..self.stripes {
+            for (codes, groups) in &self.parts {
+                let count = groups.scales.len() / groups.width / self.stripes;
+                for index in row * count..(row + 1) * count {
+                    for plane in groups.block_parts(codes, index) {
+                        packed.extend_from_slice(plane);
+                    }
                 }
             }
         }
@@ -105,6 +214,7 @@ pub(super) struct ReadGate<'m, 'f, 's> {
 }
 
 pub(super) struct Request<'m, 's> {
+    pub folded: bool,
     pub leaf: &'s str,
     pub shape: &'s [Extent],
     pub role: Role,
@@ -139,6 +249,7 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
         request: Request<'m, 's>,
     ) -> Result<SafetensorsTensorView<'m, 'f>, InteropError> {
         let Request {
+            folded,
             leaf,
             shape,
             role,
@@ -175,8 +286,10 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
             for tensor in &manifest.tensors {
                 let slot = match tensor.name.as_bytes().strip_prefix(base) {
                     Some(WEIGHT) => &mut weight,
-                    Some(SCALES) => &mut scale,
-                    Some(BIASES) => &mut bias,
+                    Some(SCALES) if !folded => &mut scale,
+                    Some(BIASES) if !folded => &mut bias,
+                    Some(FOLDED_SCALES) if folded => &mut scale,
+                    Some(FOLDED_BIASES) if folded => &mut bias,
                     _ => continue,
                 };
                 if slot.replace((tensor, file, start)).is_some() {
@@ -233,7 +346,15 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
         let columns = elements / selected;
         let logical = [selected, columns];
         let ordered = match role {
+            // A scalar projection has one physical output row. The graph
+            // may squeeze that singleton without changing the column order.
+            Role::Native | Role::Pointwise if outer == [1] && part.is_none() && axes.len() == 1 => {
+                axes[0] == columns
+            }
             Role::InOut => outer.len() == 1 && inout_view_matches(&logical, &axes),
+            Role::Gathered if !folded && part.is_none() && axes.len() == 3 =>
+                axes.split_last() == Some((&columns, outer))
+                    || (outer == [axes[0], axes[2]] && columns == axes[1]),
             Role::Native | Role::Pointwise | Role::Gathered if part.is_some() => axes == logical,
             _ => axes.split_last() == Some((&columns, outer)),
         };
@@ -315,6 +436,7 @@ pub(super) fn matrix(
         shards: &[],
     };
     let request = Request {
+        folded: false,
         leaf,
         shape: &shape,
         role: Role::Native,
@@ -452,6 +574,21 @@ mod tests {
         assert!(bind(&files[..5], 4).is_err());
         assert!(bind(&files[..], 3).is_err());
         assert!(bind(&files[..], 5).is_err());
+        let mut columns = BindingProfile::default();
+        columns.aliases.push(TensorAlias::Columns {
+            leaf: "joined.weight".into(), from: vec!["b.weight".into(), "a.weight".into()],
+        });
+        let input = |n| Op::Input {
+            dtype: DType::FLOAT32, name: Some("joined.weight".into()),
+            shape: vec![Extent::Static(2), Extent::Static(n)],
+        };
+        let weights = bind_safetensors_shards(&files, &[input(64)], &columns).unwrap();
+        let [(_, packed, codec)] = weights.packed_owned() else { panic!("one column join") };
+        proxima_numeric::decode::decode_blocks(codec, packed, &mut decoded).unwrap();
+        for (group, expected) in decoded.chunks_exact(32).zip([3., 1., 4., 2.]) {
+            assert_eq!(group, [expected; 32]);
+        }
+        assert!(bind_safetensors_shards(&files, &[input(63)], &columns).is_err());
     }
 
     #[test]

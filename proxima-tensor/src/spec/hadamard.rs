@@ -41,6 +41,57 @@ pub struct HadamardFold {
 }
 
 impl HadamardFold {
+    /// Each folded projection owns its sign vector, even at equal widths.
+    pub const SIGN_SUFFIX: &'static str = ".rotation_signs";
+
+    pub(super) fn append_routed(
+        program: &mut Vec<Op>,
+        block: u32,
+        input: NodeId,
+        weight: NodeId,
+        routes: NodeId,
+        slotwise: bool,
+        reuse: Option<&mut Option<(Self, NodeId)>>,
+    ) -> Result<NodeId, TensorError> {
+        let invalid = || TensorError::NotLowerable {
+            node: weight, reason: "expected a named expert stack with whole rotation blocks",
+        };
+        let Some(Op::Input { name: Some(name), shape, dtype }) = program.get_mut(weight.0 as usize)
+            else { return Err(invalid()) };
+        let [_, Extent::Static(width), _] = shape.as_slice() else { return Err(invalid()) };
+        let width = *width;
+        if !block.is_power_of_two() || block > i32::MAX as u32 || width == 0 || !width.is_multiple_of(block) {
+            return Err(invalid());
+        }
+        // The leaf is a packed byte buffer. The bound codec supplies its element layout.
+        *dtype = DType::UINT8;
+        shape.swap(1, 2);
+        if let Some(Some((fold, rotated))) = reuse.as_deref() {
+            return Ok(fold.project_routed(program, *rotated, weight, routes, slotwise));
+        }
+        let signs = alloc::format!("{name}{}", Self::SIGN_SUFFIX);
+        let first = program.len();
+        let fold = Self::declare(program, block, width, width, 1, false, &[]);
+        let sign_node = fold.signs[0].1;
+        for (i, op) in program[first..].iter_mut().enumerate() {
+            if let Op::Input { name: Some(key), .. } = op {
+                if first + i == sign_node.0 as usize {
+                    key.clear();
+                    key.push_str(&signs);
+                } else {
+                    key.push('@');
+                    key.push_str(&signs);
+                }
+            }
+        }
+        let rotated = fold.rotate_flat(program, input, width, if slotwise { "sk" } else { "s" })?;
+        let result = fold.project_routed(program, rotated, weight, routes, slotwise);
+        if let Some(slot) = reuse {
+            *slot = Some((fold, rotated));
+        }
+        Ok(result)
+    }
+
     /// Declares the rotation leaves and one sign leaf per distinct projection input width: the
     /// embedding width, the feed-forward width, and the `extra_widths` of the recurrence and
     /// attention outputs.

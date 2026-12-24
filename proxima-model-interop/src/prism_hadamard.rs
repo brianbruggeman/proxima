@@ -130,7 +130,7 @@ impl PrismHadamard {
 }
 
 /// The normalized Sylvester-Walsh matrix of `size`: entry `(-1)^popcount(row & column) / sqrt(size)`.
-fn sylvester(size: usize) -> Vec<f32> {
+pub(crate) fn sylvester(size: usize) -> Vec<f32> {
     let scale = 1.0 / (size as f32).sqrt();
     (0..size)
         .flat_map(|row| {

@@ -201,6 +201,7 @@ pub use expert_slab::{
 };
 #[cfg(feature = "std")]
 pub use generate::{
+    DirectoryLayout,
     AsyncTokenProducer, CachePath, CacheReport, ColdTier, DecodeMetrics, EvictionRule, LoadedModel,
     LoadWarm, MissReason, Phase, PrefixState, PrewarmReport, PrewarmSkip, SpeculativeDecodeStats,
     SpeculativeTypeStats, TokenEvent,

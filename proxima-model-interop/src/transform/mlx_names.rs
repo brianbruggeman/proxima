@@ -150,7 +150,7 @@ fn alias_source(
             hf: format!("{prefix}{from}"),
             slice: Some((*part, *of)),
         }),
-        TensorAlias::Join { .. } | TensorAlias::UnitOffset { .. }
+        TensorAlias::Join { .. } | TensorAlias::Columns { .. } | TensorAlias::UnitOffset { .. }
         | TensorAlias::NegativeExp { .. } => None,
     }
 }

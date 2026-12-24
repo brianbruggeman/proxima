@@ -646,7 +646,8 @@ fn resolve<'directory>(
     binding
         .aliases_for(leaf)
         .find_map(|(alias, prefix)| match alias {
-            TensorAlias::UnitOffset { .. } | TensorAlias::NegativeExp { .. } => None,
+            TensorAlias::UnitOffset { .. } | TensorAlias::NegativeExp { .. }
+            | TensorAlias::Columns { .. } => None,
             TensorAlias::Rename { from, .. } => directory
                 .get(format!("{prefix}{from}").as_str())
                 .map(|tensor| Source::Direct(tensor)),
