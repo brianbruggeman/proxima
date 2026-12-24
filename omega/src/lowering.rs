@@ -886,20 +886,29 @@ fn packed_row_k_split(
     whole_bytes.then_some((split, executes.packed_rows_ksplit?))
 }
 
-// Long, narrow projections expose too few independent outputs. Only split
-// byte runs already admitted for a complete activation tile and tree sum.
+// Long, narrow projections expose too few independent outputs. Split
+// admitted lane runs only when the reduction permits a tree sum.
 fn multi_run_split(op: &BoundOp, executes: &Executes) -> Option<u32> {
     const SWEEPS_PER_GROUP: u64 = 8;
     let block = op.packed_row_block.as_ref()?;
     let wave = u64::from(executes.wave_width?);
-    let run = u64::from(op.packed_row_lane_run_bytes?);
-    if op.packed_row_body != Some(proxima_tensor::PackedRowBody::FlatByteRun)
-        || !op.reduce_folds_as_tree
-        || packed_row_block_token_total(block, &op.extents) <= 1
-        || op.packed_row_simdgroup_rows.is_none()
-    {
+    if !op.reduce_folds_as_tree || op.packed_row_simdgroup_rows.is_none() {
         return None;
     }
+    // Count logical elements per lane. Packed affine runs can span a
+    // fractional number of bytes per code, for both decode and verification.
+    let run = match op.packed_row_body? {
+        proxima_tensor::PackedRowBody::Planes => {
+            let plan = proxima_numeric::run_plan::AffineRun::derive(block.codec, |_| true)?;
+            plan.shifts.len() as u64
+        }
+        proxima_tensor::PackedRowBody::FlatByteRun
+            if packed_row_block_token_total(block, &op.extents) > 1 =>
+        {
+            u64::from(op.packed_row_lane_run_bytes?)
+        }
+        _ => return None,
+    };
     let features = block.feature_axes.iter().try_fold(1_u64, |count, &axis| {
         count.checked_mul(op.extents[axis as usize])
     })?;

@@ -24,14 +24,15 @@ use proxima_tensor::{
 #[test]
 fn affine_runs_match_integer_dot_on_device() {
     for tokens in [1, 3] {
-        affine_product(tokens);
+        affine_product::<1536, 256>(tokens);
+        temp_env::with_var("PROXIMA_PACKED_K_SPLIT", Some("8"), || {
+            affine_product::<4096, 128>(tokens);
+        });
     }
 }
 
-fn affine_product(tokens: usize) {
+fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
     use proxima_numeric::{block_layout::BlockLayout, float_layout::FloatLayout};
-    const K: usize = 1536;
-    const ROWS: usize = 256;
     const GROUP: usize = 128;
     let (program, sum) = projection_program(K as u32, ROWS as u32, tokens as u32);
     let activation: Vec<_> = (0..K * tokens).map(|i| (i % 7) as f32 - 3.).collect();
@@ -54,6 +55,9 @@ fn affine_product(tokens: usize) {
             _ => unreachable!(),
         };
         assert!(kernel.source.contains(run), "{bits}-bit run missing");
+        if K == 4096 {
+            assert!(kernel.source.contains("long(sgitg)"), "unsplit {bits}-bit, {tokens} rows");
+        }
         assert_eq!(kernel.source.contains("sumf[s][q] += dot"), tokens > 1);
         let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
         assert!(!strict.source.contains(run), "strict fold reordered");
