@@ -59,11 +59,33 @@ pub(super) fn push_affine_runs(
     let step = u32::from(run.unit.bytes) * run.unit.count;
     let bound = packed_row_reduction_bound_token(metal);
     let first = if k_split > 1 { "sgitg" } else { "0u" };
-    // One complete run per lane, with group-aligned bases.
-    source.push_str(&format!(
-        "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n",
-        SIMD_WIDTH as usize * k_split * run.shifts.len(),
-    ));
+    let exact = metal.reduction_literal.filter(|_| tokens.is_none()).and_then(|k| {
+        proxima_numeric::run_plan::AffineSweep::derive(
+            codec, k, SIMD_WIDTH.try_into().ok()?, run.shifts.len().try_into().ok()?,
+            k_split.try_into().ok()?,
+        )
+    });
+    // Keep the checkpoint address wide. When each wave consumes complete
+    // blocks, the header and payload offsets are invariant across passes.
+    if let Some(sweep) = exact {
+        source.push_str(&format!(
+            "device const uchar *planes[{rows}];\n\
+             for (uint q = 0; q < {rows}u; ++q) {{\n\
+                planes[q] = {base} + (weight_base[q] / {group}L + (lane * 4u) / {group}u) * {bytes}L;\n\
+             }}\n\
+             uint code_offset = ((lane * 4u) % {group}u) / 4u * {step}u;\n\
+             for (uint pass = 0; pass < {}u; ++pass) {{\n\
+                uint wave = {first} + pass * {k_split}u;\n\
+                uint r = lane * 4u + wave * {}u;\n\
+                uint offset = wave * {}u;\n",
+            sweep.passes, sweep.elements, sweep.bytes,
+        ));
+    } else {
+        source.push_str(&format!(
+            "    for (long r = (long({first}) * {SIMD_WIDTH} + lane) * 4L; r < {bound}; r += {}L) {{\n",
+            SIMD_WIDTH as usize * k_split * run.shifts.len(),
+        ));
+    }
     // Routed rows have different weight bases. Keep the activation outside
     // the feature loop and apply the expert offset in logical elements.
     let offset = if let Some(cap) = tokens.filter(|_| routed) {
@@ -75,11 +97,18 @@ pub(super) fn push_affine_runs(
     } else {
         ""
     };
-    source.push_str(&format!(
-        "for (uint q = 0; q < {rows}u; ++q) {{\n\
-         device const uchar *blk = {base} + ((weight_base[q] + {offset}r) / {group}L) * {bytes}L;\n\
-         {AFFINE_RUN_MARKER}{payload}u + ((r % {group}L) / 4L) * {step}L;\n",
-    ));
+    source.push_str(&format!("for (uint q = 0; q < {rows}u; ++q) {{\n"));
+    if exact.is_some() {
+        source.push_str(&format!(
+            "device const uchar *blk = planes[q] + offset;\n\
+             {AFFINE_RUN_MARKER}{payload}u + code_offset;\n"
+        ));
+    } else {
+        source.push_str(&format!(
+            "device const uchar *blk = {base} + ((weight_base[q] + {offset}r) / {group}L) * {bytes}L;\n\
+             {AFFINE_RUN_MARKER}{payload}u + ((r % {group}L) / 4L) * {step}L;\n"
+        ));
+    }
     if paired_header {
         source.push_str("float2 header = as_type<float2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
     }

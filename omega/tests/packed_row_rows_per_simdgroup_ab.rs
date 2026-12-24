@@ -56,7 +56,8 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         };
         assert!(kernel.source.contains(run), "{bits}-bit run missing");
         if K == 4096 {
-            assert!(kernel.source.contains("long(sgitg)"), "unsplit {bits}-bit, {tokens} rows");
+            assert!(kernel.source.contains("long(sgitg)") || kernel.source.contains("wave = sgitg +"),
+                "unsplit {bits}-bit, {tokens} rows");
         }
         assert_eq!(kernel.source.contains("sumf[s][q] += dot"), tokens > 1);
         let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
