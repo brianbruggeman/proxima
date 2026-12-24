@@ -198,20 +198,20 @@ impl<'a, 'f> RowJoin<'a, 'f> {
                 leaf: self.leaf.into(), feature: "explicit recode of joined groups".into(),
             });
         }
-        let mut packed = Vec::with_capacity(self.bytes);
-        for row in 0..self.stripes {
-            for (codes, groups) in &self.parts {
-                let count = groups.scales.len() / groups.width / self.stripes;
-                for index in row * count..(row + 1) * count {
-                    for plane in groups.block_parts(codes, index) {
-                        packed.extend_from_slice(plane);
+        let packed = crate::weight_store::PackedBytes::build(self.bytes, |packed| {
+            for row in 0..self.stripes {
+                for (codes, groups) in &self.parts {
+                    let count = groups.scales.len() / groups.width / self.stripes;
+                    for index in row * count..(row + 1) * count {
+                        for plane in groups.block_parts(codes, index) {
+                            packed.extend_from_slice(plane);
+                        }
                     }
                 }
             }
-        }
-        debug_assert_eq!(packed.len(), self.bytes);
+        });
         weights.resident_bytes += packed.len();
-        weights.packed_owned.push((self.leaf.into(), packed.into(), Codec::Block(self.layout)));
+        weights.packed_owned.push((self.leaf.into(), packed, Codec::Block(self.layout)));
         Ok(())
     }
 }
@@ -547,32 +547,37 @@ impl Groups<'_> {
                 return Ok(());
             }
         }
-        let mut packed = Vec::with_capacity(store.as_ref().map_or(len, |(_, _, cap)| *cap));
-        let mut append = |index: usize| {
-            for bytes in self.block_parts(view.bytes, index) {
-                packed.extend_from_slice(bytes);
-            }
-        };
-        if let Some(dim) = interleave {
-            let per_row = count / rows;
-            for head in (0..rows).step_by(dim) {
-                for pair in 0..dim / 2 {
-                    for row in [head + pair, head + pair + dim / 2] {
-                        (row * per_row..(row + 1) * per_row).for_each(&mut append);
+        let fill = |packed: &mut Vec<u8>| {
+            let mut append = |index: usize| {
+                for bytes in self.block_parts(view.bytes, index) {
+                    packed.extend_from_slice(bytes);
+                }
+            };
+            if let Some(dim) = interleave {
+                let per_row = count / rows;
+                for head in (0..rows).step_by(dim) {
+                    for pair in 0..dim / 2 {
+                        for row in [head + pair, head + pair + dim / 2] {
+                            (row * per_row..(row + 1) * per_row).for_each(&mut append);
+                        }
                     }
                 }
+            } else if self.width == size_of::<u16>() {
+                self.append_ordered::<{ size_of::<u16>() }>(view.bytes, packed);
+            } else if self.width == size_of::<u32>() {
+                self.append_ordered::<{ size_of::<u32>() }>(view.bytes, packed);
+            } else {
+                (0..count).for_each(append);
             }
-        } else if self.width == size_of::<u16>() {
-            self.append_ordered::<{ size_of::<u16>() }>(view.bytes, &mut packed);
-        } else if self.width == size_of::<u32>() {
-            self.append_ordered::<{ size_of::<u32>() }>(view.bytes, &mut packed);
-        } else {
-            (0..count).for_each(append);
-        }
-        weights.resident_bytes += packed.len();
+        };
+        weights.resident_bytes += len;
         let packed = match store {
-            Some((store, key, _)) => store.publish(key, packed),
-            None => packed.into(),
+            Some((store, key, capacity)) => {
+                let mut packed = Vec::with_capacity(capacity);
+                fill(&mut packed);
+                store.publish(key, packed)
+            }
+            None => crate::weight_store::PackedBytes::build(len, fill),
         };
         weights
             .packed_owned

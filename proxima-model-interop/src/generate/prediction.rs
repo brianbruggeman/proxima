@@ -574,6 +574,15 @@ fn replay_completion(same_cache: bool) {
         .filter(|(_, payload, _)| payload.is_mapped())
         .fold((0usize, 0usize), |(n, bytes), (_, payload, _)| (n + 1, bytes + payload.len()));
     eprintln!("mapped packed weights entries={entries} bytes={bytes}");
+    let alignment = crate::weight_store::device_alignment();
+    let (whole, aligned) = model.weights.packed_owned().iter()
+        .map(|(_, payload, _)| payload.as_slice())
+        .filter(|payload| payload.len().is_multiple_of(alignment))
+        .fold((0usize, 0usize), |(whole, aligned), payload| {
+            let direct = payload.as_ptr().align_offset(alignment) == 0;
+            (whole + payload.len(), aligned + if direct { payload.len() } else { 0 })
+        });
+    eprintln!("packed weight alignment={alignment} whole_bytes={whole} aligned_bytes={aligned}");
     let mut completion = completion;
     if same_cache {
         let (reference, _, _) = model

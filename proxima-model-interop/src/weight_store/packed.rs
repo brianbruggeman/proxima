@@ -13,22 +13,40 @@ const MAP_SETTING: &str = "PROXIMA_SERVING_MAP_AFFINE_WEIGHTS";
 pub struct PackedBytes(Storage);
 
 enum Storage {
-    Owned(Vec<u8>),
+    Owned { storage: Vec<u8>, start: usize },
     Mapped(memmap2::Mmap),
 }
 
 impl From<Vec<u8>> for PackedBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(Storage::Owned(bytes))
+        Self(Storage::Owned { storage: bytes, start: 0 })
     }
 }
 
 impl PackedBytes {
+    /// Stream directly into a device-aligned view of one allocation. Only
+    /// whole pages can use the backend's direct binding. Keep all other
+    /// payloads compact and never expose padding as extra codec blocks.
+    pub(crate) fn build(len: usize, fill: impl FnOnce(&mut Vec<u8>)) -> Self {
+        Self::build_aligned(len, device_alignment(), fill)
+    }
+
+    fn build_aligned(len: usize, alignment: usize, fill: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let direct = alignment > 1 && len != 0 && len.is_multiple_of(alignment);
+        let slack = if direct { alignment - 1 } else { 0 };
+        let mut storage = Vec::<u8>::with_capacity(len + slack);
+        let start = if direct { storage.as_ptr().align_offset(alignment) } else { 0 };
+        storage.resize(start, 0);
+        fill(&mut storage);
+        assert_eq!(storage.len(), start + len);
+        Self(Storage::Owned { storage, start })
+    }
+
     /// The payload, excluding cache metadata.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
-            Storage::Owned(bytes) => bytes,
+            Storage::Owned { storage, start } => &storage[*start..],
             Storage::Mapped(bytes) => &bytes[..bytes.len() - TRAILER],
         }
     }
@@ -151,6 +169,23 @@ impl Pipe for PackedStore {
 mod tests {
     use super::*;
     use proxima_primitives::driver::block_on;
+
+    #[test]
+    fn aligned_stream_exposes_only_complete_payload() {
+        const ALIGN: usize = 4096;
+        for len in [0, ALIGN - 1, ALIGN, 3 * ALIGN] {
+            let mut first = core::ptr::null();
+            let packed = PackedBytes::build_aligned(len, ALIGN, |out| {
+                first = out.as_ptr().wrapping_add(out.len());
+                out.extend((0..len).map(|i| i as u8));
+            });
+            assert_eq!(first, packed.as_ptr());
+            assert!(packed.iter().copied().eq((0..len).map(|i| i as u8)));
+            if len >= ALIGN {
+                assert_eq!(packed.as_ptr().align_offset(ALIGN), 0);
+            }
+        }
+    }
 
     #[test]
     fn mapped_payload_survives_replacement_and_rejects_damage() -> std::io::Result<()> {
