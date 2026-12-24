@@ -437,6 +437,15 @@ pub fn qwen35_partial_rotary_forward_fixture_with_group(
     cached_len: u64,
     group: u32,
 ) -> RealForwardFixture {
+    partial_rotary_fixture::<256, 64>(new_count, cached_extent, cached_len, group)
+}
+
+pub fn partial_rotary_fixture<const ATTN_HEAD_DIM: u32, const ROTARY_DIM: u32>(
+    new_count: u64,
+    cached_extent: u64,
+    cached_len: u64,
+    group: u32,
+) -> RealForwardFixture {
     use proxima_tensor::spec::{
         append_gated_attention_only_with_taps, causal_mask, input_leaf, count_constant, scalar_constant,
     };
@@ -444,10 +453,8 @@ pub fn qwen35_partial_rotary_forward_fixture_with_group(
     use proxima_numeric::{DType};
 
     const KV_HEADS: u32 = 2;
-    const ATTN_HEAD_DIM: u32 = 256;
-    const ROTARY_DIM: u32 = 64;
-    const PASS_DIM: u32 = ATTN_HEAD_DIM - ROTARY_DIM;
-    const PAIR_DIM: u32 = ROTARY_DIM / 2;
+    let pass_dim = ATTN_HEAD_DIM - ROTARY_DIM;
+    let pair_dim = ROTARY_DIM / 2;
     // `proxima_tensor::bind`'s own private fixture uses embedding width 1 --
     // valid on CPU, but `attn_norm`'s RMSNorm reduce then folds over a
     // length of 1, below `omega::sized::COOPERATIVE_REDUCE_MIN_LEN`, and a
@@ -475,7 +482,7 @@ pub fn qwen35_partial_rotary_forward_fixture_with_group(
     let ones = scalar_constant(&mut program, 1.0);
     let inv_sqrt_attn_head_dim = scalar_constant(&mut program, 1.0 / (ATTN_HEAD_DIM as f32).sqrt());
     let inv_attn_head_dim = count_constant(&mut program, ATTN_HEAD_DIM);
-    let rotary_shape = vec![Extent::Symbolic(0), Extent::Static(PAIR_DIM)];
+    let rotary_shape = vec![Extent::Symbolic(0), Extent::Static(pair_dim)];
     let cos_new = input_leaf(&mut program, DType::FLOAT32, rotary_shape.clone(), "cos");
     let sin_new = input_leaf(&mut program, DType::FLOAT32, rotary_shape, "sin");
     let group_ones = proxima_tensor::append(
@@ -534,12 +541,12 @@ pub fn qwen35_partial_rotary_forward_fixture_with_group(
     let cache_rotary_shape = vec![
         Extent::Symbolic(1),
         Extent::Static(KV_HEADS),
-        Extent::Static(PAIR_DIM),
+        Extent::Static(pair_dim),
     ];
     let cache_pass_shape = vec![
         Extent::Symbolic(1),
         Extent::Static(KV_HEADS),
-        Extent::Static(PASS_DIM),
+        Extent::Static(pass_dim),
     ];
     let cache_v_shape = vec![
         Extent::Symbolic(1),

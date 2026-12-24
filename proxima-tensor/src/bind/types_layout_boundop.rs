@@ -218,8 +218,9 @@ impl MoeWeighting {
 }
 
 /// Whether a two-range cached-attention op has the shape the Metal decode split form serves, apart
-/// from the policy and the row-count knob: one new key per query row, a head `partial_rotary_fits`
-/// admits, whole float4 pairs per plane, the kernel guarding each lane's slot. `omega`'s `decode_split_shape` and the recognizer's sink acceptance
+/// from the policy and the row-count knob. Each half of the rotary section
+/// needs whole vectors. Only row-tiled attention needs whole matrix fragments.
+/// `omega`'s `decode_split_shape` and the recognizer's sink acceptance
 /// both ask this one question, so a sink op is never bound where no kernel draws it.
 #[must_use]
 pub const fn decode_split_shape_fits(
@@ -228,7 +229,14 @@ pub const fn decode_split_shape_fits(
     rotary_dim: u64,
     head_dim: u64,
 ) -> bool {
-    query_rows == new_key_rows && partial_rotary_fits(rotary_dim, head_dim)
+    const VECTOR_WIDTH: u64 = 4;
+    const ROTARY_PLANES: u64 = 2;
+    const HEAD_ALIGNMENT: u64 = 16;
+    query_rows == new_key_rows
+        && rotary_dim > 0
+        && rotary_dim <= head_dim
+        && rotary_dim.is_multiple_of(ROTARY_PLANES * VECTOR_WIDTH)
+        && head_dim.is_multiple_of(HEAD_ALIGNMENT)
 }
 
 /// One tensor op with its addressing resolved: which buffers to read, at

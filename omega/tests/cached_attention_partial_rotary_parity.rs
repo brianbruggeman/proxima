@@ -28,7 +28,7 @@ use proxima_tensor::{BoundOpKind, bind};
 mod support;
 use support::{
     as_named_blocks, evaluate_gpu_oracle, production_numeric_policy,
-    qwen35_partial_rotary_forward_fixture, qwen35_partial_rotary_forward_fixture_with_group,
+    qwen35_partial_rotary_forward_fixture, partial_rotary_fixture,
 };
 
 /// Shared body: binds the fixture, asserts the fusion actually carries the
@@ -157,9 +157,21 @@ fn form_matches(form: Option<CachedAttentionForm>, expected: Form) -> bool {
 /// new rows over a cache of `cached_extent` rows of which `cached_len` are live, asserts the lowered fused op takes
 /// `expected`, then compares Metal against the CPU oracle over every root and reports the worst absolute error.
 fn assert_form_and_parity(rows: u64, group: u32, cached_extent: u64, cached_len: u64, expected: Form) {
+    check_shape::<256, 64>(rows, group, cached_extent, cached_len, expected);
+}
+
+#[test]
+fn split_decode_handles_odd_vector_counts_in_each_rotary_plane() {
+    check_shape::<16, 8>(3, 2, 32, 29, Form::DecodeSplit);
+    check_shape::<64, 24>(1, 4, 40, 37, Form::DecodeSplit);
+}
+
+fn check_shape<const HEAD: u32, const ROTARY: u32>(
+    rows: u64, group: u32, cached_extent: u64, cached_len: u64, expected: Form,
+) {
     let policy = production_numeric_policy();
     let (program, symbols, roots, owned) =
-        qwen35_partial_rotary_forward_fixture_with_group(rows, cached_extent, cached_len, group);
+        partial_rotary_fixture::<HEAD, ROTARY>(rows, cached_extent, cached_len, group);
     let named = as_named_blocks(&owned);
     let cell = format!("rows={rows} group={group} extent={cached_extent} live={cached_len}");
 
