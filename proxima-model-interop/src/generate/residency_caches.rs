@@ -2017,28 +2017,18 @@ impl KvPadScratch {
                 });
             }
             self.read_packed[index] = flags[index];
-            let previous = core::mem::take(&mut self.decoded[index]);
             if flags[index] {
+                self.decoded[index] = 0;
                 self.packed[index].grow_zeroed(len)?;
                 self.packed[index].overwrite_from(0, plane, 0, found)?;
             } else {
                 if self.wide[index].len() < len {
                     self.wide[index].resize(len, 0.0);
                 }
-                // A ring can rotate even at constant length. Linear caches
-                // only append between steps, after speculative rollback.
-                let linear = source.ring.is_none();
-                let start = if linear && previous <= found {
-                    previous
-                } else {
-                    0
-                };
-                if start < found {
-                    plane.decode_range(start, &mut self.wide[index][start..found])?;
-                }
-                if linear {
-                    self.decoded[index] = found;
-                }
+                // A ring can rotate even at constant length.
+                let decoded = &mut self.decoded[index];
+                let prefix = source.ring.is_none().then_some(decoded);
+                decode_appended(plane, &mut self.wide[index][..found], prefix)?;
             }
         }
         #[cfg(feature = "instrument")]
@@ -2129,6 +2119,27 @@ impl KvPadShape {
     }
 }
 
+/// Only the prefix committed before the previous step is reusable.
+/// A rotating cache supplies no cursor. A rewind invalidates the cursor.
+fn decode_appended(
+    source: &PackedRows,
+    live: &mut [f32],
+    cursor: Option<&mut usize>,
+) -> Result<(), InteropError> {
+    let start = cursor
+        .as_deref()
+        .copied()
+        .filter(|&n| n <= live.len())
+        .unwrap_or(0);
+    if start < live.len() {
+        source.decode_range(start, &mut live[start..])?;
+    }
+    if let Some(decoded) = cursor {
+        *decoded = live.len();
+    }
+    Ok(())
+}
+
 /// Copies `source` into `dest`'s own leading rows -- the shared bounds
 /// check every [`KvPadScratch::fill`]/[`DenseAttentionPadScratch::fill`]
 /// leaf copy needs: `dest` was just resized to (at least) `shape`'s own
@@ -2142,9 +2153,10 @@ impl KvPadShape {
 ///
 /// [`InteropError::CacheScratchShapeMismatch`] when `source.len() >
 /// dest.len()`.
-pub(super) fn copy_into_padded(
+fn copy_into_padded(
     dest: &mut [f32],
     source: &PackedRows,
+    decoded: &mut usize,
     layer: usize,
     leaf: &'static str,
 ) -> Result<(), InteropError> {
@@ -2158,8 +2170,7 @@ pub(super) fn copy_into_padded(
             found,
         });
     }
-    source.decode_range(0, &mut dest[..found])?;
-    Ok(())
+    decode_appended(source, &mut dest[..found], Some(decoded))
 }
 
 /// [`LayerCache`]'s 4-wide counterpart for a
@@ -2254,15 +2265,46 @@ impl DenseAttentionPadShape {
 /// is actually that many rows long, zero-padded past the real
 /// `cached_len`.
 pub(super) struct DenseAttentionPadScratch {
+    decoded: [usize; 4],
     pub(super) k_first: Vec<f32>,
     pub(super) k_second: Vec<f32>,
     pub(super) k_pass: Vec<f32>,
     pub(super) v: Vec<f32>,
 }
 
+#[test]
+fn kv_pad_dense_reuses_only_committed_rows_and_checks_current_bound() {
+    let mut cache = DenseAttentionCache::test_new();
+    let mut scratch = DenseAttentionPadScratch::new();
+    let mut shape = DenseAttentionPadShape {
+        bound_extent: 4,
+        even_odd_row: 1,
+        pass_row: 0,
+        v_row: 2,
+    };
+    cache.append(&[1.], &[2.], &[], &[3., 4.]).unwrap();
+    scratch.fill(&cache, &shape, 0).unwrap();
+    assert_eq!(scratch.decoded, [1, 1, 0, 2]);
+    cache.append(&[5., 9.], &[6., 9.], &[], &[7., 8., 9., 9.]).unwrap();
+    cache.k_first.truncate(2).unwrap();
+    cache.k_second.truncate(2).unwrap();
+    cache.v.truncate(4).unwrap();
+    scratch.fill(&cache, &shape, 0).unwrap();
+    assert_eq!(scratch.decoded, [2, 2, 0, 4]);
+    assert_eq!(&scratch.k_first[..2], &[1., 5.]);
+    assert_eq!(&scratch.k_second[..2], &[2., 6.]);
+    assert_eq!(&scratch.v[..4], &[3., 4., 7., 8.]);
+    shape.bound_extent = 1;
+    assert!(matches!(
+        scratch.fill(&cache, &shape, 0),
+        Err(InteropError::CacheScratchShapeMismatch { expected: 1, found: 2, .. })
+    ));
+}
+
 impl DenseAttentionPadScratch {
     pub(super) fn new() -> Self {
         Self {
+            decoded: [0; 4],
             k_first: Vec::new(),
             k_second: Vec::new(),
             k_pass: Vec::new(),
@@ -2305,10 +2347,11 @@ impl DenseAttentionPadScratch {
         if self.v.len() < v_len {
             self.v.resize(v_len, 0.0);
         }
-        copy_into_padded(&mut self.k_first, &source.k_first, layer, "k_first")?;
-        copy_into_padded(&mut self.k_second, &source.k_second, layer, "k_second")?;
-        copy_into_padded(&mut self.k_pass, &source.k_pass, layer, "k_pass")?;
-        copy_into_padded(&mut self.v, &source.v, layer, "v")?;
+        let [first, second, pass, value] = &mut self.decoded;
+        copy_into_padded(&mut self.k_first[..even_odd_len], &source.k_first, first, layer, "k_first")?;
+        copy_into_padded(&mut self.k_second[..even_odd_len], &source.k_second, second, layer, "k_second")?;
+        copy_into_padded(&mut self.k_pass[..pass_len], &source.k_pass, pass, layer, "k_pass")?;
+        copy_into_padded(&mut self.v[..v_len], &source.v, value, layer, "v")?;
         Ok(())
     }
 
@@ -3254,6 +3297,8 @@ pub(super) fn push_kv_named_blocks<'call>(
             ) => {
                 let shape = KvPadShape::for_cache(cache, kv_bound_extent, *even_odd_row, *v_row);
                 if device_resident.get(layer).copied().unwrap_or(false) {
+                    // A later host read can follow a full device writeback.
+                    kv_pad_scratch[layer].decoded.fill(0);
                     continue;
                 }
                 kv_pad_scratch[layer].fill(
@@ -3279,6 +3324,7 @@ pub(super) fn push_kv_named_blocks<'call>(
                     v_row: *v_row,
                 };
                 if device_resident.get(layer).copied().unwrap_or(false) {
+                    dense_attention_pad_scratch[layer].decoded.fill(0);
                     continue;
                 }
                 dense_attention_pad_scratch[layer].fill(cache, &shape, layer)?;
