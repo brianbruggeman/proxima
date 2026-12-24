@@ -1997,6 +1997,22 @@ pub(crate) fn shared_route_axes(op: &BoundOp) -> Option<&[u16]> {
     Some(output_axes)
 }
 
+/// Physical distance between adjacent features within one proven route.
+/// A partial block changes phase, so it cannot use pointer increments.
+pub(crate) fn routed_row_bytes(op: &BoundOp) -> Option<u64> {
+    let &feature = shared_route_axes(op)?.last()?;
+    let block = op.packed_row_block.as_ref()?;
+    let layout = block.codec.block_layout_ref()?;
+    let width = u64::from(layout.elements);
+    let stride = u64::try_from(op.operands()[block.weight].1.stride(feature)).ok()?;
+    if stride == 0 || width == 0 || !stride.is_multiple_of(width) {
+        return None;
+    }
+    let bytes = (stride / width).checked_mul(u64::from(layout.block_bytes))?;
+    bytes.checked_mul(u64::from(op.packed_row_simdgroup_rows?))?;
+    Some(bytes)
+}
+
 /// Order complete feature tiles across routes before moving to the next
 /// feature range. The offsets themselves stay in the original address space.
 pub(crate) fn routed_feature_tile(op: &BoundOp) -> Option<(u32, u32, u32)> {
@@ -2016,14 +2032,7 @@ pub(crate) fn routed_feature_tile(op: &BoundOp) -> Option<(u32, u32, u32)> {
         return None;
     }
     u32::try_from(routes.checked_mul(features)?).ok()?;
-    let block = op.packed_row_block.as_ref()?;
-    let layout = block.codec.block_layout()?;
-    let width = u64::from(layout.elements);
-    let stride = u64::try_from(op.operands()[block.weight].1.stride(feature)).ok()?;
-    if width == 0 || !stride.is_multiple_of(width) {
-        return None;
-    }
-    let bytes = (stride / width).checked_mul(u64::from(layout.block_bytes))?;
+    let bytes = routed_row_bytes(op)?;
     let limit = SWEEP_BYTES.checked_div(routes.checked_mul(bytes)?)?;
     if rows > limit || features <= limit {
         return None;

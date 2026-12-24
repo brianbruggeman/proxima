@@ -943,6 +943,12 @@ fn shared_route_sweeps_cover_the_rectangle_once() {
         assert_eq!(plan.is_some(), matches!(positions, 2 | 3), "{positions}x{selected}");
         let source = emit(&packed, policy).expect("projection").source;
         assert_eq!(source.contains("uint route_tile ="), plan.is_some());
+        if plan.is_some() {
+            // Each 2048-element row holds eight 144-byte blocks.
+            assert_eq!(crate::lowering::routed_row_bytes(&packed), Some(1152));
+            assert!(source.contains("blk_ptr[1] = blk_ptr[0] + 1UL * 1152UL"));
+            assert!(!source.contains("(int)weight_base"));
+        }
         let Some((routes, features, tile)) = plan else { continue };
         let rows = packed.packed_row_simdgroup_rows.expect("rows");
         assert_eq!(routes, positions * selected);

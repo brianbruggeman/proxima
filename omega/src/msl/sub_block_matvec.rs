@@ -52,6 +52,8 @@ pub(super) struct SubBlockMatvecGeometry {
     /// How wide one read of the element codes is: ggml's Q4_K reads `ushort` pairs
     /// (ggml-metal.metal:5152), its Q5_K reads `uchar` (ggml-metal.metal:5289).
     pub code_read: CodeRead,
+    /// Constant pitch only when lowering proved all rows share a source.
+    pub row_bytes: Option<u64>,
 }
 
 /// How a lane number splits into the block it works on and the thread slot within that block.
@@ -114,6 +116,7 @@ impl SubBlockMatvecGeometry {
             threads_per_block: Self::THREADS_PER_BLOCK,
             lane_order: LaneOrder::BlocksHigh,
             code_read: CodeRead::Words,
+            row_bytes: None,
         }
     }
 
@@ -499,11 +502,18 @@ pub(super) fn sub_block_matvec_msl(
     source.push_str(&format!("    int ib_first = (int)ix;\n    int ib_step = {ix_stride};\n"));
     source.push_str(&format!("    long blk_step = (long)ib_step * {block_bytes};\n"));
     source.push_str(&format!("    device const uchar *blk_ptr[{rows}];\n"));
-    source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n"));
-    source.push_str(&format!(
-        "        blk_ptr[q] = in{weight} + ((long)((int)weight_base[q] / {elements}) + (long)ib_first) * {block_bytes};\n"
-    ));
-    source.push_str("    }\n");
+    if let Some(bytes) = geometry.row_bytes {
+        source.push_str(&format!("    blk_ptr[0] = in{weight} + (weight_base[0] / {elements}UL + ix) * {block_bytes}UL;\n"));
+        for q in 1..rows {
+            source.push_str(&format!("    blk_ptr[{q}] = blk_ptr[0] + {q}UL * {bytes}UL;\n"));
+        }
+    } else {
+        source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n"));
+        source.push_str(&format!(
+            "        blk_ptr[q] = in{weight} + (weight_base[q] / {elements}UL + ix) * {block_bytes}UL;\n"
+        ));
+        source.push_str("    }\n");
+    }
     let run_bytes = run as u32 * u32::from(walk.lane.stride_bits) / BYTE_BITS;
     let packed_four = run == 4 && walk.read_lanes == 1;
     let group_bytes = u32::from(walk.group.stride_bits) / BYTE_BITS;
@@ -701,6 +711,8 @@ mod tests {
     #[test]
     fn q4_k_renders_from_its_layout() {
         let source = render(&BlockLayout::Q4_K).expect("q4_k renders");
+        assert!(source.contains("weight_base[q] / 256UL"));
+        assert!(!source.contains("(int)weight_base"));
         assert!(source.contains("0x0f0f") && source.contains("0x3030") && source.contains("(1.0f/256.0f)"), "{source}");
     }
 

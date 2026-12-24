@@ -214,11 +214,14 @@ pub(super) fn push_packed_row_blocked_body(
                     codec: "no block layout",
                 })?;
             let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
-            let geometry = match codec {
+            let mut geometry = match codec {
                 Codec::Q6K => SubBlockMatvecGeometry::decode_signed_scales(rows, simdgroups, lanes),
                 _ if short_walk => SubBlockMatvecGeometry::short_walk(rows, simdgroups, lanes),
                 _ => SubBlockMatvecGeometry::decode(rows, simdgroups, lanes),
             };
+            if !expert_source_mode {
+                geometry.row_bytes = crate::lowering::routed_row_bytes(resolved);
+            }
             let reduction_bound = packed_row_reduction_bound_token(metal);
             let body = sub_block_matvec_msl(
                 &layout,

@@ -2114,6 +2114,9 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
     );
     use core::fmt::Write as _;
     if let Some(axes) = crate::lowering::shared_route_axes(resolved) {
+        if let Some(bytes) = crate::lowering::routed_row_bytes(resolved) {
+            let _ = write!(identity, "_row_bytes{bytes}");
+        }
         if let Some((_, _, tile)) = crate::lowering::routed_feature_tile(resolved) {
             let _ = write!(identity, "_sweep{tile}");
         }
