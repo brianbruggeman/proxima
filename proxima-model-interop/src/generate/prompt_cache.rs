@@ -3871,6 +3871,30 @@ mod tests {
         CacheKey::of(config, false, rope, slack, offset)
     }
 
+    #[test]
+    fn prefill_width_change_preserves_the_original_prefix_for_reuse() {
+        temp_env::with_vars_unset(["PROXIMA_PREFILL_SEQUENTIAL"], || {
+            let key = |prefill_chunk_positions| {
+                let config = ServingConfig {
+                    prefill_one_evaluation: true,
+                    prefill_chunk_positions,
+                    ..ServingConfig::default()
+                };
+                key_under(&config, RopeScaling::None, 0, 0)
+            };
+            let ids = [2, 105, 2364, 107, 9259];
+            let mut cache = PromptCache::new();
+            let mut entry = state_with_ids(&ids[..4]);
+            entry.key = key(22);
+            cache.store(entry, &enabled_config());
+            let mut take = |width| cache.take_best(&ids, &key(width), &shared_widths(), ANY_OVERLAP);
+            let (wrong, report) = take(16);
+            assert!(wrong.is_none());
+            assert_eq!(report.miss, Some(MissReason::ConfigMismatch));
+            assert!(take(22).0.is_some());
+        });
+    }
+
     /// Two requests that differ in one input the rows depend on never share an
     /// entry: the entry stored under the base key is not offered to the
     /// request, which reports `ConfigMismatch` and leaves the entry in place.

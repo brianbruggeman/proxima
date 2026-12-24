@@ -665,14 +665,9 @@ mod top_two_tests {
 
 /// Resolves the `PROXIMA_PREFILL_ONE_EVALUATION`/`PROXIMA_PREFILL_SEQUENTIAL`
 /// escape hatches (`ServingConfig::prefill_one_evaluation`'s own doc) into
-/// the one presence-based override
-/// [`LoadedModel::run_decode_loop_observed_seeded`]'s prefill batch loop
-/// consumes -- read exactly once, at that driver's own entry, rather than
-/// inline at each of the two read sites. Presence, not a parsed value, is
-/// what both env vars mean (`generate/tests_all.rs`'s `set_var(.., "1")`-
-/// around-body tests rely on this), unchanged from the two inline
-/// `std::env::var_os` calls this replaces.
-fn prefill_one_evaluation_requested(serving_config: &ServingConfig) -> bool {
+/// the same effective mode for prompt-cache lookup and prefill execution.
+/// Both overrides use presence, with sequential execution taking precedence.
+pub(super) fn prefill_one_evaluation_requested(serving_config: &ServingConfig) -> bool {
     (serving_config.prefill_one_evaluation
         || std::env::var_os("PROXIMA_PREFILL_ONE_EVALUATION").is_some())
         && std::env::var_os("PROXIMA_PREFILL_SEQUENTIAL").is_none()

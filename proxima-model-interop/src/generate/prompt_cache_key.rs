@@ -45,6 +45,9 @@ pub(super) struct CacheKey {
     pub(super) gpu_route: bool,
     /// Which bind-time rewrites fire and how kernels reduce.
     pub(super) numeric_policy: NumericPolicy,
+    /// Width-specific reductions can round differently. None means sequential
+    /// execution and Some(0) means a single evaluation of the whole suffix.
+    prefill_width: Option<usize>,
     /// Configured Omega fusion permission; fused and unfused plans round differently.
     #[cfg(feature = "gpu")]
     pub(super) omega_fusion: Option<bool>,
@@ -133,12 +136,11 @@ impl CacheKey {
             kv_cache_value_quant,
             // admission rejects true
             flash_attention: _,
-            // chunk widths: a resume already starts its prefill at an
-            // arbitrary lcp, so the chunk boundaries vary within one config
             batch_size: _,
             ubatch_size: _,
+            // Resolve the mode with the decode driver's environment overrides.
             prefill_one_evaluation: _,
-            prefill_chunk_positions: _,
+            prefill_chunk_positions,
             // admission admits 0 and ALL; the engine actually selected is
             // `uses_gpu`
             gpu_layers: _,
@@ -245,6 +247,8 @@ impl CacheKey {
             rope_scaling,
             gpu_route: uses_gpu,
             numeric_policy,
+            prefill_width: super::decode::prefill_one_evaluation_requested(config)
+                .then_some(prefill_chunk_positions),
             #[cfg(feature = "gpu")]
             omega_fusion: omega_runtime.map(|config| config.allow_fusion),
             #[cfg(feature = "gpu")]
@@ -289,6 +293,27 @@ mod tests {
     use super::*;
     use crate::serving::PrefillConfig;
     use crate::serving_grammar::AssembleStep;
+
+    #[test]
+    fn cache_key_distinguishes_prefill_widths_only_when_active() {
+        let key = |prefill_one_evaluation, prefill_chunk_positions| {
+            let config = ServingConfig {
+                prefill_one_evaluation,
+                prefill_chunk_positions,
+                ..ServingConfig::default()
+            };
+            CacheKey::of(&config, false, RopeScaling::None, 0, 0)
+        };
+        temp_env::with_vars_unset(
+            ["PROXIMA_PREFILL_ONE_EVALUATION", "PROXIMA_PREFILL_SEQUENTIAL"],
+            || {
+                assert_eq!(key(false, 22), key(false, 44));
+                assert_ne!(key(false, 0), key(true, 0));
+                assert_ne!(key(true, 22), key(true, 44));
+                assert_ne!(key(true, 0), key(true, 44));
+            },
+        );
+    }
 
     #[test]
     fn cache_key_separates_read_specs() {
