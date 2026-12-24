@@ -207,7 +207,7 @@ fn visit_program_views<'manifest, 'file, 'program>(
         let role = role_of(program, consumers, index, leaf, shape)?;
         if role == Role::Gathered
             && !safetensors_source(manifest, binding, leaf, shape)
-                .is_ok_and(|entry| entry.dtype == DType::UINT32)
+                .is_ok_and(|entry| affine_gate::is_code_word(entry.dtype))
         {
             if routed_expert_count(leaf, shape).is_none() {
                 return Err(InteropError::SafetensorsBindingUnsupported {
@@ -226,7 +226,7 @@ fn visit_program_views<'manifest, 'file, 'program>(
         let part = dense_part(binding, leaf, entry);
         let gate = affine_gate::ReadGate { manifest, file_bytes, data_start, shards };
         let folded = shape.len() == 3 && role == Role::Gathered
-            && matches!(operation, Op::Input { dtype: DType::UINT8, .. })
+            && matches!(operation, Op::Input { dtype, .. } if affine_gate::is_unsigned(*dtype, u8::BITS))
             && entry.name.as_bytes().strip_suffix(affine_gate::WEIGHT).is_some_and(|base| {
                 shards.iter().any(|s| alias_entry(&s.0, base, affine_gate::FOLDED_SIGNS).is_some())
             });
@@ -577,7 +577,7 @@ fn bind_safetensors_expert_stack<'file>(
             )
         }
         None => {
-            let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, &entry.name)?;
+            let decoded = safetensors_tensor_as_host(manifest, file_bytes, data_start, &entry.name)?;
             let cut = expert_row_part(&decoded, experts, rows, input, part as usize, of as usize);
             let stacked = transpose_expert_stack(&cut, leaf, experts, output, input)?;
             weights.resident_bytes += stacked.len() * core::mem::size_of::<f32>();
@@ -936,7 +936,7 @@ fn bind_safetensors_leaf<'file>(
             precision_target_for(weights, leaf, stored).map(|target| (stored, target))
         });
     if recode.is_some() || transform.is_some() || binding.decodes_to_f32(leaf) {
-        let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, view.name)?;
+        let decoded = safetensors_tensor_as_host(manifest, file_bytes, data_start, view.name)?;
         let mut decoded = view.part_of(decoded);
         match transform {
             Some(TensorAlias::UnitOffset { .. }) => decoded.iter_mut().for_each(|v| *v += 1.0),
@@ -964,7 +964,7 @@ fn bind_safetensors_leaf<'file>(
         };
         weights.resident_bytes += output.len() * core::mem::size_of::<f32>();
         weights.owned.push((leaf.into(), output));
-    } else if role == Role::InOut && dtype == DType::FLOAT32 {
+    } else if role == Role::InOut && dtype.numeric_format().is_host_element() {
         let decoded = reinterpret_f32(bytes);
         let output = transpose_out_in_to_in_out(&decoded, leaf, rows, columns)?;
         weights.resident_bytes += output.len() * core::mem::size_of::<f32>();
@@ -985,7 +985,7 @@ fn bind_safetensors_leaf<'file>(
             });
         }
         weights.packed.push((leaf.into(), packed));
-    } else if dtype == DType::FLOAT32 {
+    } else if dtype.numeric_format().is_host_element() {
         if let Some(view) = aligned_f32_view(bytes) {
             weights.resident_bytes += core::mem::size_of_val(view);
             weights
@@ -997,7 +997,7 @@ fn bind_safetensors_leaf<'file>(
             weights.owned.push((leaf.into(), decoded));
         }
     } else {
-        let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, view.name)?;
+        let decoded = safetensors_tensor_as_host(manifest, file_bytes, data_start, view.name)?;
         let decoded = view.part_of(decoded);
         weights.resident_bytes += decoded.len() * core::mem::size_of::<f32>();
         weights.owned.push((leaf.into(), decoded));
@@ -1005,7 +1005,7 @@ fn bind_safetensors_leaf<'file>(
     Ok(())
 }
 
-/// Zero-copy counterpart to [`safetensors_tensor_as_f32`], mirroring
+/// Zero-copy counterpart to [`safetensors_tensor_as_host`], mirroring
 /// [`crate::bind::gguf_tensor_as_packed_block`]: borrows `name`'s raw bytes
 /// straight out of `file_bytes` for [`DType::FLOAT32`] (alignment-checked,
 /// same reasoning as the GGUF path), [`DType::FLOAT16`], or
@@ -1038,7 +1038,7 @@ fn packed_block_over<'file>(
     dtype: DType,
     bytes: &'file [u8],
 ) -> Result<QuantizedBlock<'file>, InteropError> {
-    if dtype == DType::FLOAT32 {
+    if dtype.numeric_format().is_host_element() {
         aligned_f32_view(bytes)
             .map(QuantizedBlock::Float32)
             .ok_or_else(|| InteropError::MisalignedFloat32Tensor {
@@ -1074,7 +1074,7 @@ fn packed_block_over<'file>(
 /// Same as [`safetensors_tensor_as_packed_block`], plus
 /// [`InteropError::Quant`] if a `Float16`/`BFloat16` tensor's byte length is
 /// not a whole number of 2-byte elements.
-pub(crate) fn safetensors_tensor_as_f32(
+pub(crate) fn safetensors_tensor_as_host(
     manifest: &Manifest,
     file_bytes: &[u8],
     data_start: u64,
@@ -1083,7 +1083,7 @@ pub(crate) fn safetensors_tensor_as_f32(
     let entry = find_entry(manifest, name)?;
     let bytes = tensor_bytes(file_bytes, data_start, entry)?;
     let element_count = entry.shape.iter().product::<u64>() as usize;
-    if entry.dtype == DType::FLOAT32 {
+    if entry.dtype.numeric_format().is_host_element() {
         Ok(reinterpret_f32(bytes))
     } else if entry.dtype == DType::FLOAT16 {
         dequantize(bytes, element_count, proxima_gguf::quant::f16::dequantize)
@@ -1142,7 +1142,7 @@ fn hf_bind_dense<'file>(
         }
         Ok(_) | Err(_) => {
             let decoded =
-                safetensors_tensor_as_f32(manifest, file_bytes, data_start, &lookup_name)?;
+                safetensors_tensor_as_host(manifest, file_bytes, data_start, &lookup_name)?;
             state.resident_bytes += decoded.len() * core::mem::size_of::<f32>();
             state.owned.push((store_name, decoded));
         }
@@ -1310,7 +1310,7 @@ fn hf_bind_rope_weight<'file>(
         state.packed_owned.push((store_name, permuted.into(), codec));
         return Ok(());
     }
-    let decoded = safetensors_tensor_as_f32(manifest, file_bytes, data_start, &lookup_name)?;
+    let decoded = safetensors_tensor_as_host(manifest, file_bytes, data_start, &lookup_name)?;
     let rows = if permute_rows {
         permute_rope_rows(&decoded, head_count, head_dim, in_dim)
     } else {
@@ -1386,7 +1386,7 @@ fn hf_bind_matmul_weight<'file>(
     match safetensors_tensor_as_packed_block(manifest, file_bytes, data_start, &lookup_name) {
         Ok(QuantizedBlock::Float32(_)) | Err(_) => {
             let decoded =
-                safetensors_tensor_as_f32(manifest, file_bytes, data_start, &lookup_name)?;
+                safetensors_tensor_as_host(manifest, file_bytes, data_start, &lookup_name)?;
             state.resident_bytes += decoded.len() * core::mem::size_of::<f32>();
             state.owned.push((
                 store_name,
@@ -1586,7 +1586,7 @@ pub mod node_names {
 ///
 /// [`InteropError::HfMoeWeightsUnsupported`] if `architecture.expert_count`
 /// is nonzero; otherwise whatever [`hf_bind_dense`]/[`hf_bind_matmul_weight`]
-/// can fail with (see [`safetensors_tensor_as_f32`]/
+/// can fail with (see [`safetensors_tensor_as_host`]/
 /// [`safetensors_tensor_as_packed_block`]).
 pub(crate) fn bind_all_weights_from_safetensors<'file>(
     manifest: &Manifest,

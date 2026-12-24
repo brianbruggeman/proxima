@@ -256,10 +256,7 @@ pub(crate) fn bind_configured_shards<'file>(
         let (validated, mut pipe) = config.validate(program, binding)?;
         pipe.precision = precision;
         let mut merged = BoundWeights::new(precision);
-        for (name, data) in super::affine_gate::constants(shards, program, binding)? {
-            merged.resident_bytes += core::mem::size_of_val(data.as_slice());
-            merged.owned.push((name, data));
-        }
+        super::affine_gate::bind_constants(shards, program, binding, &mut merged)?;
         for join in validated.joins {
             join.bind(&mut merged)?;
         }

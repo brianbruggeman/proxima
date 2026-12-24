@@ -48,14 +48,23 @@ pub(crate) fn shares_basis(shards: &[HfShard<'_>], binding: &BindingProfile, lay
     })
 }
 
-/// Bind each sign vector to the same physical module as its projection.
-pub(super) fn constants(
+/// The plane reader consumes unsigned machine-independent code words.
+pub(super) const fn is_code_word(dtype: DType) -> bool {
+    is_unsigned(dtype, u32::BITS)
+}
+
+pub(super) const fn is_unsigned(dtype: DType, bits: u32) -> bool {
+    dtype.is_integer() && !dtype.is_signed_integer() && dtype.bits() == bits as usize
+}
+
+/// Bind each sign vector directly into its projection's resident weight set.
+pub(super) fn bind_constants(
     shards: &[HfShard<'_>],
     program: &[Op],
     binding: &BindingProfile,
-) -> Result<Vec<(String, Vec<f32>)>, InteropError> {
+    weights: &mut BoundWeights<'_>,
+) -> Result<(), InteropError> {
     use proxima_tensor::spec::{HadamardFold, HADAMARD_ROTATION_LEAF_PREFIX};
-    let mut constants = Vec::new();
     for op in program {
         let Op::Input { name: Some(name), shape, .. } = op else { continue };
         let Some(leaf) = name.strip_suffix(HadamardFold::SIGN_SUFFIX) else { continue };
@@ -88,15 +97,16 @@ pub(super) fn constants(
             if matches.next().is_some() || signs.shape.as_slice() != [u64::from(*rows), u64::from(*width)] {
                 return Err(invalid("ambiguous or incompatible folded signs"));
             }
-            let signs = safetensors_tensor_as_f32(manifest, file, *offset, &signs.name)?;
+            let signs = safetensors_tensor_as_host(manifest, file, *offset, &signs.name)?;
             if signs.len() != *rows as usize * *width as usize || signs.iter().any(|x| x.abs() != 1.0) {
                 return Err(invalid("expected unit signs"));
             }
             signs
         };
-        constants.push((name.as_str().into(), data));
+        weights.resident_bytes += core::mem::size_of_val(data.as_slice());
+        weights.owned.push((name.as_str().into(), data));
     }
-    Ok(constants)
+    Ok(())
 }
 
 mod rows;
@@ -256,7 +266,7 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
             entry,
             part,
         } = request;
-        if entry.dtype != DType::UINT32 || !entry.name.as_bytes().ends_with(WEIGHT) {
+        if !is_code_word(entry.dtype) || !entry.name.as_bytes().ends_with(WEIGHT) {
             return validated_view(
                 self.file_bytes,
                 self.data_start,
@@ -417,7 +427,7 @@ pub(super) fn matrix(
     weights: &mut BoundWeights<'_>,
 ) -> Result<bool, InteropError> {
     let entry = find_entry(manifest, name)?;
-    if entry.dtype != DType::UINT32 {
+    if !is_code_word(entry.dtype) {
         return Ok(false);
     }
     let axis = |n| {
@@ -577,6 +587,27 @@ mod tests {
     use proxima_primitives::pipe::sans_io::Outcome;
     use proxima_safetensors::{SafetensorsModel, SafetensorsParser, TensorPayload, write_complete};
 
+    const UNIT_SCALE: [u8; 2] = [0, 60];
+    const UNIT_PREFIX: [u8; 2] = [128, 63];
+
+    // Choose fixture layouts from the wire representation of a unit scale.
+    fn scale_dtype(unit: [u8; 2]) -> DType {
+        let mut matching = proxima_numeric::float_layout::NAMED_LAYOUTS.iter()
+            .map(|&(layout, _)| DType::Layout(layout))
+            .filter(|dtype| dtype.is_float() && dtype.size_bytes() == unit.len())
+            .filter(|dtype| matches!(proxima_numeric::decode_scalar(&dtype.numeric_format(), &unit), Ok(1.0)));
+        let dtype = matching.next().expect("unit scale layout");
+        assert!(matching.all(|other| other == dtype));
+        dtype
+    }
+
+    fn unsigned_dtype(bits: u32) -> DType {
+        proxima_numeric::float_layout::NAMED_LAYOUTS.iter()
+            .map(|&(layout, _)| DType::Layout(layout))
+            .find(|&dtype| is_unsigned(dtype, bits))
+            .expect("code word")
+    }
+
     #[test]
     fn ordered_planes_match_indexed_blocks() {
         fn check<const WIDTH: usize>(dtype: DType) {
@@ -595,8 +626,8 @@ mod tests {
                     .flat_map(|i| groups.block_parts(&codes, i)).flatten()));
             }
         }
-        check::<{ size_of::<u16>() }>(DType::FLOAT16);
-        check::<{ size_of::<u32>() }>(DType::FLOAT32);
+        check::<{ size_of::<u16>() }>(scale_dtype(UNIT_SCALE));
+        check::<{ size_of::<u32>() }>(Codec::host_element().to_dtype().unwrap());
     }
 
     fn shard(bytes: &[u8]) -> HfShard<'_> {
@@ -625,12 +656,12 @@ mod tests {
     #[test]
     fn packed_join_follows_profile_order_across_shards() {
         let planes = [
-            file("a.weight", DType::UINT32, 6, &[0; 48]),
-            file("b.weight", DType::UINT32, 6, &[0; 48]),
-            file("a.scales", DType::FLOAT16, 1, &[0, 60, 0, 60]),
-            file("b.scales", DType::FLOAT16, 1, &[0, 60, 0, 60]),
-            file("a.biases", DType::FLOAT16, 1, &[0, 60, 0, 64]),
-            file("b.biases", DType::FLOAT16, 1, &[0, 66, 0, 68]),
+            file("a.weight", unsigned_dtype(u32::BITS), 6, &[0; 48]),
+            file("b.weight", unsigned_dtype(u32::BITS), 6, &[0; 48]),
+            file("a.scales", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 60]),
+            file("b.scales", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 60]),
+            file("a.biases", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 64]),
+            file("b.biases", scale_dtype(UNIT_SCALE), 1, &[0, 66, 0, 68]),
         ];
         let files = planes.each_ref().map(|p| shard(p));
         let mut binding = BindingProfile::default();
@@ -639,7 +670,7 @@ mod tests {
         });
         let bind = |files, rows| {
             let program = [Op::Input {
-                dtype: DType::FLOAT32, name: Some("joined.weight".into()),
+                dtype: Codec::host_element().to_dtype().unwrap(), name: Some("joined.weight".into()),
                 shape: vec![Extent::Static(rows), Extent::Static(32)],
             }];
             bind_safetensors_shards(files, &program, &binding)
@@ -660,7 +691,7 @@ mod tests {
             leaf: "joined.weight".into(), from: vec!["b.weight".into(), "a.weight".into()],
         });
         let input = |n| Op::Input {
-            dtype: DType::FLOAT32, name: Some("joined.weight".into()),
+            dtype: Codec::host_element().to_dtype().unwrap(), name: Some("joined.weight".into()),
             shape: vec![Extent::Static(2), Extent::Static(n)],
         };
         let weights = bind_safetensors_shards(&files, &[input(64)], &columns).unwrap();
@@ -674,10 +705,10 @@ mod tests {
 
     #[test]
     fn directory_parameter_transforms_apply_once_to_selected_sources() {
-        let scale = file("source.scale", DType::BFLOAT16, 1, &[128, 63, 0, 64]);
-        let log = file("source.log", DType::FLOAT16, 1, &[0, 0, 0, 60]);
+        let scale = file("source.scale", scale_dtype(UNIT_PREFIX), 1, &[128, 63, 0, 64]);
+        let log = file("source.log", scale_dtype(UNIT_SCALE), 1, &[0, 0, 0, 60]);
         let input = |leaf: &str| Op::Input {
-            dtype: DType::FLOAT32, name: Some(leaf.into()),
+            dtype: Codec::host_element().to_dtype().unwrap(), name: Some(leaf.into()),
             shape: vec![Extent::Static(2), Extent::Static(1)],
         };
         let program = [input("scale.weight"), input("decay.weight")];
@@ -690,25 +721,25 @@ mod tests {
         });
         let weights = bind_safetensors_shards(&[shard(&scale), shard(&log)], &program, &binding).unwrap();
         assert_eq!(weights.owned()[0].1, [2., 3.]);
-        assert_eq!(weights.owned()[1].1, [-1., -1f32.exp()]);
+        assert_eq!(weights.owned()[1].1, [-1., -proxima_tensor::op::ConstantLiteral::exp(1.)]);
     }
 
     #[test]
     fn numbered_parts_preserve_row_order_and_reject_invalid_requests_before_writing() {
         use proxima_primitives::driver::block_on;
         let files = [
-            file("x.shards.1.weight", DType::UINT32, 6, &[255; 48]),
-            file("x.shards.0.weight", DType::UINT32, 6, &[0; 48]),
-            file("x.shards.0.scales", DType::FLOAT16, 1, &[0, 60, 0, 64]),
-            file("x.shards.1.scales", DType::FLOAT16, 1, &[0, 60, 0, 64]),
-            file("x.shards.0.biases", DType::FLOAT16, 1, &[0, 60, 0, 64]),
-            file("x.shards.1.biases", DType::FLOAT16, 1, &[0; 4]),
+            file("x.shards.1.weight", unsigned_dtype(u32::BITS), 6, &[255; 48]),
+            file("x.shards.0.weight", unsigned_dtype(u32::BITS), 6, &[0; 48]),
+            file("x.shards.0.scales", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 64]),
+            file("x.shards.1.scales", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 64]),
+            file("x.shards.0.biases", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 64]),
+            file("x.shards.1.biases", scale_dtype(UNIT_SCALE), 1, &[0; 4]),
         ];
         let parts = files.each_ref().map(|bytes| shard(bytes));
         assert!(block_on(AffineRows::bind(&parts, b"x", 5, 32)).is_err());
         assert!(block_on(AffineRows::bind(&parts[..5], b"x", 4, 32)).is_err());
         let table = block_on(AffineRows::bind(&parts, b"x", 4, 32)).unwrap();
-        let separate = file("x.shards.1.weight", DType::UINT32, 6, &[255; 48]);
+        let separate = file("x.shards.1.weight", unsigned_dtype(u32::BITS), 6, &[255; 48]);
         let mut descriptors = Vec::from(files.each_ref().map(|bytes| shard(bytes)));
         descriptors.push(shard(&separate));
         let (device, host) = table.partition_shards(&mut descriptors);
@@ -795,16 +826,16 @@ mod tests {
 
     #[test]
     fn packed_stacks_keep_all_leading_axes() {
-        let codes = file("stack.weight", DType::UINT32, 6, &[255; 48]);
-        let scales = file("stack.scales", DType::FLOAT16, 1, &[0, 60, 0, 64]);
-        let biases = file("stack.biases", DType::FLOAT16, 1, &[0; 4]);
+        let codes = file("stack.weight", unsigned_dtype(u32::BITS), 6, &[255; 48]);
+        let scales = file("stack.scales", scale_dtype(UNIT_SCALE), 1, &[0, 60, 0, 64]);
+        let biases = file("stack.biases", scale_dtype(UNIT_SCALE), 1, &[0; 4]);
         let mut files = [shard(&codes), shard(&scales), shard(&biases)];
         for (manifest, _, _) in &mut files {
             manifest.tensors[0].shape.insert(1, 1);
         }
         let bind = |axes: [u32; 3]| {
             let input = Op::Input {
-                dtype: DType::FLOAT32,
+                dtype: Codec::host_element().to_dtype().unwrap(),
                 name: Some("stack.weight".into()),
                 shape: axes.map(Extent::Static).into(),
             };
@@ -832,9 +863,9 @@ mod tests {
         };
         let bytes = write_complete(&SafetensorsModel {
             tensors: vec![
-                plane("q.weight", DType::UINT32, 6, &codes),
-                plane("q.scales", DType::BFLOAT16, 1, &scales),
-                plane("q.biases", DType::BFLOAT16, 1, &biases),
+                plane("q.weight", unsigned_dtype(u32::BITS), 6, &codes),
+                plane("q.scales", scale_dtype(UNIT_PREFIX), 1, &scales),
+                plane("q.biases", scale_dtype(UNIT_PREFIX), 1, &biases),
             ],
             metadata: Default::default(),
         })
@@ -868,23 +899,23 @@ mod tests {
 
     #[test]
     fn directory_gate_streams_split_affine_groups_and_plain_leaves() {
-        let codes = file("projection.weight", DType::UINT32, 8, &[0x21; 64]);
+        let codes = file("projection.weight", unsigned_dtype(u32::BITS), 8, &[0x21; 64]);
         let scale = file(
             "projection.scales",
-            DType::FLOAT16,
+            scale_dtype(UNIT_SCALE),
             2,
             &[0, 60, 0, 64, 0, 66, 0, 68],
         );
         let bias = file(
             "projection.biases",
-            DType::FLOAT16,
+            scale_dtype(UNIT_SCALE),
             2,
             &[0, 188, 0, 0, 0, 60, 0, 64],
         );
-        let plain = file("norm.weight", DType::BFLOAT16, 1, &[128, 63, 0, 64]);
+        let plain = file("norm.weight", scale_dtype(UNIT_PREFIX), 1, &[128, 63, 0, 64]);
         let shards = [shard(&bias), shard(&plain), shard(&codes), shard(&scale)];
         let input = |name: &str, columns| Op::Input {
-            dtype: DType::FLOAT32,
+            dtype: Codec::host_element().to_dtype().unwrap(),
             name: Some(name.into()),
             shape: vec![Extent::Static(2), Extent::Static(columns)],
         };
