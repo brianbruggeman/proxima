@@ -3881,7 +3881,6 @@ pub(crate) mod tests {
         #[test]
         fn short_middle_sum_uses_adjacent_outputs_only_with_enough_parallel_work() {
             use crate::reduce_golden_cases_tests::middle_axis_sum;
-            use proxima_numeric::DType;
 
             let facts = metal_facts().with_wave_width(Some(32));
             for (fold, width, cooperative) in [(8, 1024, false), (9, 1024, true), (8, 1023, true)] {
