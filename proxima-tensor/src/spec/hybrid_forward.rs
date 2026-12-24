@@ -1687,7 +1687,7 @@ fn hyper_connection_head(
 pub(super) fn hybrid_routed_forward(
     descriptor: &ModelDescriptor,
 ) -> Result<ForwardProgram, TensorError> {
-    routed_program(descriptor, None)
+    routed_program(descriptor, None, descriptor.vocab)
 }
 
 /// Lower one appended prediction block using the trunk's last attention
@@ -1697,6 +1697,23 @@ pub(super) fn hybrid_routed_forward(
 /// # Errors
 /// Refuses trunks without routed hyper-connections or an attention schedule.
 pub fn prediction_forward(trunk: &ModelDescriptor) -> Result<ForwardProgram, TensorError> {
+    prediction_prefix_forward(trunk, trunk.vocab)
+}
+
+/// Restrict draft logits while retaining full input and output weight bindings.
+///
+/// # Errors
+/// Rejects empty or oversized prefixes and invalid prediction schedules.
+pub fn prediction_prefix_forward(
+    trunk: &ModelDescriptor,
+    rows: u32,
+) -> Result<ForwardProgram, TensorError> {
+    if rows == 0 || rows > trunk.vocab {
+        return Err(TensorError::UnsupportedInBuilder {
+            builder: "prediction_forward",
+            feature: "invalid draft vocabulary prefix",
+        });
+    }
     let schedule = trunk
         .layers
         .iter()
@@ -1706,7 +1723,7 @@ pub fn prediction_forward(trunk: &ModelDescriptor) -> Result<ForwardProgram, Ten
             builder: "prediction_forward",
             feature: "missing attention layer",
         })?;
-    routed_program(trunk, Some(schedule))
+    routed_program(trunk, Some(schedule), rows)
 }
 
 fn prediction_entry(
@@ -1809,6 +1826,7 @@ fn prediction_entry(
 fn routed_program(
     descriptor: &ModelDescriptor,
     prediction: Option<&LayerSchedule>,
+    output_rows: u32,
 ) -> Result<ForwardProgram, TensorError> {
     let layers = prediction.map_or(descriptor.layers.as_slice(), core::slice::from_ref);
     let stage = descriptor
@@ -2716,11 +2734,18 @@ fn routed_program(
         alloc::vec![Extent::Static(embedding), Extent::Static(descriptor.vocab),],
         "output.weight",
     );
+    let prefix;
+    let projection = if output_rows == descriptor.vocab {
+        "dv->sdv"
+    } else {
+        prefix = alloc::format!("d,v+0@{output_rows}->sdv");
+        prefix.as_str()
+    };
     let logits_product = elementwise(
         &mut program,
         DType::FLOAT32,
         ScalarOp::Multiply,
-        &[(normed_last, "sd->sdv"), (lm_head, "dv->sdv")],
+        &[(normed_last, "sd->sdv"), (lm_head, projection)],
     )?;
     let logits = reduce(
         &mut program,

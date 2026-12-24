@@ -41,9 +41,13 @@ impl<'file> Head<'file> {
             trunk,
             precision,
         };
-        let (mut graph, weights) = proxima_primitives::driver::block_on(bind.call(()))?;
-        let pick =
-            proxima_tensor::spec::greedy_argmax(&mut graph.program, graph.logits, trunk.vocab)?;
+        let rows = match config.speculative.mtp_vocab_rows {
+            0 => trunk.vocab,
+            limit => limit.min(trunk.vocab),
+        };
+        let stage = crate::bind_leaves::PredictionRows(&bind);
+        let (mut graph, weights) = proxima_primitives::driver::block_on(stage.call(rows))?;
+        let pick = proxima_tensor::spec::greedy_argmax(&mut graph.program, graph.logits, rows)?;
         let hash = program_hash(&graph.program);
         let [LayerCacheRoots::DenseAttention((first, second, pass, value))] =
             graph.layer_roots.as_slice()
@@ -81,7 +85,7 @@ impl<'file> Head<'file> {
             graph,
             hash,
             pick,
-            vocab: trunk.vocab as usize,
+            vocab: rows as usize,
             weights,
             width,
             planes,
@@ -444,7 +448,6 @@ fn streaming_matches_generation_oracle() {
         temperature: 0.0,
         gpu_layers: crate::GPU_LAYERS_ALL,
         prompt_cache: crate::PromptCacheConfig::off(),
-        speculative: crate::SpeculativeConfig::none(),
         ..settings.as_serving_config(&precision)
     };
     config.speculative.speculative_types =

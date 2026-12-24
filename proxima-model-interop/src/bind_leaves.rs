@@ -71,21 +71,34 @@ impl<'file> proxima_primitives::pipe::Pipe for BindPrediction<'_, 'file> {
     type Err = InteropError;
 
     async fn call(&self, (): ()) -> Result<Self::Out, Self::Err> {
-        if !matches!(draft_layer_range(self.header, self.trunk.block_count),
+        PredictionRows(self).call(self.trunk.vocab).await
+    }
+}
+
+pub(crate) struct PredictionRows<'a, 'file>(pub(crate) &'a BindPrediction<'a, 'file>);
+
+impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
+    type In = u32;
+    type Out = (proxima_tensor::spec::ForwardProgram, BoundWeights<'file>);
+    type Err = InteropError;
+
+    async fn call(&self, rows: u32) -> Result<Self::Out, Self::Err> {
+        let bind = self.0;
+        if !matches!(draft_layer_range(bind.header, bind.trunk.block_count),
             Some((start, end)) if end - start == 1)
         {
             return Err(InteropError::InvalidRecurrentConfig {
                 reason: "prediction requires one declared layer after the trunk",
             });
         }
-        let mut draft = proxima_tensor::spec::prediction_forward(self.trunk)?;
-        let family = metadata_str(self.header, "general.architecture")?;
+        let mut draft = proxima_tensor::spec::prediction_prefix_forward(bind.trunk, rows)?;
+        let family = metadata_str(bind.header, "general.architecture")?;
         let weights = bind_program_leaves(
-            self.header,
-            self.bytes,
+            bind.header,
+            bind.bytes,
             &draft.program,
             &crate::profiles::binding_profile(family)?,
-            self.precision,
+            bind.precision,
         )?;
         crate::retarget_recoded_leaves(&mut draft.program, &weights);
         Ok((draft, weights))

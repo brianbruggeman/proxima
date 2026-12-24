@@ -379,6 +379,8 @@ pub struct SpeculativeConfig<'model> {
     pub n_max: i32,
     /// Feed the first prediction back through the head for one more slot.
     pub mtp_pair: bool,
+    /// Draft projection row budget. Zero keeps the full vocabulary.
+    pub mtp_vocab_rows: u32,
     /// Exact byte suffix for the second slot. Zero always uses the learned head.
     pub mtp_byte_suffix: usize,
     /// llama.cpp's `common_params_speculative_draft::n_min` (`common/common.h:329`):
@@ -413,6 +415,7 @@ impl SpeculativeConfig<'static> {
             speculative_types: SpeculativeTypeSet::empty(),
             n_max: 3,
             mtp_pair: false,
+            mtp_vocab_rows: 0,
             mtp_byte_suffix: 0,
             n_min: 0,
             p_min: 0.0,

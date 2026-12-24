@@ -22986,6 +22986,15 @@ pub(super) mod hybrid_routed_descriptor {
             rank: 3,
         });
         let draft = prediction_forward(&trunk).expect("one prediction layer");
+        assert!(prediction_prefix_forward(&trunk, 0).is_err());
+        assert!(prediction_prefix_forward(&trunk, trunk.vocab + 1).is_err());
+        for rows in [trunk.vocab / 2, trunk.vocab] {
+            let prefix = prediction_prefix_forward(&trunk, rows).unwrap();
+            let output = draft.program.iter().position(|op| op.name() == Some("output.weight")).unwrap();
+            assert_eq!(prefix.program[..=output], draft.program[..=output]);
+            let shapes = crate::shape::infer(&prefix.program, &[3, 32, 0]).unwrap();
+            assert_eq!(shapes.of(prefix.logits), &[1, u64::from(rows)]);
+        }
         assert_eq!(draft.layer_roots.len(), 1);
         assert_eq!(draft.moe_sites.0.len(), 1);
         let input = |key: &[u8]| {
