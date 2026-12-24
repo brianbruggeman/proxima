@@ -6908,7 +6908,8 @@ pub(super) mod hazard_tracker_tests {
             &mut program,
             Op::Elementwise {
                 dtype: super::DType::FLOAT32,
-                body: ScalarOp::Identity,
+                // Keep a real producer even when identity copies alias their input.
+                body: ScalarOp::Negate,
                 operands: alloc::vec![(raw, identity())],
                 name: None,
             },
@@ -6944,7 +6945,7 @@ pub(super) mod hazard_tracker_tests {
             },
         );
         // a second, independent consumer of `y` -- without it, elementwise
-        // fusion inlines `y`'s trivial `Identity` body straight into
+        // fusion inlines `y`'s `Negate` body straight into
         // `consumer`'s own composed body before `reduce-epilogue-fusion` ever
         // runs, collapsing the whole program to one op and defeating the
         // fixture's own point (a SIBLING dispatch's buffer read via the
