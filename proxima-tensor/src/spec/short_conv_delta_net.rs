@@ -1692,73 +1692,18 @@ pub fn per_head_channel_slice(
     )
 }
 
-/// [`channel_slice`]'s own select-then-reduce technique, generalized over an
-/// ALREADY-split leading per-head axis: `x` is `[s, head, total_channels]`
-/// (a head axis of its own, not [`per_head_channel_slice`]'s flat
-/// `heads*total_channels` an activation like [`append_gated_attention_layer`]'s
-/// own `q`/`k` never has after `rmsnorm_per_head`), and this reads `width`
-/// channels at the SAME `offset` uniformly across every head (unlike
-/// [`per_head_channel_slice`]'s per-head-varying stride, there needed only
-/// because the input axis was still flat). A plain affine projection
-/// (`"s,h,i+64->shi"`) cannot express this narrowing on its own -- shape
-/// inference unifies every operand touching iteration letter `i` to the
-/// SAME extent, so a bare projection off `x`'s own `total_channels`-wide
-/// axis pins `i` at `total_channels`, not `width`; only the mask-then-reduce
-/// route can produce a genuinely narrower output.
+/// Select the same contiguous window in each head of [sequence, head, channel].
+/// As in [`channel_slice`], the explicit iteration extent bounds the window.
 pub fn per_head_channel_range(
     program: &mut Vec<Op>,
     x: NodeId,
     head: &str,
-    total_channels: u32,
+    _total_channels: u32,
     offset: u32,
     width: u32,
 ) -> Result<NodeId, TensorError> {
-    let channel_index = op::append(
-        program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Static(total_channels),
-        },
-    );
-    let within_index = op::append(
-        program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Static(width),
-        },
-    );
-    let offset_const = scalar_constant(program, offset as f32);
-    let target = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        &[(within_index, "w->w"), (offset_const, "->w")],
-    )?;
-    let mask = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Equal,
-        &[(channel_index, "d->dw"), (target, "w->dw")],
-    )?;
-    let x_map = alloc::format!("s{head}d->s{head}dw");
-    let mask_map = alloc::format!("dw->s{head}dw");
-    let selected = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(x, x_map.as_str()), (mask, mask_map.as_str())],
-    )?;
-    let in_map = alloc::format!("s{head}dw->s{head}dw");
-    let out_map = alloc::format!("s{head}w->s{head}dw");
-    reduce(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        selected,
-        in_map.as_str(),
-        out_map.as_str(),
-    )
+    let map = alloc::format!("s,{head},w+{offset}@{width}->s{head}w");
+    elementwise(program, DType::FLOAT32, ScalarOp::Identity, &[(x, &map)])
 }
 
 /// Qwen3.5's `q|k|v` conv branch -- llama.cpp's own

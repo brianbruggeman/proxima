@@ -9063,10 +9063,10 @@ mod bound_graph_golden {
             &bound,
             &outputs,
             &Golden {
-                op_count: 46,
+                op_count: 30,
                 cached_attention: 1,
                 moe_topk: 0,
-                fingerprint: 0x9c88_f5eb_fb80_d72c,
+                fingerprint: 0x466b_f834_bb92_b89a,
             },
         );
     }
@@ -9151,10 +9151,10 @@ mod bound_graph_golden {
             &bound,
             &outputs,
             &Golden {
-                op_count: 46,
+                op_count: 30,
                 cached_attention: 1,
                 moe_topk: 0,
-                fingerprint: 0x9c88_f5eb_fb80_d72c,
+                fingerprint: 0x466b_f834_bb92_b89a,
             },
         );
     }
@@ -9315,10 +9315,10 @@ mod bound_graph_golden {
             let (program, shapes, outputs) = qwen35_dense_layer();
             let policy = NumericPolicy::bit_exact().with_flash_narrowing(true);
             let golden = Golden {
-                op_count: 38,
+                op_count: 21,
                 cached_attention: 1,
                 moe_topk: 0,
-                fingerprint: 0x663b_11f3_407d_7056,
+                fingerprint: 0x2efc_41b9_5434_dacf,
             };
             let metal = bind_metal_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("qwen35 dense, epilogue granted", &metal, &outputs, &golden);

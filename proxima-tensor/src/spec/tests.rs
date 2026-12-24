@@ -4,6 +4,33 @@ use proxima_numeric::Numerics;
 use proxima_numeric::codec::Codec;
 
 #[test]
+fn channel_range_reads_only_the_window_in_each_head_and_position() {
+    let mut program = Vec::new();
+    let input = input_leaf(
+        &mut program,
+        DType::FLOAT32,
+        alloc::vec![Extent::Symbolic(0), Extent::Static(2), Extent::Static(4)],
+        "heads",
+    );
+    let before = program.len();
+    let window = per_head_channel_range(&mut program, input, "h", 4, 1, 2).expect("slice");
+    assert_eq!(program.len(), before + 1);
+    let values = [
+        f32::NAN, 1., 2., 0., 0., 3., 4., 0.,
+        0., 5., 6., 0., 0., 7., 8., f32::NAN,
+    ];
+    let result = crate::cpu::evaluate_quantized_named(
+        &program,
+        &[2],
+        &[("heads", crate::cpu::QuantizedBlock::Float32(&values))],
+        &[window],
+    )
+    .expect("evaluate bounded window");
+    let (actual, _) = result.get(window).expect("window output");
+    assert_eq!(&actual[..], &[1., 2., 3., 4., 5., 6., 7., 8.]);
+}
+
+#[test]
 fn grouped_gathered_expert_product_infers_selected_axis() {
     let mut program = Vec::new();
     let stack = input_leaf(
@@ -13241,9 +13268,10 @@ fn append_dense_attention(
     .expect("the dense attention block lowers");
 }
 
-/// The input RMSNorm is the only reduction between the two programs.
-const WITH_INPUT_NORM_REDUCES: usize = 23;
-const WITHOUT_INPUT_NORM_REDUCES: usize = 22;
+/// Q, gate and the two rotary bypass windows are direct slices. Only the
+/// input RMSNorm adds a reduction to the otherwise identical programs.
+const WITHOUT_INPUT_NORM_REDUCES: usize = 18;
+const WITH_INPUT_NORM_REDUCES: usize = WITHOUT_INPUT_NORM_REDUCES + 1;
 
 /// `Some` norms the block input first; `None` reads it as already normed,
 /// so the input RMSNorm's one `Reduce` is absent from the program.
@@ -22467,8 +22495,8 @@ fn program_fingerprint(program: &[Op]) -> (usize, u64) {
 mod hybrid_dense_descriptor {
     use super::*;
 
-    /// Measured at bd7957e38 in 1-hash-base.log.
-    const BASE_DENSE_FINGERPRINT: (usize, u64) = (438, 0x3e9a_ffc2_30a6_b5fb);
+    /// Four per-head windows each replace seven nodes with one slice.
+    const BASE_DENSE_FINGERPRINT: (usize, u64) = (414, 0xa218_41af_fa69_4a84);
 
     #[test]
     fn the_dense_program_matches_its_base_fingerprint() {
@@ -22478,7 +22506,7 @@ mod hybrid_dense_descriptor {
         assert_eq!(
             program_fingerprint(&dense),
             BASE_DENSE_FINGERPRINT,
-            "the dense program reproduces bd7957e38's program"
+            "the dense program preserves bounded channel slices"
         );
     }
 
@@ -23107,9 +23135,9 @@ pub(super) mod hybrid_routed_descriptor {
         .program
     }
 
-    /// Measured at bd7957e38 in 1-hash-base-routed.log.
+    /// Default routed graph with bounded attention channel slices.
     #[cfg(not(feature = "moe-stacked-experts"))]
-    const BASE_ROUTED_FINGERPRINT: (usize, u64) = (498, 0x1a7d_70ff_b38d_bddf);
+    const BASE_ROUTED_FINGERPRINT: (usize, u64) = (474, 0xacca_091f_0218_1429);
 
     #[test]
     #[cfg(not(feature = "moe-stacked-experts"))]
@@ -23120,7 +23148,7 @@ pub(super) mod hybrid_routed_descriptor {
         assert_eq!(
             program_fingerprint(&routed),
             BASE_ROUTED_FINGERPRINT,
-            "the default gate reproduces b33b2ce97's program"
+            "the default gate preserves the routed graph"
         );
         assert_ne!(
             program_fingerprint(&sigmoid_routed_program()),
@@ -23129,10 +23157,9 @@ pub(super) mod hybrid_routed_descriptor {
         );
     }
 
-    /// Measured at B (the commit this card starts from) on the
-    /// routed hybrid schedule: three GDN layers then one attention layer.
+    /// Three recurrent layers then attention with bounded channel slices.
     #[cfg(not(feature = "moe-stacked-experts"))]
-    const BASE_ROUTED_STREAMS_NONE_FINGERPRINT: (usize, u64) = (1012, 0x17cb_7272_97c0_3345);
+    const BASE_ROUTED_STREAMS_NONE_FINGERPRINT: (usize, u64) = (988, 0x1a4d_4809_7c02_8590);
 
     /// Ops that differ from the base pin: none when it matches, else every op
     /// is suspect because one hash cannot localize a difference.
