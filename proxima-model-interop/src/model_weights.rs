@@ -252,7 +252,7 @@ impl ModelWeights {
             manifest,
             file_bytes,
             data_start,
-            program,
+            &crate::bind_leaves::consumers_of(program),
             binding,
             runtime_inputs,
             weight_precision,

@@ -86,7 +86,7 @@ struct ShardPipe<'a, 'file> {
     precision: &'a [crate::serving::WeightPrecisionRule<'a>],
     shards: &'a [HfShard<'file>],
     remaining: core::cell::Cell<&'a [HfShard<'file>]>,
-    program: &'a [Op],
+    consumers: super::Consumers<'a>,
     binding: &'a BindingProfile,
 }
 
@@ -128,12 +128,13 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 });
             }
         }
+        let consumers = super::consumers_of(program);
         for (manifest, bytes, start) in self.shards {
             super::validate_safetensors_data_ranges(manifest, bytes, *start)?;
             super::visit_program_views(
                 self.shards,
                 (manifest, bytes, *start),
-                program,
+                &consumers,
                 binding,
                 &[],
                 |item| {
@@ -153,7 +154,7 @@ impl<'a, 'file> SourceConfig<'a, 'file> {
                 precision: &[],
                 shards: self.shards,
                 remaining: core::cell::Cell::new(self.shards),
-                program,
+                consumers,
                 binding,
             },
         ))
@@ -191,7 +192,7 @@ impl<'file> Pipe for ShardPipe<'_, 'file> {
         let bound = bind_sources(
             self.shards,
             (manifest, bytes, *start),
-            self.program,
+            &self.consumers,
             self.binding,
             &[],
             self.precision,

@@ -490,11 +490,17 @@ impl Op {
     /// them. `Input`/`Iota`/`Constant` are leaves and depend on nothing.
     #[must_use]
     pub fn dependencies(&self) -> Vec<NodeId> {
-        match self {
-            Self::Input { .. } | Self::Iota { .. } | Self::Constant { .. } => Vec::new(),
-            Self::Elementwise { operands, .. } => operands.iter().map(|(node, _)| *node).collect(),
-            Self::Reduce(reduce) => alloc::vec![reduce.operand],
-        }
+        self.iter_dependencies().collect()
+    }
+
+    /// Stream operand IDs in addressing order, retaining repeated uses.
+    pub fn iter_dependencies(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let (operands, single) = match self {
+            Self::Input { .. } | Self::Iota { .. } | Self::Constant { .. } => (&[][..], None),
+            Self::Elementwise { operands, .. } => (operands.as_slice(), None),
+            Self::Reduce(reduce) => (&[][..], Some(reduce.operand)),
+        };
+        operands.iter().map(|(node, _)| *node).chain(single)
     }
 }
 

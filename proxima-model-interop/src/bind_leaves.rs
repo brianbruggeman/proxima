@@ -916,17 +916,45 @@ fn expert_stack_parts(leaf: &str) -> Option<(u32, &str)> {
     Some((layer.parse().ok()?, tail.strip_suffix("_exps.weight")?))
 }
 
-pub(crate) fn consumers_of(program: &[Op]) -> Vec<Vec<usize>> {
-    let mut consumers = alloc::vec![Vec::new(); program.len()];
+/// One adjacency table per program. Reserve an upper bound from operand
+/// counts, then record each consumer once, even for nonadjacent repeats.
+pub(crate) struct Consumers<'a> {
+    pub(crate) program: &'a [Op],
+    spans: Vec<core::ops::Range<usize>>,
+    readers: Vec<usize>,
+}
+
+impl core::ops::Index<usize> for Consumers<'_> {
+    type Output = [usize];
+
+    fn index(&self, node: usize) -> &Self::Output {
+        let span = &self.spans[node];
+        &self.readers[span.start..span.end]
+    }
+}
+
+pub(crate) fn consumers_of(program: &[Op]) -> Consumers<'_> {
+    let mut spans = alloc::vec![0..0usize; program.len()];
+    for dependency in program.iter().flat_map(Op::iter_dependencies) {
+        spans[dependency.0 as usize].end += 1;
+    }
+    let mut total = 0;
+    for span in &mut spans {
+        let count = span.end;
+        *span = total..total;
+        total += count;
+    }
+    let mut readers = alloc::vec![0; total];
     for (index, op) in program.iter().enumerate() {
-        for dependency in op.dependencies() {
-            let slot = &mut consumers[dependency.0 as usize];
-            if slot.last() != Some(&index) {
-                slot.push(index);
+        for dependency in op.iter_dependencies() {
+            let span = &mut spans[dependency.0 as usize];
+            if span.start == span.end || readers[span.end - 1] != index {
+                readers[span.end] = index;
+                span.end += 1;
             }
         }
     }
-    consumers
+    Consumers { program, spans, readers }
 }
 
 /// Whether any op reads `leaf_index` through a data-dependent map under a
@@ -934,7 +962,7 @@ pub(crate) fn consumers_of(program: &[Op]) -> Vec<Vec<usize>> {
 /// reads only `Multiply` consumers, so it reports those leaves as `Pointwise`.
 pub(crate) fn is_gathered_table(
     program: &[Op],
-    consumers: &[Vec<usize>],
+    consumers: &Consumers<'_>,
     leaf_index: usize,
 ) -> bool {
     consumers[leaf_index]
@@ -949,12 +977,13 @@ pub(crate) fn is_gathered_table(
 
 pub(crate) fn role_of(
     program: &[Op],
-    consumers: &[Vec<usize>],
+    consumers: &Consumers<'_>,
     leaf_index: usize,
     leaf: &str,
     shape: &[Extent],
 ) -> Result<Role, InteropError> {
-    let mut orders = BTreeSet::new();
+    let mut order_seen = None;
+    let mut conflicting = false;
     for &consumer in &consumers[leaf_index] {
         let Op::Elementwise {
             body: ScalarOp::Multiply,
@@ -979,15 +1008,16 @@ pub(crate) fn role_of(
                 && reduce.operand.0 as usize == consumer
                 && let Some(order) = contraction_order(leaf, map.affine(), reduce, shape)?
             {
-                orders.insert(order);
+                // Keep looking: a later gathered consumer takes precedence.
+                conflicting |= order_seen.is_some_and(|prior| prior != order);
+                order_seen = Some(order);
             }
         }
     }
-    let mut found = orders.into_iter();
-    match (found.next(), found.next()) {
-        (Some(_), Some(_)) => Err(InteropError::LeafAxesInterleaved { leaf: leaf.into() }),
-        (Some(order), None) => Ok(order),
-        (None, _) => Ok(Role::Pointwise),
+    if conflicting {
+        Err(InteropError::LeafAxesInterleaved { leaf: leaf.into() })
+    } else {
+        Ok(order_seen.unwrap_or(Role::Pointwise))
     }
 }
 
@@ -1390,6 +1420,20 @@ mod tests {
             Role::Pointwise
         );
         assert_binds_the_stored_ramp_borrowed(&program);
+    }
+
+    #[test]
+    fn consumer_spans_preserve_order_and_deduplicate_nonadjacent_operands() {
+        let mut program = contraction("weight", &[2, 3], [1, 2]);
+        let Op::Elementwise { operands, .. } = &mut program[2] else { panic!() };
+        operands.push(operands[0].clone());
+        program.push(program[2].clone());
+        let readers = consumers_of(&program);
+        assert_eq!(&readers[0], &[2, 4]);
+        assert_eq!(&readers[1], &[2, 4]);
+        assert_eq!(&readers[2], &[3]);
+        assert!(readers[3].is_empty());
+        assert!(readers[4].is_empty());
     }
 
     fn role_of_leaf(program: &[Op], leaf: &str, shape: &[u32]) -> Role {

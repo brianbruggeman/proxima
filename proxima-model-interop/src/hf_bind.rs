@@ -53,7 +53,7 @@ use crate::bind::{
     precision_target_for, recode_decoded, reinterpret_f32, transpose_expert_stack,
     transpose_out_in_to_in_out,
 };
-use crate::bind_leaves::{Role, consumers_of, role_of};
+use crate::bind_leaves::{Consumers, Role, consumers_of, role_of};
 use crate::error::InteropError;
 use crate::model_weights::{Materialized, begin_owner_generation, stored_for};
 use crate::profiles::{BindingProfile, TensorAlias};
@@ -151,7 +151,7 @@ pub fn bind_safetensors_program_views<'manifest, 'file>(
 ) -> Result<Vec<SafetensorsTensorView<'manifest, 'file>>, InteropError> {
     let mut views = Vec::new();
     visit_program_views(
-        &[], (manifest, file_bytes, data_start), program, binding, runtime_inputs,
+        &[], (manifest, file_bytes, data_start), &consumers_of(program), binding, runtime_inputs,
         |item| match item {
             ProgramView::Tensor(view) => {
                 views.push(view);
@@ -181,12 +181,12 @@ enum ProgramView<'manifest, 'file, 'program> {
 fn visit_program_views<'manifest, 'file, 'program>(
     shards: &[HfShard<'file>],
     (manifest, file_bytes, data_start): (&'manifest Manifest, &'file [u8], u64),
-    program: &'program [Op],
+    consumers: &Consumers<'program>,
     binding: &BindingProfile,
     runtime_inputs: &[String],
     mut visit: impl FnMut(ProgramView<'manifest, 'file, 'program>) -> Result<(), InteropError>,
 ) -> Result<(), InteropError> {
-    let consumers = consumers_of(program);
+    let program = consumers.program;
     let runtime_inputs: BTreeSet<&str> = runtime_inputs.iter().map(String::as_str).collect();
     let mut bound = BTreeSet::new();
     let mut ranges_validated = !shards.is_empty();
@@ -204,7 +204,7 @@ fn visit_program_views<'manifest, 'file, 'program>(
             || runtime_inputs.contains(leaf.as_str()) || !bound.insert(leaf.as_str()) {
             continue;
         }
-        let role = role_of(program, &consumers, index, leaf, shape)?;
+        let role = role_of(program, consumers, index, leaf, shape)?;
         if role == Role::Gathered
             && !safetensors_source(manifest, binding, leaf, shape)
                 .is_ok_and(|entry| entry.dtype == DType::UINT32)
@@ -288,13 +288,13 @@ pub fn bind_safetensors_program_leaves<'file>(
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
 ) -> Result<BoundWeights<'file>, InteropError> {
-    bind_sources(&[], (manifest, file_bytes, data_start), program, binding, runtime_inputs, weight_precision)
+    bind_sources(&[], (manifest, file_bytes, data_start), &consumers_of(program), binding, runtime_inputs, weight_precision)
 }
 
 fn bind_sources<'file>(
     shards: &[HfShard<'file>],
     (manifest, file_bytes, data_start): (&Manifest, &'file [u8], u64),
-    program: &[Op],
+    consumers: &Consumers<'_>,
     binding: &BindingProfile,
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
@@ -304,7 +304,7 @@ fn bind_sources<'file>(
         manifest,
         file_bytes,
         data_start,
-        program,
+        consumers,
         binding,
         runtime_inputs,
         weight_precision,
@@ -329,7 +329,7 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
     manifest: &Manifest,
     file_bytes: &'file [u8],
     data_start: u64,
-    program: &[Op],
+    consumers: &Consumers<'_>,
     binding: &BindingProfile,
     runtime_inputs: &[String],
     weight_precision: &[crate::serving::WeightPrecisionRule<'_>],
@@ -342,7 +342,7 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
     let filled = visit_program_views(
         shards,
         (manifest, file_bytes, data_start),
-        program,
+        consumers,
         binding,
         runtime_inputs,
         |item| match item {
