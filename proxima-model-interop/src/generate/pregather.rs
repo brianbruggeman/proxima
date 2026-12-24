@@ -2989,8 +2989,8 @@ impl<'file> LoadedModel<'file> {
     ) -> Result<Self, InteropError> {
         let mut layout = layout.into();
         let mut profile = crate::profiles::binding_profile(metadata_str(parsed, "general.architecture")?)?;
-        if !layout.aliases.is_empty() || !layout.decode_f32.is_empty() {
-            profile.decode_f32.append(&mut layout.decode_f32);
+        if !layout.aliases.is_empty() || !layout.decode_host.is_empty() {
+            profile.extend_host_decodes(core::mem::take(&mut layout.decode_host));
             profile.aliases.splice(..0, core::mem::take(&mut layout.aliases));
             conflaguration::Validate::validate(&profile).map_err(|_| {
                 InteropError::InvalidRecurrentConfig { reason: "invalid directory binding profile" }

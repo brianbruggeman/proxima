@@ -179,7 +179,7 @@ mod tests {
         let mut rows = alloc::vec![0.0; 3 * VOCAB];
         rows[13] = 2.0;
         rows[VOCAB + 59] = 3.0;
-        rows[2 * VOCAB + 11] = f32::NAN;
+        rows[2 * VOCAB + 11] = HostElement::NAN;
         let (augmented, token, finite) = with_greedy_argmax(
             &program,
             logits,
@@ -188,7 +188,7 @@ mod tests {
             &[],
         )
         .expect("argmax fits three rows");
-        let named = [("logits", QuantizedBlock::Float32(&rows))];
+        let named = [("logits", QuantizedBlock::from(&rows[..]))];
         let plan = omega::plan_named(
             &augmented,
             &[3],

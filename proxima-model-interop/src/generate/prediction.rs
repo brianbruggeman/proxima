@@ -110,8 +110,8 @@ pub(super) struct Session<'m, 'file> {
     /// Absolute position of row zero in the proposal-only KV planes.
     origin: usize,
     committed: usize,
-    hidden: Vec<f32>,
-    kv: segment_rows::SegmentRows<f32, CACHE_PLANES>,
+    hidden: Vec<HostElement>,
+    kv: segment_rows::SegmentRows<HostElement, CACHE_PLANES>,
 }
 
 impl<'m, 'file> Session<'m, 'file> {
@@ -135,7 +135,7 @@ impl<'m, 'file> Session<'m, 'file> {
     }
 
     // A rejected verification tail can be overwritten. Never append it to KV.
-    pub(super) fn observe(&mut self, start: usize, rows: &[f32]) -> Result<(), InteropError> {
+    pub(super) fn observe(&mut self, start: usize, rows: &[HostElement]) -> Result<(), InteropError> {
         let offset = start
             .checked_sub(self.origin)
             .and_then(|local| local.checked_sub(self.committed))
@@ -178,7 +178,7 @@ pub(super) async fn byte_continuation(
 pub(super) struct Proposal<'a, 'm, 'file> {
     pub session: core::marker::PhantomData<&'a Session<'m, 'file>>,
     pub positions: &'a PositionPlan,
-    pub factors: Option<&'a [f32]>,
+    pub factors: Option<&'a [HostElement]>,
     pub history: &'a [u32],
     pub capacity: usize,
     pub bucket: usize,
@@ -223,16 +223,16 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             .call(&mut session.inputs)
             .await;
         let position = &session.inputs;
-        let cached = [start as f32];
-        let last = [(n - 1) as f32];
+        let cached = [start as HostElement];
+        let last = [(n - 1) as HostElement];
         let step = [
             ("ids", QuantizedBlock::Int32(&position.ids_i32)),
-            ("eps", QuantizedBlock::Float32(&position.epsilon)),
-            ("rope_cos", QuantizedBlock::Float32(&position.cos)),
-            ("rope_sin", QuantizedBlock::Float32(&position.sin)),
-            ("cached_len", QuantizedBlock::Float32(&cached)),
-            ("lm_head_row", QuantizedBlock::Float32(&last)),
-            ("prediction_hidden", QuantizedBlock::Float32(hidden)),
+            ("eps", QuantizedBlock::from(&position.epsilon[..])),
+            ("rope_cos", QuantizedBlock::from(&position.cos[..])),
+            ("rope_sin", QuantizedBlock::from(&position.sin[..])),
+            ("cached_len", QuantizedBlock::from(&cached[..])),
+            ("lm_head_row", QuantizedBlock::from(&last[..])),
+            ("prediction_hidden", QuantizedBlock::from(&hidden[..])),
         ];
         let [a, b, c, v] = head.planes.map(|(_, root, _)| root);
         let (token, finite) = head.pick;
@@ -280,7 +280,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 data.resize(call.extent * width, 0.);
             }
             let planes = call.edges.iter().copied().zip(session.kv.host[..host_planes].iter())
-                .map(|((name, _, _), data)| (name, QuantizedBlock::Float32(data)));
+                .map(|((name, _, _), data)| (name, QuantizedBlock::from(data.as_slice())));
             // Budget the binding descriptors in bytes. Payloads stay borrowed.
             // Larger graphs retain the growable path without limiting model size.
             const STACK_BYTES: usize = 4096;
@@ -415,10 +415,10 @@ fn prediction_verifies_against_target_ids() {
         let elapsed = start.elapsed();
         assert_eq!(ids.as_slice(), &streamed[..delivered]);
         eprintln!(
-            "pair={} proposals={} wall={:.2} tok/s first={:?}",
+            "pair={} proposals={} wall={} tok/s first={:?}",
             config.speculative.mtp_pair,
             stats.drafted_total,
-            delivered as f64 / elapsed.as_secs_f64(),
+            WallRate(delivered, elapsed),
             first.expect("expected a streamed token"),
         );
         (ids, stats)
@@ -651,8 +651,8 @@ fn replay_completion(same_cache: bool) {
         assert_eq!(ids, completion.tokens);
         assert!(stats.draft_mtp.drafted > 0);
         eprintln!(
-            "VERIFY-PASS: {request} {delivered} streamed IDs matched, wall={:.2} tok/s first={:?} passes={} accepted={}/{} bytes={} byte_accepted={} suffix={}",
-            delivered as f64 / elapsed.as_secs_f64(),
+            "VERIFY-PASS: {request} {delivered} streamed IDs matched, wall={} tok/s first={:?} passes={} accepted={}/{} bytes={} byte_accepted={} suffix={}",
+            WallRate(delivered, elapsed),
             first.expect("first token"),
             stats.verify_steps,
             stats.accepted_total,
@@ -661,5 +661,19 @@ fn replay_completion(same_cache: bool) {
             stats.mtp_bytes.accepted,
             config.speculative.mtp_byte_suffix
         );
+    }
+}
+
+#[cfg(test)]
+struct WallRate(usize, core::time::Duration);
+
+#[cfg(test)]
+impl core::fmt::Display for WallRate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        const HUNDREDTHS: u128 = 100;
+        let elapsed = self.1.as_nanos();
+        let scaled = self.0 as u128 * core::time::Duration::from_secs(1).as_nanos() * HUNDREDTHS;
+        let rate = (scaled + elapsed / 2).checked_div(elapsed).ok_or(core::fmt::Error)?;
+        write!(f, "{}.{:02}", rate / HUNDREDTHS, rate % HUNDREDTHS)
     }
 }

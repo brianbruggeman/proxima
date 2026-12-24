@@ -90,7 +90,7 @@ impl GreedyProgram {
     }
 
     fn logits_bytes(&self) -> usize {
-        self.key.rows * self.key.vocab as usize * core::mem::size_of::<f32>()
+        self.key.rows * self.key.vocab as usize * core::mem::size_of::<HostElement>()
     }
 
     /// `None` when the program does not accept the argmax ops.
@@ -120,7 +120,7 @@ impl GreedyProgram {
         let Some(bytes) = key
             .rows
             .checked_mul(key.vocab as usize)
-            .and_then(|n| n.checked_mul(core::mem::size_of::<f32>()))
+            .and_then(|n| n.checked_mul(core::mem::size_of::<HostElement>()))
         else {
             return Ok(None);
         };
@@ -352,7 +352,7 @@ fn greedy_slots_reuse_borrowed_keys_and_evict_the_oldest() -> Result<(), Interop
             program: Vec::new(),
             token: NodeId(1),
             finite: NodeId(2),
-            logits: allocate_placed_buffer(4 * size_of::<f32>())?,
+            logits: allocate_placed_buffer(4 * size_of::<HostElement>())?,
             hash,
         })
     };

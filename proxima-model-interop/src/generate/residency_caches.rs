@@ -2149,7 +2149,7 @@ impl KvPadShape {
 /// A rotating cache supplies no cursor. A rewind invalidates the cursor.
 fn decode_appended(
     source: &PackedRows,
-    live: &mut [f32],
+    live: &mut [HostElement],
     cursor: Option<&mut usize>,
 ) -> Result<(), InteropError> {
     let start = cursor
@@ -3524,17 +3524,17 @@ pub(crate) fn build_position_inputs(
 /// Invariants shared across prefill, verification and single-row decode.
 pub(super) struct PositionPlan {
     pairs: usize,
-    theta_scale: f32,
-    rms_epsilon: f32,
-    inv_frequencies: Option<Vec<f32>>,
-    attention_factor: f32,
+    theta_scale: HostElement,
+    rms_epsilon: HostElement,
+    inv_frequencies: Option<Vec<HostElement>>,
+    attention_factor: HostElement,
 }
 
 impl PositionPlan {
-    pub(super) fn new(head_dim: u32, base: f32, rms_epsilon: f32, scaling: RopeScaling) -> Self {
+    pub(super) fn new(head_dim: u32, base: HostElement, rms_epsilon: HostElement, scaling: RopeScaling) -> Self {
         Self {
             pairs: head_dim as usize / 2,
-            theta_scale: base.powf(-2.0f32 / f32_from_u32(head_dim)),
+            theta_scale: base.powf(-2.0 / host_from_u32(head_dim)),
             rms_epsilon,
             inv_frequencies: scaling.inv_frequencies(head_dim, base),
             attention_factor: scaling.attention_factor(),
@@ -3546,7 +3546,7 @@ impl PositionPlan {
         ids: &'a [u32],
         draft: &'a [u32],
         start: usize,
-        factors: Option<&'a [f32]>,
+        factors: Option<&'a [HostElement]>,
     ) -> PositionBatch<'a> {
         PositionBatch {
             plan: self,
@@ -3563,7 +3563,7 @@ pub(super) struct PositionBatch<'a> {
     ids: &'a [u32],
     draft: &'a [u32],
     start: usize,
-    factors: Option<&'a [f32]>,
+    factors: Option<&'a [HostElement]>,
 }
 
 impl<'a> Pipe for PositionBatch<'a> {
@@ -3624,7 +3624,7 @@ impl PositionBatch<'_> {
         cos.reserve(rows * self.plan.pairs);
         sin.reserve(rows * self.plan.pairs);
         for offset in 0..rows {
-            let position = (self.start + offset) as f32;
+            let position = (self.start + offset) as HostElement;
             let mut iterated_theta = position;
             for pair in 0..self.plan.pairs {
                 let mut theta = match &self.plan.inv_frequencies {

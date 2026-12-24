@@ -582,16 +582,16 @@ impl Groups<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proxima_primitives::pipe::sans_io::Outcome;
     use proxima_safetensors::{SafetensorsModel, SafetensorsParser, TensorPayload, write_complete};
 
-    const UNIT_SCALE: [u8; 2] = [0, 60];
+    pub(crate) const UNIT_SCALE: [u8; 2] = [0, 60];
     const UNIT_PREFIX: [u8; 2] = [128, 63];
 
     // Choose fixture layouts from the wire representation of a unit scale.
-    fn scale_dtype(unit: [u8; 2]) -> DType {
+    pub(crate) fn scale_dtype(unit: [u8; 2]) -> DType {
         let mut matching = proxima_numeric::float_layout::NAMED_LAYOUTS.iter()
             .map(|&(layout, _)| DType::Layout(layout))
             .filter(|dtype| dtype.is_float() && dtype.size_bytes() == unit.len())
@@ -601,7 +601,7 @@ mod tests {
         dtype
     }
 
-    fn unsigned_dtype(bits: u32) -> DType {
+    pub(crate) fn unsigned_dtype(bits: u32) -> DType {
         proxima_numeric::float_layout::NAMED_LAYOUTS.iter()
             .map(|&(layout, _)| DType::Layout(layout))
             .find(|&dtype| is_unsigned(dtype, bits))

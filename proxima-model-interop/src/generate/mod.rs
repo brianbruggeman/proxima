@@ -62,7 +62,7 @@ use core::ops::Range;
 use memmap2::Advice;
 use memmap2::Mmap;
 use proxima_gguf::pipe::ParsedGguf;
-use proxima_numeric::{NumericFormat, PackedRows};
+use proxima_numeric::{NumericFormat, PackedRows, decode::HostElement};
 use proxima_primitives::pipe::Pipe;
 use proxima_primitives::sync::blocking::Mutex;
 
@@ -204,7 +204,7 @@ use crate::hf_bind::{HfShard, bind_all_weights_from_safetensors};
 use crate::lowering::KvCacheShape;
 use crate::lowering::{KvLayout, StepInput, bind_symbols, rope_freq_factors, sliding_rope_inputs};
 use crate::recurrent_config::RecurrentConfig;
-use crate::rope_scaling::{RopeScaling, f32_from_u32};
+use crate::rope_scaling::{RopeScaling, host_from_u32};
 #[cfg(feature = "gpu")]
 use crate::serving::GPU_LAYERS_ALL;
 use crate::serving::apply_serving_config;
@@ -383,8 +383,8 @@ pub(super) fn device_token_at(
     let (clean, _) = evaluated.get(finite)?;
     let index = *picked.get(row)?;
     let clean_entries = *clean.get(row)?;
-    let in_vocabulary = index >= 0.0 && index < vocab as f32;
-    (clean_entries == vocab as f32 && in_vocabulary).then_some(index as u32)
+    let in_vocabulary = index >= 0.0 && index < vocab as HostElement;
+    (clean_entries == vocab as HostElement && in_vocabulary).then_some(index as u32)
 }
 #[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
 use kv_ring::test_attention_cache;

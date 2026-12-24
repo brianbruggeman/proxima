@@ -121,7 +121,7 @@ pub(crate) fn rope_cos_sin(theta: f32, scale: f32) -> (f32, f32) {
 /// position table converts.
 #[cfg(feature = "std")]
 #[must_use]
-pub(crate) fn f32_from_u32(value: u32) -> f32 {
+pub(crate) fn host_from_u32(value: u32) -> f32 {
     round_to_f32(f64::from(value))
 }
 

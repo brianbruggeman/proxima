@@ -23,7 +23,8 @@ use crate::serving::WeightPrecisionRule;
 #[serde(default, deny_unknown_fields)]
 pub struct DirectoryLayout {
     /// Floating leaves to materialize in graph order, using the standard binding rules.
-    pub decode_f32: Vec<alloc::string::String>,
+    #[serde(alias = "decode_f32")]
+    pub decode_host: Vec<alloc::string::String>,
     pub v_head_reordered: Option<bool>,
     pub ssm_out_head_major: Option<bool>,
     pub fused_recurrent_projections: Option<bool>,
@@ -134,7 +135,10 @@ fn folded_directory_matches_unfolded_recurrent_verification() {
 fn exercise_directory(stream: bool, folded: bool) {
     use super::{LoadedModel, ServingConfig, recurrent_checkpoint_fixture::recurrent_checkpoint};
     use proxima_safetensors::{HEADER_LEN_BYTES, SafetensorsModel, TensorPayload};
-    use proxima_numeric::DType;
+    use proxima_numeric::{NumericFormat, decode::HostElement};
+    use crate::hf_bind::affine_gate::tests::{scale_dtype, unsigned_dtype, UNIT_SCALE};
+    let scale_dtype = scale_dtype(UNIT_SCALE);
+    let code_dtype = unsigned_dtype(u32::BITS);
     const LEAF: &str = "token_embd.weight";
     const OUTPUT: &str = "output.weight";
     const SOURCE: &str = "model.lm_head.weight";
@@ -147,10 +151,10 @@ fn exercise_directory(stream: bool, folded: bool) {
     if stream {
         let start = (header.data_offset + embedding.offset) as usize;
         let data = &mut source[start..start + embedding.nbytes().expect("size") as usize];
-        for (i, group) in data.chunks_exact_mut(32 * size_of::<f32>()).enumerate() {
-            let (value, half) = [(1f32, 0x3c00u16), (2., 0x4000), (3., 0x4200), (4., 0x4400)][i % 4];
+        for (i, group) in data.chunks_exact_mut(32 * size_of::<HostElement>()).enumerate() {
+            let (value, half) = [(HostElement::from(1u8), 0x3c00u16), (2., 0x4000), (3., 0x4200), (4., 0x4400)][i % 4];
             biases.extend(half.to_le_bytes());
-            for cell in group.chunks_exact_mut(size_of::<f32>()) {
+            for cell in group.chunks_exact_mut(size_of::<HostElement>()) {
                 cell.copy_from_slice(&value.to_le_bytes());
             }
         }
@@ -166,8 +170,8 @@ fn exercise_directory(stream: bool, folded: bool) {
             let start = (header.data_offset + t.offset) as usize;
             let data = &mut source[start..start + t.nbytes().unwrap() as usize];
             data.fill(0);
-            for block in data.chunks_exact_mut(BLOCK * size_of::<f32>()) {
-                block[..4].copy_from_slice(&(-0.125f32).to_le_bytes());
+            for block in data.chunks_exact_mut(BLOCK * size_of::<HostElement>()) {
+                block[..4].copy_from_slice(&(-0.125 as HostElement).to_le_bytes());
             }
             let module = t.name.strip_suffix(".weight").unwrap();
             let count = (*experts * *rows * *width / 32) as usize;
@@ -181,10 +185,10 @@ fn exercise_directory(stream: bool, folded: bool) {
             };
             stacks.push(proxima_safetensors::write_complete(&SafetensorsModel {
                 tensors: vec![
-                    plane("weight", DType::UINT32, vec![*experts, *rows, *width * 6 / 32], &codes),
-                    plane("oqh_scales", DType::FLOAT16, groups.clone(), &scales),
-                    plane("oqh_biases", DType::FLOAT16, groups, &biases),
-                    plane("oqh_signs", DType::FLOAT16, vec![*width / BLOCK as u64, BLOCK as u64], &signs),
+                    plane("weight", code_dtype, vec![*experts, *rows, *width * 6 / 32], &codes),
+                    plane("oqh_scales", scale_dtype, groups.clone(), &scales),
+                    plane("oqh_biases", scale_dtype, groups, &biases),
+                    plane("oqh_signs", scale_dtype, vec![*width / BLOCK as u64, BLOCK as u64], &signs),
                 ], metadata: Default::default(),
             }).unwrap());
         }
@@ -195,10 +199,10 @@ fn exercise_directory(stream: bool, folded: bool) {
             && (!folded || !t.name.ends_with("_exps.weight"))).map(|tensor| {
             let start = (header.data_offset + tensor.offset) as usize;
             let len = tensor.nbytes().expect("tensor bytes") as usize;
-            assert_eq!(len, tensor.element_count() as usize * size_of::<f32>());
+            assert_eq!(len, tensor.element_count() as usize * size_of::<HostElement>());
             TensorPayload {
                 name: if stream && tensor.name == OUTPUT { SOURCE.into() } else { tensor.name.clone() },
-                dtype: proxima_numeric::DType::FLOAT32,
+                dtype: NumericFormat::host_element().to_dtype().unwrap(),
                 shape: tensor.dims.iter().rev().copied().collect(),
                 data: &source[start..start + len],
             }
@@ -216,9 +220,9 @@ fn exercise_directory(stream: bool, folded: bool) {
         };
         files.push(proxima_safetensors::write_complete(&SafetensorsModel {
             tensors: vec![
-                plane("weight", DType::UINT32, 12, &codes),
-                plane("scales", DType::FLOAT16, 2, &scales),
-                plane("biases", DType::FLOAT16, 2, &biases),
+                plane("weight", code_dtype, 12, &codes),
+                plane("scales", scale_dtype, 2, &scales),
+                plane("biases", scale_dtype, 2, &biases),
             ], metadata: Default::default(),
         }).expect("write table"));
     }

@@ -142,6 +142,11 @@ pub(crate) fn name_prefix_before<'name>(name: &'name str, suffix: &str) -> Optio
 }
 
 impl BindingProfile {
+    /// Extend the ordered suffixes materialized in the native decoder layout.
+    pub(crate) fn extend_host_decodes(&mut self, suffixes: Vec<String>) {
+        self.decode_f32.extend(suffixes);
+    }
+
     /// Every alias whose `leaf` suffix ends `name`, in precedence order, each
     /// with the prefix to put back in front of its sources. A caller takes the
     /// first one whose sources the tensor directory actually has.
@@ -190,9 +195,8 @@ impl BindingProfile {
                 .chain(defaults.unread_prefixes)
                 .collect(),
             aliases: self.aliases.into_iter().chain(defaults.aliases).collect(),
-            decode_f32: self.decode_f32,
-            extra: self.extra,
             optional: self.optional.into_iter().chain(defaults.optional).collect(),
+            ..self
         }
     }
 }

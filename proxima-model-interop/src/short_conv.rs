@@ -31,7 +31,7 @@ use crate::dense::descriptor_from_gguf;
 use crate::error::InteropError;
 use crate::generate::build_position_inputs;
 use crate::lowering::bind_checkpoint;
-use crate::rope_scaling::{RopeScaling, f32_from_u32};
+use crate::rope_scaling::{RopeScaling, host_from_u32};
 
 /// Every hparam [`proxima_tensor::spec::build_forward`] needs, derived from a
 /// real `lfm2moe`-architecture checkpoint's own metadata --
@@ -231,7 +231,7 @@ fn build_short_conv_position_inputs(
         rope_scaling,
     );
     ShortConvPositionInputs {
-        ids_f32: ids.iter().map(|&id| f32_from_u32(id)).collect(),
+        ids_f32: ids.iter().map(|&id| host_from_u32(id)).collect(),
         epsilon: shared.epsilon,
         cos: shared.cos,
         sin: shared.sin,
