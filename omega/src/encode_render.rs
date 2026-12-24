@@ -65,11 +65,11 @@ pub fn encode_kernel_refusal(dialect: &dyn EncodeDialect, format: &NumericFormat
     }
     match format {
         NumericFormat::Scalar(layout) => scalar_refusal(dialect, layout),
-        NumericFormat::Block(layout) => match layout.encode_rule() {
-            Some(rule) => rule_refusal(layout, &rule).and_then(|()| dialect.block_refusal().map_or(Ok(()), Err)),
-            None => Err("the layout has no encode rule"),
-        },
-        NumericFormat::Levels(_) => Err("a level format has no encode rule"),
+        NumericFormat::Block(_) | NumericFormat::Levels(_) => {
+            let layout = format.block_layout_ref().ok_or("a level format has no encode rule")?;
+            let rule = layout.encode_rule().ok_or("the layout has no encode rule")?;
+            rule_refusal(layout, &rule).and_then(|()| dialect.block_refusal().map_or(Ok(()), Err))
+        }
     }
 }
 
@@ -109,11 +109,11 @@ pub fn format_encode_kernel(dialect: &dyn EncodeDialect, format: &NumericFormat,
     encode_kernel_refusal(dialect, format)?;
     match format {
         NumericFormat::Scalar(layout) => scalar_encode_kernel(dialect, *layout, name),
-        NumericFormat::Block(layout) => {
+        NumericFormat::Block(_) | NumericFormat::Levels(_) => {
+            let layout = format.block_layout_ref().ok_or("a level format has no encode rule")?;
             let function = dialect.block_function(layout, name).ok_or("the layout has no encode rule")?;
             wrap_block_kernel(dialect, layout, name, function)
         }
-        NumericFormat::Levels(_) => Err("a level format has no encode rule"),
     }
 }
 

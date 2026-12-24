@@ -1476,3 +1476,70 @@ fn card_19_simd_topology_plans_match_cpu_and_keep_axes_fixed() {
         "grouped-query topology output matches the f32 CPU payload: relative={grouped_relative} tolerance={TOLERANCE}"
     );
 }
+
+#[test]
+fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
+    use proxima_numeric::NumericFormat;
+    let policy = production_numeric_policy();
+    for rows in [3, 8] {
+        let geometry = Geometry { kv_heads: 2, query_heads: 4, ..Geometry::TWO_QUERY_GROUPS };
+        let mut fixture = fixture_with(rows, 31, geometry);
+        let root = bound_attention(&fixture, policy)
+            .iter()
+            .rev()
+            .find(|op| matches!(op.kind, BoundOpKind::CachedAttention { .. }))
+            .expect("global attention")
+            .node;
+        let mut packed = Vec::new();
+        for (index, (name, input)) in fixture.named.iter_mut().enumerate() {
+            if !name.starts_with("kv_cache.") {
+                continue;
+            }
+            let format = if name.ends_with(".v") {
+                NumericFormat::Q4_0
+            } else {
+                NumericFormat::Q2_0
+            };
+            let mut values = Vec::new();
+            input.decode_all(&mut values).unwrap();
+            let encoded = PackedRows::from_values(&format, &values).unwrap();
+            values.clear();
+            encoded.decode_all(&mut values).unwrap();
+            *input = PackedRows::from_values(&NumericFormat::Float32, &values).unwrap();
+            packed.push((index, encoded));
+        }
+        assert_eq!(packed.len(), 6);
+        let run = |named: &[(&str, QuantizedBlock<'_>)]| {
+            let plan = omega::plan_named(&fixture.program, &fixture.symbols, named, &[root], policy)
+                .expect("plan verification");
+            let output = omega::execute_plan_named(&plan, named).expect("execute verification");
+            output.get(root).expect("attention result").0.to_vec()
+        };
+        let reference = as_packed_named_blocks(&fixture.named);
+        let run_packed = |cache: &[(usize, PackedRows)]| {
+            let mut mixed = as_packed_named_blocks(&fixture.named);
+            for (index, bytes) in cache {
+                let (name, block) = &mut mixed[*index];
+                *block = packed_named_block(name, bytes);
+            }
+            run(&mixed)
+        };
+        let expected = run(&reference);
+        let actual = run_packed(&packed);
+        assert!(expected.iter().any(|x| *x != 0.0));
+        assert_eq!(expected.len(), actual.len());
+        for (a, b) in actual.iter().zip(&expected) {
+            assert!(a.is_finite() && (a - b).abs() < TOLERANCE, "{rows} rows {a} vs {b}");
+        }
+        // Keep values intact so an implementation ignoring K cannot pass.
+        for (_, bytes) in &mut packed {
+            if bytes.format() == &NumericFormat::Q2_0 {
+                let len = bytes.elements();
+                bytes.clear();
+                bytes.grow_zeroed(len).unwrap();
+            }
+        }
+        let control = run_packed(&packed);
+        assert!(control.iter().zip(&actual).any(|(a, b)| (a - b).abs() > TOLERANCE));
+    }
+}

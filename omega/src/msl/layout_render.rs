@@ -621,9 +621,7 @@ pub fn cache_read_renders(format: &NumericFormat) -> bool {
 /// The property of the format that makes it unreadable as a block K.
 #[must_use = "the refusal names why a format cannot be a block K"]
 pub fn block_k_refusal(format: &NumericFormat) -> Result<&BlockLayout, &'static str> {
-    let NumericFormat::Block(layout) = format else {
-        return Err("not a block layout");
-    };
+    let layout = format.block_layout_ref().ok_or("not a block layout")?;
     if layout.elements % 4 != 0 || layout.run_elements() % 4 != 0 {
         return Err("the layout's block or scale run is not a whole number of four-wide loads");
     }

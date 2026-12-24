@@ -430,6 +430,20 @@ fn prediction_verifies_against_target_ids() {
 #[ignore = "requires a prediction checkpoint and PROXIMA_GENERATION_ORACLE"]
 #[allow(clippy::expect_used)]
 fn streaming_matches_generation_oracle() {
+    replay_completion(false);
+}
+
+/// Separate loss from cache compression from changes introduced by speculation.
+#[cfg(all(test, feature = "std"))]
+#[test]
+#[ignore = "requires a prediction checkpoint and PROXIMA_GENERATION_ORACLE"]
+fn streaming_matches_same_cache_greedy() {
+    replay_completion(true);
+}
+
+#[cfg(all(test, feature = "std"))]
+#[allow(clippy::expect_used)]
+fn replay_completion(same_cache: bool) {
     #[derive(serde::Deserialize)]
     struct Completion {
         prompt: String,
@@ -455,6 +469,24 @@ fn streaming_matches_generation_oracle() {
     config.speculative.mtp_pair = true;
     config.speculative.mtp_byte_suffix = 8;
     let model = LoadedModel::load_with_serving(&header, &source, &config).expect("load");
+    let mut completion = completion;
+    if same_cache {
+        let (reference, _, _) = model
+            .generate_streaming(
+                &completion.prompt,
+                completion.tokens.len(),
+                config.with_speculative(crate::SpeculativeConfig::none()),
+                &mut |_| core::ops::ControlFlow::Continue(()),
+            )
+            .expect("same-cache greedy reference");
+        assert!(!reference.is_empty());
+        if let Some((index, (greedy, external))) = reference.iter().zip(&completion.tokens)
+            .enumerate().find(|(_, (a, b))| a != b)
+        {
+            eprintln!("greedy divergence at {index}: {greedy} vs external {external}");
+        }
+        completion.tokens = reference;
+    }
     for request in ["first", "warm"] {
         let mut stats = crate::SpeculativeDecodeStats::default();
         let mut first = None;

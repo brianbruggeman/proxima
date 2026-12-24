@@ -376,10 +376,10 @@ pub(super) fn render_cached_attention_with_mma_selection(
             reason: "every form reads a whole-byte scalar cache; a block cache is read by the decode split (and row-tiled) only",
         });
     }
-    if cached_key_codec != cached_kv_codec && !form_reads_block_key(form) {
+    if cached_key_codec != cached_kv_codec && !form_reads_block_key(form) && !row_tiled_whole {
         return Err(EmitError::CachedAttentionKvCodecNotSupported {
             node: resolved.node,
-            reason: "a block K cache is read by the decode split only; row-tiled and the other forms read one codec for K and V",
+            reason: "independent key and value layouts require split decode or row-tiled attention",
         });
     }
     let (single_range_dynamic, two_range_cached_bound) = match form {
@@ -412,7 +412,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
                 resolved,
                 entry,
                 (rows_per_threadgroup, simdgroups, block),
-                cached_kv_codec,
+                (cached_key_codec, cached_kv_codec),
                 mma_selection,
                 row_schedule,
                 flash_qk_operand,
@@ -1194,6 +1194,16 @@ pub fn cached_attention_kv_codecs_for(
 mod whole_plane_tests {
     use super::super::attn_golden_tests::attention_op;
     use super::*;
+
+    #[test]
+    fn row_tiles_read_linear_ladders_only_at_whole_plane_boundaries() {
+        let key = Codec::Q2_0;
+        let block = u64::from(key.block_layout_ref().unwrap().elements);
+        assert!(cached_attention_row_tiled_reads(&key, block * 2).is_ok());
+        assert!(cached_attention_row_tiled_reads(&key, block).is_err());
+        assert!(cached_attention_row_tiled_reads(&Codec::Iq4Nl, block * 2).is_err());
+        assert!(cached_attention_kv_codecs_for(&key, &Codec::Q4_0).is_ok());
+    }
 
     const ENCODER_ROWS: u64 = 1500;
     const ENCODER_HEADS: u64 = 6;

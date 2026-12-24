@@ -423,9 +423,16 @@ impl NumericFormat {
     /// [`LevelFormat::levels`] explicitly.
     #[must_use]
     pub const fn block_layout(&self) -> Option<BlockLayout> {
+        self.block_layout_ref().copied()
+    }
+
+    /// Borrow the packing only when it fully describes how each code decodes.
+    /// Explicit codebooks and shifted ladders require their own level table.
+    #[must_use]
+    pub const fn block_layout_ref(&self) -> Option<&BlockLayout> {
         match self {
             Self::Scalar(_) => None,
-            Self::Block(layout) => Some(*layout),
+            Self::Block(layout) => Some(layout),
             Self::Levels(levels) => match (levels.levels, LevelFormat::ladder(&levels.layout)) {
                 (
                     LevelTable::Linear {
@@ -439,7 +446,7 @@ impl NumericFormat {
                         step: own_step,
                     },
                 ) if count == own_count && zero_point == own_zero_point && step == own_step => {
-                    Some(levels.layout)
+                    Some(&levels.layout)
                 }
                 _ => None,
             },
@@ -1541,6 +1548,7 @@ mod tests {
         assert_eq!(cases.len(), 6, "pinned: ternary-family formats");
 
         for (format, packing) in cases {
+            assert_eq!(format.block_layout_ref(), Some(&packing));
             assert_eq!(
                 format.block_layout(),
                 Some(packing),

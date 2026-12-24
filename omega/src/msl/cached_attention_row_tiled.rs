@@ -55,8 +55,8 @@ const CACHE_MATRIX_HELPER: &str = r#"
 inline void omega_cache_load_matrix(thread @FRAGMENT_WORD@& destination, device const uchar* base, long offset, ulong stride, ushort lane, bool transposed) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2);
     if (transposed) {
-        destination.thread_elements()[0] = omega_cache_element(base, offset + (long)(column) * stride + row);
-        destination.thread_elements()[1] = omega_cache_element(base, offset + (long)(column + 1) * stride + row);
+        destination.thread_elements()[0] = @KEY_ELEMENT@(base, offset + (long)(column) * stride + row);
+        destination.thread_elements()[1] = @KEY_ELEMENT@(base, offset + (long)(column + 1) * stride + row);
     } else {
         destination.thread_elements()[0] = omega_cache_element(base, offset + (long)row * stride + column);
         destination.thread_elements()[1] = omega_cache_element(base, offset + (long)row * stride + column + 1);
@@ -68,8 +68,8 @@ inline float omega_key_scalar(device const half* source) { return float(*source)
 inline void omega_cache_load_key_matrix(thread @FRAGMENT_WORD@& destination, device const uchar* base, long offset, ulong stride, ushort lane, long rows_left) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2);
     long last_key = max(rows_left - 1L, 0L);
-    destination.thread_elements()[0] = omega_cache_element(base, offset + min((long)column, last_key) * (long)stride + row);
-    destination.thread_elements()[1] = omega_cache_element(base, offset + min((long)column + 1L, last_key) * (long)stride + row);
+    destination.thread_elements()[0] = @KEY_ELEMENT@(base, offset + min((long)column, last_key) * (long)stride + row);
+    destination.thread_elements()[1] = @KEY_ELEMENT@(base, offset + min((long)column + 1L, last_key) * (long)stride + row);
 }
 template <typename Matrix, typename Source>
 inline void omega_load_key_matrix(thread Matrix& destination, device const Source* source, ulong stride, ushort lane, long rows_left) {
@@ -131,7 +131,7 @@ pub(super) fn render_cached_attention_row_tiled(
     resolved: &BoundOp,
     entry: &str,
     tile: (u64, u64, u64),
-    cached_kv_codec: Option<Codec>,
+    codecs: (Option<Codec>, Option<Codec>),
     mma_selection: AttentionMmaSelection,
     row_schedule: AttentionRowSchedule,
     flash_qk_operand: Option<FloatLayout>,
@@ -148,7 +148,7 @@ pub(super) fn render_cached_attention_row_tiled(
         entry,
         tile,
         half_operands,
-        cached_kv_codec,
+        codecs,
         row_schedule,
         flash_qk_operand,
     )
@@ -159,7 +159,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
     entry: &str,
     (rows_per_threadgroup, simdgroups, block): (u64, u64, u64),
     half_operands: bool,
-    cached_kv_codec: Option<Codec>,
+    (key_codec, cached_kv_codec): (Option<Codec>, Option<Codec>),
     row_schedule: AttentionRowSchedule,
     flash_qk_operand: Option<FloatLayout>,
 ) -> Result<String, EmitError> {
@@ -203,7 +203,14 @@ pub(super) fn render_cached_attention_row_tiled_with(
     let pass_dim = head_dim.saturating_sub(*rotary_dim);
     let merged_range = merged_single_range(&resolved.kind);
     let ninth = has_ninth_operand(&resolved.kind);
+    let mixed = key_codec != cached_kv_codec;
     if row_schedule.for_op(&resolved.kind).is_flash() {
+        if mixed {
+            return Err(EmitError::CachedAttentionKvCodecNotSupported {
+                node: resolved.node,
+                reason: "flash attention requires matching cache formats",
+            });
+        }
         if pass_present {
             return Err(EmitError::CachedAttentionKvReuseNotSupported {
                 node: resolved.node,
@@ -354,9 +361,15 @@ pub(super) fn render_cached_attention_row_tiled_with(
             reason: ROW_TILED_KV_REASON,
         },
     )?;
-    if let Some(format) = cached_kv_codec.as_ref() {
+    for format in [key_codec.as_ref(), cached_kv_codec.as_ref()].into_iter().flatten() {
         let rotary_width = if pass_present { *rotary_dim } else { *head_dim };
         for width in [*head_dim, rotary_width] {
+            let width = width.checked_mul(*kv_heads).ok_or(
+                EmitError::CachedAttentionKvCodecNotSupported {
+                    node: resolved.node,
+                    reason: ROW_TILED_KV_REASON,
+                },
+            )?;
             cached_attention_row_tiled_reads(format, width).map_err(|reason| {
                 EmitError::CachedAttentionKvCodecNotSupported {
                     node: resolved.node,
@@ -365,7 +378,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
             })?;
         }
     }
-    let native_half_cache = cached_kv_codec
+    let native_half_cache = !mixed && cached_kv_codec
         .as_ref()
         .and_then(readable_scalar_cache)
         .is_some_and(|(layout, _)| hardware_type(&layout) == Some("half"));
@@ -453,7 +466,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
         ("@SINK_INIT@", sink_init.to_string()),
         ("@OUT_BUFFER@", out_buffer.to_string()),
         ("@UNIFORMS_BUFFER@", uniforms_buffer.to_string()),
-        ("@KV_TYPE@", cached_type.to_string()),
+        ("@KV_TYPE@", if mixed { "uchar" } else { cached_type }.to_string()),
         (
             "@NARROW_TO_OPERAND_EVEN@",
             if half_operands {
@@ -589,7 +602,33 @@ pub(super) fn render_cached_attention_row_tiled_with(
     let mut source = String::new();
     preamble(&mut source);
     source.push_str(&cache_element_helper(cached_kv_codec));
-    source.push_str(CACHE_MATRIX_HELPER);
+    // The transposed loads and the partial final tile read keys. Value
+    // fragments are never transposed. Dispatch selects this pair at build time.
+    let key_element = if mixed {
+        use core::fmt::Write as _;
+        let layout = key_codec.as_ref().and_then(readable_block_layout).ok_or(
+            EmitError::CachedAttentionKvCodecNotSupported {
+                node: resolved.node,
+                reason: ROW_TILED_KV_REASON,
+            },
+        )?;
+        source.push_str(&block_element_msl(layout, "omega_key_block"));
+        writeln!(
+            source,
+            "inline float omega_key_element(device const uchar* base, long element) {{ return omega_key_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}",
+            elements = layout.elements,
+            bytes = layout.block_bytes,
+        ).expect("writing to shader source");
+        "omega_key_element"
+    } else {
+        "omega_cache_element"
+    };
+    let mut chunks = CACHE_MATRIX_HELPER.split("@KEY_ELEMENT@");
+    source.push_str(chunks.next().unwrap_or_default());
+    for chunk in chunks {
+        source.push_str(key_element);
+        source.push_str(chunk);
+    }
     if !half_operands {
         source.push_str(SHARED_K_FLOAT_HELPER);
     }

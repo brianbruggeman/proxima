@@ -115,13 +115,13 @@ pub(super) fn render_cached_attention_decode_split(
             });
         }
     };
-    let (key_store, key_helper, key_blocks_per_head, key_block_bytes) = match key_block {
+    let (key_store, key_helper, key_block_bytes) = match key_block {
         Some(layout) => {
             let elements = u64::from(layout.elements);
-            if (*rotary_dim / 2) % elements != 0 {
+            if (*rotary_dim / 2).checked_mul(*kv_heads).is_none_or(|row| !row.is_multiple_of(elements)) {
                 return Err(EmitError::CachedAttentionKvCodecNotSupported {
                     node: resolved.node,
-                    reason: "a block K cache needs a plane row of rotary_dim / 2 elements to be whole blocks",
+                    reason: "a block K cache needs a packed plane row across all heads to be whole blocks",
                 });
             }
             let Some((key_pointers, _, key_load, _)) = split.as_mut() else {
@@ -135,11 +135,10 @@ pub(super) fn render_cached_attention_decode_split(
             (
                 "uchar",
                 block_unpack_msl(layout, &block_helper_name("key", layout)),
-                ((*rotary_dim / 2) / elements).to_string(),
                 layout.block_bytes.to_string(),
             )
         }
-        None => (cached_kv_type, String::new(), String::new(), String::new()),
+        None => (cached_kv_type, String::new(), String::new()),
     };
     let key_helper_name = key_block
         .map(|layout| block_helper_name("key", layout))
@@ -258,7 +257,6 @@ pub(super) fn render_cached_attention_decode_split(
         ),
         ("@VALUE_BLOCKS_PER_HEAD@", value_blocks_per_head),
         ("@VALUE_BLOCK_BYTES@", value_block_bytes),
-        ("@KEY_BLOCKS_PER_HEAD@", key_blocks_per_head),
         ("@KEY_BLOCK_BYTES@", key_block_bytes),
         ("@KEY_STORE@", key_store.to_string()),
         ("@KV@", cached_kv_type.to_string()),
@@ -474,17 +472,16 @@ const SCALAR_VALUE_POINTERS: Parts = (
     "device const @T@4* v4_new = (device const @T@4*)(in7 + @VALUE_BASE@);",
 );
 
-// a block cache is addressed in whole blocks: row `key` of head `kv_head` starts at block
-// (key * kv_heads + kv_head) * blocks_per_head, then the element's block and index come from its place in the head row
+// kbase addresses the complete plane. Adjacent heads may share a block.
 const BLOCK_KEY_POINTERS: Parts = (
-    "device const uchar* kr_cached = in2 + (((long)key * (long)kv_heads + (long)kv_head) * @KEY_BLOCKS_PER_HEAD@L) * @KEY_BLOCK_BYTES@L;
-                device const uchar* ki_cached = in3 + (((long)key * (long)kv_heads + (long)kv_head) * @KEY_BLOCKS_PER_HEAD@L) * @KEY_BLOCK_BYTES@L;",
+    "device const uchar* kr_cached = in2 + ((long)kbase / @KEY_BLOCK_ELEMENTS@L) * @KEY_BLOCK_BYTES@L;
+                device const uchar* ki_cached = in3 + ((long)kbase / @KEY_BLOCK_ELEMENTS@L) * @KEY_BLOCK_BYTES@L;",
     "device const @T@4* kr4_new = (device const @T@4*)(in4 + kbase);
                 device const @T@4* ki4_new = (device const @T@4*)(in5 + kbase);",
 );
 
 const BLOCK_KEY_LOAD: Parts = (
-    "uint element = (uint)index * 4u; device const uchar* kr_block = kr_cached + (element / @KEY_BLOCK_ELEMENTS@u) * @KEY_BLOCK_BYTES@u; device const uchar* ki_block = ki_cached + (element / @KEY_BLOCK_ELEMENTS@u) * @KEY_BLOCK_BYTES@u; uint within = element % @KEY_BLOCK_ELEMENTS@u; key_real[step][slot] = @KEY_BLOCK_LOAD@_run(kr_block, within); key_imag[step][slot] = @KEY_BLOCK_LOAD@_run(ki_block, within);",
+    "uint element = (uint)(kbase % @KEY_BLOCK_ELEMENTS@u) + (uint)index * 4u; device const uchar* kr_block = kr_cached + (element / @KEY_BLOCK_ELEMENTS@u) * @KEY_BLOCK_BYTES@u; device const uchar* ki_block = ki_cached + (element / @KEY_BLOCK_ELEMENTS@u) * @KEY_BLOCK_BYTES@u; uint within = element % @KEY_BLOCK_ELEMENTS@u; key_real[step][slot] = @KEY_BLOCK_LOAD@_run(kr_block, within); key_imag[step][slot] = @KEY_BLOCK_LOAD@_run(ki_block, within);",
     NEW_KEY_LOAD,
 );
 

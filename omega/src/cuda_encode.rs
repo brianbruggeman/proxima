@@ -88,7 +88,7 @@ pub(crate) mod tests {
         for format in NumericFormat::every() {
             let metal_renders = encode_kernel_refusal(&MslEncode, &format).is_ok();
             let outcome = format_encode_kernel(&cuda, &format, "probe_encode");
-            let expect_refusal = !metal_renders || matches!(format, NumericFormat::Block(_));
+            let expect_refusal = !metal_renders || format.block_layout_ref().is_some();
             assert_eq!(outcome.is_err(), expect_refusal, "{format:?}: {outcome:?}");
             match outcome {
                 Ok(_) => rendered.push(format),
@@ -99,7 +99,7 @@ pub(crate) mod tests {
         eprintln!("cuda renders {rendered:?}\ncuda refuses {refused:?}");
         assert!(!rendered.is_empty(), "no format renders for CUDA");
         assert!(!refused.is_empty(), "the block refusal set is empty");
-        assert!(refused.iter().all(|(format, reason)| matches!(format, NumericFormat::Block(_)) && reason.contains("CUDA")), "{refused:?}");
+        assert!(refused.iter().all(|(format, reason)| format.block_layout_ref().is_some() && reason.contains("CUDA")), "{refused:?}");
     }
 
     #[test]
