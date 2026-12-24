@@ -418,3 +418,82 @@ fn prediction_verifies_against_target_ids() {
         stats.mtp_bytes.accepted
     );
 }
+
+/// Replay a llama.cpp completion with its original rendered prompt. The oracle
+/// is used only by the observer and never supplied to the proposal machinery.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a prediction checkpoint and PROXIMA_GENERATION_ORACLE"]
+#[allow(clippy::expect_used)]
+fn streaming_matches_generation_oracle() {
+    #[derive(serde::Deserialize)]
+    struct Completion {
+        prompt: String,
+        tokens_evaluated: usize,
+        tokens: Vec<u32>,
+    }
+    let path = std::env::var_os("PROXIMA_GENERATION_ORACLE").expect("completion path");
+    let completion: Completion = serde_json::from_slice(&std::fs::read(path).expect("completion"))
+        .expect("llama.cpp completion");
+    assert!(!completion.tokens.is_empty());
+    let (source, header) = crate::test_support::prediction_checkpoint();
+    let mut config = ServingConfig {
+        temperature: 0.0,
+        gpu_layers: crate::GPU_LAYERS_ALL,
+        prompt_cache: crate::PromptCacheConfig::off(),
+        speculative: crate::SpeculativeConfig::none(),
+        ..Default::default()
+    };
+    config.speculative.speculative_types =
+        crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
+    config.speculative.mtp_pair = true;
+    config.speculative.mtp_byte_suffix = 8;
+    let model = LoadedModel::load_with_serving(&header, &source, &config).expect("load");
+    for request in ["first", "warm"] {
+        let mut stats = crate::SpeculativeDecodeStats::default();
+        let mut first = None;
+        let mut delivered = 0;
+        let mut prefill = None;
+        let start = std::time::Instant::now();
+        let (ids, _, _) = model
+            .generate_streaming_with_speculative_stats(
+                &completion.prompt,
+                completion.tokens.len(),
+                config,
+                &mut |event| {
+                    match event.phase {
+                        Phase::Prefill { prompt_tokens } => {
+                            assert_eq!(prompt_tokens, completion.tokens_evaluated);
+                            prefill = Some(prompt_tokens);
+                        }
+                        Phase::Token => {
+                            first.get_or_insert_with(|| start.elapsed());
+                            assert_eq!(
+                                event.token_id, completion.tokens[delivered],
+                                "token {delivered}"
+                            );
+                            delivered += 1;
+                        }
+                    }
+                    core::ops::ControlFlow::Continue(())
+                },
+                &mut stats,
+                None,
+            )
+            .expect("stream");
+        let elapsed = start.elapsed();
+        assert_eq!(prefill, Some(completion.tokens_evaluated));
+        assert_eq!(delivered, completion.tokens.len());
+        assert_eq!(ids, completion.tokens);
+        assert!(stats.draft_mtp.drafted > 0);
+        eprintln!(
+            "VERIFY-PASS: {request} {delivered} streamed IDs matched, wall={:.2} tok/s first={:?} passes={} accepted={}/{} bytes={}",
+            delivered as f64 / elapsed.as_secs_f64(),
+            first.expect("first token"),
+            stats.verify_steps,
+            stats.accepted_total,
+            stats.drafted_total,
+            stats.mtp_bytes.drafted
+        );
+    }
+}
