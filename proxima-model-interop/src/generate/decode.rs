@@ -3896,18 +3896,19 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         "ubatch_below_tiled_threshold: every prefill chunk lowers to the matvec path"
                     );
                 }
-                let split_prefill =
-                    (self.single_position_step && next_ids.len() > 1 && !one_evaluation_prefill)
-                        || chunked_prefill;
                 let batch_count = if one_evaluation_prefill {
                     next_ids.len().div_ceil(chunk_width)
                 } else if chunked_prefill {
                     ubatch_chunks
-                } else if split_prefill {
+                } else if self.single_position_step && next_ids.len() > 1 {
                     next_ids.len()
                 } else {
                     1
                 };
+                // Intermediate batches advance the cache and draft state.
+                // Only the last batch supplies logits, regardless of how
+                // the prompt was partitioned.
+                let split_prefill = batch_count > 1;
                 let last_batch_index = batch_count - 1;
 
                 let mut token_id: u32 = 0;
