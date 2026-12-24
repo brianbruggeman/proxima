@@ -888,10 +888,12 @@ mod gated {
                 num_v_heads,
                 head_k_dim,
                 head_v_dim,
+                n_tokens,
                 ..
             } => format!(
-                "{prefix}_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}_parts{}",
-                resolved.reduce_width.unwrap_or(1)
+                "{prefix}_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}_parts{}{}",
+                resolved.reduce_width.unwrap_or(1),
+                if resolved.reduce_width.is_some() && *n_tokens == 1 { "_step" } else { "" }
             ),
             BoundOpKind::MoeTopK {
                 expert_count,

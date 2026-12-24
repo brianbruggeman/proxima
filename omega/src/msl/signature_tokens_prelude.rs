@@ -1029,7 +1029,8 @@ pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, Emi
 /// `kv_heads`/`num_v_heads`/`head_k_dim`/`head_v_dim` are baked `constexpr`
 /// -- they size the register array and the dispatch grid, and
 /// [`crate::identity::kernel_identity`]'s own `GatedDeltaNet` arm keys the
-/// pipeline cache on exactly these four. `n_tokens`,
+/// pipeline cache on these dimensions, the reduction width and whether
+/// the cooperative loop has a single step. Longer sequence lengths,
 /// `query_key_head_stride`, `query_key_dim_stride`, and `inv_sqrt_key_dim`
 /// stay genuine runtime uniforms instead: two structurally-identical binds
 /// may legitimately carry different strides (`BoundOpKind::GatedDeltaNet`'s
@@ -1051,6 +1052,7 @@ pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, Emi
 /// identities) and registers it with the hazard tracker as written.
 pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let BoundOpKind::GatedDeltaNet {
+        n_tokens,
         kv_heads,
         num_v_heads,
         head_k_dim,
@@ -1088,6 +1090,7 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     ));
     if let Some(parts) = resolved.reduce_width {
         let adjacent = SIMD_WIDTH / u64::from(parts);
+        let steps = if *n_tokens == 1 { "1" } else { "u.n_tokens" };
         source.push_str(&format!(r#"
     constexpr uint parts = {parts}u, adjacent = {adjacent}u;
     constexpr long pitch = head_v_dim * num_v_heads;
@@ -1100,7 +1103,7 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     float state[count];
     for (uint j = 0; j < count; ++j)
         state[j] = state_in[(j * parts + stripe) * pitch + cell];
-    for (long t = 0; t < u.n_tokens; ++t) {{
+    for (long t = 0; t < {steps}; ++t) {{
         long head = t * num_v_heads + vh;
         long base = t * kv_heads * head_k_dim + kh * u.query_key_head_stride;
         float decay = exp(gate[head]);
