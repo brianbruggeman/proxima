@@ -188,6 +188,23 @@ fn assert_fused_bind_matches(synthetic: &Synthetic, shape_name: &str, max_relati
         &requested_outputs,
     )
     .unwrap_or_else(|error| panic!("{shape_name}: cpu evaluates: {error}"));
+    let cooperative = omega::execute(
+        &synthetic.program,
+        &[],
+        &blocks,
+        &requested_outputs,
+        NumericPolicy::llama_relaxed(),
+    )
+    .expect("relaxed recurrence executes");
+    for node in [synthetic.out, synthetic.state_out] {
+        let expected = cpu.get(node).expect("reference").0;
+        let actual = cooperative.get(node).expect("cooperative result").0;
+        assert_eq!(actual.len(), expected.len());
+        for (&got, &want) in actual.iter().zip(expected) {
+            assert!((got - want).abs() <= max_relative_error * want.abs().max(1.0),
+                "{shape_name}: {got} vs {want}");
+        }
+    }
     let metal = omega::execute(
         &synthetic.program,
         &[],

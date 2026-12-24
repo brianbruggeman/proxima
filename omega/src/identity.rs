@@ -890,7 +890,8 @@ mod gated {
                 head_v_dim,
                 ..
             } => format!(
-                "{prefix}_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}"
+                "{prefix}_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}_parts{}",
+                resolved.reduce_width.unwrap_or(1)
             ),
             BoundOpKind::MoeTopK {
                 expert_count,

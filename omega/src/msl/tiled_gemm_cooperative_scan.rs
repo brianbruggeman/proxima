@@ -2403,12 +2403,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
             knobs,
         );
     }
-    // `head_v_dim` threads per threadgroup -- correctness-load-bearing, not
-    // an occupancy hint: `grid_threads`' own `GatedDeltaNet` arm dispatches
-    // `num_v_heads * head_v_dim` threads total, and this width is what makes
-    // `dispatchThreads_threadsPerThreadgroup`'s linear grouping land every
-    // one of `head_v_dim` value rows for a head in the SAME threadgroup as
-    // that head's own `vh` (`render_gated_delta_net`'s own doc).
+    // Lowering requires whole waves in this width for cooperative state updates.
     if let BoundOpKind::GatedDeltaNet { head_v_dim, .. } = &resolved.kind {
         return Ok(Some(*head_v_dim));
     }

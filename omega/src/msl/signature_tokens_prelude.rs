@@ -256,15 +256,14 @@ pub(super) fn grid_threads_with_schedule(
         BoundOpKind::Iota | BoundOpKind::Constant { .. } => {
             checked_product(resolved.node, resolved.extents.iter().copied())?
         }
-        // one thread per `(v_head, value_row)` pair -- `render_gated_delta_net`'s
-        // own doc; `tiled_gemm_threadgroup_width`'s sibling arm widens the
-        // threadgroup to exactly `head_v_dim` so `num_v_heads` threadgroups
-        // cover the contiguous state cells.
+        // One thread per disjoint key partition of each state cell.
         BoundOpKind::GatedDeltaNet {
             num_v_heads,
             head_v_dim,
             ..
-        } => checked_product(resolved.node, [*num_v_heads, *head_v_dim])?,
+        } => checked_product(resolved.node, [
+            *num_v_heads, *head_v_dim, u64::from(resolved.reduce_width.unwrap_or(1)),
+        ])?,
         // One threadgroup of `expert_count` threads per token -- the width is
         // pinned to `expert_count` by `tiled_gemm_threadgroup_width`, which is
         // what `render_moe_topk`'s own threadgroup reduction (`sg_max`/`sg_idx`
@@ -1015,7 +1014,8 @@ pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, Emi
     Ok(source)
 }
 
-/// [`BoundOpKind::GatedDeltaNet`]'s fused kernel -- one thread per
+/// When tree reductions are allowed, lanes exchange partial predictions and
+/// readouts. The strict path uses one thread per
 /// `(v_head, value_row)` pair, the state row for that pair resident in
 /// registers across the whole `n_tokens` loop, mirroring llama.cpp's own
 /// fused Metal kernel (`gated_delta_net.metal:8-141`) and ported line for
@@ -1086,6 +1086,50 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
          constexpr long head_k_dim = {head_k_dim}; constexpr long head_v_dim = {head_v_dim}; \
          constexpr long group = num_v_heads / kv_heads;\n"
     ));
+    if let Some(parts) = resolved.reduce_width {
+        let adjacent = SIMD_WIDTH / u64::from(parts);
+        source.push_str(&format!(r#"
+    constexpr uint parts = {parts}u, adjacent = {adjacent}u;
+    constexpr long pitch = head_v_dim * num_v_heads;
+    constexpr uint count = head_k_dim / parts;
+    const uint stripe = (gid / adjacent) % parts;
+    const long cell = (long)(gid / {SIMD_WIDTH}u) * adjacent + gid % adjacent;
+    const long vh = cell % num_v_heads;
+    const long kh = vh / group;
+    const float inv = as_type<float>((uint)u.inv_sqrt_key_dim_bits);
+    float state[count];
+    for (uint j = 0; j < count; ++j)
+        state[j] = state_in[(j * parts + stripe) * pitch + cell];
+    for (long t = 0; t < u.n_tokens; ++t) {{
+        long head = t * num_v_heads + vh;
+        long base = t * kv_heads * head_k_dim + kh * u.query_key_head_stride;
+        float decay = exp(gate[head]);
+        float predicted = 0.0f;
+        for (uint j = 0; j < count; ++j) {{
+            state[j] *= decay;
+            float k = key[base + (j * parts + stripe) * u.query_key_dim_stride];
+            predicted += state[j] * k;
+        }}
+        for (uint offset = adjacent; offset < {SIMD_WIDTH}u; offset *= 2)
+            predicted += simd_shuffle_xor(predicted, ushort(offset));
+        long dest = t * pitch + cell;
+        float delta = (value[dest] - predicted) * beta[head];
+        float readout = 0.0f;
+        for (uint j = 0; j < count; ++j) {{
+            long qk = base + (j * parts + stripe) * u.query_key_dim_stride;
+            state[j] += key[qk] * delta;
+            readout += state[j] * (query[qk] * inv);
+        }}
+        for (uint offset = adjacent; offset < {SIMD_WIDTH}u; offset *= 2)
+            readout += simd_shuffle_xor(readout, ushort(offset));
+        if (stripe == 0) out[dest] = readout;
+    }}
+    for (uint j = 0; j < count; ++j)
+        state_out[(j * parts + stripe) * pitch + cell] = state[j];
+}}
+"#));
+        return Ok(source);
+    }
     source.push_str(
         "    const long vh = (long)gid % num_v_heads;\n\
          const long row = (long)gid / num_v_heads;\n\

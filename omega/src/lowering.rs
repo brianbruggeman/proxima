@@ -231,6 +231,18 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_width = lane_run_width(op, executes);
         op.reduce_lane_major = block_launch::reduce_lane_major(op, executes);
         op.reduce_width = block_launch::lane_major_width(op, executes);
+        if let BoundOpKind::GatedDeltaNet { head_k_dim, head_v_dim, .. } = &op.kind {
+            // A partition holds one stripe of the state across all time steps.
+            // Strict math and incomplete waves retain the scalar recurrence.
+            const KEY_PARTS: u32 = 8;
+            op.reduce_width = executes.wave_width.and_then(|width| {
+                let wave = u64::from(width);
+                (granted && width >= KEY_PARTS && width.is_power_of_two()
+                    && *head_k_dim >= wave && head_k_dim.is_multiple_of(u64::from(KEY_PARTS))
+                    && head_v_dim.is_multiple_of(wave))
+                    .then_some(KEY_PARTS)
+            });
+        }
         op.attention_tile_rows = block_launch::attention_tile_rows(op, policy, executes);
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.as_ref().map(|(rows, _, _, _)| *rows);
