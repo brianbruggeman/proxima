@@ -1521,6 +1521,29 @@ pub(crate) fn reduced_run_is_contiguous(
     layout.base.rem_euclid(4) == 0
 }
 
+/// A short packed reduction can use twice as many lanes per block if a
+/// full-width wave would leave at least half of its block slots empty.
+/// Regrouping additions requires the numeric policy's tree-fold grant.
+pub(crate) fn short_packed_reduction(
+    op: &BoundOp,
+    length: Option<u64>,
+    lanes: usize,
+    lanes_per_block: usize,
+) -> bool {
+    let Some(block) = op.packed_row_block.as_ref() else { return false };
+    let Some(layout) = block.codec.block_layout() else { return false };
+    let Some(k) = length else { return false };
+    let elements = u64::from(layout.elements);
+    op.reduce_folds_as_tree
+        && op.packed_row_k_split.is_none()
+        && elements != 0
+        && k != 0
+        && k.is_multiple_of(elements)
+        && lanes_per_block != 0
+        && lanes.is_multiple_of(lanes_per_block)
+        && k / elements <= (lanes / lanes_per_block / 2) as u64
+}
+
 pub(crate) fn packed_reduction_in_order(
     layout: &Layout,
     output_axes: &[u16],

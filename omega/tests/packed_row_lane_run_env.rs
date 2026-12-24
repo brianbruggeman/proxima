@@ -389,3 +389,41 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
         }
     }
 }
+
+#[cfg(feature = "metal-reduction-literal")]
+#[test]
+fn short_packed_walk_preserves_both_code_planes_and_policy() {
+    for codec in [Codec::Q4K, Codec::Q5K] {
+        let layout = codec.block_layout().unwrap();
+        for count in [1, 2, 4] {
+            let k = u32::from(layout.elements) * count;
+            let (program, sum) = matvec_program(false, OUT_ROWS, k);
+            // Integer scales and small integer activations keep all partial
+            // sums exactly representable, including the optional high plane.
+            let mut weights = vec![0u8; (OUT_ROWS * count) as usize * layout.block_bytes as usize];
+            for (row, block) in weights.chunks_exact_mut(layout.block_bytes as usize).enumerate() {
+                for (i, byte) in block.iter_mut().enumerate() {
+                    *byte = (i * 37 + row * 19) as u8;
+                }
+                block[..4].copy_from_slice(&[0, 60, 0, 60]);
+            }
+            let input: Vec<_> = (0..k).map(|i| (i % 5) as f32 - 2.0).collect();
+            let blocks = [QuantizedBlock::Packed { codec, bytes: &weights }, QuantizedBlock::Float32(&input)];
+            let run = |policy| {
+                let plan = omega::plan(&program, &[], &blocks, &[sum], policy).unwrap();
+                omega::execute_plan(&plan, &blocks).unwrap()
+            };
+            temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("decode"), || {
+                let exact = run(NumericPolicy::default());
+                let relaxed = run(NumericPolicy::llama_relaxed());
+                assert!(exact.root().iter().any(|&x| x != 0.0));
+                assert_eq!(relaxed.root(), exact.root(), "{codec:?}, K={k}");
+                for (policy, allowed) in [(NumericPolicy::default(), false), (NumericPolicy::llama_relaxed(), count <= 2)] {
+                    let source = emit_op(codec, false, OUT_ROWS, k, policy).source;
+                    assert_eq!(source.contains("uchar4 low_run0"), allowed, "{codec:?}, K={k}");
+                    assert_eq!(source.contains("uchar4 high_run"), allowed && codec == Codec::Q5K);
+                }
+            });
+        }
+    }
+}

@@ -188,8 +188,14 @@ pub(super) fn push_packed_row_blocked_body(
         let packed_body = resolved.packed_row_body.ok_or(EmitError::PackedRowNotLowered {
             node: resolved.node,
         })?;
+        let short_walk = crate::lowering::short_packed_reduction(
+            resolved,
+            metal.reduction_literal,
+            SIMD_WIDTH as usize,
+            SubBlockMatvecGeometry::THREADS_PER_BLOCK,
+        );
         match packed_body {
-            PackedRowBody::Reference(PackedRowReference::HighPlanePort) => {
+            PackedRowBody::Reference(PackedRowReference::HighPlanePort) if !short_walk => {
             push_q5k_ggml_port_body(
                 source,
                 weight,
@@ -200,7 +206,7 @@ pub(super) fn push_packed_row_blocked_body(
                 metal,
             );
             }
-            PackedRowBody::Reference(PackedRowReference::SubBlock) => {
+            PackedRowBody::Reference(PackedRowReference::SubBlock | PackedRowReference::HighPlanePort) => {
             let layout = codec
                 .block_layout()
                 .ok_or(EmitError::PackedCodecNotSupported {
@@ -210,6 +216,7 @@ pub(super) fn push_packed_row_blocked_body(
             let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
             let geometry = match codec {
                 Codec::Q6K => SubBlockMatvecGeometry::decode_signed_scales(rows, simdgroups, lanes),
+                _ if short_walk => SubBlockMatvecGeometry::short_walk(rows, simdgroups, lanes),
                 _ => SubBlockMatvecGeometry::decode(rows, simdgroups, lanes),
             };
             let reduction_bound = packed_row_reduction_bound_token(metal);

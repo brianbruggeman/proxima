@@ -92,6 +92,19 @@ impl SubBlockMatvecGeometry {
     pub(super) const RUN_ELEMENTS: usize = 8;
     pub(super) const THREADS_PER_BLOCK: usize = 8;
 
+    /// When the complete reduction has at most two blocks, a four-block
+    /// walk leaves at least half of each SIMD group idle. Halve the work
+    /// per lane and double the number of cooperating lanes in a block.
+    pub(super) fn short_walk(rows: usize, groups: usize, lanes: usize) -> Self {
+        Self {
+            threads_per_block: Self::THREADS_PER_BLOCK * 2,
+            run_elements: Self::RUN_ELEMENTS / 2,
+            lane_order: LaneOrder::BlocksLow,
+            code_read: CodeRead::Bytes,
+            ..Self::decode(rows, groups, lanes)
+        }
+    }
+
     pub(super) const fn decode(rows_per_simdgroup: usize, simdgroups: usize, lanes: usize) -> Self {
         Self {
             rows_per_simdgroup,
@@ -492,6 +505,7 @@ pub(super) fn sub_block_matvec_msl(
     ));
     source.push_str("    }\n");
     let run_bytes = run as u32 * u32::from(walk.lane.stride_bits) / BYTE_BITS;
+    let packed_four = run == 4 && walk.read_lanes == 1;
     let group_bytes = u32::from(walk.group.stride_bits) / BYTE_BITS;
     source.push_str(&format!(
         "    uint code_offset = {}u + ir * {run_bytes}u + iq * {group_bytes}u;\n",
@@ -525,12 +539,31 @@ pub(super) fn sub_block_matvec_msl(
             source.push_str(&format!("        float sumy{group}_{nibble} = 0.0f;\n"));
         }
     }
+    // Contiguous four-code runs reuse the same activation for the
+    // correction and all output rows. Keep the scalar summation order.
+    let vector = packed_four && other_stride_is_one;
+    if vector {
+        for group in 0..covered {
+            for nibble in 0..nibbles {
+                let at = y_offset(nibble, group);
+                source.push_str(&format!(
+                    "        float4 act{group}_{nibble} = float4(*(device const packed_float4 *)(y4 + {at}u));\n"
+                ));
+            }
+        }
+    }
     source.push_str(&format!("        for (uint i = 0u; i < {run}u; ++i) {{\n"));
     for group in 0..covered {
         for nibble in 0..nibbles {
             let at = y_offset(nibble, group);
             let slot = nibble * run;
-            let read = if other_stride_is_one { format!("y4[i + {at}u]") } else { format!("y4[(long)(i + {at}u) * other_stride]") };
+            let read = if vector {
+                format!("act{group}_{nibble}[i]")
+            } else if other_stride_is_one {
+                format!("y4[i + {at}u]")
+            } else {
+                format!("y4[(long)(i + {at}u) * other_stride]")
+            };
             source.push_str(&format!("            y{group}[i + {slot}u] = {read}; sumy{group}_{nibble} += y{group}[i + {slot}u];\n"));
         }
     }
@@ -543,6 +576,8 @@ pub(super) fn sub_block_matvec_msl(
     source.push_str(&format!("            device const {read_type} *codes = (device const {read_type} *)(blk + code_offset);\n"));
     if walk.high.is_some() {
         source.push_str("            device const uchar *high_codes = blk + high_offset;\n");
+    }
+    if walk.high.is_some() && !packed_four {
         for group in 0..covered {
             for nibble in 0..nibbles {
                 source.push_str(&format!("            float high_acc{group}_{nibble} = 0.0f;\n"));
@@ -556,37 +591,65 @@ pub(super) fn sub_block_matvec_msl(
             }
         }
     }
-    source.push_str(&format!("            for (uint i = 0u; i < {}u; ++i) {{\n", run / read_lanes));
-    if walk.high.is_some() {
-        source.push_str("                uchar high_byte = high_codes[i];\n");
-    }
-    for group in 0..covered {
-        let shifted_words = walk.owned_groups as u32 * group as u32 * group_bytes / read_lanes as u32;
-        source.push_str(&format!("                {read_type} code_word{group} = codes[i + {shifted_words}u];\n"));
-    }
+    // A four-byte lane run is contiguous in each plane. Fetch each
+    // plane once for the tree-reduction schedule.
     let nibble_shift = |nibble: usize| nibble as u32 * u32::from(walk.nibble.stride_bits);
     let lane_shift = |lane: usize| lane as u32 * u32::from(walk.lane.stride_bits);
-    for group in 0..covered {
-        for nibble in 0..nibbles {
-            for lane in 0..read_lanes {
-                let mask = ((1u32 << walk.bits) - 1) << (lane_shift(lane) + nibble_shift(nibble));
-                let mask = if read_lanes == 1 { format!("{mask:#04x}") } else { format!("{mask:#06x}") };
-                source.push_str(&format!(
-                    "                {} += y{group}[{}u * i + {}u] * (float)(code_word{group} & ({read_type}){mask}u);\n",
-                    accumulator(group, nibble, lane),
-                    read_lanes,
-                    nibble * run + lane
-                ));
-            }
-            if walk.high.is_some() {
+    if packed_four {
+        if walk.high.is_some() {
+            source.push_str("            uchar4 high_run = uchar4(*(device const packed_uchar4 *)high_codes);\n");
+        }
+        for group in 0..covered {
+            let offset = walk.owned_groups as u32 * group as u32 * group_bytes;
+            source.push_str(&format!("            uchar4 low_run{group} = uchar4(*(device const packed_uchar4 *)(codes + {offset}u));\n"));
+        }
+        // Assemble the code before conversion. A single dot replaces the
+        // two separate floating-point folds over the low and high planes.
+        for group in 0..covered {
+            for nibble in 0..nibbles {
+                let shift = nibble_shift(nibble);
+                let mask = (1u32 << walk.bits) - 1;
                 let slot = nibble * run;
+                let high = walk.high.as_ref().map_or_else(String::new, |p| {
+                    format!(" | select(uchar4(0), uchar4({}u), (high_run & uchar4(hm{group}_{nibble})) != uchar4(0))", p.weight)
+                });
                 source.push_str(&format!(
-                    "                high_acc{group}_{nibble} += (high_byte & hm{group}_{nibble}) != 0u ? y{group}[i + {slot}u] : 0.0f;\n"
+                    "            {} = dot(float4(((low_run{group} >> {shift}u) & uchar4({mask}u)){high}), float4(y{group}[{slot}], y{group}[{}], y{group}[{}], y{group}[{}]));\n",
+                    accumulator(group, nibble, 0), slot + 1, slot + 2, slot + 3
                 ));
             }
         }
+    } else {
+        source.push_str(&format!("            for (uint i = 0u; i < {}u; ++i) {{\n", run / read_lanes));
+        if walk.high.is_some() {
+            source.push_str("                uchar high_byte = high_codes[i];\n");
+        }
+        for group in 0..covered {
+            let shifted_words = walk.owned_groups as u32 * group as u32 * group_bytes / read_lanes as u32;
+            source.push_str(&format!("                {read_type} code_word{group} = codes[i + {shifted_words}u];\n"));
+        }
+        for group in 0..covered {
+            for nibble in 0..nibbles {
+                for lane in 0..read_lanes {
+                    let mask = ((1u32 << walk.bits) - 1) << (lane_shift(lane) + nibble_shift(nibble));
+                    let mask = if read_lanes == 1 { format!("{mask:#04x}") } else { format!("{mask:#06x}") };
+                    source.push_str(&format!(
+                        "                {} += y{group}[{}u * i + {}u] * (float)(code_word{group} & ({read_type}){mask}u);\n",
+                        accumulator(group, nibble, lane),
+                        read_lanes,
+                        nibble * run + lane
+                    ));
+                }
+                if walk.high.is_some() {
+                    let slot = nibble * run;
+                    source.push_str(&format!(
+                        "                high_acc{group}_{nibble} += (high_byte & hm{group}_{nibble}) != 0u ? y{group}[i + {slot}u] : 0.0f;\n"
+                    ));
+                }
+            }
+        }
+        source.push_str("            }\n");
     }
-    source.push_str("            }\n");
     source.push_str(&format!("            float dall = {scale_read};\n"));
     source.push_str(&format!("            float dmin = {min_read};\n"));
     let mut scaled = Vec::new();
@@ -595,6 +658,10 @@ pub(super) fn sub_block_matvec_msl(
             let folded = (1..read_lanes).fold(accumulator(group, nibble, 0), |sum, lane| {
                 format!("{sum} + {} * {}", reciprocal(lane_shift(lane)), accumulator(group, nibble, lane))
             });
+            if packed_four {
+                scaled.push(format!("({folded}) * scale_{group}_{nibble}"));
+                continue;
+            }
             let residual = if nibble_shift(nibble) == 0 { String::new() } else { format!(" * {}", reciprocal(nibble_shift(nibble))) };
             match &walk.high {
                 None => scaled.push(format!("({folded}) * scale_{group}_{nibble}{residual}")),
