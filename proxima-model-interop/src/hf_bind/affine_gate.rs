@@ -75,26 +75,33 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
             .as_bytes()
             .strip_suffix(WEIGHT)
             .ok_or_else(|| invalid("missing weight suffix"))?;
-        let plane = |suffix: &[u8]| {
-            let files = core::iter::once((self.manifest, self.file_bytes, self.data_start))
-                .filter(|_| self.shards.is_empty())
-                .chain(self.shards.iter().map(|(m, f, start)| (m, *f, *start)));
-            let mut entries = files
-                .flat_map(|(manifest, file, start)| {
-                    manifest.tensors.iter().map(move |t| (t, file, start))
-                })
-                .filter(|(t, _, _)| t.name.as_bytes().strip_prefix(base) == Some(suffix));
-            let (t, file, start) = entries
-                .next()
-                .ok_or_else(|| invalid("incomplete affine group planes"))?;
-            if entries.next().is_some() {
-                return Err(invalid("duplicate affine group plane"));
+        // Resolve all three planes in one pass. Keep scanning after a full
+        // match so a duplicate in a later shard cannot silently win.
+        let files = core::iter::once((self.manifest, self.file_bytes, self.data_start))
+            .filter(|_| self.shards.is_empty())
+            .chain(self.shards.iter().map(|(m, f, start)| (m, *f, *start)));
+        let (mut weight, mut scale, mut bias) = (None, None, None);
+        for (manifest, file, start) in files {
+            for tensor in &manifest.tensors {
+                let slot = match tensor.name.as_bytes().strip_prefix(base) {
+                    Some(WEIGHT) => &mut weight,
+                    Some(SCALES) => &mut scale,
+                    Some(BIASES) => &mut bias,
+                    _ => continue,
+                };
+                if slot.replace((tensor, file, start)).is_some() {
+                    return Err(invalid("duplicate affine group plane"));
+                }
             }
-            Ok((t, tensor_bytes(file, start, t)?))
+        }
+        let (Some((w, wf, ws)), Some((scale, sf, ss)), Some((bias, bf, bs))) =
+            (weight, scale, bias)
+        else {
+            return Err(invalid("incomplete affine group planes"));
         };
-        let (_, codes) = plane(WEIGHT)?;
-        let (scale, scales) = plane(SCALES)?;
-        let (bias, biases) = plane(BIASES)?;
+        let codes = tensor_bytes(wf, ws, w)?;
+        let scales = tensor_bytes(sf, ss, scale)?;
+        let biases = tensor_bytes(bf, bs, bias)?;
         let Some((words, outer)) = entry.shape.split_last() else {
             return Err(invalid("missing packed axis"));
         };
