@@ -1038,12 +1038,24 @@ pub(super) fn push_packed_row_multi_row_body(
                 "    for (long k = (long)lane; k < {reduction_bound}; k += 32L) {{\n"
             ));
         }
-        source.push_str(&format!("        for (int q = 0; q < {rows}; ++q) {{\n"));
-        source.push_str(&format!(
-            "            {element_type} scratch[{}];\n",
-            operand_count.max(1)
-        ));
-        if !weight_gathered {
+        // Dense weights are invariant across tokens. Routed weights depend on
+        // both axes, so put tokens outside and reuse the activation across features.
+        // Each accumulator still visits k in the original order.
+        let activation = operand_read(
+            quantized,
+            other,
+            "(other_base[s] + k * other_stride)",
+            quantized[other],
+        );
+        let (outer, inner, invariant, varying) = if weight_gathered {
+            let routed = operand_read(
+                quantized,
+                weight,
+                "(weight_base[q] + weight_expert_base[s] + k)",
+                quantized[weight],
+            );
+            (("s", cap), ("q", rows), (other, activation), (weight, routed))
+        } else {
             // shared across every token slot -- one read per (feature row,
             // reduce element), reused `cap` times below. Index32: reads from
             // the block-origin pointer `wblk0` with the narrowed relative
@@ -1059,32 +1071,19 @@ pub(super) fn push_packed_row_multi_row_body(
             } else {
                 operand_read(quantized, weight, "(weight_base[q] + k)", quantized[weight])
             };
-            source.push_str(&format!("            scratch[{weight}] = {decode};\n"));
-        }
-        source.push_str(&format!("            for (int s = 0; s < {cap}; ++s) {{\n"));
-        if weight_gathered {
-            // each token slot may have routed to a different expert, so the
-            // weight read moves inside the slot loop instead of being
-            // hoisted above it -- still exactly one read per (slot, feature
-            // row, reduce element), never per output element.
-            source.push_str(&format!(
-                "                scratch[{weight}] = {};\n",
-                operand_read(
-                    quantized,
-                    weight,
-                    "(weight_base[q] + weight_expert_base[s] + k)",
-                    quantized[weight]
-                )
-            ));
-        }
+            (("q", rows), ("s", cap), (weight, decode), (other, activation))
+        };
+        let (outer_axis, outer_len) = outer;
+        let (inner_axis, inner_len) = inner;
+        let (fixed_slot, fixed_read) = invariant;
+        let (varying_slot, varying_read) = varying;
         source.push_str(&format!(
-            "                scratch[{other}] = {};\n",
-            operand_read(
-                quantized,
-                other,
-                "(other_base[s] + k * other_stride)",
-                quantized[other]
-            )
+            "        for (int {outer_axis} = 0; {outer_axis} < {outer_len}; ++{outer_axis}) {{
+            {element_type} scratch[{}];
+            scratch[{fixed_slot}] = {fixed_read};
+            for (int {inner_axis} = 0; {inner_axis} < {inner_len}; ++{inner_axis}) {{
+                scratch[{varying_slot}] = {varying_read};\n",
+            operand_count.max(1),
         ));
         let value_expr = render::body_steps(
             &Msl,

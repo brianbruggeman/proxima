@@ -31,6 +31,30 @@ pub(crate) fn bind(
     Ok(ops)
 }
 
+#[cfg(feature = "metal-gathered-packed-row")]
+#[test]
+fn routed_projection_reads_activation_before_feature_loop() {
+    let policy = NumericPolicy::llama_relaxed();
+    let op = gathered_matmul_op(3, 8, 2048, 4096);
+    let weight = op.operands()[0].0;
+    let mut op = crate::fixture_format::reading_packed(op, weight, crate::lowering::Codec::Q4K);
+    // One route broadcast across tokens keeps the token axis in the packed
+    // fold. Independent short routes use the single-row schedule instead.
+    let BoundOpKind::Reduce { operands, .. } = &mut op.kind else {
+        panic!("gathered product must reduce");
+    };
+    operands[0].2.as_mut().expect("weight route").index_layout.strides[0] = 0;
+    lower(core::slice::from_mut(&mut op), policy, &executes());
+    let source = emit(&op, policy).expect("routed projection").source;
+    let (_, after_read) = source
+        .split_once("other_base[s] + k * other_stride")
+        .expect("one activation per token and lane");
+    let (before_weight, _) = after_read
+        .split_once("weight_base[q] + weight_expert_base[s] + k")
+        .expect("weight uses the current route");
+    assert!(before_weight.contains("for (int q = 0;"));
+}
+
 #[test]
 fn packed_store_folds_only_contiguous_output_axes() {
     use crate::fixture_format::reading_packed;

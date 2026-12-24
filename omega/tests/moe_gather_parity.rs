@@ -67,6 +67,7 @@ fn gathered_expert_program(
     rows: u32,
     k: u32,
     seq: u32,
+    route_count: u32,
 ) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let weight = input(
@@ -79,7 +80,7 @@ fn gathered_expert_program(
         ],
         "weight",
     );
-    let route = input(&mut program, DType::INT32, &[Extent::Static(seq)], "route");
+    let route = input(&mut program, DType::INT32, &[Extent::Static(route_count)], "route");
     let activation = input(
         &mut program,
         DType::FLOAT32,
@@ -89,7 +90,11 @@ fn gathered_expert_program(
 
     let gather_map = IndexMap::Computed {
         indices: route,
-        index_map: map::projection(3, &[0]),
+        index_map: if route_count == 1 && seq > 1 {
+            map::IndexPattern { iter_rank: 3, axes: vec![AxisIndex::default()] }
+        } else {
+            map::projection(3, &[0])
+        },
         base: map::IndexPattern {
             iter_rank: 3,
             axes: vec![
@@ -162,7 +167,7 @@ fn activation_f32() -> Vec<f32> {
 /// than a tolerance band.
 #[test]
 fn moe_gather_parity_f32_bit_exact_on_metal() {
-    let (program, sum) = gathered_expert_program(DType::FLOAT32, N_EXPERTS, ROWS, K, SEQ);
+    let (program, sum) = gathered_expert_program(DType::FLOAT32, N_EXPERTS, ROWS, K, SEQ, SEQ);
     let stacked_weight: Vec<f32> = (0..N_EXPERTS as usize)
         .flat_map(|expert| expert_weight_f32(expert, EXPERT_SCALES[expert]))
         .collect();
@@ -253,7 +258,7 @@ fn moe_gather_parity_f32_bit_exact_on_metal() {
 fn moe_gather_parity_q8_0_within_measured_tolerance_on_metal() {
     use proxima_gguf::quant::q8_0::{BLOCK_BYTES, quantize};
 
-    let (program, sum) = gathered_expert_program(DType::UINT8, N_EXPERTS, ROWS, K, SEQ);
+    let (program, sum) = gathered_expert_program(DType::UINT8, N_EXPERTS, ROWS, K, SEQ, SEQ);
     let mut stacked_weight: Vec<u8> = Vec::new();
     for (expert, &scale) in EXPERT_SCALES.iter().enumerate().take(N_EXPERTS as usize) {
         let weight_f32 = expert_weight_f32(expert, scale);
@@ -402,6 +407,7 @@ fn kquant_gather_parity<Q>(
         KQUANT_ROWS,
         KQUANT_K,
         sequence,
+        u32::try_from(routes.len()).expect("fixture route count fits"),
     );
     let mut stacked_weight: Vec<u8> = Vec::new();
     for (expert, &scale) in KQUANT_EXPERT_SCALES
@@ -490,6 +496,20 @@ fn kquant_gather_parity<Q>(
         max_relative_diff <= tolerance,
         "{codec_name} gathered expert product exceeded the measured reduce-order tolerance: \
          max_relative_diff={max_relative_diff} (tolerance={tolerance})"
+    );
+}
+
+#[cfg(feature = "metal-gathered-packed-row")]
+#[test]
+fn broadcast_route_q4_k_reuses_each_tokens_activation_on_metal() {
+    use proxima_gguf::quant::q4_k::{BLOCK_BYTES, quantize};
+    kquant_gather_parity(
+        "q4_k",
+        BLOCK_BYTES,
+        |row, blocks| quantize(row, blocks).expect("one Q4_K block"),
+        1e-6,
+        KQUANT_SEQ,
+        &KQUANT_ROUTE_DATA[..1],
     );
 }
 
