@@ -2083,15 +2083,27 @@ pub(crate) fn affine_row_sweep(
     let groups = op.packed_row_k_split.unwrap_or(1);
     let basic = run.shifts.len() as u32;
     let sweep = |width| AffineSweep::derive(block.codec, depth, lanes, width, groups);
-    // Dense rows reuse a single code stream across all activations. Pair
-    // contiguous byte runs only when every lane stays inside its group.
-    if packed_row_block_token_total(block, &op.extents) != 1 {
-        if !op.reduce_folds_as_tree || gather_slot(op, block.weight).is_some()
-            || layout.contiguous_byte_codes()?.code_bytes != 1
-        {
+    // Dense rows share a code stream. Pair byte runs only when reassociation
+    // is permitted. A single run keeps the scalar loop's lane and fold order
+    // while moving the block addressing out of the reduction.
+    let tokens = packed_row_block_token_total(block, &op.extents);
+    if tokens != 1 {
+        if gather_slot(op, block.weight).is_some() {
             return None;
         }
-        return sweep(basic * 2);
+        if op.reduce_folds_as_tree
+            && layout.contiguous_byte_codes().is_some_and(|codes| codes.code_bytes == 1)
+            && let Some(plan) = sweep(basic * 2)
+        {
+            return Some(plan);
+        }
+        // Hoist activations only when every row is live in a single fold.
+        // Longer prompts can have a partial final tile.
+        return if op.activation_rows_per_fold.map(u64::from) == Some(tokens) {
+            sweep(basic)
+        } else {
+            None
+        };
     }
     // Four runs occupy three or four words. Unequal partitions and short
     // rows fall back to individual runs or the checked scalar tail.

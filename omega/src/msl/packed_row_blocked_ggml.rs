@@ -135,7 +135,16 @@ pub(super) fn push_affine_runs(
              }}\n"
         ));
     }
-    if wide || shared {
+    if !wide && exact.is_some() && let Some(cap) = tokens {
+        source.push_str(&format!(
+            "{element_type}4 activation[{cap}];\n\
+             #pragma unroll\n\
+             for (uint s = 0; s < {cap}u; ++s) {{\n\
+                 activation[s] = *(device const packed_{element_type}4 *)(in{other} + other_base[s] + r);\n\
+             }}\n"
+        ));
+    }
+    if wide || shared || (exact.is_some() && tokens.is_some()) {
         source.push_str("#pragma unroll\n");
     }
     source.push_str(&format!("for (uint q = 0; q < {rows}u; ++q) {{\n"));
@@ -240,6 +249,14 @@ pub(super) fn push_affine_runs(
         return Ok(());
     }
     // Dense rows share each decoded weight across the activation rows.
+    if exact.is_some() && let Some(cap) = tokens {
+        source.push_str(&format!(
+            "#pragma unroll\nfor (uint s = 0; s < {cap}u; ++s) {{\n\
+                 sumf[s][q] += dot(activation[s], values);\n\
+             }}\n}}\n}}\n"
+        ));
+        return Ok(());
+    }
     let (activation, sum) = if let Some(cap) = tokens {
         source.push_str(&format!("for (uint s = 0; s < {cap}u; ++s) {{\n"));
         ("s", "sumf[s][q]")
