@@ -85,14 +85,29 @@ pub(crate) fn routed_axes_leave_one_token_row<'a>(
     let Some(limits) = contraction else {
         return (token_axes, feature_axes);
     };
-    if gather_count(resolved) == 0 {
-        return (token_axes, feature_axes);
-    }
     // The split already proved that exactly the token prefix has zero weight stride.
     let rows = token_axes
         .iter()
         .map(|&axis| resolved.extents[usize::from(axis)])
         .product::<u64>();
+    if gather_count(resolved) == 0 {
+        // Independent rows share one grid for a matrix product. Preserve the
+        // split on higher ranks so feature flattening and padded strides
+        // retain their separate addressing proofs.
+        if resolved.reduce_folds_as_tree
+            && token_axes.len() == 1
+            && feature_axes.len() == 1
+            && rows > 1
+            && rows < limits.early_tiled_min_tokens
+            && limits.early_tiled_min_tokens < limits.tiled_min_tokens
+            && limits.tiled_min_tokens_for(resolved.operands()[weight].3.as_ref()) == limits.early_tiled_min_tokens
+            && let proxima_tensor::BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind
+            && super::is_plain_product_reduce(resolved, *reduce_op, weight, 1 - weight)
+        {
+            return output_axes.split_at(0);
+        }
+        return (token_axes, feature_axes);
+    }
     let experts = weight_expert_count(resolved, weight);
     if rows <= 1 || rows.div_ceil(experts) >= limits.grouped_min_tokens {
         return (token_axes, feature_axes);

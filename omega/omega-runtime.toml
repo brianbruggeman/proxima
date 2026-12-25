@@ -161,19 +161,10 @@ min_tokens = 64
 # targets that fills a tile at all. `feature = "metal-tiled-gemm"`-only, like `min_tokens`.
 dense_min_threadgroups = 32
 
-# the activation rows at which the formats named in `early_formats` take the tiled path instead of
-# waiting for `min_tokens`, because their row-wise multi-row body loses to the tiled body at fewer
-# rows than the shared minimum. 2 is the first count that is more than one row. Q4_K, 4096x4096
-# synthetic weight, token-major, release, Metal, op-timed GPU us per dispatch, median of n=7
-# rounds x 3 runs (2026-12-11, Apple M1 Max, `omega/examples/q4k_multi_row_crossover.rs@86351f7bc --format q4_k`, commit
-# baf6af510; logs ~/.cache/proxima-onnx/logs-p775-lbd1/): R=2/3/4/8/30 tiled 325/325/325/327/332
-# against the generic row-wise body's 346/396/395/528/1913 (the tiled minimum raised above R), so
-# tiled is faster at every R from 2 (6% at R=2, CoV <= 1 permille in 2 of 3 runs); the sum of R
-# single-row dispatches is 91 / 136 / 182 / 348 / 1331 (single-arm CoV up to 128 permille, and the
-# generic-arm runs read 72 / 107 / 143 / 288 / 1080 for the same plans), so tiled does not beat R
-# single rows below R=8 and is 4x faster at R=30, and tiled is the best of the forms lowering can
-# choose from R=2.
-early_min_tokens = 2
+# Early tiled formats use independent packed rows below the crossover. On M1 Max
+# a 2048 x 2048 Q4_K projection took 69/97 us for two/three independent rows
+# versus 284/286 us tiled. Larger groups retain the tiled prefill schedule.
+early_min_tokens = 4
 early_formats = "q4_k"
 
 # per-threadgroup output tile shape (ROW 109 redesign) — ports

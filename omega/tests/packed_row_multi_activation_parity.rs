@@ -181,6 +181,19 @@ fn expected_output(
 /// functions below carry the semantically meaningful name (see the module
 /// doc's own cross-product) instead of an index.
 fn run_case(codec: Codec, tokens: usize) {
+    run_with_policy(codec, tokens, NumericPolicy::default());
+    // Sweep the independent rows and the first tiled width once per format.
+    if tokens == 1 && let Some(limits) = omega::msl::executes().contraction {
+        let crossover = limits.tiled_min_tokens_for(Some(&codec.packed()));
+        if crossover < limits.tiled_min_tokens {
+            for width in 2..=crossover {
+                run_with_policy(codec, width as usize, NumericPolicy::llama_relaxed());
+            }
+        }
+    }
+}
+
+fn run_with_policy(codec: Codec, tokens: usize, policy: NumericPolicy) {
     const IN_DIM: usize = 512;
     const OUT_ROWS: usize = 24;
     // relative + absolute, same combined-bound shape
@@ -204,7 +217,7 @@ fn run_case(codec: Codec, tokens: usize) {
     ];
 
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default())
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], policy)
         .expect("the synthetic program binds");
     let mut bound: Vec<_> = bound
         .into_iter()
@@ -212,11 +225,20 @@ fn run_case(codec: Codec, tokens: usize) {
         .collect();
     proxima_tensor::correct_packed_matmul_layouts(&mut bound)
         .expect("packed operands address at their native layout");
+    let target = omega::msl::executes();
+    omega::lower(&mut bound, policy, &target);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
-    let kernel = omega::emit(resolved, proxima_numeric::NumericPolicy::default())
+    if let Some(limits) = target.contraction {
+        let crossover = limits.tiled_min_tokens_for(Some(&codec.packed()));
+        if resolved.reduce_folds_as_tree && crossover < limits.tiled_min_tokens {
+            let block = resolved.packed_row_block.as_ref().expect("packed product");
+            assert_eq!(block.token_axes.is_empty(), (tokens as u64) < crossover && tokens > 1);
+        }
+    }
+    let kernel = omega::emit(resolved, policy)
         .expect("the synthetic program emits");
     // `metal-tiled-gemm` (`crate::sized::TILED_GEMM_MIN_TOKENS`, default 8)
     // is checked FIRST in `push_cooperative_reduce_body`'s own arm order and
@@ -236,7 +258,7 @@ fn run_case(codec: Codec, tokens: usize) {
     }
 
     let cpu = evaluate_quantized(&program, &[], &blocks, &[sum]).expect("cpu runs the matmul");
-    let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::default())
+    let plan = omega::plan(&program, &[], &blocks, &[sum], policy)
         .expect("metal plans the matmul");
     let metal =
         omega::execute_plan(&plan, &blocks).expect("metal runs the matmul on a real device");
