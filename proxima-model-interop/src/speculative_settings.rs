@@ -284,6 +284,11 @@ pub struct SpeculativeSettings {
     #[builder(default = 0)]
     #[serde(default)]
     pub mtp_byte_suffix: usize,
+    /// Limit initial proposal replay to this many new prompt rows. Zero keeps all.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    #[serde(default)]
+    pub mtp_prefill_rows: usize,
     /// llama.cpp's `common_params_speculative_draft::n_min`.
     #[setting(default = 0)]
     #[builder(default = 0)]
@@ -378,6 +383,7 @@ impl SpeculativeSettings {
             mtp_pair: self.mtp_pair,
             mtp_vocab_rows: self.mtp_vocab_rows,
             mtp_byte_suffix: self.mtp_byte_suffix,
+            mtp_prefill_rows: self.mtp_prefill_rows,
             n_min: self.n_min,
             p_min: self.p_min,
             draft_model_path: self.draft_model_path.as_deref(),
@@ -640,6 +646,7 @@ mod tests {
                 ("PROXIMA_SPECULATIVE_MTP_PAIR", Some("true")),
                 ("PROXIMA_SPECULATIVE_MTP_VOCAB_ROWS", Some("128")),
                 ("PROXIMA_SPECULATIVE_MTP_BYTE_SUFFIX", Some("8")),
+                ("PROXIMA_SPECULATIVE_MTP_PREFILL_ROWS", Some("12")),
             ],
             || {
                 let settings = SpeculativeSettings::from_env()
@@ -648,6 +655,7 @@ mod tests {
                 assert!(config.mtp_pair);
                 assert_eq!(config.mtp_vocab_rows, 128);
                 assert_eq!(config.mtp_byte_suffix, 8);
+                assert_eq!(config.mtp_prefill_rows, 12);
             },
         );
     }

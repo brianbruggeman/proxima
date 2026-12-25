@@ -3602,7 +3602,12 @@ impl<'file> LoadedModel<'file> {
                 .ok_or(InteropError::InvalidRecurrentConfig {
                     reason: "load with prediction enabled before requesting drafts",
                 })?;
-            Some(prediction::Session::new(head, &self.weights, seed_cached_len))
+            let origin = prediction::replay_origin(
+                seed_cached_len,
+                ids.len(),
+                serving_config.speculative.mtp_prefill_rows,
+            );
+            Some(prediction::Session::new(head, &self.weights, origin))
         } else {
             None
         };
@@ -3891,7 +3896,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 session: core::marker::PhantomData,
                                 positions: &position_plan,
                                 history: &token_history,
-                                capacity: kv_capacity,
+                                capacity: kv_capacity.saturating_sub(session.origin),
                                 bucket: serving_config.kv_bucket_tokens,
                                 factors: rope_freq_factors(&self.weights),
                             };
@@ -4788,7 +4793,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         roots.extend(self.duplicate_head_roots.iter().copied());
                     }
                     roots.extend_from_slice(node_values_sink.nodes());
-                    let residual = if prediction.is_some() {
+                    let residual = if prediction.as_ref()
+                        .is_some_and(|session| cached_len + new_count > session.origin)
+                    {
                         let node = if let Some(graph) = recurrent_verify {
                             graph
                                 .layer_diagnostics

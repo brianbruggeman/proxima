@@ -383,6 +383,9 @@ pub struct SpeculativeConfig<'model> {
     pub mtp_vocab_rows: u32,
     /// Exact byte suffix for the second slot. Zero always uses the learned head.
     pub mtp_byte_suffix: usize,
+    /// Maximum newly evaluated prompt rows replayed by the proposal head.
+    /// Zero replays all new rows. Target attention retains the full prompt.
+    pub mtp_prefill_rows: usize,
     /// llama.cpp's `common_params_speculative_draft::n_min` (`common/common.h:329`):
     /// minimum draft tokens to keep.
     pub n_min: i32,
@@ -402,13 +405,9 @@ pub struct SpeculativeConfig<'model> {
 }
 
 impl SpeculativeConfig<'static> {
-    /// Speculation OFF: llama.cpp's own default `types = { COMMON_SPECULATIVE_TYPE_NONE }`
-    /// (`common/common.h:373`) -- the empty set. This crate's [`Default`] is
-    /// [`Self::ngram_simple`], not this; `none` is how a caller turns
-    /// speculation off. Per-type
-    /// param defaults still hold llama.cpp's own values so enabling any single
-    /// member of [`Self::speculative_types`] alone reproduces llama.cpp's
-    /// defaults for that type.
+    /// Disable speculation with llama.cpp's empty set (`common/common.h:373`).
+    /// Each drafter keeps its upstream parameters for later use.
+    /// This crate's [`Default`] enables [`Self::ngram_simple`].
     #[must_use]
     pub const fn none() -> Self {
         Self {
@@ -417,6 +416,7 @@ impl SpeculativeConfig<'static> {
             mtp_pair: false,
             mtp_vocab_rows: 0,
             mtp_byte_suffix: 0,
+            mtp_prefill_rows: 0,
             n_min: 0,
             p_min: 0.0,
             draft_model_path: None,

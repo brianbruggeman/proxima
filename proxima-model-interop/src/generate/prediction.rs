@@ -107,6 +107,24 @@ impl<'file> Head<'file> {
     }
 }
 
+/// Absolute start of the proposal segment. Never replay cached prefix rows.
+pub(super) fn replay_origin(prefix: usize, fresh: usize, limit: usize) -> usize {
+    if limit == 0 { prefix } else { prefix + fresh.saturating_sub(limit) }
+}
+
+#[test]
+fn replay_keeps_only_new_prompt_rows_and_always_includes_the_last() {
+    for limit in [0, 1, 3, 8, usize::MAX] {
+        for prefix in [0, 7] {
+            let fresh = 8;
+            let origin = replay_origin(prefix, fresh, limit);
+            let retained = if limit == 0 { fresh } else { fresh.min(limit) };
+            assert_eq!(prefix + fresh - origin, retained);
+            assert!((prefix..prefix + fresh).contains(&origin));
+        }
+    }
+}
+
 pub(super) struct Session<'m, 'file> {
     pub(super) index: DraftIndex,
     head: &'m Head<'file>,
@@ -114,7 +132,7 @@ pub(super) struct Session<'m, 'file> {
     resident: BTreeSet<&'m str>,
     inputs: PositionInputs,
     /// Absolute position of row zero in the proposal-only KV planes.
-    origin: usize,
+    pub(super) origin: usize,
     committed: usize,
     // Empty between proposals. Only descriptor capacity survives a step.
     bindings: Vec<(&'static str, QuantizedBlock<'static>)>,
@@ -146,6 +164,11 @@ impl<'m, 'file> Session<'m, 'file> {
 
     // A rejected verification tail can be overwritten. Never append it to KV.
     pub(super) fn observe(&mut self, start: usize, rows: &[HostElement]) -> Result<(), InteropError> {
+        // A chunk straddling the boundary contributes only its retained suffix.
+        let skip = self.origin.saturating_sub(start);
+        let rows = skip.checked_mul(self.head.width).and_then(|offset| rows.get(offset..))
+            .ok_or_else(|| invalid("short prediction residual"))?;
+        let start = start.max(self.origin);
         let offset = start
             .checked_sub(self.origin)
             .and_then(|local| local.checked_sub(self.committed))
