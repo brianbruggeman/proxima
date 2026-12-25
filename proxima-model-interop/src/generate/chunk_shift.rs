@@ -543,6 +543,20 @@ impl LoadedModel<'_> {
         runtime: &mut BackendRuntime,
         forced_draft_width: Option<u16>,
     ) -> Result<CacheEntry, InteropError> {
+        if entry.moved.is_empty() {
+            return self.prefill_through_stops(
+                ids,
+                entry,
+                positions,
+                positions,
+                widths,
+                config,
+                serving_config,
+                runtime,
+                forced_draft_width,
+                &mut |_position| ControlFlow::Continue(()),
+            );
+        }
         let moved = core::mem::take(&mut entry.moved);
         let runs: Vec<ChunkRun> = moved.iter().map(|lifted| lifted.run).collect();
         let (gaps, remaining) = split_stops(positions, &runs);

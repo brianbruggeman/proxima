@@ -47,16 +47,38 @@ use super::prefix_trie::{PrefixTrie, SubBlock, TrieError};
 use super::prewarm_gate::PendingRequest;
 use super::*;
 
-/// Prefer the end of the history before the newest turn. A lone eligible
-/// terminator still gives a reusable chunk when the prompt repeats.
-fn shared_turn_chunk(ids: &[u32], width: usize, end: impl Fn(u32) -> bool) -> Option<usize> {
-    let rows = ids.get(width.checked_sub(1)?..)?;
-    let mut ends = rows.iter().enumerate().rev().filter(|&(_, &id)| end(id));
-    let (last, _) = ends.next()?;
-    let offset = ends.next().map_or(last, |(earlier, _)| earlier);
-    let boundary = (width + offset).min(ids.len() - 1);
-    let rows = boundary - boundary % width;
-    (rows > 0).then_some(rows)
+/// Keep the stable preamble when a chat renderer revises recent turns.
+/// The two recent boundaries cover a changed question and a rewritten
+/// exchange. Each must lie on the original evaluation grid.
+const CHAT_ANCHORS: usize = 3;
+type ChatStops = arrayvec::ArrayVec<usize, CHAT_ANCHORS>;
+
+fn shared_turn_chunks(ids: &[u32], width: usize, limit: usize, end: impl Fn(u32) -> bool) -> ChatStops {
+    let mut stops = ChatStops::new();
+    if width == 0 || limit == 0 || ids.len() <= width {
+        return stops;
+    }
+    let ends = ids[width - 1..].iter().enumerate().filter_map(|(offset, &id)| {
+        end(id).then(|| (width + offset).min(ids.len() - 1) / width * width)
+    });
+    let mut ends = ends.peekable();
+    if let Some(&first) = ends.peek() {
+        stops.push(first);
+        if limit > 1 {
+            let mut recent = ends.rev();
+            let last = recent.next().unwrap_or(first);
+            let history = recent.next().unwrap_or(last);
+            if limit >= CHAT_ANCHORS && let Some(previous) = recent.nth(1)
+                && previous > first && previous < history
+            {
+                stops.push(previous);
+            }
+            if history > first {
+                stops.push(history);
+            }
+        }
+    }
+    stops
 }
 
 /// Length of the shared token prefix of `left` and `right`.
@@ -1969,9 +1991,14 @@ impl<'file> LoadedModel<'file> {
                         })
                         && super::decode::prefill_one_evaluation_requested(serving_config)
                     {
-                        shared_turn_chunk(&ids, serving_config.prefill_chunk_positions, |id| self.vocab.is_eog(id))
+                        shared_turn_chunks(
+                            &ids,
+                            serving_config.prefill_chunk_positions,
+                            config.max_checkpoints as usize,
+                            |id| self.vocab.is_eog(id),
+                        )
                     } else {
-                        None
+                        ChatStops::new()
                     };
                     automatic.as_slice()
                 } else {
@@ -3256,14 +3283,18 @@ mod tests {
     #[test]
     fn shared_turn_preserves_the_prefill_grid_and_a_nonempty_tail() {
         let ids = [1, 0, 2, 3, 4, 0, 5, 0];
-        assert_eq!(shared_turn_chunk(&ids, 0, |id| id == 0), None);
-        assert_eq!(shared_turn_chunk(&ids, 4, |id| id == 0), Some(4));
-        assert_eq!(shared_turn_chunk(&ids, 3, |id| id == 0), Some(6));
-        assert_eq!(shared_turn_chunk(&ids, 8, |id| id == 0), None);
-        assert_eq!(shared_turn_chunk(&ids, 4, |_| false), None);
-        let chat = [1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8, 0];
-        assert_eq!(shared_turn_chunk(&chat, 3, |id| id == 0), Some(9));
-        assert_eq!(shared_turn_chunk(&[], 1, |_| true), None);
+        let plan = |ids: &[u32], width, limit| shared_turn_chunks(ids, width, limit, |id| id == 0);
+        assert!(plan(&ids, 0, 3).is_empty());
+        assert_eq!(plan(&ids, 4, 3).as_slice(), &[4]);
+        assert_eq!(plan(&ids, 3, 3).as_slice(), &[6]);
+        assert!(plan(&ids, 8, 3).is_empty());
+        assert!(shared_turn_chunks(&ids, 4, 3, |_| false).is_empty());
+        assert!(plan(&[], 1, 3).is_empty());
+        let chat = [1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8, 0, 9, 10, 0, 11, 12, 0];
+        assert!(plan(&chat, 3, 0).is_empty());
+        assert_eq!(plan(&chat, 3, 1).as_slice(), &[3]);
+        assert_eq!(plan(&chat, 3, 2).as_slice(), &[3, 15]);
+        assert_eq!(plan(&chat, 3, 3).as_slice(), &[3, 9, 15]);
     }
 
     #[test]
@@ -3285,7 +3316,10 @@ mod tests {
             stage_history_row: 0,
         });
         let mut entry = CacheEntry::new(later, base_key());
-        entry.insert_checkpoint(snapshot, 1);
+        entry.insert_checkpoint(snapshot, 2);
+        let mut recent = gemma_like_state(32);
+        recent.layer_caches.push(LayerCacheState::Ssm(SsmLayerCache::new(2, 2, 0)));
+        entry.insert_checkpoint(RingCheckpoint::capture_for_prompt(&recent).unwrap(), 2);
         let mut cache = PromptCache::new();
         cache.store(entry, &enabled_config());
         let (early, _) = cache.take_best(
