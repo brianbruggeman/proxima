@@ -47,6 +47,16 @@ use super::prefix_trie::{PrefixTrie, SubBlock, TrieError};
 use super::prewarm_gate::PendingRequest;
 use super::*;
 
+/// Last complete prefill chunk within the first turn long enough to
+/// contain one. Leave a nonempty tail to produce the next-token logits.
+fn shared_turn_chunk(ids: &[u32], width: usize, end: impl Fn(u32) -> bool) -> Option<usize> {
+    let skip = width.checked_sub(1)?;
+    let offset = ids.get(skip..)?.iter().position(|&id| end(id))?;
+    let boundary = (width + offset).min(ids.len() - 1);
+    let rows = boundary - boundary % width;
+    (rows > 0).then_some(rows)
+}
+
 /// Length of the shared token prefix of `left` and `right`.
 pub(super) fn longest_common_prefix(left: &[u32], right: &[u32]) -> usize {
     left.iter()
@@ -717,7 +727,9 @@ impl CacheEntry {
                 Ok(path)
             }
             Err(
-                reason @ (MissReason::RingSlackExceeded { .. } | MissReason::RingRowsStale { .. }),
+                reason @ (MissReason::RingSlackExceeded { .. }
+                | MissReason::RingRowsStale { .. }
+                | MissReason::UnrewindableLayer),
             ) => self.restore_nearest(resume_len, widths).ok_or(reason),
             Err(reason) => Err(reason),
         }
@@ -728,6 +740,9 @@ impl CacheEntry {
         resume_len: usize,
         widths: &[LayerPadRowWidths],
     ) -> Option<CachePath> {
+        if widths.len() != self.state.layer_caches.len() {
+            return None;
+        }
         let index = self
             .checkpoints
             .iter()
@@ -1785,7 +1800,7 @@ impl<'file> LoadedModel<'file> {
                     })?;
             }
             if checkpoints.contains(&position)
-                && let Some(checkpoint) = RingCheckpoint::capture(&entry.state)
+                && let Some(checkpoint) = RingCheckpoint::capture_for_prompt(&entry.state)
             {
                 debug!(
                     cache_checkpoint_position = position as u64,
@@ -1938,22 +1953,40 @@ impl<'file> LoadedModel<'file> {
                 let (found, _) =
                     self.prompt_cache_lookup(&ids, &key, &widths, pending.waited(), serving_config);
                 let entry = found.unwrap_or_else(|| CacheEntry::empty(key));
-                // a lease keeps no host rows to snapshot, and a stop would prefill its stretch twice: the tail loop prefills it all once
-                let positions = match runtime.prefix_retention {
-                    PrefixRetention::Lease => Vec::new(),
-                    PrefixRetention::Keep | PrefixRetention::Discard => planned_positions(
+                // A recurrent stream cannot lease attention rows alone. Save
+                // its first shareable chunk only on a miss. Splitting inside
+                // an evaluation changes reduction order and can change IDs.
+                let automatic;
+                let planned;
+                let positions = if runtime.prefix_retention == PrefixRetention::Lease {
+                    automatic = if entry.state.cached_len == 0
+                        && config.max_checkpoints > 0
+                        && config.ring_rewind_slack > 0
+                        && widths.iter().any(|width| {
+                            matches!(width, LayerPadRowWidths::Ssm { .. } | LayerPadRowWidths::ShortConv { .. })
+                        })
+                        && super::decode::prefill_one_evaluation_requested(serving_config)
+                    {
+                        shared_turn_chunk(&ids, serving_config.prefill_chunk_positions, |id| self.vocab.is_eog(id))
+                    } else {
+                        None
+                    };
+                    automatic.as_slice()
+                } else {
+                    planned = planned_positions(
                         &entry.checkpoint_positions(),
                         entry.state.cached_len,
                         ids.len(),
                         turn_ends,
                         &config,
-                    ),
+                    );
+                    planned.as_slice()
                 };
                 let mut entry = self
                     .prefill_through_runs(
                         &ids,
                         entry,
-                        &positions,
+                        positions,
                         &widths,
                         &config,
                         serving_config,
@@ -2203,8 +2236,8 @@ mod tests {
     use proxima_numeric::{NumericFormat, NumericPolicy};
 
     use super::probes::*;
-    use super::*;
     use super::super::block_bloom::content_hashes;
+    use super::*;
     use crate::generate::chunk_shift::ChunkRun;
     use crate::serving::{ContextLength, GdnPrefillBackend};
 
@@ -3216,6 +3249,62 @@ mod tests {
             Err(MissReason::UnrewindableLayer)
         );
         assert_eq!(state.rewind_to(4, 0, &widths), Ok(()));
+    }
+
+    #[test]
+    fn shared_turn_preserves_the_prefill_grid_and_a_nonempty_tail() {
+        let ids = [1, 0, 2, 3, 4, 0, 5, 0];
+        assert_eq!(shared_turn_chunk(&ids, 0, |id| id == 0), None);
+        assert_eq!(shared_turn_chunk(&ids, 4, |id| id == 0), Some(4));
+        assert_eq!(shared_turn_chunk(&ids, 3, |id| id == 0), Some(6));
+        assert_eq!(shared_turn_chunk(&ids, 8, |id| id == 0), None);
+        assert_eq!(shared_turn_chunk(&ids, 4, |_| false), None);
+        assert_eq!(shared_turn_chunk(&[], 1, |_| true), None);
+    }
+
+    #[test]
+    fn recurrent_prompt_restores_only_the_shared_turn_and_replays_the_suffix() {
+        let mut state = gemma_like_state(16);
+        let mut fixed = SsmLayerCache::new(2, 2, 0);
+        fixed.advance(&[1.0, 2.0], &[3.0, 4.0], 2);
+        state.layer_caches.push(LayerCacheState::Ssm(fixed));
+        let snapshot = RingCheckpoint::capture_for_prompt(&state).expect("mixed state");
+        let mut later = gemma_like_state(40);
+        later
+            .layer_caches
+            .push(LayerCacheState::Ssm(SsmLayerCache::new(2, 2, 0)));
+        let mut widths = gemma_like_widths();
+        widths.push(LayerPadRowWidths::Ssm {
+            conv_history_len: 2,
+            state_len: 2,
+            stage_history_len: 0,
+            stage_history_row: 0,
+        });
+        let mut entry = CacheEntry::new(later, base_key());
+        entry.insert_checkpoint(snapshot, 1);
+        let mut cache = PromptCache::new();
+        cache.store(entry, &enabled_config());
+        let (early, _) = cache.take_best(
+            &prompt_diverging_after(12, 2),
+            &base_key(),
+            &widths,
+            ANY_OVERLAP,
+        );
+        assert!(early.is_none());
+        let (hit, report) = cache.take_best(
+            &prompt_diverging_after(20, 2),
+            &base_key(),
+            &widths,
+            ANY_OVERLAP,
+        );
+        assert_eq!(report.path, CachePath::Checkpoint);
+        assert_eq!((report.reused_tokens, report.prefilled_tokens), (16, 6));
+        let restored = hit.expect("prior turn").state;
+        assert_eq!(restored.ids, state.ids);
+        let Some(LayerCacheState::Ssm(fixed)) = restored.layer_caches.last() else {
+            panic!("missing recurrent layer");
+        };
+        assert_eq!(&fixed.state[..], &[3.0, 4.0]);
     }
 
     /// A refused rewind leaves the entry in the cache for the next request.

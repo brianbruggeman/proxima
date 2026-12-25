@@ -89,6 +89,24 @@ impl RingCheckpoint {
         })
     }
 
+    /// Fixed state needs the same history as a speculative rollback. Keep
+    /// append-only models on the ring-only policy and skip empty prefixes.
+    pub(super) fn capture_for_prompt(state: &PrefixState) -> Option<Self> {
+        if state.cached_len == 0 {
+            return None;
+        }
+        if state.layer_caches.iter().any(|layer| {
+            matches!(
+                layer,
+                LayerCacheState::Ssm(_) | LayerCacheState::ShortConv(_)
+            )
+        }) {
+            Self::capture_for_speculation(state)
+        } else {
+            Self::capture(state)
+        }
+    }
+
     /// Snapshots `state` so a speculative branch can rewind to its current
     /// `cached_len`: ring layers keep their live window, fixed-size recurrent
     /// and short-convolution layers are copied whole, and append-only layers

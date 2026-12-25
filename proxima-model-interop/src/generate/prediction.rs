@@ -599,7 +599,7 @@ fn prediction_verifies_against_target_ids() {
 #[ignore = "requires a prediction checkpoint and PROXIMA_GENERATION_ORACLE"]
 #[allow(clippy::expect_used)]
 fn streaming_matches_generation_oracle() {
-    replay_completion(false);
+    replay_completion(false, false);
 }
 
 /// Separate loss from cache compression from changes introduced by speculation.
@@ -607,12 +607,19 @@ fn streaming_matches_generation_oracle() {
 #[test]
 #[ignore = "requires a prediction checkpoint and PROXIMA_GENERATION_ORACLE"]
 fn streaming_matches_same_cache_greedy() {
-    replay_completion(true);
+    replay_completion(true, false);
+}
+
+#[cfg(all(test, feature = "std"))]
+#[test]
+#[ignore = "requires a recurrent prediction checkpoint and a multi-turn PROXIMA_GENERATION_ORACLE"]
+fn streaming_restores_turn_checkpoint() {
+    replay_completion(false, true);
 }
 
 #[cfg(all(test, feature = "std"))]
 #[allow(clippy::expect_used)]
-fn replay_completion(same_cache: bool) {
+fn replay_completion(same_cache: bool, restore_turn: bool) {
     let startup = std::time::Instant::now();
     #[derive(serde::Deserialize)]
     struct Completion {
@@ -635,7 +642,7 @@ fn replay_completion(same_cache: bool) {
     let mut config = ServingConfig {
         temperature: 0.0,
         gpu_layers: crate::GPU_LAYERS_ALL,
-        prompt_cache: if prefix_len == 0 {
+        prompt_cache: if prefix_len == 0 && !restore_turn {
             crate::PromptCacheConfig::off()
         } else {
             settings.as_serving_config(&precision).prompt_cache
@@ -724,8 +731,24 @@ fn replay_completion(same_cache: bool) {
         }
         completion.tokens = reference;
     }
+    let boundary = if restore_turn {
+        let ids = proxima_tokenizer::encode_with_bos_eos(
+            &completion.prompt,
+            &model.vocab,
+            wants_bos(&model.vocab),
+            model.vocab.add_eos_token().unwrap_or(false),
+        ).expect("tokenize turn source");
+        assert_eq!(ids.len(), completion.tokens_evaluated);
+        let width = config.prefill_chunk_positions;
+        assert_ne!(width, 0);
+        let turn = (width..=ids.len()).find(|&n| model.vocab.is_eog(ids[n - 1])).expect("complete turn");
+        turn.min(ids.len() - 1) / width * width
+    } else {
+        prefix_len
+    };
     for request in ["first", "warm"] {
-        if prefix_len > 0 {
+        let prefix_len = if restore_turn && request == "first" { 0 } else { boundary };
+        if !restore_turn && prefix_len > 0 {
             model.clear_prompt_cache();
             let ids = proxima_tokenizer::encode_with_bos_eos(
                 &completion.prompt,
@@ -749,7 +772,9 @@ fn replay_completion(same_cache: bool) {
                 &mut |event| {
                     match event.phase {
                         Phase::Prefill { prompt_tokens } => {
-                            assert_eq!(prompt_tokens, completion.tokens_evaluated - prefix_len);
+                            if !restore_turn {
+                                assert_eq!(prompt_tokens, completion.tokens_evaluated - prefix_len);
+                            }
                             prefill = Some(prompt_tokens);
                         }
                         Phase::Token => {
@@ -771,9 +796,12 @@ fn replay_completion(same_cache: bool) {
         if prefix_len > 0 {
             let report = model.last_prompt_cache_report().expect("cache report");
             assert_eq!(report.reused_tokens, prefix_len, "{report:?}");
+            assert_eq!(report.prefilled_tokens, completion.tokens_evaluated - prefix_len);
             eprintln!("reused={} prompt={}", report.reused_tokens, completion.tokens_evaluated);
         }
-        assert_eq!(prefill, Some(completion.tokens_evaluated - prefix_len));
+        if !restore_turn {
+            assert_eq!(prefill, Some(completion.tokens_evaluated - prefix_len));
+        }
         eprintln!("request={request} prefill={} prefix={prefix_len}",
             completion.tokens_evaluated - prefix_len);
         if request == "first" && !same_cache && prefix_len == 0 {
