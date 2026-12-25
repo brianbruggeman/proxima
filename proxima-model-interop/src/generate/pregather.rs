@@ -82,10 +82,8 @@ impl<'file> LoadedModel<'file> {
                 });
                 crate::memory_fit::fit_mapping_bytes(mapped_bytes, limit)?;
             }
-            // Directory pages are requested by the validated shard stream.
-            if !matches!(source, Some(WeightSource::Directory { .. })) {
-                crate::mapping_residency::advise_will_need(file_bytes);
-            }
+            // Whole-file read-ahead can block on host-only tables. Let the
+            // device request its partition when creating the no-copy buffer.
         }
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
         let _ = (file_bytes, source);

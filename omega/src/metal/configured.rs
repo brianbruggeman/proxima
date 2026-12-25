@@ -468,7 +468,7 @@ pub(super) fn prospective_input_capacity(
             reason: "concurrently replaceable expert mapping has no per-plan reservation owner",
         });
     }
-    if let Some((base, length)) = CHECKPOINT_MAPPING.with(|mapping| *mapping.borrow()) {
+    if let Some((base, length)) = checkpoint_span() {
         let end = address
             .checked_add(byte_length)
             .ok_or(MetalError::ResourceOverflow {

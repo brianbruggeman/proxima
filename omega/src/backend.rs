@@ -3402,6 +3402,18 @@ pub fn drain_cuda_carried(plan: &mut Plan) -> Result<Vec<(NodeId, Vec<f32>)>, Ba
     }
 }
 
+/// Set the device-visible prefix of the current checkpoint after host partitioning.
+/// Returns true when the device span changed.
+pub fn set_checkpoint_prefix(bytes: &[u8], length: usize) -> bool {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    { metal::set_checkpoint_prefix(bytes, length) }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (bytes, length);
+        false
+    }
+}
+
 /// Carried state bytes that crossed PCIe in either direction; `None` off CUDA.
 #[cfg(feature = "cuda-driver")]
 #[must_use]

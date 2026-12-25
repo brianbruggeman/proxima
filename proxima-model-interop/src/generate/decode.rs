@@ -3418,6 +3418,16 @@ impl<'file> LoadedModel<'file> {
             .get(&self.program_hash)
             .and_then(Option::as_ref)
             .map_or(&[], |(_, _, hoisted)| hoisted.as_slice());
+        #[cfg(feature = "gpu")]
+        if runtime.uses_gpu() {
+            let prefix = host_rows::device_prefix(
+                self.checkpoint_mapping, &self.weights, main_hoisted, omega::backend::no_copy_alignment(),
+            );
+            if omega::backend::set_checkpoint_prefix(self.checkpoint_mapping, prefix) {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                crate::mapping_residency::advise_partition(self.checkpoint_mapping, prefix);
+            }
+        }
         let resident_names: BTreeSet<&str> = self.resident_names_except(main_hoisted);
 
         let prompt_token_count = ids.len();

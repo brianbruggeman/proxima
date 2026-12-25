@@ -172,7 +172,7 @@ fn materialize_mapping_buffers(
     device: &ProtocolObject<dyn MTLDevice>,
     expert_mapping: Option<(usize, usize)>,
 ) -> Result<(), MetalError> {
-    if let Some((base, length)) = CHECKPOINT_MAPPING.with(|mapping| *mapping.borrow()) {
+    if let Some((base, length)) = checkpoint_span() {
         mapping_buffer(device, CHECKPOINT_MAPPING_NOCOPY_NAME, base, length)?;
     }
     if let Some((base, length)) = expert_mapping {

@@ -47,6 +47,28 @@ fn weight_source(weights: &BoundWeights<'_>, name: &str) -> Option<SourceIdentit
         .map(|(_, bytes, _)| (bytes.as_ptr() as usize, bytes.len()))
 }
 
+/// Exclude a host-only suffix, keeping any page shared with device weights.
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn device_prefix(
+    mapping: &[u8],
+    weights: &BoundWeights<'_>,
+    hoisted: &[Hoisted],
+    alignment: usize,
+) -> usize {
+    let base = mapping.as_ptr() as usize;
+    hoisted.iter().filter_map(|rows| {
+        let (address, length) = weight_source(weights, table_name(rows))?;
+        let start = address.checked_sub(base)?;
+        let end = start.checked_add(length)?;
+        let page = alignment.max(1);
+        if end > mapping.len() || (end != mapping.len() && end.checked_next_multiple_of(page)? != mapping.len()) {
+            return None;
+        }
+        let prefix = start.checked_next_multiple_of(page)?;
+        (prefix > 0 && prefix < end).then_some(prefix)
+    }).min().unwrap_or(mapping.len())
+}
+
 /// Bytes of one f32 row of a `[vocab, row...]` table; `None` when a row
 /// extent is symbolic (the rule needs a static row to compare against).
 fn row_host_bytes(shape: &[Extent]) -> Option<usize> {
@@ -272,6 +294,23 @@ mod tests {
 
     fn separate() -> Executes {
         Executes::BASE.with_memory(DeviceMemory::Separate)
+    }
+
+    #[test]
+    fn device_prefix_keeps_shared_pages_and_ignores_non_suffix_tables() {
+        let mapped = [0_u8; 4096];
+        let weights = bound(&mapped[33..4093], &mapped[..33]);
+        let rows = host_rows(&gemma4_shaped_program(), &separate(), &weights, 1, None)
+            .expect("partition").expect("host gather");
+        let prefix = |bytes: &[u8]| super::device_prefix(bytes, &weights, &rows.hoisted, 16);
+        assert_eq!(prefix(&mapped), 48);
+        assert_eq!(prefix(&mapped[..4093]), 48);
+        assert_eq!(prefix(&mapped[..4092]), 4092);
+        assert_eq!(prefix(&mapped[33..]), 4063);
+        assert_eq!(prefix(&[1_u8; 4096]), 4096);
+        assert_eq!(super::device_prefix(&mapped, &weights, &[], 16), mapped.len());
+        let interior = bound(&mapped[33..96], &mapped[..33]);
+        assert_eq!(super::device_prefix(&mapped, &interior, &rows.hoisted, 16), mapped.len());
     }
 
     #[test]

@@ -4,9 +4,9 @@
 //! non-resident page behind a no-copy GPU buffer reads as zero rather than
 //! faulting).
 //!
-//! The load path only asks the kernel to start reading the file in
-//! ([`advise_will_need`], `posix_madvise(WILLNEED)`, the same single advice
-//! llama.cpp issues). The guarantee that a GPU read never sees a non-resident
+//! Directory streams may request read-ahead for selected shards. Contiguous
+//! checkpoints defer residency until the device partition is known.
+//! The guarantee that a GPU read never sees a non-resident
 //! page lives where the GPU gets the mapping: omega adds the mapping's no-copy
 //! buffer to its `MTLResidencySet` and requests residency when the buffer is
 //! created (`omega::metal`'s `mapping_buffer`).
@@ -138,6 +138,23 @@ pub(crate) fn probe_residency(bytes: &[u8]) -> Vec<i8> {
         return vec![0_i8; page_count];
     }
     residency
+}
+
+/// Read sequential device weights ahead once and avoid pulling neighboring
+/// pages into memory when gathering sparse host rows.
+pub(crate) fn advise_partition(bytes: &[u8], prefix: usize) {
+    let (dense, sparse) = bytes.split_at(prefix);
+    if !sparse.is_empty() {
+        // SAFETY: the live suffix is read-only. Random changes read-ahead only.
+        let _ = unsafe {
+            rustix::mm::madvise(
+                sparse.as_ptr().cast::<core::ffi::c_void>().cast_mut(),
+                sparse.len(),
+                rustix::mm::Advice::Random,
+            )
+        };
+    }
+    advise_will_need(dense);
 }
 
 /// Asks the kernel to read `bytes` in ahead of use: one

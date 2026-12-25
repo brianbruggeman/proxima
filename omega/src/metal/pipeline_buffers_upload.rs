@@ -1545,7 +1545,38 @@ thread_local! {
     /// caller's own mmap. `None` until a loader calls it. A tensor whose byte
     /// range falls entirely inside this span never needs its own device
     /// buffer: see [`checkpoint_mapping_offset`].
-    pub(super) static CHECKPOINT_MAPPING: RefCell<Option<(usize, usize)>> = const { RefCell::new(None) };
+    pub(super) static CHECKPOINT_MAPPING: RefCell<Option<CheckpointSpan>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CheckpointSpan {
+    identity: (usize, usize),
+    resident: usize,
+}
+
+pub(super) fn checkpoint_span() -> Option<(usize, usize)> {
+    CHECKPOINT_MAPPING.with(|mapping| mapping.borrow().map(|span| (span.identity.0, span.resident)))
+}
+
+/// Limit no-copy residency without changing which mmap owns the registration.
+/// An unregistered or superseded mapping must stay inactive.
+/// Returns true only on a transition to a different device span.
+pub fn set_checkpoint_prefix(bytes: &[u8], length: usize) -> bool {
+    let changed = CHECKPOINT_MAPPING.with(|mapping| {
+        let mut mapping = mapping.borrow_mut();
+        let Some(span) = mapping.as_mut() else { return false };
+        if span.identity != (bytes.as_ptr() as usize, bytes.len())
+            || length == 0 || length > bytes.len() || span.resident == length
+        {
+            return false;
+        }
+        span.resident = length;
+        true
+    });
+    if changed {
+        evict_mapping_buffer(CHECKPOINT_MAPPING_NOCOPY_NAME);
+    }
+    changed
 }
 
 // The sidecar is registered by the host-side step boundary and consumed by
@@ -1608,7 +1639,12 @@ pub fn register_checkpoint_mapping(bytes: &[u8]) {
         return;
     }
     let base = bytes.as_ptr() as usize;
-    CHECKPOINT_MAPPING.with(|mapping| *mapping.borrow_mut() = Some((base, bytes.len())));
+    CHECKPOINT_MAPPING.with(|mapping| {
+        *mapping.borrow_mut() = Some(CheckpointSpan {
+            identity: (base, bytes.len()),
+            resident: bytes.len(),
+        });
+    });
     // this call is the caller EXPLICITLY declaring a new resident identity
     // for `CHECKPOINT_MAPPING_NOCOPY_NAME` -- drop whatever `NOCOPY_BUFFERS`
     // cached under that name for the PRIOR registration so the next
@@ -1745,7 +1781,7 @@ pub fn unregister_checkpoint_mapping(bytes: &[u8]) {
     let identity = (bytes.as_ptr() as usize, bytes.len());
     let matched = CHECKPOINT_MAPPING.with(|mapping| {
         let mut mapping = mapping.borrow_mut();
-        if *mapping == Some(identity) {
+        if mapping.is_some_and(|span| span.identity == identity) {
             *mapping = None;
             true
         } else {
@@ -1816,7 +1852,7 @@ pub(super) fn checkpoint_mapping_offset(
     byte_length: usize,
     tensor_name: Option<&str>,
 ) -> Option<Result<(MetalBuffer, usize), MetalError>> {
-    let (base, mapping_length) = CHECKPOINT_MAPPING.with(|mapping| *mapping.borrow())?;
+    let (base, mapping_length) = checkpoint_span()?;
     let address = pointer as usize;
     if address < base || address + byte_length > base + mapping_length {
         return None;

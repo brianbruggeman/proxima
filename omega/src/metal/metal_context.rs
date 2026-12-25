@@ -40,7 +40,7 @@ type ExpertSources = BTreeMap<(usize, NodeId), (u64, StagedExpertSource)>;
 pub struct MetalContext {
     resident: ResidentBuffers,
     nocopy: ResidentBuffers,
-    checkpoint: Option<(usize, usize)>,
+    checkpoint: Option<super::pipeline_buffers_upload::CheckpointSpan>,
     experts: ExpertSources,
     uniforms: UniformBuffers,
     uniform_clock: u64,

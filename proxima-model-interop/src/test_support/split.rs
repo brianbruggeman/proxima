@@ -55,7 +55,7 @@ pub(crate) fn open(
                 base.add(*offset).cast(),
                 *len,
                 libc::PROT_READ,
-                libc::MAP_FIXED | libc::MAP_PRIVATE,
+                libc::MAP_FIXED | libc::MAP_SHARED,
                 file.as_raw_fd(),
                 0,
             )

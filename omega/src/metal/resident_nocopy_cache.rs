@@ -71,7 +71,7 @@ pub(super) fn cross_plan_resident_reuse(
             return Ok(Some((buffer, 0)));
         }
     }
-    let Some((base, mapping_length)) = CHECKPOINT_MAPPING.with(|mapping| *mapping.borrow()) else {
+    let Some((base, mapping_length)) = checkpoint_span() else {
         return Ok(None);
     };
     let address = pointer as usize;

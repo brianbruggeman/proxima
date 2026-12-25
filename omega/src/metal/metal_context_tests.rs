@@ -11,7 +11,8 @@ use crate::metal_diagnostics::MetalDiagnostics;
 use super::super::arena_encode_dispatch_finish::read_back_as_device_f32;
 use super::super::device_buffers_arena_plan::device_and_queue;
 use super::super::pipeline_buffers_upload::{
-    CHECKPOINT_MAPPING, checkpoint_mapping_offset, page_size, register_checkpoint_mapping,
+    checkpoint_mapping_offset, checkpoint_span, page_size, register_checkpoint_mapping,
+    set_checkpoint_prefix, unregister_checkpoint_mapping,
     reset_checkpoint_mapping_for_test, upload_packed_bytes_in,
 };
 use super::super::warm_resident_buffers::{
@@ -27,7 +28,7 @@ const TARGET_WEIGHT: &str = "resident_context_target.weight";
 const DRAFT_WEIGHT: &str = "resident_context_draft.weight";
 
 fn checkpoint_identity() -> Option<(usize, usize)> {
-    CHECKPOINT_MAPPING.with(|mapping| *mapping.borrow())
+    checkpoint_span()
 }
 
 fn upload_named_f32(
@@ -41,6 +42,28 @@ fn upload_named_f32(
 
 fn activate(context: &mut MetalContext) -> MetalContextGuard<'_> {
     context.activate()
+}
+
+#[test]
+fn checkpoint_prefix_preserves_owner_across_context_switches() {
+    let mut target = MetalContext::default();
+    let bytes = [0_u8; 64];
+    let prefix = &bytes[..32];
+    {
+        let _active = activate(&mut target);
+        register_checkpoint_mapping(&bytes);
+        set_checkpoint_prefix(&bytes, prefix.len());
+        unregister_checkpoint_mapping(prefix);
+        set_checkpoint_prefix(prefix, 1);
+    }
+    let _active = activate(&mut target);
+    assert_eq!(checkpoint_span(), Some((bytes.as_ptr() as usize, prefix.len())));
+    set_checkpoint_prefix(&bytes, bytes.len());
+    assert_eq!(checkpoint_span(), Some((bytes.as_ptr() as usize, bytes.len())));
+    set_checkpoint_prefix(&bytes, prefix.len());
+    unregister_checkpoint_mapping(&bytes);
+    set_checkpoint_prefix(&bytes, bytes.len());
+    assert_eq!(checkpoint_span(), None);
 }
 
 #[test]
