@@ -91,6 +91,7 @@ fn is_stored(manifest: &Manifest, binding: &BindingProfile, name: &str) -> bool 
                 TensorAlias::Rename { from, .. }
                 | TensorAlias::UnitOffset { from, .. }
                 | TensorAlias::NegativeExp { from, .. }
+                | TensorAlias::Parts { from, .. }
                 | TensorAlias::Part { from, .. } => {
                     manifest.tensor(&format!("{prefix}{from}")).is_some()
                 }

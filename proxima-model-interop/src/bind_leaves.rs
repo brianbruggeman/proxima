@@ -160,8 +160,7 @@ enum Source<'directory> {
     Direct(&'directory TensorInfo),
     Part {
         tensor: &'directory TensorInfo,
-        part: u32,
-        of: u32,
+        groups: crate::profiles::RowGroups,
     },
     Join(Vec<String>),
 }
@@ -656,13 +655,11 @@ fn resolve<'directory>(
             TensorAlias::Rename { from, .. } => directory
                 .get(format!("{prefix}{from}").as_str())
                 .map(|tensor| Source::Direct(tensor)),
-            TensorAlias::Part { from, part, of, .. } => directory
-                .get(format!("{prefix}{from}").as_str())
-                .map(|tensor| Source::Part {
-                    tensor,
-                    part: *part,
-                    of: *of,
-                }),
+            TensorAlias::Part { from, .. } | TensorAlias::Parts { from, .. } => {
+                let groups = alias.row_groups()?;
+                directory.get(format!("{prefix}{from}").as_str())
+                    .map(|tensor| Source::Part { tensor, groups })
+            }
             TensorAlias::Join { from, .. } => {
                 let names: Vec<String> =
                     from.iter().map(|part| format!("{prefix}{part}")).collect();
@@ -687,8 +684,8 @@ fn bind_leaf<'file>(
             check_elements(leaf, tensor, tensor.element_count())?;
             bind_direct(parsed, file_bytes, binding, leaf, tensor, state)
         }
-        Source::Part { tensor, part, of } => {
-            bind_part(parsed, file_bytes, leaf, tensor, *part, *of, state)
+        Source::Part { tensor, groups } => {
+            bind_part(parsed, file_bytes, leaf, tensor, *groups, state)
         }
         Source::Join(names) => bind_join(parsed, file_bytes, leaf.name, names, state),
     }
@@ -774,7 +771,7 @@ fn bind_join<'file>(
     }
 }
 
-/// Binds part `part` of `of` equal row slices of `tensor`, within every outer
+/// Bind consecutive groups of rows within every outer
 /// index past its row axis. One outer index borrows the slice out of the
 /// mapping; several outer indices are not contiguous, so the part
 /// binds as a strided view over the mapping (`QuantizedBlock::PackedStrided`),
@@ -784,10 +781,10 @@ fn bind_part<'file>(
     file_bytes: &'file [u8],
     leaf: &Leaf<'_>,
     tensor: &TensorInfo,
-    part: u32,
-    of: u32,
+    groups: crate::profiles::RowGroups,
     state: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
+    let crate::profiles::RowGroups { first: part, count, of } = groups;
     let dims = tensor.dims.as_slice();
     let (row_length, rows) = match dims {
         [row_length, rows, ..] => (*row_length, *rows),
@@ -800,24 +797,23 @@ fn bind_part<'file>(
         of,
     };
     if dims.len() < 2
-        || of == 0
-        || part >= of
-        || !rows.is_multiple_of(u64::from(of))
+        || !groups.fits(rows)
         || layout.block_elements == 0
         || !row_length.is_multiple_of(layout.block_elements)
     {
         return Err(invalid());
     }
-    check_elements(leaf, tensor, tensor.element_count() / u64::from(of))?;
+    check_elements(leaf, tensor, tensor.element_count() / u64::from(of) * u64::from(count))?;
     let row_bytes = row_length / layout.block_elements * layout.block_bytes;
-    let part_bytes = rows / u64::from(of) * row_bytes;
+    let group_bytes = rows / u64::from(of) * row_bytes;
+    let part_bytes = group_bytes * u64::from(count);
     let outer_bytes = rows * row_bytes;
     let outer: u64 = dims[2..].iter().product();
 
     let range = parsed.tensor_data_range(tensor, file_bytes.len() as u64)?;
     let source = &file_bytes[range.start as usize..range.end as usize];
     let slice_of = |outer_index: u64| {
-        let start = (outer_index * outer_bytes + u64::from(part) * part_bytes) as usize;
+        let start = (outer_index * outer_bytes + u64::from(part) * group_bytes) as usize;
         &source[start..start + part_bytes as usize]
     };
 
@@ -830,7 +826,7 @@ fn bind_part<'file>(
             ggml_type: tensor.ggml_type,
         }
     })?;
-    let first = (u64::from(part) * part_bytes) as usize;
+    let first = (u64::from(part) * group_bytes) as usize;
     let span_bytes = ((outer - 1) * outer_bytes + part_bytes) as usize;
     #[cfg(feature = "std")]
     debug!(
@@ -1901,6 +1897,31 @@ mod tests {
                     "{suffix} row {offset}: {value} vs {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unequal_groups_borrow_exact_row_ranges_without_repacking() {
+        let fused = quantized_rows(10, |row| row as proxima_numeric::decode::HostElement);
+        let bytes = gguf(&[("fused.weight", &[256, 10], GgmlType::Q4_K, &fused)]);
+        let mut program = Vec::new();
+        input(&mut program, "middle.weight", &[256, 6]);
+        let profile = |first, count| BindingProfile {
+            aliases: vec![TensorAlias::Parts {
+                leaf: "middle.weight".into(), from: "fused.weight".into(),
+                first, count, of: 5,
+            }],
+            ..defaults()
+        };
+        let weights = bind(&bytes, &program, &profile(1, 3)).unwrap();
+        let [(_, QuantizedBlock::Packed { bytes: view, .. })] = weights.packed() else {
+            panic!("expected one borrowed matrix")
+        };
+        assert!(bytes.as_ptr_range().contains(&view.as_ptr()));
+        let stride = fused.len() / 5;
+        assert_eq!(*view, &fused[stride..4 * stride]);
+        for (start, count) in [(1, 0), (3, 3), (1, u32::MAX), (0, 2)] {
+            assert!(bind(&bytes, &program, &profile(start, count)).is_err());
         }
     }
 

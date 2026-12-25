@@ -37,7 +37,6 @@
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_gguf::types::GgmlType;
@@ -56,7 +55,7 @@ use crate::bind::{
 use crate::bind_leaves::{Consumers, Role, consumers_of, role_of};
 use crate::error::InteropError;
 use crate::model_weights::{Materialized, begin_owner_generation, stored_for};
-use crate::profiles::{BindingProfile, TensorAlias};
+use crate::profiles::{BindingProfile, RowGroups, TensorAlias};
 #[cfg(feature = "instrument")]
 use proxima_telemetry::debug;
 
@@ -127,10 +126,8 @@ pub struct SafetensorsTensorView<'manifest, 'file> {
     /// Axes the lowered program declares for the leaf, e.g. `[1024, 16, 64]` for an
     /// attention query over a stored `[1024, 1024]` matrix.
     pub program_axes: Vec<u64>,
-    /// `(part, of)` when the leaf is one of `of` equal row groups of the stored
-    /// matrix: `bytes` then holds only that contiguous row range, while `shape`
-    /// stays the whole stored tensor's.
-    part: Option<(u32, u32)>,
+    /// Selected groups restrict `bytes` while `shape` describes the whole matrix.
+    part: Option<RowGroups>,
 }
 
 /// Resolve program leaves through `binding`, validate their source layout and
@@ -473,7 +470,7 @@ fn moe_stack_source<'m>(
             let (from, part, of) = match alias {
                 TensorAlias::Part { from, part, of, .. } => (from, *part, *of),
                 TensorAlias::Rename { from, .. } => (from, 0, 1),
-            TensorAlias::Join { .. } | TensorAlias::Columns { .. } | TensorAlias::UnitOffset { .. }
+            TensorAlias::Parts { .. } | TensorAlias::Join { .. } | TensorAlias::Columns { .. } | TensorAlias::UnitOffset { .. }
             | TensorAlias::NegativeExp { .. } => return None,
             };
             alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).map(|entry| (entry, part, of))
@@ -686,7 +683,7 @@ fn safetensors_source<'manifest>(
     }
     for (alias, prefix) in binding.aliases_for(leaf) {
         match alias {
-            TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. }
+            TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } | TensorAlias::Parts { from, .. }
             | TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. } => {
                 if let Some(entry) = alias_entry(manifest, prefix.as_bytes(), from.as_bytes()) {
                     return Ok(entry);
@@ -713,9 +710,10 @@ fn validated_view<'manifest, 'file>(
     shape: &[Extent],
     role: Role,
     entry: &'manifest TensorEntry,
-    part: Option<(u32, u32)>,
+    part: Option<RowGroups>,
 ) -> Result<SafetensorsTensorView<'manifest, 'file>, InteropError> {
-    let part_shape = part_axes(leaf, entry, part)?;
+    let selected = part.map(|groups| part_axes(leaf, entry, groups)).transpose()?;
+    let part_shape = selected.as_ref().map_or(entry.shape.as_slice(), |axes| axes.as_slice());
     let mut program_axes = Vec::with_capacity(shape.len());
     for extent in shape {
         let Extent::Static(axis) = extent else {
@@ -727,8 +725,8 @@ fn validated_view<'manifest, 'file>(
         program_axes.push(u64::from(*axis));
     }
     let axes_match = match role {
-        Role::Native | Role::Pointwise => native_view_matches(&part_shape, &program_axes),
-        Role::InOut => inout_view_matches(&part_shape, &program_axes),
+        Role::Native | Role::Pointwise => native_view_matches(part_shape, &program_axes),
+        Role::InOut => inout_view_matches(part_shape, &program_axes),
         Role::Gathered => false,
     };
     if !axes_match {
@@ -736,7 +734,7 @@ fn validated_view<'manifest, 'file>(
             leaf: leaf.into(),
             tensor: entry.name.clone(),
             leaf_axes: program_axes,
-            tensor_axes: part_shape,
+            tensor_axes: part_shape.to_vec(),
         });
     }
 
@@ -767,7 +765,7 @@ fn validated_view<'manifest, 'file>(
         });
     }
     let whole = tensor_bytes(file_bytes, data_start, entry)?;
-    let bytes = part.map_or(whole, |(index, of)| part_range(whole, index, of));
+    let bytes = part.map_or(whole, |groups| &whole[groups.range(whole.len())]);
     Ok(SafetensorsTensorView {
         leaf: leaf.into(),
         name: entry.name.as_str(),
@@ -782,17 +780,13 @@ fn validated_view<'manifest, 'file>(
 }
 
 /// The axes the leaf's source occupies: the stored axes, or for row group
-/// `part` of `of` of a stored `[rows, columns]` matrix, `[rows / of, columns]`.
-/// A part of a non-matrix, `of == 0`, `part >= of`, or an `of` that does not
-/// divide the stored rows refuses naming the range.
+/// Validate row alignment once before borrowing any of the stored planes.
 fn part_axes(
     leaf: &str,
     entry: &TensorEntry,
-    part: Option<(u32, u32)>,
-) -> Result<Vec<u64>, InteropError> {
-    let Some((index, of)) = part else {
-        return Ok(entry.shape.clone());
-    };
+    groups: RowGroups,
+) -> Result<[u64; 2], InteropError> {
+    let RowGroups { first: index, count, of } = groups;
     let refuse = |feature: String| InteropError::SafetensorsBindingUnsupported {
         leaf: leaf.into(),
         feature,
@@ -803,22 +797,13 @@ fn part_axes(
             entry.name
         )));
     };
-    if of == 0 || index >= of || rows % u64::from(of) != 0 {
+    if !groups.fits(*rows) {
         return Err(refuse(format!(
             "part {index} of {of} outside the {rows} stored rows of {:?}",
             entry.name
         )));
     }
-    Ok(vec![rows / u64::from(of), *columns])
-}
-
-/// Row group `index` of `of` equal groups of a whole row-major tensor's bytes:
-/// one contiguous range. `index < of` and `of` dividing the rows are checked by
-/// [`part_axes`] first.
-fn part_range(whole: &[u8], index: u32, of: u32) -> &[u8] {
-    let part_len = whole.len() / of as usize;
-    let start = index as usize * part_len;
-    &whole[start..start + part_len]
+    Ok([rows / u64::from(of) * u64::from(count), *columns])
 }
 
 impl SafetensorsTensorView<'_, '_> {
@@ -829,38 +814,34 @@ impl SafetensorsTensorView<'_, '_> {
         let [rows, columns] = *self.shape else {
             return (0, 0);
         };
-        let of = self.part.map_or(1, |(_, of)| u64::from(of));
-        ((rows / of) as usize, columns as usize)
+        let rows = self.part.map_or(rows, |groups| rows / u64::from(groups.of) * u64::from(groups.count));
+        (rows as usize, columns as usize)
     }
 
     /// The row group of a decoded whole tensor this leaf names; the decode
     /// unchanged when the leaf is not a part.
-    fn part_of<T: Clone>(&self, decoded: Vec<T>) -> Vec<T> {
-        match self.part {
-            Some((index, of)) => {
-                let part_len = decoded.len() / of as usize;
-                let start = index as usize * part_len;
-                decoded[start..start + part_len].to_vec()
-            }
-            None => decoded,
+    fn part_of<T>(&self, mut decoded: Vec<T>) -> Vec<T> {
+        if let Some(groups) = self.part {
+            let range = groups.range(decoded.len());
+            decoded.truncate(range.end);
+            decoded.drain(..range.start);
         }
+        decoded
     }
 }
 
-/// The `(part, of)` of the first [`TensorAlias::Part`] of `binding` that names
-/// `entry` as `leaf`'s source; `None` when the leaf reads its own name or a
-/// rename.
-fn dense_part(binding: &BindingProfile, leaf: &str, entry: &TensorEntry) -> Option<(u32, u32)> {
+/// Resolve an alias against the actual source selected by the directory.
+fn dense_part(binding: &BindingProfile, leaf: &str, entry: &TensorEntry) -> Option<RowGroups> {
     if entry.name == leaf {
         return None;
     }
     binding
         .aliases_for(leaf)
         .find_map(|(alias, prefix)| match alias {
-            TensorAlias::Part { from, part, of, .. }
+            TensorAlias::Part { from, .. } | TensorAlias::Parts { from, .. }
                 if entry.name.as_bytes().strip_prefix(prefix.as_bytes()) == Some(from.as_bytes()) =>
             {
-                Some((*part, *of))
+                alias.row_groups()
             }
             _ => None,
         })
@@ -911,7 +892,7 @@ fn bind_safetensors_leaf<'file>(
         binding.aliases_for(&view.leaf).find(|(alias, prefix)| {
             let from = match alias {
                 TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. }
-                | TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } => from,
+                | TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } | TensorAlias::Parts { from, .. } => from,
                 TensorAlias::Join { .. } | TensorAlias::Columns { .. } => return false,
             };
             view.name.as_bytes().strip_prefix(prefix.as_bytes()) == Some(from.as_bytes())

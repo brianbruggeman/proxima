@@ -36,7 +36,7 @@ pub(crate) fn stores(manifest: &Manifest, binding: &BindingProfile, name: &str) 
         || binding
             .aliases_for(name)
             .any(|(alias, prefix)| match alias {
-                TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. }
+                TensorAlias::Rename { from, .. } | TensorAlias::Part { from, .. } | TensorAlias::Parts { from, .. }
                 | TensorAlias::UnitOffset { from, .. } | TensorAlias::NegativeExp { from, .. } => {
                     super::alias_entry(manifest, prefix.as_bytes(), from.as_bytes()).is_some()
                 }

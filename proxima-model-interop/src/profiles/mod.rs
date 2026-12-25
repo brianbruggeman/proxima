@@ -29,6 +29,7 @@ use unknown::{arch_search_path, unknown_family_profile};
 mod scan;
 
 pub use binding::{BindingProfile, TensorAlias, binding_profile};
+pub(crate) use binding::RowGroups;
 
 pub(crate) const FAMILY_PROFILES: &[(&str, &str)] = &[
     ("gemma4", include_str!("gemma4.toml")),

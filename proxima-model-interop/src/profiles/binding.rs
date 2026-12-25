@@ -53,6 +53,15 @@ pub enum TensorAlias {
         part: u32,
         of: u32,
     },
+    /// Consecutive groups of output rows from a fused matrix. The first
+    /// group is zero based. All planes use the same logical row boundaries.
+    Parts {
+        leaf: String,
+        from: String,
+        first: u32,
+        count: u32,
+        of: u32,
+    },
     /// The leaf is the in-order concatenation of several tensors, bound as one
     /// packed operand.
     Join { leaf: String, from: Vec<String> },
@@ -60,10 +69,43 @@ pub enum TensorAlias {
     Columns { leaf: String, from: Vec<String> },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowGroups {
+    pub first: u32,
+    pub count: u32,
+    pub of: u32,
+}
+
+impl RowGroups {
+    pub fn valid(self) -> bool {
+        self.count != 0 && self.first < self.of && self.count <= self.of - self.first
+    }
+
+    pub fn fits(self, rows: u64) -> bool {
+        self.valid() && rows.is_multiple_of(u64::from(self.of))
+    }
+
+    /// Once the shape is checked, the same groups slice codes and metadata
+    /// even though their physical row strides differ.
+    pub fn range(self, len: usize) -> core::ops::Range<usize> {
+        let stride = len / self.of as usize;
+        let start = self.first as usize * stride;
+        start..start + self.count as usize * stride
+    }
+}
+
 impl TensorAlias {
+    pub(crate) fn row_groups(&self) -> Option<RowGroups> {
+        match *self {
+            Self::Part { part, of, .. } => Some(RowGroups { first: part, count: 1, of }),
+            Self::Parts { first, count, of, .. } => Some(RowGroups { first, count, of }),
+            _ => None,
+        }
+    }
+
     fn leaf(&self) -> &str {
         match self {
-            Self::Rename { leaf, .. } | Self::Part { leaf, .. } | Self::Join { leaf, .. }
+            Self::Rename { leaf, .. } | Self::Part { leaf, .. } | Self::Parts { leaf, .. } | Self::Join { leaf, .. }
             | Self::UnitOffset { leaf, .. } | Self::NegativeExp { leaf, .. }
             | Self::Columns { leaf, .. } => leaf,
         }
@@ -129,6 +171,8 @@ fn alias_violation(alias: &TensorAlias) -> Option<&'static str> {
     match alias {
         TensorAlias::Part { of: 0, .. } => Some("`of` must be at least 1"),
         TensorAlias::Part { part, of, .. } if part >= of => Some("`part` must be less than `of`"),
+        TensorAlias::Parts { .. } if !alias.row_groups().is_some_and(RowGroups::valid) =>
+            Some("row groups must select a nonempty range within `of`"),
         TensorAlias::Join { from, .. } | TensorAlias::Columns { from, .. } if from.is_empty() => Some("`from` must name a tensor"),
         _ => None,
     }

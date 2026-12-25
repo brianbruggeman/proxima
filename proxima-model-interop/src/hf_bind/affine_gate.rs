@@ -229,7 +229,7 @@ pub(super) struct Request<'m, 's> {
     pub shape: &'s [Extent],
     pub role: Role,
     pub entry: &'m TensorEntry,
-    pub part: Option<(u32, u32)>,
+    pub part: Option<RowGroups>,
 }
 
 #[derive(Debug)]
@@ -350,7 +350,7 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
             axes.push(u64::from(*axis));
         }
         let selected = match part {
-            Some(_) => part_axes(leaf, entry, part)?[0],
+            Some(groups) => part_axes(leaf, entry, groups)?[0],
             None => rows,
         };
         let columns = elements / selected;
@@ -398,7 +398,7 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
             return Err(invalid("affine plane length mismatch"));
         }
         let select =
-            |bytes: &'f [u8]| part.map_or(bytes, |(index, of)| part_range(bytes, index, of));
+            |bytes: &'f [u8]| part.map_or(bytes, |groups| &bytes[groups.range(bytes.len())]);
         Ok(SafetensorsTensorView {
             leaf: leaf.into(),
             name: &entry.name,
@@ -865,6 +865,82 @@ pub(crate) mod tests {
         assert_eq!(decoded[..32], [63.; 32]);
         assert_eq!(decoded[32..], [126.; 32]);
         assert!(bind([1, 2, 32]).is_err());
+    }
+
+    fn check_projection_split(shards: &[HfShard<'_>], source: &str, columns: u32, heads: u32, width: u32) {
+        let groups = heads + 1;
+        let input = |name: &str, rows| Op::Input {
+            dtype: Codec::host_element().to_dtype().unwrap(),
+            name: Some(name.into()),
+            shape: vec![Extent::Static(rows), Extent::Static(columns)],
+        };
+        let part = |leaf: &str, first, count| TensorAlias::Parts {
+            leaf: leaf.into(), from: source.into(), first, count, of: groups,
+        };
+        let profile = BindingProfile {
+            aliases: vec![part("left.weight", 0, heads), part("right.weight", heads, 1)],
+            ..BindingProfile::default()
+        };
+        let program = [
+            input(source, groups * width),
+            input("left.weight", heads * width),
+            input("right.weight", width),
+        ];
+        let bound = bind_safetensors_shards(shards, &program, &profile).unwrap();
+        let [(_, whole, codec), (_, left, a), (_, right, b)] = bound.packed_owned() else {
+            panic!("expected one complete projection and two packed parts")
+        };
+        assert_eq!(a, codec);
+        assert_eq!(b, codec);
+        assert_eq!(left.len(), right.len() * heads as usize);
+        assert_eq!(&whole[..left.len()], &left[..]);
+        assert_eq!(&whole[left.len()..], &right[..]);
+    }
+
+    #[test]
+    fn unequal_groups_keep_packed_codes_scales_and_biases_in_row_order() {
+        let codes = core::array::from_fn::<_, 120, _>(|i| i as u8);
+        let scales = [128, 63, 0, 64, 64, 64, 128, 64, 160, 64];
+        let biases = [0, 64, 64, 64, 128, 64, 160, 64, 192, 64];
+        let plane = |name: &str, dtype, columns, data| TensorPayload {
+            name: name.into(), dtype, shape: vec![5, columns], data,
+        };
+        let bytes = write_complete(&SafetensorsModel {
+            tensors: vec![
+                plane("projection.weight", unsigned_dtype(u32::BITS), 6, &codes),
+                plane("projection.scales", scale_dtype(UNIT_PREFIX), 1, &scales),
+                plane("projection.biases", scale_dtype(UNIT_PREFIX), 1, &biases),
+            ],
+            metadata: Default::default(),
+        }).unwrap();
+        check_projection_split(&[shard(&bytes)], "projection.weight", 32, 4, 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore = "requires a local fused-indexer directory in PROXIMA_MLX_DIRECTORY"]
+    fn mapped_indexer_groups_match_each_unsplit_projection() {
+        let directory = std::path::PathBuf::from(std::env::var_os("PROXIMA_MLX_DIRECTORY").unwrap());
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.join("config.json")).unwrap()
+        ).unwrap();
+        let dimension = |name: &str| u32::try_from(config["text_config"][name].as_u64().unwrap()).unwrap();
+        let files: Vec<_> = std::fs::read_dir(directory).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+            .map(|path| crate::CheckpointMapping::open_file(&path).unwrap())
+            .collect();
+        let shards: Vec<_> = files.iter().map(|file| shard(file.bytes())).collect();
+        let mut checked = 0;
+        for entry in shards.iter().flat_map(|file| &file.0.tensors)
+            .filter(|entry| entry.name.as_bytes().ends_with(b".indexer.index_qk_proj.weight"))
+        {
+            check_projection_split(&shards, &entry.name, dimension("hidden_size"),
+                dimension("indexer_n_heads"), dimension("indexer_head_dim"));
+            checked += 1;
+        }
+        assert!(checked > 0);
+        eprintln!("checked {checked} complete mapped projections");
     }
 
     #[test]
