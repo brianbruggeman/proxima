@@ -37,6 +37,8 @@ impl From<Vec<crate::profiles::TensorAlias>> for DirectoryLayout {
     }
 }
 
+// One source per load. Keep the borrowed directory table inline.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum WeightSource<'shards, 'file> {
     Gguf,
     Directory {

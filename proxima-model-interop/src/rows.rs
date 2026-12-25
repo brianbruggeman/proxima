@@ -31,7 +31,7 @@ impl PreparedRows {
         *blocks.get_mut(self.slot).ok_or(TensorError::NotLowerable {
             node: self.producer.output,
             reason: "missing table binding",
-        })? = (&self.producer.leaf, QuantizedBlock::from(&rows[..]));
+        })? = (&self.producer.leaf, QuantizedBlock::from(rows));
         Ok(())
     }
 }

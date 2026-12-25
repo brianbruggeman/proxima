@@ -86,7 +86,7 @@ impl<'file> Head<'file> {
         let width = trunk
             .hyper_connection
             .ok_or_else(|| invalid("missing prediction streams"))?
-            .streams as usize
+            .streams
             * trunk.embedding as usize;
         // One sampled token and one learned proposal, plus an optional
         // continuation. The same graph verifies learned and byte proposals.

@@ -275,10 +275,9 @@ pub(super) fn planned_positions(
             offer(position);
         }
     }
-    if interval > 0 {
+    if let Some(before) = resume_len.checked_div(interval) {
         // Skip the interior even for a million-token prompt at interval one.
         let last = (prompt_len - 1) / interval;
-        let before = resume_len / interval;
         if last > before {
             let first = before + 1;
             if max > 1 {
