@@ -715,15 +715,13 @@ impl CacheEntry {
     }
 
     /// Adds `checkpoint` in position order, then evicts down to `max`
-    /// ([`retained_positions`]).
+    /// ([`retain_checkpoints`]).
     pub(super) fn insert_checkpoint(&mut self, checkpoint: RingCheckpoint, max: usize) {
-        self.checkpoints
-            .retain(|held| held.position() != checkpoint.position());
-        self.checkpoints.push(checkpoint);
-        self.checkpoints.sort_by_key(RingCheckpoint::position);
-        let kept = retained_positions(&self.checkpoint_positions(), max);
-        self.checkpoints
-            .retain(|held| kept.contains(&held.position()));
+        match self.checkpoints.binary_search_by_key(&checkpoint.position(), RingCheckpoint::position) {
+            Ok(index) => self.checkpoints[index] = checkpoint,
+            Err(index) => self.checkpoints.insert(index, checkpoint),
+        }
+        retain_checkpoints(&mut self.checkpoints, max);
     }
 
     /// Brings the entry to `resume_len` tokens: a rewind when the rings hold
@@ -785,6 +783,29 @@ impl CacheEntry {
 /// given the entry before it is rewound and the prefix length
 /// ([`LoadedModel::lift_chunks`]).
 pub(super) type Lift<'lift> = &'lift mut dyn FnMut(&CacheEntry, usize) -> Vec<MovedRun>;
+
+/// A restored stream already has the early fallback. Advance only to the
+/// completed turn before the current question. A lone terminator in the
+/// suffix may belong to the question itself. Never split a prefill chunk.
+fn chat_stops(ids: &[u32], held: usize, width: usize, limit: usize, end: impl Fn(u32) -> bool) -> ChatStops {
+    if held == 0 {
+        return shared_turn_chunks(ids, width, limit, end);
+    }
+    let mut stops = ChatStops::new();
+    if limit < 2 || width == 0 || !held.is_multiple_of(width) || ids.len().saturating_sub(held) <= width {
+        return stops;
+    }
+    let mut recent = ids[held..].iter().enumerate().rev().filter(|&(_, &id)| end(id));
+    if let Some((offset, _)) = recent.nth(1) {
+        // A renderer can rewrite the end of the previous reply when it
+        // becomes history. Leave one full evaluation chunk for that edit.
+        let complete = ((offset + 1) / width).saturating_sub(1) * width;
+        if complete != 0 {
+            stops.push(held + complete);
+        }
+    }
+    stops
+}
 
 fn ids_in(entries: &BTreeMap<u64, CacheEntry>, stamp: u64) -> Option<&[u32]> {
     entries.get(&stamp).map(|entry| entry.state.ids.as_slice())
@@ -1982,21 +2003,21 @@ impl<'file> LoadedModel<'file> {
                     self.prompt_cache_lookup(&ids, &key, &widths, pending.waited(), serving_config);
                 let entry = found.unwrap_or_else(|| CacheEntry::empty(key));
                 // A recurrent stream cannot lease attention rows alone. Save
-                // the shared history on a miss. Splitting inside
+                // the shared history and advance it on reuse. Splitting inside
                 // an evaluation changes reduction order and can change IDs.
                 let automatic;
                 let planned;
                 let positions = if runtime.prefix_retention == PrefixRetention::Lease {
-                    automatic = if entry.state.cached_len == 0
-                        && config.max_checkpoints > 0
+                    automatic = if config.max_checkpoints > 0
                         && config.ring_rewind_slack > 0
                         && widths.iter().any(|width| {
                             matches!(width, LayerPadRowWidths::Ssm { .. } | LayerPadRowWidths::ShortConv { .. })
                         })
                         && super::decode::prefill_one_evaluation_requested(serving_config)
                     {
-                        shared_turn_chunks(
+                        chat_stops(
                             &ids,
+                            entry.state.cached_len,
                             serving_config.prefill_chunk_positions,
                             config.max_checkpoints as usize,
                             |id| self.vocab.is_eog(id),
@@ -3299,6 +3320,23 @@ mod tests {
         assert_eq!(plan(&chat, 3, 1).as_slice(), &[3]);
         assert_eq!(plan(&chat, 3, 2).as_slice(), &[3, 15]);
         assert_eq!(plan(&chat, 3, 3).as_slice(), &[3, 9, 15]);
+    }
+
+    #[test]
+    fn growing_history_advances_on_the_original_grid_without_revisiting_old_tokens() {
+        let ids = [9, 9, 9, 9, 1, 0, 2, 3, 0, 4, 0, 5];
+        let ends = |id| {
+            assert_ne!(id, 9, "already restored");
+            id == 0
+        };
+        assert_eq!(chat_stops(&ids, 4, 2, 3, ends).as_slice(), &[6]);
+        assert!(chat_stops(&ids, 6, 2, 3, ends).is_empty());
+        assert!(chat_stops(&ids, 8, 2, 3, ends).is_empty());
+        assert!(chat_stops(&ids, 4, 2, 1, ends).is_empty());
+        assert!(chat_stops(&ids, 4, 0, 3, ends).is_empty());
+        assert!(chat_stops(&ids, 5, 2, 3, ends).is_empty());
+        assert!(chat_stops(&ids[..8], 4, 2, 3, ends).is_empty());
+        assert!(chat_stops(&ids, usize::MAX, 1, 3, ends).is_empty());
     }
 
     #[test]

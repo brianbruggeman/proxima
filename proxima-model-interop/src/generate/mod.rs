@@ -404,5 +404,5 @@ use prompt_cache_key::CacheKey;
 pub use residency_caches::*;
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use resident_slot::{ResidentAsk, ResidentRefusal, ResidentSlot, ResidentSlots, SlotTake};
-use ring_checkpoint::{RingCheckpoint, planned_positions, retained_positions};
+use ring_checkpoint::{RingCheckpoint, planned_positions, retain_checkpoints};
 pub use warm_load::LoadWarm;

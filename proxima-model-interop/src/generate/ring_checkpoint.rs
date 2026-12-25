@@ -234,26 +234,25 @@ impl PrefixState {
 /// rewind to it is the one no later checkpoint can stand in for; of the rest,
 /// the oldest are evicted first, the way llama-server drops the front of
 /// `slot.prompt.checkpoints` (`server-context.cpp`, `ctx_checkpoints` cap).
-pub(super) fn retained_positions(positions: &[usize], max: usize) -> Vec<usize> {
-    if positions.len() <= max {
-        return positions.to_vec();
+pub(super) fn retain_checkpoints<T>(positions: &mut Vec<T>, max: usize) {
+    if positions.len() > max {
+        let pinned = usize::from(max > 1);
+        positions.drain(pinned..positions.len() - max + pinned);
     }
-    match max {
-        0 => Vec::new(),
-        1 => positions[positions.len() - 1..].to_vec(),
-        _ => positions[..1]
-            .iter()
-            .chain(&positions[positions.len() - (max - 1)..])
-            .copied()
-            .collect(),
-    }
+}
+
+#[cfg(test)]
+fn retained_positions(positions: &[usize], max: usize) -> Vec<usize> {
+    let mut kept = positions.to_vec();
+    retain_checkpoints(&mut kept, max);
+    kept
 }
 
 /// The positions a request should snapshot while it prefills `resume_len..
 /// prompt_len`, ascending: the point it resumes at (the previous turn's end,
 /// which the next request may want to come back to) when nothing already
 /// covers it, every caller-marked turn end, and every multiple of `interval`
-/// inside the range, keeping only those that survive [`retained_positions`]
+/// inside the range, keeping only those that survive [`retain_checkpoints`]
 /// beside the `existing` checkpoints. A position equal to `prompt_len` is
 /// never planned: the request has to forward at least its last token to have
 /// logits to sample from.
