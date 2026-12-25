@@ -24,6 +24,34 @@ use crate::serving::{admit_selection_bound, clamp_native_to_selection_bound};
 use proxima_tensor::partition::Hoisted;
 use proxima_tensor::Executes;
 
+/// Return only the allocation to the next evaluation. In particular no
+/// borrow of a KV plane can cross its next append or resize.
+fn recycle_bindings(
+    mut bindings: Vec<(&str, QuantizedBlock<'_>)>,
+) -> Vec<(&'static str, QuantizedBlock<'static>)> {
+    bindings.clear();
+    let (ptr, len, capacity) = bindings.into_raw_parts();
+    // SAFETY: clear dropped every entry, so no reference is extended.
+    // The element type differs only in lifetimes, hence layout and
+    // allocator are identical. Transfer the original capacity exactly once.
+    unsafe { Vec::from_raw_parts(ptr.cast(), len, capacity) }
+}
+
+#[test]
+fn binding_scratch_retains_storage_and_releases_step_borrows() {
+    let mut scratch = Vec::new();
+    let mut ids = vec![1_i32];
+    let mut storage = None;
+    for token in [2, 3, 4] {
+        let mut step = core::mem::take(&mut scratch);
+        assert!(step.is_empty());
+        step.push(("ids", QuantizedBlock::Int32(&ids)));
+        scratch = recycle_bindings(step);
+        assert_eq!(*storage.get_or_insert(scratch.as_ptr()), scratch.as_ptr());
+        ids.push(token);
+    }
+}
+
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use crate::cuda_async::CudaGpuService;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
@@ -1363,10 +1391,26 @@ impl<'file> LoadedModel<'file> {
             QuantizedBlock::Float32(lm_head_row_scalar.as_slice()),
         ));
 
-        step_input_scratch.clear();
-        sliding_rope_inputs(&self.architecture, new_start, new_count, step_input_scratch);
+        // This scratch belongs to a single generation. Only the positions
+        // change after the first step has validated both graph inputs.
+        let mut validate_inputs = true;
+        if let (Some(rope), [cos, sin]) =
+            (self.architecture.sliding_rope, step_input_scratch.as_mut_slice())
+        {
+            validate_inputs = false;
+            crate::sliding_pattern::program::fill_sliding_rope_rows(
+                new_start..new_start + new_count,
+                rope.freq_base,
+                rope.dimension_count,
+                &mut cos.values,
+                &mut sin.values,
+            );
+        } else {
+            step_input_scratch.clear();
+            sliding_rope_inputs(&self.architecture, new_start, new_count, step_input_scratch);
+        }
         for step_input in step_input_scratch.iter() {
-            if !self
+            if validate_inputs && !self
                 .program
                 .iter()
                 .any(|op| op.name() == Some(step_input.name))
@@ -3444,6 +3488,7 @@ impl<'file> LoadedModel<'file> {
         // borrowed descriptors, never the step-local KV or activation views.
         let mut weight_program = None;
         let mut weight_blocks = Vec::new();
+        let mut binding_scratch = Vec::new();
         let mut roots: Vec<NodeId> = Vec::new();
         let mut delta_program = None;
         let mut delta_symbols = None;
@@ -3696,6 +3741,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
         let mut unigram_leading_space_trimmed = false;
         let mut settled_tokens: Vec<u32> = Vec::with_capacity(draft_limit + 1);
         let mut undelivered = 0usize;
+        let host_timing = std::env::var_os("PROXIMA_CUDA_HOST_TIMING").is_some();
+        let dense_digest = std::env::var_os("PROXIMA_DEBUG_DENSE_DIGEST").is_some();
+        let dense_graph = dense_digest && std::env::var_os("PROXIMA_DEBUG_DENSE_GRAPH").is_some();
         let loop_started = std::time::Instant::now();
         let mut previous_eval_done: Option<std::time::Instant> = None;
         host_timing_mark("decode_loop_start");
@@ -4136,7 +4184,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(feature = "instrument")]
                     let step_started = read_ticks();
 
-                    let host_timing = std::env::var_os("PROXIMA_CUDA_HOST_TIMING").is_some();
                     let step_prep_started = std::time::Instant::now();
                     let post_eval_gap_ms = previous_eval_done.map_or(0.0, |done| {
                         step_prep_started.duration_since(done).as_secs_f64() * 1e3
@@ -4265,13 +4312,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         runtime.set_kv_cached_rows(cached_len as u64);
                     }
                     let prep_carry_done = std::time::Instant::now();
-                    let mut named_blocks: Vec<(&str, QuantizedBlock)> = Vec::with_capacity(
-                        self.weights.owned.len()
-                            + self.weights.packed.len()
-                            + self.weights.packed_owned.len()
-                            + 3
-                            + layer_caches.len() * 3,
-                    );
+                    let mut named_blocks = core::mem::take(&mut binding_scratch);
                     #[cfg(feature = "instrument")]
                     let named_blocks_weights_started = read_ticks();
                     if weight_program != Some(active_program_hash) {
@@ -4279,6 +4320,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         self.push_weight_blocks(&mut weight_blocks, step_hoisted)?;
                         weight_program = Some(active_program_hash);
                     }
+                    // IDs, epsilon, rotary pair, cached length and output row.
+                    const STEP_INPUTS: usize = 6;
+                    const SPLIT_KEY_AND_VALUE: usize = 3;
+                    named_blocks.reserve(
+                        weight_blocks.len() + STEP_INPUTS + layer_caches.len() * SPLIT_KEY_AND_VALUE,
+                    );
                     named_blocks.extend_from_slice(&weight_blocks);
                     #[cfg(feature = "instrument")]
                     debug!(
@@ -4844,7 +4891,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             LayerCacheRoots::SharedFromLayer(_) => {}
                         }
                     }
-                    if std::env::var_os("PROXIMA_DEBUG_DENSE_DIGEST").is_some() {
+                    if dense_digest {
                         for (layer, diagnostic) in self.moe_layer_diagnostics.iter().enumerate() {
                             if let Some(taps) = diagnostic.dense_attention_taps {
                                 if let Some(operation) = active_program.get(taps.q_split.0 as usize)
@@ -4866,9 +4913,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                             op = ?product,
                                             "dense_nodes_q_product"
                                         );
-                                        if layer == 3
-                                            && std::env::var_os("PROXIMA_DEBUG_DENSE_GRAPH")
-                                                .is_some()
+                                        if layer == 3 && dense_graph
                                             && let Some(Op::Elementwise { operands, .. }) =
                                                 active_program.get(reduce.operand.0 as usize)
                                             && let Some((q_product, _)) = operands.first()
@@ -5707,6 +5752,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 .await?
                         }
                     };
+                    binding_scratch = recycle_bindings(named_blocks);
                     if host_timing {
                         eprintln!(
                             "cuda_host_timing: step={step} new_count={new_count} since_loop_ms={:.3} prep_ms={:.3} prep_carry_ms={:.3} eval_ms={:.3} post_eval_gap_ms={post_eval_gap_ms:.3}",
@@ -5723,7 +5769,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         );
                     }
                     previous_eval_done = Some(std::time::Instant::now());
-                    if std::env::var_os("PROXIMA_DEBUG_DENSE_DIGEST").is_some() && step == 0 {
+                    if dense_digest && step == 0 {
                         for (layer, diagnostic) in self.moe_layer_diagnostics.iter().enumerate() {
                             let Some(taps) = diagnostic.dense_attention_taps else {
                                 continue;

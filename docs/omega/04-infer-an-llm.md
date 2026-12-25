@@ -32,10 +32,10 @@ The four generation entry points are all in `proxima-model-interop/src/generate/
 
 | entry point | line | shape |
 |---|---|---|
-| `generate_with_serving_config` | `:1751` | prompt text in, `(ids, text, stopped_by_eos)` out |
-| `generate_from_prefix` | `:2006` | continue from a token prefix |
-| `generate_from_ids` | `:2062` | exact ids in, no tokenizer round trip |
-| `generate_streaming` | `:2665` | yields tokens as they are produced |
+| `generate_with_serving_config` | `:1795` | prompt text in, `(ids, text, stopped_by_eos)` out |
+| `generate_from_prefix` | `:2050` | continue from a token prefix |
+| `generate_from_ids` | `:2106` | exact ids in, no tokenizer round trip |
+| `generate_streaming` | `:2709` | yields tokens as they are produced |
 
 `generate_from_ids` is the one a parity harness uses: it removes the tokenizer from the comparison and leaves only the graph.
 
@@ -66,7 +66,7 @@ The settings that change a decode, and the field each one is:
 - Whether attention is fused. `flash_attention` (`:221`), default `false`: the naive multiply-then-reduce graph, which is the shape every parity test can read.
 - How much is offloaded. `gpu_layers` (`:234`), `gpu_memory_fit` (`:238`) and `gpu_memory_limit_bytes` (`:240`).
 - How a prompt is chunked. `batch_size` (`:225`) and `ubatch_size` (`:229`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
-- How a token is picked. `temperature` (`:256`), `top_k` (`:260`), `top_p` (`:264`), `min_p` (`:268`), `repeat_last_n` (`:272`), `repeat_penalty` (`:276`), the two OpenAI-style penalties (`:280`, `:284`) and `seed` (`:288`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:2728-2736`), so greedy is `temperature = 0.0`.
+- How a token is picked. `temperature` (`:256`), `top_k` (`:260`), `top_p` (`:264`), `min_p` (`:268`), `repeat_last_n` (`:272`), `repeat_penalty` (`:276`), the two OpenAI-style penalties (`:280`, `:284`) and `seed` (`:288`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3124-3133`), so greedy is `temperature = 0.0`.
 
 ## 4. What omega does not do yet
 

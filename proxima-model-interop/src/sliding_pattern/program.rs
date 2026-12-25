@@ -39,9 +39,24 @@ pub(crate) fn sliding_rope_rows(
     freq_base: proxima_numeric::decode::HostElement,
     dimension_count: u32,
 ) -> (Vec<proxima_numeric::decode::HostElement>, Vec<proxima_numeric::decode::HostElement>) {
+    let mut cos = Vec::new();
+    let mut sin = Vec::new();
+    fill_sliding_rope_rows(positions, freq_base, dimension_count, &mut cos, &mut sin);
+    (cos, sin)
+}
+
+/// Reuse the step's two tables, including when a verifier tail shrinks.
+pub(crate) fn fill_sliding_rope_rows(
+    positions: impl ExactSizeIterator<Item = usize>,
+    freq_base: proxima_numeric::decode::HostElement,
+    dimension_count: u32,
+    cos: &mut Vec<proxima_numeric::decode::HostElement>,
+    sin: &mut Vec<proxima_numeric::decode::HostElement>,
+) {
     let pairs = dimension_count as usize / 2;
-    let mut cos = alloc::vec![0.0f32; positions.len() * pairs];
-    let mut sin = alloc::vec![0.0f32; positions.len() * pairs];
+    let len = positions.len() * pairs;
+    cos.resize(len, 0.0);
+    sin.resize(len, 0.0);
     for (offset, position) in positions.enumerate() {
         for pair in 0..pairs {
             let theta =
@@ -51,13 +66,25 @@ pub(crate) fn sliding_rope_rows(
             sin[offset * pairs + pair] = sin_value;
         }
     }
-    (cos, sin)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sliding_rows_reuse_distinct_tables_across_variable_step_widths() {
+        let (mut cos, mut sin) = sliding_rope_rows(0..16, 1.0e4, 8);
+        let storage = (cos.as_ptr(), sin.as_ptr());
+        for range in [16..19, 19..20, 20..20, 20..24] {
+            let reference = sliding_rope_rows(range.clone(), 1.0e4, 8);
+            fill_sliding_rope_rows(range, 1.0e4, 8, &mut cos, &mut sin);
+            assert_eq!((cos.as_ptr(), sin.as_ptr()), storage);
+            assert_eq!(cos, reference.0);
+            assert_eq!(sin, reference.1);
+        }
+    }
 
     #[test]
     fn sliding_rope_stream_matches_explicit_positions_at_nonzero_offsets() {
