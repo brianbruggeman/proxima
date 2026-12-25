@@ -42,10 +42,9 @@ use proxima_telemetry::metric::Counter;
 use super::program_cache::ProgramCache;
 use crate::serving::{GdnPrefillBackend, ServingConfig};
 
-/// The wire tags ([`crate::bind::Codec::tag`]) of the codecs a plan reads its
-/// cached K and V leaves through; `None` is the f32 host or device cache. A
-/// tag is `Ord`, which the 520-byte [`crate::bind::Codec`] is not.
-pub(super) type KvBinding = (Option<u8>, Option<u8>);
+/// Resident plans can bind runtime formats without checkpoint wire tags.
+/// An absent codec denotes a plain cache.
+pub(super) type KvBinding = (Option<proxima_numeric::FormatId>, Option<proxima_numeric::FormatId>);
 
 /// Plans built from scratch by the placed path; a test reads the delta with
 /// `PLAN_BUILDS.scoped`. Beside [`PLAN_REFITS`], `builds` is what a request
@@ -144,12 +143,12 @@ pub(super) fn probe<'a>(
     epilogue_sources: bool,
     codecs: (Option<crate::bind::Codec>, Option<crate::bind::Codec>),
 ) -> Result<DecodePlanKey<&'a [NodeId]>, crate::error::InteropError> {
-    let tag = |codec: Option<crate::bind::Codec>| {
+    let id = |codec: Option<crate::bind::Codec>| {
         codec
             .map(|codec| {
-                codec.tag().ok_or_else(|| {
+                codec.id().ok_or_else(|| {
                     crate::error::InteropError::UnsupportedServingConfig(alloc::format!(
-                        "cached kv codec {codec:?} has no wire tag to key a decode plan by"
+                        "cached kv codec {codec:?} has no numeric ID to key a decode plan by"
                     ))
                 })
             })
@@ -160,7 +159,7 @@ pub(super) fn probe<'a>(
         symbols[1] as usize,
         outputs,
         epilogue_sources,
-        (tag(codecs.0)?, tag(codecs.1)?),
+        (id(codecs.0)?, id(codecs.1)?),
     ))
 }
 
@@ -728,7 +727,17 @@ mod tests {
         codecs: (Option<crate::bind::Codec>, Option<crate::bind::Codec>),
     ) -> DecodePlanKey {
         decode_plan_key(&[1, 512], &[NodeId(125), NodeId(128)], false, codecs)
-            .expect("float16 and q4_0 are wire codecs, so both have a tag")
+            .expect("named codecs have numeric IDs")
+    }
+
+    #[test]
+    fn runtime_cache_formats_keep_distinct_plan_keys() {
+        let mut seen = alloc::collections::BTreeSet::new();
+        assert!(seen.insert(key_with_codecs((None, None))));
+        for format in NumericFormat::every() {
+            assert!(seen.insert(key_with_codecs((Some(format), None))));
+            assert!(seen.insert(key_with_codecs((None, Some(format)))));
+        }
     }
 
     #[test]
@@ -1151,7 +1160,8 @@ mod near_plan_tests {
     #[test]
     fn near_plan_refuses_a_different_kv_binding() {
         let mut other = key(512, &[LOGITS]);
-        other.4 = (Some(1), Some(1));
+        let id = NumericFormat::every().next().unwrap().id().unwrap();
+        other.4 = (Some(id), Some(id));
         assert!(!admits_near_plan(&other, &key(487, &[LOGITS])));
     }
 }
