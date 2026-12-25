@@ -26,7 +26,7 @@ use proxima_tensor::Executes;
 
 /// Return only the allocation to the next evaluation. In particular no
 /// borrow of a KV plane can cross its next append or resize.
-fn recycle_bindings(
+pub(super) fn recycle_bindings(
     mut bindings: Vec<(&str, QuantizedBlock<'_>)>,
 ) -> Vec<(&'static str, QuantizedBlock<'static>)> {
     bindings.clear();

@@ -116,6 +116,8 @@ pub(super) struct Session<'m, 'file> {
     /// Absolute position of row zero in the proposal-only KV planes.
     origin: usize,
     committed: usize,
+    // Empty between proposals. Only descriptor capacity survives a step.
+    bindings: Vec<(&'static str, QuantizedBlock<'static>)>,
     hidden: Vec<HostElement>,
     kv: segment_rows::SegmentRows<HostElement, CACHE_PLANES>,
 }
@@ -132,6 +134,7 @@ impl<'m, 'file> Session<'m, 'file> {
             inputs: PositionInputs::default(),
             origin,
             committed: 0,
+            bindings: Vec::new(),
             hidden: Vec::new(),
             kv: Default::default(),
         }
@@ -292,10 +295,6 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             }
             let planes = call.edges.iter().copied().zip(session.kv.host[..host_planes].iter())
                 .map(|((name, _, _), data)| (name, QuantizedBlock::from(data.as_slice())));
-            // Budget the binding descriptors in bytes. Payloads stay borrowed.
-            // Larger graphs retain the growable path without limiting model size.
-            const STACK_BYTES: usize = 4096;
-            const INLINE: usize = STACK_BYTES / core::mem::size_of::<(&str, QuantizedBlock<'_>)>();
             let bindings = head
                 .weights
                 .iter_blocks()
@@ -306,21 +305,14 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                     Ok((name.as_str(), block))
                 }))
                 .chain(step.into_iter().chain(hidden).chain(planes).map(Ok));
-            let mut inline = arrayvec::ArrayVec::<_, INLINE>::new();
-            let mut spill;
-            let named = if bindings.size_hint().1.is_some_and(|len| len <= INLINE) {
-                for binding in bindings {
-                    inline.push(binding?);
-                }
-                inline.as_slice()
-            } else {
-                spill = Vec::with_capacity(bindings.size_hint().0);
-                for binding in bindings {
-                    spill.push(binding?);
-                }
-                spill.as_slice()
-            };
-            session.kv.evaluate::<{ CACHE_PLANES + 1 }>(runtime, &call, named)?
+            let mut named = core::mem::take(&mut session.bindings);
+            named.reserve(bindings.size_hint().0);
+            for binding in bindings {
+                named.push(binding?);
+            }
+            let result = session.kv.evaluate::<{ CACHE_PLANES + 1 }>(runtime, &call, &named);
+            session.bindings = super::decode::recycle_bindings(named);
+            result?
         };
         let read = |node| {
             eval.get(node)
