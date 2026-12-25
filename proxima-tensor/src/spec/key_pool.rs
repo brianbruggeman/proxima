@@ -116,3 +116,103 @@ pub fn pooled_key_mask(
     )?;
     top_fraction_mask(program, scores, keep, None)
 }
+
+/// Inputs to a learned index projection. Position tables use the first
+/// member's position for keys and the query position for every query head.
+/// Unrotated channels use identity coefficients.
+#[derive(Clone, Copy)]
+pub struct IndexProjection {
+    /// Key weights [channel, input] or query weights [head, channel, input].
+    pub weight: NodeId,
+    /// Effective RMS scale per channel.
+    pub gamma: NodeId,
+    /// Scalar channel count.
+    pub dimension: NodeId,
+    /// RMS stabilization term.
+    pub epsilon: NodeId,
+    /// Rotary partner channel for each channel.
+    pub partner: NodeId,
+    /// Cosine coefficients [row, channel].
+    pub cosine: NodeId,
+    /// Sine coefficients with the rotation sign folded in.
+    pub signed_sine: NodeId,
+}
+
+impl IndexProjection {
+    fn finish(self, program: &mut Vec<Op>, rows: NodeId) -> Result<NodeId, TensorError> {
+        let x = rmsnorm(program, rows, self.gamma, self.dimension, self.epsilon)?;
+        let mut base = map::projection(2, &[0, 1]);
+        base.axes[1] = AxisIndex::default();
+        let dtype = primitives::produced_dtype_or_binary32(program, x);
+        let partner = gather_computed(
+            program,
+            x,
+            self.partner,
+            map::projection(2, &[1]),
+            base,
+            1,
+            dtype,
+        );
+        let mut term = |value, coefficient| {
+            elementwise_like(
+                program,
+                x,
+                ScalarOp::Multiply,
+                &[(value, "sd->sd"), (coefficient, "sd->sd")],
+            )
+        };
+        let same = term(x, self.cosine)?;
+        let cross = term(partner, self.signed_sine)?;
+        elementwise_like(
+            program,
+            x,
+            ScalarOp::Add,
+            &[(same, "sd->sd"), (cross, "sd->sd")],
+        )
+    }
+
+    /// Project one hidden vector into normalized, rotated query heads.
+    pub fn query(self, program: &mut Vec<Op>, hidden: NodeId) -> Result<NodeId, TensorError> {
+        let product = elementwise_like(
+            program,
+            hidden,
+            ScalarOp::Multiply,
+            &[(hidden, "i->hdi"), (self.weight, "hdi->hdi")],
+        )?;
+        let rows = reduce_like(
+            program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "hdi->hdi",
+            "hd->hdi",
+        )?;
+        self.finish(program, rows)
+    }
+
+    /// Project only newly completed pools [pool, member, input]. Pool raw
+    /// channels before RMS normalization so past keys can be reused verbatim.
+    pub fn keys(
+        self,
+        program: &mut Vec<Op>,
+        pool: KeyPool,
+        hidden: NodeId,
+    ) -> Result<NodeId, TensorError> {
+        let product = elementwise_like(
+            program,
+            hidden,
+            ScalarOp::Multiply,
+            &[(hidden, "pmi->pmdi"), (self.weight, "di->pmdi")],
+        )?;
+        let raw = reduce_like(
+            program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "pmdi->pmdi",
+            "pmd->pmdi",
+        )?;
+        let rows = pool.mean(program, raw)?;
+        self.finish(program, rows)
+    }
+}

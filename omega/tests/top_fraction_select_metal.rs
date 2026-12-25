@@ -330,3 +330,69 @@ fn first_sparse_pool_uses_the_fused_selector() {
             .any(|key| key.contains("top_fraction_select_r513_k0"))
     );
 }
+
+#[test]
+fn learned_pool_projects_before_ranking_and_keeps_the_causal_tail() {
+    use proxima_tensor::spec::{IndexProjection, KeyPool, pooled_key_mask};
+    let pool = KeyPool::new(2, 2).unwrap();
+    let mut program = Vec::new();
+    let index_dtype = proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype();
+    let partner = input_leaf(&mut program, index_dtype, vec![Extent::Static(2)], "partner");
+    let dimension = proxima_tensor::spec::count_constant(&mut program, 2);
+    let mut leaf = |name, shape| input_leaf(&mut program, SCORE_TYPE, shape, name);
+    let pools = Extent::Symbolic(0);
+    let d = Extent::Static(2);
+    let heads = Extent::Static(1);
+    let hidden = leaf("hidden", vec![pools, d, d]);
+    let current = leaf("current", vec![d]);
+    let key = IndexProjection {
+        weight: leaf("kw", vec![d, d]),
+        gamma: leaf("gamma", vec![d]),
+        dimension,
+        epsilon: leaf("epsilon", vec![]),
+        partner,
+        cosine: leaf("kc", vec![pools, d]),
+        signed_sine: leaf("ks", vec![pools, d]),
+    };
+    let query = IndexProjection {
+        weight: leaf("qw", vec![heads, d, d]),
+        cosine: leaf("qc", vec![heads, d]),
+        signed_sine: leaf("qs", vec![heads, d]),
+        ..key
+    };
+    let scale = leaf("scale", vec![]);
+    let keep = leaf("keep", vec![]);
+    let keys = key.keys(&mut program, pool, hidden).unwrap();
+    let queries = query.query(&mut program, current).unwrap();
+    let mask = pooled_key_mask(&mut program, keys, queries, scale, keep).unwrap();
+    let inputs: [(&str, &[HostElement]); 12] = [
+        ("hidden", &[2., 2., 0., 0., 0., -3., 0., -1., -1., -1., -1., -1.]),
+        ("current", &[1., 0.]),
+        ("kw", &[1., 0., 0., 1.]),
+        ("qw", &[1., 0., 0., 1.]),
+        ("gamma", &[1., 1.]),
+        ("epsilon", &[1.]),
+        ("kc", &[1., 1., 0., 0., 1., 1.]),
+        ("ks", &[0., 0., -1., 1., 0., 0.]),
+        ("qc", &[1., 1.]),
+        ("qs", &[0., 0.]),
+        ("scale", &[HEAD_SCALE]),
+        ("keep", &[1.]),
+    ];
+    let mut named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data))).to_vec();
+    named.push(("partner", QuantizedBlock::Int32(&[1, 0])));
+    let outputs = [keys, queries, mask];
+    let cpu = proxima_tensor::cpu::evaluate_named_operands(&program, &[3], &named, &outputs).unwrap();
+    let plan = omega::plan_named(&program, &[3], &named, &outputs, NumericPolicy::default()).unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for result in [&cpu, &gpu] {
+        let projected = result.get(keys).unwrap().0;
+        let rotated = 2. / (3. as HostElement).sqrt();
+        for (&actual, expected) in projected.iter().zip([HEAD_SCALE, HEAD_SCALE, rotated, 0., -HEAD_SCALE, -HEAD_SCALE]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        let selected = result.get(mask).unwrap().0;
+        assert_eq!(selected, &[0., 1., 0.]);
+        assert!(pool.cells(7, |id| selected[id] == 1.).eq([2, 3, 6]));
+    }
+}
