@@ -520,3 +520,53 @@ fn selected_attention_uses_per_query_rows_for_keys_and_values() {
         }
     }
 }
+
+mod support;
+
+#[test]
+fn selected_history_matches_compacted_gated_attention() {
+    use proxima_tensor::spec::{AttentionHistory, AttentionSelection};
+    let (program, symbols, roots, mut source) =
+        support::partial_rotary_with_history::<64, 32>(2, 5, 5, 2, |program, _| {
+            let rows = input_leaf(program, SCORE_TYPE,
+                vec![Extent::Symbolic(0), Extent::Static(2)], "rows");
+            AttentionHistory::Selected {
+                cached: AttentionSelection { rows, padding: None },
+                exclude_current: None,
+            }
+        });
+    let (dense, dims, outputs, mut packed) =
+        support::partial_rotary_fixture::<64, 32>(2, 2, 2, 2);
+    for (name, data) in &mut source {
+        if name == "rows" {
+            data.copy_from_slice(&[1., 4., 1., 4.]);
+        } else if name.ends_with("_cache") {
+            let width = data.len() / 5;
+            let (_, destination) = packed.iter_mut().find(|(n, _)| n == name).unwrap();
+            destination[..width].copy_from_slice(&data[width..2 * width]);
+            destination[width..].copy_from_slice(&data[4 * width..]);
+        }
+    }
+    let packed_named = support::as_named_blocks(&packed);
+    let expected = support::evaluate_gpu_oracle(&dense, &dims, &packed_named, &outputs);
+    let packed_plan = omega::plan_named(&dense, &dims, &packed_named, &outputs, NumericPolicy::default()).unwrap();
+    let packed_gpu = omega::execute_plan_named(&packed_plan, &packed_named).unwrap();
+    let named = support::as_named_blocks(&source);
+    let indexed_cpu = support::evaluate_gpu_oracle(&program, &symbols, &named, &roots);
+    let plan = omega::plan_named(&program, &symbols, &named, &roots, NumericPolicy::default()).unwrap();
+    let actual = omega::execute_plan_named(&plan, &named).unwrap();
+    for (node, reference) in roots.into_iter().zip(outputs) {
+        let target = expected.get(reference).unwrap().0;
+        let magnitude = target.iter().map(|v| v.abs()).fold(HostElement::MIN_POSITIVE, HostElement::max);
+        for (kind, values) in [
+            ("dense Metal", packed_gpu.get(reference).unwrap().0),
+            ("indexed CPU", indexed_cpu.get(node).unwrap().0),
+            ("indexed Metal", actual.get(node).unwrap().0),
+        ] {
+            assert_eq!(values.len(), target.len());
+            for (&x, &y) in values.iter().zip(target) {
+                assert!((x-y).abs() < 1e-5 * magnitude, "{kind} {node:?} {x} vs {y} magnitude={magnitude}");
+            }
+        }
+    }
+}

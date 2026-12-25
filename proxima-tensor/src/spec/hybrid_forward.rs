@@ -1693,7 +1693,17 @@ fn hyper_connection_head(
 pub(super) fn hybrid_routed_forward(
     descriptor: &ModelDescriptor,
 ) -> Result<ForwardProgram, TensorError> {
-    routed_program(descriptor, None, descriptor.vocab)
+    hybrid_with_history(descriptor, |_, _, _, length| Ok(length.into()))
+}
+
+/// Lower the routed trunk with a cache address policy per attention layer.
+/// The policy receives the layer index, mixer input and live prefix length.
+/// It may emit index projections into this same program before attention.
+pub fn hybrid_with_history(
+    descriptor: &ModelDescriptor,
+    history: impl FnMut(&mut Vec<Op>, u32, NodeId, NodeId) -> Result<AttentionHistory, TensorError>,
+) -> Result<ForwardProgram, TensorError> {
+    routed_program(descriptor, None, descriptor.vocab, history)
 }
 
 /// Lower one appended prediction block using the trunk's last attention
@@ -1729,7 +1739,7 @@ pub fn prediction_prefix_forward(
             builder: "prediction_forward",
             feature: "missing attention layer",
         })?;
-    routed_program(trunk, Some(schedule), rows)
+    routed_program(trunk, Some(schedule), rows, |_, _, _, length| Ok(length.into()))
 }
 
 fn prediction_entry(
@@ -1833,6 +1843,7 @@ fn routed_program(
     descriptor: &ModelDescriptor,
     prediction: Option<&LayerSchedule>,
     output_rows: u32,
+    mut history: impl FnMut(&mut Vec<Op>, u32, NodeId, NodeId) -> Result<AttentionHistory, TensorError>,
 ) -> Result<ForwardProgram, TensorError> {
     let layers = prediction.map_or(descriptor.layers.as_slice(), core::slice::from_ref);
     let stage = descriptor
@@ -2325,6 +2336,7 @@ fn routed_program(
                 // (`dense_attention_only_and_with_taps_produce_the_same_program`
                 // proves it in proxima-tensor), so this is a diagnostic-only
                 // change, never a production behaviour change.
+                let range = history(&mut program, layer, mixer_input, cached_len)?;
                 let (residual1, dense_taps) = append_gated_attention_only_with_taps(
                     &mut program,
                     mixer_input,
@@ -2337,7 +2349,7 @@ fn routed_program(
                     sin_new,
                     group_ones,
                     is_future,
-                    cached_len,
+                    range,
                     group,
                     attention_sink,
                     rope_dims,

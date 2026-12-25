@@ -1550,6 +1550,25 @@ pub struct DenseAttentionTaps {
     pub v_new: NodeId,
 }
 
+/// The cached range is either a contiguous prefix or selected per query.
+/// New rows live in a separate range until the verifier commits them.
+pub enum AttentionHistory {
+    /// Scalar count of valid rows in the bucket.
+    Prefix(NodeId),
+    /// Each address is in range. A nonzero current exclusion masks a new
+    /// key in addition to the causal mask, never in place of it.
+    Selected {
+        cached: AttentionSelection,
+        exclude_current: Option<NodeId>,
+    },
+}
+
+impl From<NodeId> for AttentionHistory {
+    fn from(length: NodeId) -> Self {
+        Self::Prefix(length)
+    }
+}
+
 /// [`append_gated_attention_only`]'s full implementation, returning
 /// every [`DenseAttentionTaps`] intermediate alongside the residual
 /// output for a caller that needs to bisect the attention block (q/gate
@@ -1569,7 +1588,7 @@ pub fn append_gated_attention_only_with_taps(
     sin_new: NodeId,
     group_ones: NodeId,
     is_future: NodeId,
-    cached_len: NodeId,
+    history: impl Into<AttentionHistory>,
     group: u32,
     attention_sink: Option<NodeId>,
     rotary_dim: u32,
@@ -1743,14 +1762,19 @@ pub fn append_gated_attention_only_with_taps(
         &[(q_pass, group_map_p.as_str()), (group_ones, "ug->sugp")],
     )?;
 
-    let score_cached_first_product = elementwise(
+    let history = history.into();
+    let cached_product = |program: &mut Vec<Op>, lhs, cache, axes: &[u16], maps: [&str; 2]| {
+        match &history {
+            AttentionHistory::Prefix(_) => elementwise_like(
+                program, lhs, ScalarOp::Multiply, &[(lhs, maps[0]), (cache, maps[1])],
+            ),
+            AttentionHistory::Selected { cached, .. } => Ok(cached.product(program, lhs, axes, cache)),
+        }
+    };
+    let query_axes = &[0, 2, 3, 4];
+    let score_cached_first_product = cached_product(
         program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[
-            (q_first_grouped, "sugi->stugi"),
-            (k_first_cache, "tui->stugi"),
-        ],
+        q_first_grouped, k_first_cache, query_axes, ["sugi->stugi", "tui->stugi"],
     )?;
     let score_cached_first = reduce(
         program,
@@ -1761,14 +1785,9 @@ pub fn append_gated_attention_only_with_taps(
         "stugi->stugi",
         "stug->stugi",
     )?;
-    let score_cached_second_product = elementwise(
+    let score_cached_second_product = cached_product(
         program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[
-            (q_second_grouped, "sugi->stugi"),
-            (k_second_cache, "tui->stugi"),
-        ],
+        q_second_grouped, k_second_cache, query_axes, ["sugi->stugi", "tui->stugi"],
     )?;
     let score_cached_second = reduce(
         program,
@@ -1779,14 +1798,9 @@ pub fn append_gated_attention_only_with_taps(
         "stugi->stugi",
         "stug->stugi",
     )?;
-    let score_cached_pass_product = elementwise(
+    let score_cached_pass_product = cached_product(
         program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[
-            (q_pass_grouped, "sugp->stugp"),
-            (k_pass_cache, "tup->stugp"),
-        ],
+        q_pass_grouped, k_pass_cache, query_axes, ["sugp->stugp", "tup->stugp"],
     )?;
     let score_cached_pass = reduce(
         program,
@@ -1835,38 +1849,49 @@ pub fn append_gated_attention_only_with_taps(
     // `key_index >= cached_len` is invalid, scored `-inf` before either
     // softmax pass sees it.
     let neg_infinity = scalar_constant(program, f32::NEG_INFINITY);
-    let cached_key_index = op::append(
-        program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Symbolic(1),
+    let score_cached_scaled = match &history {
+        AttentionHistory::Selected { cached, .. } => match cached.padding {
+            None => score_cached_scaled,
+            Some((padding, excluded)) => elementwise_like(
+                program, score_cached_scaled, ScalarOp::Select,
+                &[(padding, "st->stug"), (excluded, "->stug"), (score_cached_scaled, "stug->stug")],
+            )?,
         },
-    );
-    let cached_len_exclusive_bound = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Subtract,
-        &[(cached_len, "->"), (ones, "->")],
-    )?;
-    let is_cached_padding = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Greater,
-        &[
-            (cached_key_index, "t->t"),
-            (cached_len_exclusive_bound, "->t"),
-        ],
-    )?;
-    let score_cached_scaled = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Select,
-        &[
-            (is_cached_padding, "t->stug"),
-            (neg_infinity, "->stug"),
-            (score_cached_scaled, "stug->stug"),
-        ],
-    )?;
+        AttentionHistory::Prefix(cached_len) => {
+            let cached_key_index = op::append(
+                program,
+                Op::Iota {
+                    dtype: DType::FLOAT32,
+                    extent: Extent::Symbolic(1),
+                },
+            );
+            let cached_len_exclusive_bound = elementwise(
+                program,
+                DType::FLOAT32,
+                ScalarOp::Subtract,
+                &[(*cached_len, "->"), (ones, "->")],
+            )?;
+            let is_cached_padding = elementwise(
+                program,
+                DType::FLOAT32,
+                ScalarOp::Greater,
+                &[
+                    (cached_key_index, "t->t"),
+                    (cached_len_exclusive_bound, "->t"),
+                ],
+            )?;
+            elementwise(
+                program,
+                DType::FLOAT32,
+                ScalarOp::Select,
+                &[
+                    (is_cached_padding, "t->stug"),
+                    (neg_infinity, "->stug"),
+                    (score_cached_scaled, "stug->stug"),
+                ],
+            )?
+        }
+    };
 
     let score_new_first_product = elementwise(
         program,
@@ -1947,6 +1972,12 @@ pub fn append_gated_attention_only_with_taps(
         ],
     )?;
     let neg_infinity = scalar_constant(program, f32::NEG_INFINITY);
+    let is_future = match &history {
+        AttentionHistory::Selected { exclude_current: Some(exclude), .. } => elementwise_like(
+            program, is_future, ScalarOp::Maximum, &[(is_future, "sw->sw"), (*exclude, "sw->sw")],
+        )?,
+        _ => is_future,
+    };
     let score_new_masked = elementwise(
         program,
         DType::FLOAT32,
@@ -2051,11 +2082,8 @@ pub fn append_gated_attention_only_with_taps(
         &[(weight_sum, "sug->sug")],
     )?;
 
-    let attended_cached_product = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(weights_cached, "stug->stugd"), (v_cache, "tud->stugd")],
+    let attended_cached_product = cached_product(
+        program, weights_cached, v_cache, &[0, 1, 2, 3], ["stug->stugd", "tud->stugd"],
     )?;
     let attended_cached = reduce(
         program,

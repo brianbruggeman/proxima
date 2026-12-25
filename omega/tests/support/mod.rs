@@ -446,6 +446,18 @@ pub fn partial_rotary_fixture<const ATTN_HEAD_DIM: u32, const ROTARY_DIM: u32>(
     cached_len: u64,
     group: u32,
 ) -> RealForwardFixture {
+    partial_rotary_with_history::<ATTN_HEAD_DIM, ROTARY_DIM>(
+        new_count, cached_extent, cached_len, group, |_, length| length.into(),
+    )
+}
+
+pub fn partial_rotary_with_history<const ATTN_HEAD_DIM: u32, const ROTARY_DIM: u32>(
+    new_count: u64,
+    cached_extent: u64,
+    cached_len: u64,
+    group: u32,
+    history: impl FnOnce(&mut Vec<Op>, NodeId) -> proxima_tensor::spec::AttentionHistory,
+) -> RealForwardFixture {
     use proxima_tensor::spec::{
         append_gated_attention_only_with_taps, causal_mask, input_leaf, count_constant, scalar_constant,
     };
@@ -573,6 +585,7 @@ pub fn partial_rotary_fixture<const ATTN_HEAD_DIM: u32, const ROTARY_DIM: u32>(
     );
     let v_cache = input_leaf(&mut program, DType::FLOAT32, cache_v_shape, "v_cache");
 
+    let history = history(&mut program, cached_len_node);
     let (residual1, taps) = append_gated_attention_only_with_taps(
         &mut program,
         x,
@@ -585,7 +598,7 @@ pub fn partial_rotary_fixture<const ATTN_HEAD_DIM: u32, const ROTARY_DIM: u32>(
         sin_new,
         group_ones,
         is_future,
-        cached_len_node,
+        history,
         group,
         None,
         ROTARY_DIM,

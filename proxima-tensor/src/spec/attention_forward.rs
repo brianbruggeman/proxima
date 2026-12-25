@@ -1113,7 +1113,7 @@ pub struct AttentionSelection {
 impl AttentionSelection {
     // The domain is [query, slot, KV head, query group, channel]. Attach
     // indirection to the product so we never build a gathered K or V copy.
-    fn product(&self, program: &mut Vec<Op>, lhs: NodeId, axes: &[u16], cache: NodeId) -> NodeId {
+    pub(super) fn product(&self, program: &mut Vec<Op>, lhs: NodeId, axes: &[u16], cache: NodeId) -> NodeId {
         let mut base = map::projection(5, &[1, 2, 4]);
         base.axes[0] = AxisIndex::default();
         let dtype = primitives::produced_dtype_or_binary32(program, lhs);
