@@ -151,3 +151,25 @@ fn shipped_policy_is_the_head_and_growth_the_tests_above_measure() {
     );
     assert_eq!(omega::sized::COMMAND_BUFFER_GROWTH_PERMILLE, 1350);
 }
+
+#[test]
+fn native_and_wide_cursors_keep_the_original_fixed_point_cuts() {
+    // Recorded from the wide reference before narrowing. The second case
+    // exceeds a native product and the last saturates the wide series.
+    for (ops, chunks, growth, expected) in [
+        (
+            1150,
+            32,
+            1350,
+            &[
+                24, 25, 26, 27, 28, 30, 33, 36, 40, 46, 54, 65, 79, 99, 125, 161, 209, 275, 362,
+                481, 641, 858,
+            ][..],
+        ),
+        (842, 24, 4000, &[24, 27, 36, 75, 228]),
+        (1150, 96, 4000, &[24, 25, 30, 43]),
+    ] {
+        let plan = ChunkPlan::new(ops, chunks, HEAD_OPS, growth);
+        assert!(plan.cuts().eq(expected.iter().copied()));
+    }
+}

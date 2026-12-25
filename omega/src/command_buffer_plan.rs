@@ -91,11 +91,21 @@ impl ChunkPlan {
         let mut previous = self.head;
         let span = (self.total - self.head) as u128;
         let head = (self.head != 0).then_some(self.head);
+        // Every partial sum and weight is bounded by the series. Check both products
+        // once so ordinary schedules use native division throughout the cursor.
+        let narrow = self.series.saturating_mul(span.max(self.growth)) <= u128::from(u64::MAX);
         head.into_iter()
             .chain((1..self.chunks).filter_map(move |_| {
                 cumulative = cumulative.saturating_add(weight);
-                weight = weight.saturating_mul(self.growth) / u128::from(PERMILLE_ONE);
-                let cut = self.head + (span.saturating_mul(cumulative) / self.series) as usize;
+                let offset = if narrow {
+                    weight =
+                        u128::from(weight as u64 * self.growth as u64 / u64::from(PERMILLE_ONE));
+                    (span as u64 * cumulative as u64 / self.series as u64) as usize
+                } else {
+                    weight = weight.saturating_mul(self.growth) / u128::from(PERMILLE_ONE);
+                    (span.saturating_mul(cumulative) / self.series) as usize
+                };
+                let cut = self.head + offset;
                 if cut <= previous || cut >= self.total {
                     return None;
                 }
@@ -127,7 +137,13 @@ fn series_total(chunks: usize, growth: u128) -> u128 {
     (0..chunks)
         .scan(FIXED_POINT_ONE, |weight, _| {
             let current = *weight;
-            *weight = weight.saturating_mul(growth) / u128::from(PERMILLE_ONE);
+            *weight = u64::try_from(current)
+                .ok()
+                .and_then(|term| term.checked_mul(growth as u64))
+                .map_or_else(
+                    || current.saturating_mul(growth) / u128::from(PERMILLE_ONE),
+                    |product| u128::from(product / u64::from(PERMILLE_ONE)),
+                );
             Some(current)
         })
         .fold(0u128, u128::saturating_add)
