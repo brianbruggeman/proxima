@@ -56,6 +56,21 @@ pub(super) fn push_affine_runs(
     let payload = run.payload;
     let [a, b, c, d] = run.shifts;
     let mask = run.mask;
+    // The numeric layout proves that lane order matches byte order. Keep
+    // the aligned word loads and let the target consume their bytes as a
+    // vector, preserving the existing scale, bias and accumulation order.
+    let byte_lanes = layout.contiguous_byte_codes().is_some_and(|codes| codes.code_bytes == 1);
+    let unpack = |source: &mut String| {
+        if byte_lanes {
+            source.push_str(&format!(
+                "{element_type}4 values = {element_type}4(as_type<uchar4>(bits));\n"
+            ));
+        } else {
+            source.push_str(&format!(
+                "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n"
+            ));
+        }
+    };
     let step = u32::from(run.unit.bytes) * run.unit.count;
     let bound = packed_row_reduction_bound_token(metal);
     let first = if k_split > 1 { "sgitg" } else { "0u" };
@@ -199,10 +214,8 @@ pub(super) fn push_affine_runs(
             } else {
                 format!("words[{word}] >> {shift}u")
             };
-            source.push_str(&format!(
-                "{{ uint bits = {bits};\n\
-                 {element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n"
-            ));
+            source.push_str(&format!("{{ uint bits = {bits};\n"));
+            unpack(source);
             if factor {
                 source.push_str(&format!("product += dot({element_type}4(x[{i}]), values); }}\n"));
             } else {
@@ -232,9 +245,7 @@ pub(super) fn push_affine_runs(
             }
         }
     }
-    source.push_str(&format!(
-        "{element_type}4 values = {element_type}4((uint4(bits) >> uint4({a}, {b}, {c}, {d})) & {mask}u);\n"
-    ));
+    unpack(source);
     if factor {
         source.push_str(&format!("sumf[q] += dot({element_type}4(x[0]), values) * {scale} + xsum * {bias};\n}}\n}}\n"));
         return Ok(());

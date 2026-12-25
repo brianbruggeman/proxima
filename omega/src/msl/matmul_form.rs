@@ -224,8 +224,15 @@ impl FlatBlockForm {
                 "    device const {scalar} *acts{s} = in{x} + other_base[{s}] + (long)il{stride};\n"
             ));
         }
+        // Each split visits the same sequence of blocks for every row.
+        // Advance offsets instead of pointers so the final increment never
+        // constructs a device pointer beyond the backing allocation.
         source.push_str(&format!(
-            "    for (int ib = (int)(lane / {per}u{start}); ib < (int){bound} / {width}; ib += {step}) {{\n"
+            "    long first_block = long(lane / {per}u{start});\n\
+             long weight_offset = first_block * {bytes}L;\n\
+             long activation_offset = first_block * {width}L{stride};\n\
+             long activation_step = {step}L * {width}L{stride};\n\
+             for (long ib = first_block; ib < long({bound}) / {width}L; ib += {step}L) {{\n"
         ));
         // Literal row indices keep the accumulator and the reused activations
         // in registers. A dynamically indexed array can spill to private memory.
@@ -236,20 +243,20 @@ impl FlatBlockForm {
             if vectors {
                 for j in (0..n).step_by(4) {
                     source.push_str(&format!(
-                        "        {scalar}4 a{s}_{j} = {scalar}4(*(device const packed_{scalar}4 *)(acts{s} + (long)(ib * {width} + {j})));\n"
+                        "        {scalar}4 a{s}_{j} = {scalar}4(*(device const packed_{scalar}4 *)(acts{s} + activation_offset + {j}));\n"
                     ));
                 }
                 continue;
             }
             for j in 0..n {
                 source.push_str(&format!(
-                    "        {scalar} a{s}_{j} = acts{s}[(long)(ib * {width} + {j}){stride}];\n"
+                    "        {scalar} a{s}_{j} = acts{s}[activation_offset + {j}L{stride}];\n"
                 ));
             }
         }
         for q in 0..rows {
             source.push_str(&format!(
-                "        {{\n            device const uchar *blk = blocks{q} + ib * {bytes}L;\n            {scalar} d = {scale};\n"
+                "        {{\n            device const uchar *blk = blocks{q} + weight_offset;\n            {scalar} d = {scale};\n"
             ));
             for j in (0..n).step_by(if vectors { 4 } else { 1 }) {
                 if vectors {
@@ -279,7 +286,10 @@ impl FlatBlockForm {
             }
             source.push_str("        }\n");
         }
-        source.push_str("    }\n");
+        source.push_str(&format!(
+            "        weight_offset += {step}L * {bytes}L;\n\
+                     activation_offset += activation_step;\n    }}\n"
+        ));
         Ok(source)
     }
 
@@ -774,6 +784,23 @@ mod tests {
             assert!(source.contains(needle), "`{needle}` missing from\n{source}");
         }
         assert!(!source.contains("float acts[32]") && !source.contains("result += d *"), "{source}");
+    }
+
+    #[test]
+    fn multi_run_advances_by_a_complete_split_wave() {
+        let run = LaneRun::derive(&BlockLayout::Q8_0, 8);
+        let form = FlatBlockForm::plan(&BlockLayout::Q8_0).expect("byte layout");
+        let mut launch = run_launch(2, run);
+        for contiguous in [true, false] {
+            launch.other_stride_is_one = contiguous;
+            let source = form.multi_run_msl(&launch, 3, "u.reduction_total").expect("multi-row run");
+            assert!(source.contains("first_block = long(lane / 4u + sgitg * 8u)"));
+            assert!(source.contains("weight_offset += 16L * 34L"));
+            assert!(source.contains("activation_offset += activation_step"));
+            let stride = if contiguous { "" } else { " * other_stride" };
+            assert!(source.contains(&format!("activation_step = 16L * 32L{stride};")));
+            assert!(!source.contains("ib * 34L"));
+        }
     }
 
     #[test]

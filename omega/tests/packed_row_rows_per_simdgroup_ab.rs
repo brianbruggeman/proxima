@@ -65,6 +65,10 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
             _ => run,
         };
         assert!(kernel.source.contains(run) || kernel.source.contains(wide), "{bits}-bit run missing");
+        if !kernel.source.contains("packed_uchar4 *)codes") {
+            assert_eq!(kernel.source.contains("as_type<uchar4>(bits)"), bits == u8::BITS as u8);
+            assert_eq!(kernel.source.contains("uint4(bits) >>"), bits != u8::BITS as u8);
+        }
         assert_eq!(
             kernel.source.contains("dot(hi[s], high)"),
             tokens > 1 && bits == 8,
