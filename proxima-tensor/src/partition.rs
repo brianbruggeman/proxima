@@ -19,6 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::TensorError;
+use crate::live::uses as op_references;
 use crate::map::IndexMap;
 use crate::op::{Extent, NodeId, Op, Reduce, ScalarOp};
 use crate::shape::Shapes;
@@ -470,7 +471,6 @@ pub fn partition_between_with_mapping_ancestor_closed(
                 .copied()
                 .find(|candidate| {
                     op_references(&program[candidate.0 as usize])
-                        .into_iter()
                         .all(|reference| table.contains_key(&reference))
                 })
                 .ok_or(TensorError::NodeOutOfRange(end_inclusive, first_pending))?
@@ -482,31 +482,6 @@ pub fn partition_between_with_mapping_ancestor_closed(
     Ok((segment, cut_inputs, table))
 }
 
-fn op_references(op: &Op) -> Vec<NodeId> {
-    match op {
-        Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. } => Vec::new(),
-        Op::Elementwise { operands, .. } => operands
-            .iter()
-            .flat_map(|(node, index_map)| {
-                let computed = match index_map {
-                    IndexMap::Affine(_) => None,
-                    IndexMap::Computed { indices, .. } => Some(*indices),
-                };
-                core::iter::once(*node).chain(computed)
-            })
-            .collect(),
-        Op::Reduce(reduce) => {
-            let mut references = vec![reduce.operand];
-            if let IndexMap::Computed { indices, .. } = &reduce.in_map {
-                references.push(*indices);
-            }
-            if let IndexMap::Computed { indices, .. } = &reduce.out_map {
-                references.push(*indices);
-            }
-            references
-        }
-    }
-}
 
 /// Whether `node` appears, anywhere in `program`, ONLY as the SOLE operand of
 /// an `Identity` [`Op::Elementwise`] addressed through an

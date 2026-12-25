@@ -1142,14 +1142,14 @@ pub(super) fn bind_plain_with_fusion_packed(
     leaf_formats: &LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let retires = live::annotate(program, outputs);
-    let reachable = live::reachable(program, outputs);
+    let reachable = live::reachable_mask(program, outputs);
     let building = BoundOpBuilder::new(retires, numeric_policy)
         .with_fusion(allow_fusion)
         .with_leaf_formats(leaf_formats.clone());
     let mut built = Vec::new();
     let mut ready = ReadyBatch::new();
-    for (position, expr) in program.iter().enumerate() {
-        if reachable.contains(&NodeId(position as u32)) {
+    for (expr, needed) in program.iter().zip(reachable) {
+        if needed {
             building.push_into(expr, shapes, &mut ready)?;
             built.append(&mut ready);
         } else {

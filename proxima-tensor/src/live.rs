@@ -26,23 +26,26 @@ use crate::op::{NodeId, Op};
 /// use is `program[p]`.
 #[must_use]
 pub fn annotate(program: &[Op], outputs: &[NodeId]) -> Vec<Vec<NodeId>> {
-    let outputs: BTreeSet<NodeId> = outputs.iter().copied().collect();
-    let mut last_use: Vec<Option<usize>> = vec![None; program.len()];
+    // Dead expressions retire at their own position until a reader overrides it.
+    let mut last_use: Vec<usize> = (0..program.len()).collect();
 
     for (position, expr) in program.iter().enumerate() {
         for used in uses(expr) {
-            last_use[used.0 as usize] = Some(position);
+            last_use[used.0 as usize] = position;
         }
     }
 
-    let mut retires: Vec<Vec<NodeId>> = vec![Vec::new(); program.len()];
-    for (index, use_position) in last_use.into_iter().enumerate() {
-        let node = NodeId(index as u32);
-        if outputs.contains(&node) {
-            continue;
+    // A requested output outlives every position, including its last reader.
+    for output in outputs {
+        if let Some(position) = last_use.get_mut(output.0 as usize) {
+            *position = program.len();
         }
-        let retire_at = use_position.unwrap_or(index);
-        retires[retire_at].push(node);
+    }
+    let mut retires: Vec<Vec<NodeId>> = vec![Vec::new(); program.len()];
+    for (index, retire_at) in last_use.into_iter().enumerate() {
+        if let Some(retiring) = retires.get_mut(retire_at) {
+            retiring.push(NodeId(index as u32));
+        }
     }
     retires
 }
@@ -72,29 +75,51 @@ pub fn reachable(program: &[Op], outputs: &[NodeId]) -> BTreeSet<NodeId> {
     visited
 }
 
-pub(crate) fn uses(expr: &Op) -> Vec<NodeId> {
-    match expr {
-        Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. } => Vec::new(),
-        Op::Elementwise { operands, .. } => operands
-            .iter()
-            .flat_map(|(node, map)| map_uses(*node, map))
-            .collect(),
-        Op::Reduce(reduce) => {
-            let mut used = map_uses(reduce.operand, &reduce.in_map);
-            if let IndexMap::Computed { indices, .. } = &reduce.out_map {
-                used.push(*indices);
-            }
-            used
+/// Binding visits every program position. Keep membership in node order,
+/// marking on enqueue so overlapping roots never expand a shared input twice.
+pub(crate) fn reachable_mask(program: &[Op], outputs: &[NodeId]) -> Vec<bool> {
+    let mut marked = vec![false; program.len()];
+    let mut pending = Vec::with_capacity(outputs.len());
+    let mut visit = |pending: &mut Vec<usize>, node: NodeId| {
+        let index = node.0 as usize;
+        if let Some(seen) = marked.get_mut(index)
+            && !core::mem::replace(seen, true)
+        {
+            pending.push(index);
+        }
+    };
+    for &output in outputs {
+        visit(&mut pending, output);
+    }
+    while let Some(index) = pending.pop() {
+        for source in uses(&program[index]) {
+            visit(&mut pending, source);
         }
     }
+    marked
 }
 
-fn map_uses(operand: NodeId, map: &IndexMap) -> Vec<NodeId> {
-    let mut used = vec![operand];
-    if let IndexMap::Computed { indices, .. } = map {
-        used.push(*indices);
+/// Unlike operand-only dependencies, include computed input and output indices.
+pub(crate) fn uses(expr: &Op) -> impl Iterator<Item = NodeId> + '_ {
+    fn index(map: &IndexMap) -> Option<NodeId> {
+        match map {
+            IndexMap::Computed { indices, .. } => Some(*indices),
+            IndexMap::Affine(_) => None,
+        }
     }
-    used
+    let (operands, reduction) = match expr {
+        Op::Elementwise { operands, .. } => (operands.as_slice(), None),
+        Op::Reduce(reduce) => (&[][..], Some(reduce)),
+        Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. } => (&[][..], None),
+    };
+    operands
+        .iter()
+        .flat_map(|(node, map)| core::iter::once(*node).chain(index(map)))
+        .chain(reduction.into_iter().flat_map(|reduce| {
+            core::iter::once(reduce.operand)
+                .chain(index(&reduce.in_map))
+                .chain(index(&reduce.out_map))
+        }))
 }
 
 #[cfg(test)]
@@ -114,6 +139,42 @@ mod tests {
                 name: None,
             },
         )
+    }
+
+    #[test]
+    fn rewritten_graph_tracks_both_index_maps_and_overlapping_roots() {
+        let mut program = Vec::new();
+        let root = leaf(&mut program);
+        let source = leaf(&mut program);
+        let gather = leaf(&mut program);
+        let scatter = leaf(&mut program);
+        let dead = leaf(&mut program);
+        let computed = |indices| IndexMap::Computed {
+            indices,
+            index_map: map::projection(1, &[0]),
+            base: map::projection(1, &[0]),
+            gathered_dim: 0,
+        };
+        program[root.0 as usize] = Op::Reduce(Reduce {
+            dtype: program[source.0 as usize].dtype(),
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: source,
+            in_map: computed(gather),
+            out_map: computed(scatter),
+            keep: Keep::Reduce,
+            name: None,
+        });
+        let roots = [root, source, root];
+        assert!(uses(&program[0]).eq([source, gather, scatter]));
+        assert_eq!(
+            reachable_mask(&program, &roots),
+            [true, true, true, true, false]
+        );
+        let retired = annotate(&program, &roots);
+        assert_eq!(retired[0], [gather, scatter]);
+        assert_eq!(retired[dead.0 as usize], [dead]);
+        assert!(reachable_mask(&program, &[]).iter().all(|live| !live));
     }
 
     #[test]
