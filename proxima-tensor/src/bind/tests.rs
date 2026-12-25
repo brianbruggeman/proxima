@@ -9572,3 +9572,38 @@ fn an_unfused_bind_over_a_packed_leaf_stamps_the_leafs_format_on_the_reading_ope
         );
     }
 }
+
+#[test]
+fn streamed_materialization_keeps_split_children_before_their_readers() {
+    let dtype = proxima_numeric::NumericFormat::host_element().to_dtype().expect("host word");
+    for count in [3, METAL_MAX_BUFFER_BINDINGS * 2] {
+        let mut program = Vec::new();
+        let mut inputs = Vec::new();
+        let mut root = None;
+        for _ in 0..count {
+            let leaf = append(&mut program, Op::Input {
+                dtype,
+                shape: alloc::vec![Extent::Static(1)],
+                name: None,
+            });
+            inputs.push((leaf, alloc::vec![1.0]));
+            let identity = || IndexMap::Affine(map::projection(1, &[0]));
+            root = Some(match root {
+                None => leaf,
+                Some(previous) => append(&mut program, Op::Elementwise {
+                    dtype,
+                    body: ScalarOp::Add,
+                    operands: alloc::vec![(leaf, identity()), (previous, identity())],
+                    name: None,
+                }),
+            });
+        }
+        let output = root.expect("nonempty sum");
+        let shapes = shape::infer(&program, &[]).expect("sum shapes");
+        let ops = bind_plain_with_fusion(&program, &shapes, &[output], NumericPolicy::bit_exact(), true)
+            .expect("binding must split oversized expressions");
+        assert_eq!(ops.len() > 1, count > METAL_MAX_BUFFER_BINDINGS);
+        let results = run_resolved(program.len(), &ops, inputs);
+        assert_eq!(results[output.0 as usize].as_deref(), Some([count as proxima_numeric::decode::HostElement].as_slice()));
+    }
+}

@@ -498,14 +498,12 @@ impl BoundOpBuilder {
     /// `build_elementwise_op` absorb whatever it still can before an
     /// earlier, now-absorbed node would otherwise be flushed standalone.
     pub fn finish(self, shapes: &Shapes) -> Result<Vec<BoundOp>, TensorError> {
-        let mut remaining: Vec<NodeId> = self.held.borrow().keys().copied().collect();
-        remaining.sort_unstable_by(|left, right| right.cmp(left));
-
         let mut built = Vec::new();
-        for node in remaining {
-            let mut materialized = self.materialize_node(node, shapes)?;
-            materialized.reverse();
-            built.extend(materialized);
+        loop {
+            let Some(node) = self.held.borrow().keys().next_back().copied() else { break };
+            let start = built.len();
+            self.materialize_if_held(node, shapes, &mut built)?;
+            built[start..].reverse();
         }
         built.reverse();
         Ok(built)
@@ -539,20 +537,14 @@ impl BoundOpBuilder {
         shapes: &Shapes,
         emitted: &mut ReadyBatch,
     ) -> Result<(), TensorError> {
-        for materialized in self.materialize_node(node, shapes)? {
-            push_ready(emitted, node, materialized)?;
-        }
-        Ok(())
-    }
-
-    fn materialize_node(&self, node: NodeId, shapes: &Shapes) -> Result<Vec<BoundOp>, TensorError> {
-        let mut emitted = Vec::new();
         loop {
             let pending = self.held.borrow();
             let Some(held) = pending.get(&node) else {
-                return Ok(emitted);
+                return Ok(());
             };
-            if self.preview_elementwise_buffer_count(node, shapes)? <= METAL_MAX_BUFFER_BINDINGS {
+            if fits_binding_budget(&pending, held, &mut binding_edge_budget())
+                || self.preview_elementwise_buffer_count(node, shapes)? <= METAL_MAX_BUFFER_BINDINGS
+            {
                 break;
             }
 
@@ -581,14 +573,14 @@ impl BoundOpBuilder {
                 })?;
 
             drop(pending);
-            emitted.extend(self.materialize_node(candidate, shapes)?);
+            self.materialize_if_held(candidate, shapes, emitted)?;
         }
 
         // see `finish`'s comment: the borrow must end before this `if let`
         // body runs, since `build_elementwise_op` borrows `self.held` too.
         let removed = self.held.borrow_mut().remove(&node);
         if let Some(held) = removed {
-            emitted.push(build_elementwise_op(
+            let op = build_elementwise_op(
                 node,
                 shapes,
                 &self.held,
@@ -600,9 +592,10 @@ impl BoundOpBuilder {
                     values: &self.constant_value.borrow(),
                     numeric_policy: self.numeric_policy,
                 },
-            ));
+            );
+            push_ready(emitted, node, op)?;
         }
-        Ok(emitted)
+        Ok(())
     }
 
     fn preview_elementwise_buffer_count(
@@ -790,6 +783,31 @@ fn window_below(
         }
     }
     window
+}
+
+// Reserve the fixed slots and the optional gather table. Each edge can
+// require at most the operand and its index. Charge internal edges too,
+// bounding recursion even for deep chains. Larger trees still get the
+// exact preview, which accounts for eliminated and composed operands.
+fn binding_edge_budget() -> usize {
+    let fixed = metal_buffer_binding_count(&Vec::new(), &Vec::new());
+    let gather_table = 1;
+    let data_and_index = 2;
+    METAL_MAX_BUFFER_BINDINGS.saturating_sub(fixed + gather_table) / data_and_index
+}
+
+fn fits_binding_budget(
+    pending: &BTreeMap<NodeId, HeldElementwise>,
+    held: &HeldElementwise,
+    remaining: &mut usize,
+) -> bool {
+    let Some(left) = remaining.checked_sub(held.operands.len()) else {
+        return false;
+    };
+    *remaining = left;
+    held.operands.iter().all(|(node, _)| {
+        pending.get(node).is_none_or(|child| fits_binding_budget(pending, child, remaining))
+    })
 }
 
 pub(super) fn preview_elementwise_buffer_count(
@@ -1265,8 +1283,7 @@ pub(super) fn eliminate_identity_multiply<'a>(
     None
 }
 
-/// Reads one held node's `(body, operands)` by value — the same
-/// clone-out-of-the-`RefCell` shape [`compose_operand`]'s own `entry` uses,
+/// Reads one held node's `(body, operands)` by value,
 /// needed here because [`eliminate_masked_window_reduce`] walks three levels
 /// of `held` chain while [`held`] itself may need a `borrow_mut` later (to
 /// drop the matched nodes), and an outstanding `Ref` would collide with that.
@@ -1698,14 +1715,15 @@ pub(super) fn compose_body(
     body_operands: &[(NodeId, IndexMap)],
     constants: Constants<'_>,
 ) -> StepArg {
-    let mut ordered: Vec<&(NodeId, IndexMap)> = body_operands.iter().collect();
-    if body.is_associative() && ordered.len() == 2 {
-        ordered.sort_by_key(|(node, _)| node.0);
-    }
-    let args = ordered
-        .iter()
-        .map(|(node, map)| compose_operand(shapes, held, state, *node, map, constants))
-        .collect();
+    let compose_arg = |(node, map): &(NodeId, IndexMap)| {
+        compose_operand(shapes, held, state, *node, map, constants)
+    };
+    let args = match body_operands {
+        [left, right] if body.is_associative() && left.0 > right.0 => {
+            body_operands.iter().rev().map(compose_arg).collect()
+        }
+        _ => body_operands.iter().map(compose_arg).collect(),
+    };
     push_canonical_step(state, body, args, constants)
 }
 
@@ -1727,18 +1745,16 @@ pub(super) fn compose_operand(
     map: &IndexMap,
     constants: Constants<'_>,
 ) -> StepArg {
-    let entry = held
-        .borrow()
-        .get(&node)
-        .map(|held_elementwise| (held_elementwise.body, held_elementwise.operands.clone()));
-
-    let Some((body, sub_operands)) = entry else {
+    let pending = held.borrow();
+    let Some(entry) = pending.get(&node) else {
         state.operands.push(build_operand(node, map, shapes));
         return StepArg::Operand((state.operands.len() - 1) as u16);
     };
 
     state.absorbed.push(node);
-    let remapped = remap_sub_operands(&sub_operands, map);
+    let body = entry.body;
+    let remapped = remap_sub_operands(&entry.operands, map);
+    drop(pending);
 
     if let Some((survivor_node, survivor_map)) =
         eliminate_identity_multiply(body, &remapped, constants.ones)
