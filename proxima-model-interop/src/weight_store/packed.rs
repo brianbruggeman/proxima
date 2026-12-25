@@ -7,6 +7,7 @@ use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 pub(super) const EXTENSION: &str = "packed";
 const TRAILER: usize = size_of::<u128>();
+const KEY_BYTES: usize = size_of::<u128>();
 const MAP_SETTING: &str = "PROXIMA_SERVING_MAP_AFFINE_WEIGHTS";
 
 /// Packed bytes backed by a private buffer or an immutable weight-store entry.
@@ -150,14 +151,11 @@ impl<'a> PackedStore<'a> {
             hash.update(&plane.len().to_le_bytes());
         }
         let index = hash.digest128();
-        const WIDTH: usize = size_of::<u128>();
-        if self.admit(WIDTH).is_none() {
+        if self.admit(KEY_BYTES).is_none() {
             return content();
         }
-        if let Some(entry) = self.read(index, WIDTH)
-            && let Ok(bytes) = entry.as_slice().try_into()
-        {
-            return u128::from_le_bytes(bytes);
+        if let Some(key) = self.read_index(index) {
+            return key;
         }
         // On a cold miss the hash consumes these exact planes. Read ahead
         // here so a hit never asks the OS for pages of the source payload.
@@ -168,9 +166,9 @@ impl<'a> PackedStore<'a> {
             }
         }
         let key = content();
-        let mut record = [0; WIDTH + TRAILER];
-        record[..WIDTH].copy_from_slice(&key.to_le_bytes());
-        record[WIDTH..].copy_from_slice(&Self::checksum(index, &key.to_le_bytes()));
+        let mut record = [0; KEY_BYTES + TRAILER];
+        record[..KEY_BYTES].copy_from_slice(&key.to_le_bytes());
+        record[KEY_BYTES..].copy_from_slice(&Self::checksum(index, &key.to_le_bytes()));
         let _ = publish_entry(&self.dir, index, &record, self.budget, self.age, EXTENSION);
         key
     }
@@ -178,6 +176,34 @@ impl<'a> PackedStore<'a> {
     fn checksum(key: u128, bytes: &[u8]) -> [u8; TRAILER] {
         let seed = (key as u64) ^ ((key >> u64::BITS) as u64);
         xxh3_128_with_seed(bytes, seed).to_le_bytes()
+    }
+
+    // Open once. Refresh eviction time on the verified inode even if a
+    // concurrent publisher replaces the path while validation is running.
+    fn open_entry(path: &Path, total: usize) -> Option<File> {
+        let file = if cfg!(windows) {
+            // Windows requires write access to update the timestamp.
+            File::options().read(true).write(true).open(path).or_else(|_| File::open(path))
+        } else {
+            File::open(path)
+        }.ok()?;
+        (file.metadata().ok()?.len() == total as u64).then_some(file)
+    }
+
+    // The fixed record is consumed immediately. Only payloads need a
+    // mapping whose lifetime extends through model execution.
+    fn read_index(&self, index: u128) -> Option<u128> {
+        use std::io::Read;
+        let path = store_path(&self.dir, index).with_extension(EXTENSION);
+        let mut record = [0; KEY_BYTES + TRAILER];
+        let mut file = Self::open_entry(&path, record.len())?;
+        file.read_exact(&mut record).ok()?;
+        let (bytes, trailer) = record.split_at(KEY_BYTES);
+        if trailer != Self::checksum(index, bytes) {
+            return None;
+        }
+        let _ = file.set_modified(SystemTime::now());
+        Some(u128::from_le_bytes(bytes.try_into().ok()?))
     }
 
     fn read(&self, key: u128, len: usize) -> Option<PackedBytes> {
@@ -203,11 +229,8 @@ impl<'a> PackedStore<'a> {
     }
 
     fn read_path(path: PathBuf, key: u128, len: usize) -> Option<PackedBytes> {
-        let file = File::open(&path).ok()?;
         let total = len.checked_add(TRAILER)?;
-        if file.metadata().ok()?.len() != total as u64 {
-            return None;
-        }
+        let file = Self::open_entry(&path, total)?;
         // SAFETY: publish_entry replaces files by atomic rename and eviction
         // only unlinks them. No writer mutates an already published inode.
         let mapping = unsafe { memmap2::Mmap::map(&file) }.ok()?;
@@ -218,7 +241,7 @@ impl<'a> PackedStore<'a> {
         if mapping.len() != total || mapping[len..] != Self::checksum(key, &mapping[..len]) {
             return None;
         }
-        touch(&path);
+        let _ = file.set_modified(SystemTime::now());
         Some(PackedBytes(Storage::Mapped(mapping)))
     }
 
@@ -303,7 +326,21 @@ mod tests {
         assert_eq!(store.resolve(Xxh3::new(), planes, || 18), 17);
         let index = fs::read_dir(dir.path())?.flatten().map(|entry| entry.path())
             .find(|p| p.extension().is_some_and(|ext| ext == EXTENSION)).unwrap();
-        fs::write(index, [0; 2 * TRAILER])?;
+        let epoch = SystemTime::UNIX_EPOCH;
+        File::options().write(true).open(&index)?.set_modified(epoch)?;
+        assert_eq!(store.resolve(Xxh3::new(), planes, || unreachable!()), 17);
+        assert!(index.metadata()?.modified()? > epoch);
+        let record = fs::read(&index)?;
+        for len in [0, KEY_BYTES, record.len() - 1] {
+            fs::write(&index, &record[..len])?;
+            assert_eq!(store.resolve(Xxh3::new(), planes, || 17), 17);
+            assert_eq!(fs::read(&index)?, record);
+        }
+        let mut oversized = record;
+        oversized.push(0);
+        fs::write(&index, oversized)?;
+        assert_eq!(store.resolve(Xxh3::new(), planes, || 18), 18);
+        fs::write(index, [0; KEY_BYTES + TRAILER])?;
         assert_eq!(store.resolve(Xxh3::new(), planes, || 19), 19);
         assert_eq!(store.resolve(Xxh3::new(), [planes[1], planes[0], planes[2]], || 20), 20);
         let mut layout = Xxh3::new();
@@ -362,6 +399,12 @@ mod tests {
         assert_eq!(pending.recv().unwrap().as_deref(), Some(data.as_slice()));
         assert!(store.read(key, data.len() - 1).is_none());
         let path = store_path(&store.dir, key).with_extension(EXTENSION);
+        let epoch = SystemTime::UNIX_EPOCH;
+        File::options().write(true).open(&path)?.set_modified(epoch)?;
+        assert!(store.read(key, data.len() - 1).is_none());
+        assert_eq!(path.metadata()?.modified()?, epoch);
+        assert_eq!(hit().as_deref(), Some(data.as_slice()));
+        assert!(path.metadata()?.modified()? > epoch);
         let mut damaged = fs::read(&path)?;
         damaged[0] ^= 1;
         fs::remove_file(&path)?;
