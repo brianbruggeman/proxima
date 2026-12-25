@@ -750,3 +750,12 @@ fn a_recurrent_dt_bias_tensor_binds_without_a_rename() {
         assert!(!name.contains("ssm_dt"), "{name}");
     }
 }
+
+#[test]
+fn partial_pool_budgets_cannot_extend_the_dense_attention_limit() {
+    for (budget, width) in [(0, 4), (8, 1), (10, 4), (2, 4)] {
+        let header = routed_recurrent_header_with_indexer(Some(budget), &[0, width]);
+        let error = routed_hparams_err(&header);
+        assert!(error.to_string().contains("key pool width"), "{error}");
+    }
+}

@@ -139,41 +139,41 @@ fn draft_layer_count(
     Ok(draft_layers)
 }
 
-/// `{family}.attention.compress_ratios` as a flat list, whatever integer wire
-/// form it takes; `None` when the key is absent or is not one.
-fn compress_ratios(parsed: &ParsedGguf, key: &str) -> Option<Vec<u32>> {
-    match parsed.metadata_value(key)? {
-        MetadataValue::U32(value) => Some(vec![*value]),
-        MetadataValue::I32(value) => u32::try_from(*value).ok().map(|value| vec![value]),
-        MetadataValue::Array(MetadataArray::U32(values)) => Some(values.clone()),
-        MetadataValue::Array(MetadataArray::I32(values)) => values
-            .iter()
-            .map(|value| u32::try_from(*value).ok())
-            .collect(),
-        _ => None,
-    }
-}
-
-/// The one nonzero pool ratio `compress_ratios` states, or `None` when it is
-/// absent or all zero. Two different nonzero ratios are refused: the pooled
-/// indexer has one shared ratio, so there is no single `kpool` to bound
-/// selection by.
+/// Read the shared nonzero ratio without copying per-layer metadata.
 fn pool_ratio(
     parsed: &ParsedGguf,
     prefix: &impl Fn(&str) -> String,
 ) -> Result<Option<u32>, InteropError> {
     let key = prefix("attention.compress_ratios");
-    let Some(ratios) = compress_ratios(parsed, &key) else {
-        return Ok(None);
-    };
-    let mut nonzero = ratios.into_iter().filter(|ratio| *ratio != 0);
-    let first = nonzero.next();
-    match (first, nonzero.find(|ratio| Some(*ratio) != first)) {
-        (Some(first), Some(second)) => {
-            Err(InteropError::ConflictingPoolRatios { key, first, second })
+    let mut first = None;
+    let mut observe = |value: i64| {
+        let ratio = u32::try_from(value).map_err(|_| InteropError::InvalidRecurrentConfig {
+            reason: "negative key pool width",
+        })?;
+        if ratio != 0 {
+            let previous = *first.get_or_insert(ratio);
+            if previous != ratio {
+                return Err(InteropError::ConflictingPoolRatios {
+                    key: key.to_owned(),
+                    first: previous,
+                    second: ratio,
+                });
+            }
         }
-        (first, _) => Ok(first),
+        Ok(())
+    };
+    match parsed.metadata_value(&key) {
+        Some(MetadataValue::U32(value)) => observe(i64::from(*value))?,
+        Some(MetadataValue::I32(value)) => observe(i64::from(*value))?,
+        Some(MetadataValue::Array(MetadataArray::U32(values))) => {
+            values.iter().copied().map(i64::from).try_for_each(observe)?;
+        }
+        Some(MetadataValue::Array(MetadataArray::I32(values))) => {
+            values.iter().copied().map(i64::from).try_for_each(observe)?;
+        }
+        _ => {}
     }
+    Ok(first)
 }
 
 /// `attention.indexer.top_k + kpool - 1` when the header states a top_k: the
@@ -198,7 +198,11 @@ fn selection_bound(
             ratios_key: prefix("attention.compress_ratios"),
         });
     };
-    Ok(Some(top_k as usize + kpool as usize - 1))
+    let pool = proxima_tensor::spec::KeyPool::new(top_k as usize, kpool as usize)
+        .ok_or(InteropError::InvalidRecurrentConfig {
+            reason: "key pool width must exceed one and divide a positive indexer budget",
+        })?;
+    Ok(Some(pool.dense_limit()))
 }
 
 /// The recurrent projection form `layer` declares: `Some(true)` fused,

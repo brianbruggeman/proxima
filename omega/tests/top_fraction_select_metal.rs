@@ -9,8 +9,11 @@
 use proxima_tensor::spec::{input_leaf, top_fraction_mask};
 use proxima_tensor::{Extent, NodeId, Op, QuantizedBlock};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::decode::HostElement;
+const SCORE_TYPE: DType = DType::FLOAT32;
+const HEAD_SCALE: HostElement = core::f32::consts::FRAC_1_SQRT_2;
 
-const TWELVE_SCORES: [f32; 12] = [0.5, 3.0, 1.5, 3.0, 0.1, 2.5, 0.9, 4.0, 1.1, 2.0, 0.3, 5.0];
+const TWELVE_SCORES: [HostElement; 12] = [0.5, 3.0, 1.5, 3.0, 0.1, 2.5, 0.9, 4.0, 1.1, 2.0, 0.3, 5.0];
 
 struct Fixture {
     program: Vec<Op>,
@@ -21,15 +24,15 @@ fn fixture(with_keep_rows: bool) -> Fixture {
     let mut program = Vec::new();
     let scores = input_leaf(
         &mut program,
-        DType::FLOAT32,
+        SCORE_TYPE,
         vec![Extent::Symbolic(0)],
         "scores",
     );
-    let keep_count = input_leaf(&mut program, DType::FLOAT32, Vec::new(), "keep_count");
+    let keep_count = input_leaf(&mut program, SCORE_TYPE, Vec::new(), "keep_count");
     let keep_rows = with_keep_rows.then(|| {
         input_leaf(
             &mut program,
-            DType::FLOAT32,
+            SCORE_TYPE,
             vec![Extent::Symbolic(0)],
             "keep_rows",
         )
@@ -146,7 +149,7 @@ fn plain_expression_matches_hand_derived_set_below_threshold() {
     assert_eq!(metal, run_cpu_plain(rows, quarter_of_rows(rows), None));
     let keys = omega::pipeline_cache_keys();
     assert!(
-        keys.iter().all(|key| !key.contains("top_fraction_select")),
+        keys.iter().all(|key| !key.contains("top_fraction_select_r255_")),
         "below the threshold only the plain expression may run, got {keys:?}"
     );
 }
@@ -207,4 +210,123 @@ fn selection_kernel_keeps_only_flagged_rows_when_the_count_is_zero() {
             "the selection kernel must be what ran, missing {expected_key} in {keys:?}"
         );
     }
+}
+
+#[test]
+fn pooled_scores_rank_rectified_heads_and_preserve_the_incomplete_tail() {
+    use proxima_tensor::spec::{KeyPool, pooled_key_mask};
+    let pool = KeyPool::new(4, 2).unwrap();
+    let mut program = Vec::new();
+    let raw = input_leaf(
+        &mut program,
+        SCORE_TYPE,
+        vec![Extent::Symbolic(0), Extent::Static(2), Extent::Static(2)],
+        "raw",
+    );
+    let queries = input_leaf(
+        &mut program,
+        SCORE_TYPE,
+        vec![Extent::Static(2), Extent::Static(2)],
+        "queries",
+    );
+    let scale = input_leaf(&mut program, SCORE_TYPE, vec![], "scale");
+    let keep = input_leaf(&mut program, SCORE_TYPE, vec![], "keep");
+    // Identity transform between the two stages isolates pooling and ranking.
+    let means = pool.mean(&mut program, raw).unwrap();
+    let mask = pooled_key_mask(&mut program, means, queries, scale, keep).unwrap();
+    let raw = [
+        6., -9., 4., -7., 2., 1., 2., 1., 1., 5., 1., 1., 3., 0., 3., 0.,
+    ];
+    let queries = [1., 0., 0., 1.];
+    let scale = [HEAD_SCALE];
+    let visible = 9;
+    let keep = [pool.keep(visible) as HostElement];
+    let inputs: [(&str, &[HostElement]); 4] = [
+        ("raw", &raw),
+        ("queries", &queries),
+        ("scale", &scale),
+        ("keep", &keep),
+    ];
+    let symbols = [4];
+    let outputs = [means, mask];
+    let cpu = proxima_tensor::cpu::evaluate_named(&program, &symbols, &inputs, &outputs).unwrap();
+    let named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data)));
+    let plan = omega::plan_named(
+        &program,
+        &symbols,
+        &named,
+        &outputs,
+        NumericPolicy::default(),
+    )
+    .unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for (node, expected) in [
+        (means, &[5., -8., 2., 1., 1., 3., 3., 0.][..]),
+        (mask, &[1., 0., 1., 0.][..]),
+    ] {
+        assert_eq!(cpu.get(node).unwrap().0, expected);
+        assert_eq!(gpu.get(node).unwrap().0, expected);
+    }
+    let selected = gpu.get(mask).unwrap().0;
+    assert!(
+        pool.cells(visible, |id| selected[id] == 1.)
+            .eq([0, 1, 4, 5, 8])
+    );
+    assert!(pool.cells(pool.dense_limit(), |_| unreachable!()).eq(0..5));
+}
+
+#[test]
+fn first_sparse_pool_uses_the_fused_selector() {
+    use proxima_tensor::spec::{KeyPool, pooled_key_mask};
+    let pool = KeyPool::new(2048, 4).unwrap();
+    let visible = pool.dense_limit() + 1;
+    let rows = visible / 4;
+    let mut program = Vec::new();
+    let keys = input_leaf(
+        &mut program,
+        SCORE_TYPE,
+        vec![Extent::Symbolic(0), Extent::Static(2)],
+        "keys",
+    );
+    let queries = input_leaf(
+        &mut program,
+        SCORE_TYPE,
+        vec![Extent::Static(2), Extent::Static(2)],
+        "queries",
+    );
+    let scale = input_leaf(&mut program, SCORE_TYPE, vec![], "scale");
+    let keep = input_leaf(&mut program, SCORE_TYPE, vec![], "keep");
+    let mask = pooled_key_mask(&mut program, keys, queries, scale, keep).unwrap();
+    let mut data = vec![1.; rows * 2];
+    let omitted = rows / 2;
+    data[2 * omitted..2 * omitted + 2].fill(-1.);
+    let budget = [pool.keep(visible) as HostElement];
+    let named = [
+        ("keys", QuantizedBlock::from(data.as_slice())),
+        ("queries", QuantizedBlock::from(&[1., 0., 0., 1.][..])),
+        (
+            "scale",
+            QuantizedBlock::from(&[HEAD_SCALE][..]),
+        ),
+        ("keep", QuantizedBlock::from(budget.as_slice())),
+    ];
+    let plan = omega::plan_named(
+        &program,
+        &[rows as u64],
+        &named,
+        &[mask],
+        NumericPolicy::default(),
+    )
+    .unwrap();
+    let evaluated = omega::execute_plan_named(&plan, &named).unwrap();
+    let selected = evaluated.get(mask).unwrap().0;
+    assert!(
+        pool.cells(visible, |id| selected[id] == 1.)
+            .eq((0..visible).filter(|i| i / 4 != omitted))
+    );
+    assert!(
+        omega::pipeline_cache_keys()
+            .iter()
+            .any(|key| key.contains("top_fraction_select_r513_k0"))
+    );
 }
