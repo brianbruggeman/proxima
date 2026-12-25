@@ -47,11 +47,13 @@ use super::prefix_trie::{PrefixTrie, SubBlock, TrieError};
 use super::prewarm_gate::PendingRequest;
 use super::*;
 
-/// Last complete prefill chunk within the first turn long enough to
-/// contain one. Leave a nonempty tail to produce the next-token logits.
+/// Prefer the end of the history before the newest turn. A lone eligible
+/// terminator still gives a reusable chunk when the prompt repeats.
 fn shared_turn_chunk(ids: &[u32], width: usize, end: impl Fn(u32) -> bool) -> Option<usize> {
-    let skip = width.checked_sub(1)?;
-    let offset = ids.get(skip..)?.iter().position(|&id| end(id))?;
+    let rows = ids.get(width.checked_sub(1)?..)?;
+    let mut ends = rows.iter().enumerate().rev().filter(|&(_, &id)| end(id));
+    let (last, _) = ends.next()?;
+    let offset = ends.next().map_or(last, |(earlier, _)| earlier);
     let boundary = (width + offset).min(ids.len() - 1);
     let rows = boundary - boundary % width;
     (rows > 0).then_some(rows)
@@ -1954,7 +1956,7 @@ impl<'file> LoadedModel<'file> {
                     self.prompt_cache_lookup(&ids, &key, &widths, pending.waited(), serving_config);
                 let entry = found.unwrap_or_else(|| CacheEntry::empty(key));
                 // A recurrent stream cannot lease attention rows alone. Save
-                // its first shareable chunk only on a miss. Splitting inside
+                // the shared history on a miss. Splitting inside
                 // an evaluation changes reduction order and can change IDs.
                 let automatic;
                 let planned;
@@ -3259,6 +3261,8 @@ mod tests {
         assert_eq!(shared_turn_chunk(&ids, 3, |id| id == 0), Some(6));
         assert_eq!(shared_turn_chunk(&ids, 8, |id| id == 0), None);
         assert_eq!(shared_turn_chunk(&ids, 4, |_| false), None);
+        let chat = [1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8, 0];
+        assert_eq!(shared_turn_chunk(&chat, 3, |id| id == 0), Some(9));
         assert_eq!(shared_turn_chunk(&[], 1, |_| true), None);
     }
 

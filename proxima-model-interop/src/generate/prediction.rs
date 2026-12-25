@@ -741,7 +741,9 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
         assert_eq!(ids.len(), completion.tokens_evaluated);
         let width = config.prefill_chunk_positions;
         assert_ne!(width, 0);
-        let turn = (width..=ids.len()).find(|&n| model.vocab.is_eog(ids[n - 1])).expect("complete turn");
+        let mut turns = (width..=ids.len()).filter(|&n| model.vocab.is_eog(ids[n - 1]));
+        let count = turns.clone().count();
+        let turn = turns.nth(count.saturating_sub(2)).expect("complete turn");
         turn.min(ids.len() - 1) / width * width
     } else {
         prefix_len
