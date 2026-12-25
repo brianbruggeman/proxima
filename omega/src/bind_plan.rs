@@ -570,6 +570,7 @@ pub fn bind_and_lower(
 pub mod aliases;
 pub mod lifetimes;
 pub mod node_mask;
+pub mod placement;
 
 #[cfg(all(test, feature = "cuda-driver"))]
 mod tests {
