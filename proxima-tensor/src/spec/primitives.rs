@@ -194,7 +194,7 @@ pub fn elementwise(
 /// Appends one [`ScalarOp::Identity`] [`elementwise`] of `dtype` over `node`, a rank-3
 /// `[new rows, kv heads, head dim]` cache-row producer (`CachedLayerRoots`): the node's f32 value is
 /// computed as before and rounded to `dtype` once, on the store, so a backend places the rows in
-/// a cache stored as `dtype` without a host narrowing pass. Composes [`elementwise`]; the cast
+/// a cache stored as `dtype` without a host narrowing pass. The cast
 /// is its own node because an op computes in its own dtype, and retyping the producer would
 /// round every intermediate.
 pub fn store_rows_as(
@@ -202,7 +202,51 @@ pub fn store_rows_as(
     node: NodeId,
     dtype: DType,
 ) -> Result<NodeId, TensorError> {
-    elementwise(program, dtype, ScalarOp::Identity, &[(node, "sui->sui")])
+    const ROW_AXES: [u16; 3] = [0, 1, 2];
+    let layout = crate::projection(ROW_AXES.len() as u16, &ROW_AXES);
+    Ok(op::append(
+        program,
+        Op::Elementwise {
+            dtype,
+            body: ScalarOp::Identity,
+            operands: alloc::vec![(node, IndexMap::Affine(layout))],
+            name: None,
+        },
+    ))
+}
+
+/// Lower a fixed group of row streams to graph stores before target selection.
+/// Only node handles travel through this pipe. Each selected lane stays linked
+/// to its producer in the same program. Unselected lanes pass through unchanged.
+/// The returned builder and handles can feed the next graph stage.
+pub fn row_store_pipe<'a, const N: usize>(
+    formats: [Option<DType>; N],
+) -> impl proxima_primitives::pipe::Pipe<
+    In = (&'a mut Vec<Op>, [NodeId; N]),
+    Out = (&'a mut Vec<Op>, [NodeId; N]),
+    Err = TensorError,
+> {
+    struct Stores<'a, const N: usize> {
+        formats: [Option<DType>; N],
+        builder: core::marker::PhantomData<&'a mut Vec<Op>>,
+    }
+
+    impl<'a, const N: usize> proxima_primitives::pipe::Pipe for Stores<'a, N> {
+        type In = (&'a mut Vec<Op>, [NodeId; N]);
+        type Out = Self::In;
+        type Err = TensorError;
+
+        async fn call(&self, (program, mut nodes): Self::In) -> Result<Self::Out, Self::Err> {
+            for (node, format) in nodes.iter_mut().zip(self.formats) {
+                if let Some(dtype) = format {
+                    *node = store_rows_as(program, *node, dtype)?;
+                }
+            }
+            Ok((program, nodes))
+        }
+    }
+
+    Stores { formats, builder: core::marker::PhantomData }
 }
 
 /// The dtype the node `node` already produces; the one place an activation-side

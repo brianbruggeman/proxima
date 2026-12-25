@@ -27,8 +27,9 @@
 //! granule-slack tokens (`capacity - retain - step`, 255 for a 513-row window with 512-row steps).
 
 use proxima_core::kv_carry::KvCommand;
-use proxima_numeric::{DType, FormatCodec, NumericError, NumericFormat};
-use proxima_tensor::spec::store_rows_as;
+use proxima_numeric::{FormatCodec, NumericError, NumericFormat};
+use proxima_primitives::driver::block_on;
+use proxima_tensor::spec::row_store_pipe;
 
 use super::*;
 #[cfg(feature = "instrument")]
@@ -529,15 +530,9 @@ pub(super) fn with_direct_kv_rows(
             rewritten.push(roots.clone());
             continue;
         };
-        let mut store = |node: NodeId, dtype: Option<DType>| match dtype {
-            Some(dtype) => store_rows_as(&mut program, node, dtype),
-            None => Ok(node),
-        };
-        rewritten.push(LayerCacheRoots::Attention((
-            store(*even, key_store)?,
-            store(*odd, key_store)?,
-            store(*value, value_store)?,
-        )));
+        let stores = row_store_pipe([key_store, key_store, value_store]);
+        let (_, [even, odd, value]) = block_on(stores.call((&mut program, [*even, *odd, *value])))?;
+        rewritten.push(LayerCacheRoots::Attention((even, odd, value)));
     }
     Ok(Some(DirectKvRows { program, layer_roots: rewritten }))
 }
@@ -2088,6 +2083,7 @@ pub(in crate::generate) mod tests {
 
     #[test]
     fn store_rows_as_half_writes_binary16_bits_at_the_output_row_of_a_half_cache() {
+        use proxima_numeric::DType;
         const NEW_ROWS: usize = 3;
         const HEADS: usize = 2;
         const HEAD_DIM: usize = 4;
@@ -2106,15 +2102,23 @@ pub(in crate::generate) mod tests {
             "rows",
         );
         let produced = proxima_tensor::spec::elementwise(&mut program, DType::FLOAT32, ScalarOp::Negate, &[(rows, "sui->sui")]).expect("a rank-3 f32 producer");
-        let stored = store_rows_as(&mut program, produced, half).expect("a rank-3 root takes the cast");
+        let (_, [stored, forwarded]) = block_on(
+            row_store_pipe([Some(half), None]).call((&mut program, [produced, rows])),
+        ).expect("a rank-3 root takes the cast");
+        assert_eq!(forwarded, rows);
+        // The last node is the host result. Its input must be read from
+        // the placed device buffer in this same submission.
+        let (_, [consumer]) = block_on(
+            row_store_pipe([Some(program[rows.0 as usize].dtype())]).call((&mut program, [stored])),
+        ).expect("a second stage reads the narrowed rows");
         let input = kv_like_rows(NEW_ROWS, ROW_ELEMENTS);
-        let plan = omega::plan(&program, &[], &[QuantizedBlock::Float32(&input)], &[stored], NumericPolicy::default())
+        let plan = omega::plan(&program, &[], &[QuantizedBlock::Float32(&input)], &[stored, consumer], NumericPolicy::default())
             .expect("the cast program plans");
         let row_bytes = ROW_ELEMENTS * 2;
         let cache = allocate_placed_buffer((CACHED_ROWS + NEW_ROWS) * row_bytes).expect("the half cache allocates");
         omega::zero_placed_buffer(&cache, (CACHED_ROWS + NEW_ROWS) * row_bytes).expect("the cache starts zeroed");
 
-        omega::execute_plan_with_placements(
+        let evaluated = omega::execute_plan_with_placements(
             &plan,
             &[QuantizedBlock::Float32(&input)],
             &[],
@@ -2122,12 +2126,16 @@ pub(in crate::generate) mod tests {
             &mut Vec::new(),
         )
         .expect("the cast places its rows in the cache");
+        assert!(evaluated.is_placed(stored));
+        assert!(evaluated.get_typed(stored).is_none());
+        assert!(evaluated.get_typed(produced).is_none(), "no intermediate host output");
 
         let codec = FormatCodec::for_format(&NumericFormat::Float16).expect("binary16 resolves a codec");
         let written = omega::read_placed_buffer(&cache, CACHED_ROWS * row_bytes, &codec, NEW_ROWS * ROW_ELEMENTS)
             .expect("the written rows decode");
         let expected: Vec<u32> = input.iter().map(|value| half::f16::from_f32(-*value).to_f32().to_bits()).collect();
         let actual: Vec<u32> = written.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(evaluated.root(), written.as_slice());
         assert_eq!(actual, expected, "the stored rows are binary16(f32) bit for bit");
         let before = omega::read_placed_buffer(&cache, 0, &codec, CACHED_ROWS * ROW_ELEMENTS).expect("the prefix decodes");
         assert!(before.iter().all(|value| *value == 0.0), "rows before the output row are untouched");
