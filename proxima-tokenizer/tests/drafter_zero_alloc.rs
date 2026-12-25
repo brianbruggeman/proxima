@@ -288,7 +288,7 @@ fn byte_window_streams_without_allocations() {
     use proxima_primitives::{block_on, pipe::Pipe};
     use proxima_tokenizer::{
         Vocab,
-        draft::byte_window::{ByteWindow, WindowError},
+        draft::byte_window::{ByteIndex, ByteWindow, IndexedWindow, WindowError},
     };
     let vocab = Vocab::new(
         ["ab", "c", "!", "a", "bc", "?", "<0xF0>", "<0x90>"]
@@ -327,7 +327,41 @@ fn byte_window_streams_without_allocations() {
     assert_eq!(find(&[2, 0, 0, 0, 3], &[2], &mut scratch[..1]), Ok(Some(0)));
     assert_eq!(find(&[2, 0, 0, 0, 0], &[2], &mut scratch[..1]), Ok(None));
     assert_eq!(find(&[99, 0, 0, 0, 0], &[2], &mut scratch[..1]), Ok(None));
+    let mut index = ByteIndex::<8>::default();
+    let stream = [0, 1, 2, 3, 4, 5, 3, 6, 7, 0, 1, 2, 0, 3, 4, 2, 0, 1, 3, 4];
+    let indexed = |index: &mut ByteIndex<8>, history: &[u32], suffix: &[u32], buf: &mut [u8]| {
+        block_on(
+            IndexedWindow(ByteWindow {
+                vocab: &vocab,
+                history,
+                suffix,
+            })
+            .call((index, buf)),
+        )
+    };
+    // Query tentative branches at every token, including after ring wraps,
+    // a rollback, and a jump over a full window. Compare all candidates.
+    for width in 1..=12 {
+        for end in (0..=stream.len()).chain([3, stream.len()]) {
+            for suffix in [&[][..], &[1], &[4], &[6, 7], &[99]] {
+                let history = &stream[..end];
+                let expected = find(history, suffix, &mut [0; 12][..width]);
+                assert_eq!(
+                    indexed(&mut index, history, suffix, &mut [0; 12][..width]),
+                    expected
+                );
+            }
+        }
+    }
+    let mut index = ByteIndex::<8>::default();
     let before = allocations();
+    for end in 1..=stream.len() {
+        let history = &stream[..end];
+        assert_eq!(
+            indexed(&mut index, history, &[4], &mut scratch),
+            find(history, &[4], &mut scratch)
+        );
+    }
     for i in 0..ITERATIONS {
         let history: &[u32] = if i % 2 == 0 {
             &[0, 1, 2, 3]

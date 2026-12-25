@@ -17,6 +17,8 @@ fn invalid(reason: &'static str) -> InteropError {
 }
 
 const CACHE_PLANES: usize = 4;
+const DRAFT_WINDOWS: usize = 4096;
+type DraftIndex = proxima_tokenizer::draft::byte_window::ByteIndex<DRAFT_WINDOWS>;
 const RESIDUAL_INPUT: &str = "prediction_hidden";
 
 pub(super) struct Head<'file> {
@@ -106,6 +108,7 @@ impl<'file> Head<'file> {
 }
 
 pub(super) struct Session<'m, 'file> {
+    pub(super) index: DraftIndex,
     head: &'m Head<'file>,
     target: &'m BoundWeights<'file>,
     resident: BTreeSet<&'m str>,
@@ -122,6 +125,7 @@ impl<'m, 'file> Session<'m, 'file> {
         let mut resident = head.weights.names();
         resident.extend(head.shared.iter().map(|&slot| target.packed_owned[slot].0.as_str()));
         Self {
+            index: DraftIndex::default(),
             head,
             target,
             resident,
@@ -152,14 +156,14 @@ impl<'m, 'file> Session<'m, 'file> {
 }
 
 pub(super) async fn byte_continuation(
+    index: &mut DraftIndex,
     vocab: &Vocab,
     history: &[u32],
     suffix: &[u32],
     width: usize,
 ) -> Result<Option<u32>, InteropError> {
-    use proxima_tokenizer::draft::byte_window::ByteWindow;
+    use proxima_tokenizer::draft::byte_window::{ByteWindow, IndexedWindow};
     // Bound the search per proposal and keep the query entirely on the stack.
-    const DRAFT_WINDOWS: usize = 4096;
     const MAX_DRAFT_BYTES: usize = 128;
     if width == 0 {
         return Ok(None);
@@ -168,12 +172,12 @@ pub(super) async fn byte_continuation(
     let bytes = scratch
         .get_mut(..width)
         .ok_or_else(|| invalid("byte suffix exceeds configured capacity"))?;
-    ByteWindow::<DRAFT_WINDOWS> {
+    IndexedWindow(ByteWindow {
         vocab,
         history,
         suffix,
-    }
-    .call(bytes)
+    })
+    .call((index, bytes))
     .await
     .map_err(|_| invalid("invalid byte continuation input"))
 }
@@ -369,7 +373,9 @@ fn byte_continuation_checks_tentative_suffix_and_rejects_ambiguity() {
     )
     .expect("fixture vocabulary");
     let search = |history: &[u32], width| {
-        proxima_primitives::driver::block_on(byte_continuation(&vocab, history, &[1], width))
+        proxima_primitives::driver::block_on(byte_continuation(
+            &mut DraftIndex::default(), &vocab, history, &[1], width,
+        ))
     };
     let history = &[0, 1, 2, 0];
     assert_eq!(search(history, 3).expect("unique suffix"), Some(2));
@@ -531,13 +537,18 @@ fn replay_completion(same_cache: bool) {
         },
         ..settings.as_serving_config(&precision)
     };
-    config.speculative.speculative_types =
-        crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
-    config.speculative.mtp_pair = true;
-    // Preserve the historical replay unless the caller configured a suffix.
-    // Zero explicitly selects a second learned pass for the control.
-    if std::env::var_os("PROXIMA_SPECULATIVE_MTP_BYTE_SUFFIX").is_none() {
-        config.speculative.mtp_byte_suffix = 8;
+    // A verifier-off control must generate from the target alone. Never
+    // allow an unchecked draft to become an output token.
+    let speculate = config.speculative_verify_override != Some(false);
+    if speculate {
+        config.speculative.speculative_types =
+            crate::SpeculativeTypeSet::single(crate::SpeculativeType::DraftMtp);
+        config.speculative.mtp_pair = true;
+        if std::env::var_os("PROXIMA_SPECULATIVE_MTP_BYTE_SUFFIX").is_none() {
+            config.speculative.mtp_byte_suffix = 8;
+        }
+    } else {
+        config.speculative = crate::SpeculativeConfig::none();
     }
     let mappings;
     let table_leaf = std::env::var("PROXIMA_TABLE_GRAPH_LEAF").ok();
@@ -665,7 +676,10 @@ fn replay_completion(same_cache: bool) {
         }
         assert_eq!(delivered, completion.tokens.len());
         assert_eq!(ids, completion.tokens);
-        assert!(stats.draft_mtp.drafted > 0);
+        assert_eq!(stats.draft_mtp.drafted > 0, speculate);
+        if !speculate {
+            assert_eq!((stats.verify_steps, stats.drafted_total), (0, 0));
+        }
         eprintln!(
             "VERIFY-PASS: {request} {delivered} streamed IDs matched, wall={} tok/s first={:?} passes={} accepted={}/{} bytes={} byte_accepted={} suffix={}",
             WallRate(delivered, elapsed),

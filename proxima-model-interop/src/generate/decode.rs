@@ -3841,6 +3841,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             speculative_draft.push(first);
                             if pair {
                                 let continuation = prediction::byte_continuation(
+                                    &mut session.index,
                                     &self.vocab,
                                     &token_history,
                                     &speculative_draft,
