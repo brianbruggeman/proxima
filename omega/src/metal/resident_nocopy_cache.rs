@@ -1585,19 +1585,19 @@ pub(super) fn reset_uniform_cache_for_test() {
 pub(super) fn buffer_for(
     device_buffers: &BTreeMap<NodeId, DeviceBuffer>,
     node: NodeId,
-) -> Result<DeviceBuffer, MetalError> {
-    device_buffers.get(&node).cloned().ok_or_else(|| {
+) -> Result<(&MetalBuffer, usize), MetalError> {
+    let (buffer, offset) = device_buffers.get(&node).ok_or_else(|| {
         debug!(
             node = ?node,
-            available = ?device_buffers.keys().collect::<Vec<_>>(),
+            available = ?device_buffers.keys(),
             "metal operand buffer missing at execution time"
         );
         TensorError::NotLowerable {
             node,
             reason: "operand buffer missing at execution time",
         }
-        .into()
-    })
+    })?;
+    Ok((buffer, *offset))
 }
 
 /// `output` is `(buffer, byte_offset)` rather than two separate parameters
@@ -1640,12 +1640,16 @@ pub(super) fn bind_buffers(
     expert_payloads: Option<(&MetalBuffer, usize)>,
     expert_descriptors: Option<&MetalBuffer>,
 ) -> Result<(), MetalError> {
-    let (output_buffer, output_offset) = output;
+    // Bound temporary storage independently of the graph's argument count.
+    // A long signature simply emits more contiguous ranges.
+    const STACK_BYTES: usize = 256;
+    const SLOTS: usize = STACK_BYTES / size_of::<(*const ProtocolObject<dyn MTLBuffer>, usize)>();
+    let mut buffers = [core::ptr::null(); SLOTS];
+    let mut offsets = [0; SLOTS];
     for (index, binding) in bindings.iter().enumerate() {
         let (buffer, offset) = match binding {
             Binding::Input(node) if expert_source_node.is_some_and(|source| source == *node) => {
                 expert_payloads
-                    .map(|(buffer, offset)| (buffer.clone(), offset))
                     .ok_or_else(|| MetalError::CompileFailed {
                         log: "kernel replaces an expert input but no payload buffer was supplied"
                             .to_string(),
@@ -1657,42 +1661,44 @@ pub(super) fn bind_buffers(
                 })?
             }
             Binding::ExpertPayloads(_) => expert_payloads
-                .map(|(buffer, offset)| (buffer.clone(), offset))
                 .ok_or_else(|| MetalError::CompileFailed {
                     log: "kernel binds expert payloads but none were supplied".to_string(),
                 })?,
             Binding::ExpertDescriptors(_) => (
                 expert_descriptors
-                    .cloned()
                     .ok_or_else(|| MetalError::CompileFailed {
                         log: "kernel binds expert descriptors but none were supplied".to_string(),
                     })?,
                 0,
             ),
-            Binding::Output(_) => (output_buffer.clone(), output_offset),
-            Binding::Scratch => {
-                let (buffer, offset) = scratch.ok_or_else(|| MetalError::CompileFailed {
-                    log: "kernel binds a scratch buffer but none was resolved".to_string(),
-                })?;
-                (buffer.clone(), offset)
-            }
-            Binding::Uniforms => (uniforms.clone(), 0),
+            Binding::Output(_) => output,
+            Binding::Scratch => scratch.ok_or_else(|| MetalError::CompileFailed {
+                log: "kernel binds a scratch buffer but none was resolved".to_string(),
+            })?,
+            Binding::Uniforms => (uniforms, 0),
             Binding::Fault => (
-                fault.cloned().ok_or_else(|| MetalError::CompileFailed {
+                fault.ok_or_else(|| MetalError::CompileFailed {
                     log: "kernel binds a fault buffer but none was allocated".to_string(),
                 })?,
                 0,
             ),
         };
-        // SAFETY: `buffer`'s length was sized from the same op this kernel
-        // was emitted from (or, for a placed input/output, the caller
-        // guaranteed `offset + <this binding's own element count> *
-        // dtype.size_bytes()` fits inside it — see
-        // `execute_plan_with_placements`'s own doc), so every byte the
-        // kernel indexes through this binding is in bounds, starting at
-        // `offset` -- 0 for every binding except a tensor
-        // `checkpoint_mapping_offset` or `metal-output-placement` address.
-        unsafe { encoder.setBuffer_offset_atIndex(Some(&buffer), offset, index) };
+        let slot = index % SLOTS;
+        buffers[slot] = Retained::as_ptr(buffer);
+        offsets[slot] = offset;
+        if slot + 1 == SLOTS || index + 1 == bindings.len() {
+            let range = objc2_foundation::NSRange { location: index - slot, length: slot + 1 };
+            // SAFETY: the caller owns the handles through this synchronous
+            // encoding call. Both arrays have the same initialized prefix,
+            // in signature order, with the original validated placement offsets.
+            unsafe {
+                encoder.setBuffers_offsets_withRange(
+                    NonNull::from(&mut buffers[0]),
+                    NonNull::from(&mut offsets[0]),
+                    range,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1835,10 +1841,12 @@ mod pinned_width_tests {
     }
 
     fn probe_pipeline() -> Result<Pipeline, MetalError> {
+        compile_probe("#include <metal_stdlib>\nkernel void width_probe() {}\n")
+    }
+
+    fn compile_probe(source: &str) -> Result<Pipeline, MetalError> {
         let (device, _queue) = device_and_queue()?;
-        let source = NSString::from_str(
-            "#include <metal_stdlib>\nkernel void width_probe() {}\n",
-        );
+        let source = NSString::from_str(source);
         let library = device
             .newLibraryWithSource_options_error(&source, Some(&MTLCompileOptions::new()))
             .map_err(|error| MetalError::CompileFailed {
@@ -1852,6 +1860,47 @@ mod pinned_width_tests {
             .map_err(|error| MetalError::CompileFailed {
                 log: error.localizedDescription().to_string(),
             })
+    }
+
+    #[test]
+    fn contiguous_bindings_preserve_offsets_across_a_batch_boundary() -> Result<(), MetalError> {
+        use super::{Binding, NodeId, bind_buffers, copy_into_new_buffer};
+        use objc2_metal::MTLBuffer;
+        let pipeline = compile_probe(
+            "#include <metal_stdlib>
+             kernel void width_probe(device const uint *a [[buffer(0)]],
+                                     device const uint *b [[buffer(15)]],
+                                     device const uint *c [[buffer(16)]],
+                                     device uint *out [[buffer(17)]]) {
+                 out[0] = a[0] + 10 * b[0] + 100 * c[0];
+             }",
+        )?;
+        let (device, queue) = device_and_queue()?;
+        let words = [1u32, 2, 3];
+        let input = copy_into_new_buffer(&device, words.as_ptr().cast(), size_of_val(&words))?;
+        let zeros = [0u32; 2];
+        let output = copy_into_new_buffer(&device, zeros.as_ptr().cast(), size_of_val(&zeros))?;
+        let command = queue.commandBuffer().ok_or_else(|| unavailable("command buffer"))?;
+        let encoder = command.computeCommandEncoder().ok_or_else(|| unavailable("encoder"))?;
+        encoder.setComputePipelineState(&pipeline);
+        let mut bindings = [Binding::Uniforms; 18];
+        bindings[15] = Binding::Scratch;
+        bindings[16] = Binding::ExpertPayloads(NodeId(0));
+        bindings[17] = Binding::Output(NodeId(1));
+        let stride = size_of::<u32>();
+        bind_buffers(
+            &encoder, &bindings, &Default::default(), (&output, stride),
+            Some((&input, stride)), &input, None, None, Some((&input, 2 * stride)), None,
+        )?;
+        dispatch(&encoder, &pipeline, pinned_grid(1), "width_probe")?;
+        encoder.endEncoding();
+        command.commit();
+        command.waitUntilCompleted();
+        // SAFETY: the shared allocation holds two initialized words and
+        // the sole GPU writer has completed.
+        let actual = unsafe { output.contents().cast::<[u32; 2]>().as_ptr().read() };
+        assert_eq!(actual, [0, 321]);
+        Ok(())
     }
 
     fn pinned_grid(width: u64) -> GridSpec {

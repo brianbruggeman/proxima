@@ -1486,6 +1486,7 @@ pub(super) fn ensure_merged_group_resolved(
     let (_, leader_weight_offset) = buffer_for(device_buffers, leader_operands[0].0)?;
     let (leader_activation_buffer, leader_activation_offset) =
         buffer_for(device_buffers, leader_operands[1].0)?;
+    let leader_activation_id = Retained::as_ptr(leader_activation_buffer);
 
     // A caller that explicitly placed every member's own output (this
     // crate's own synthetic fixtures; ROW 568's own proof this shape is
@@ -1547,7 +1548,7 @@ pub(super) fn ensure_merged_group_resolved(
         // one plan-execution call would violate the one invariant this
         // admission depends on.
         debug_assert!(
-            Retained::as_ptr(&activation_buffer) == Retained::as_ptr(&leader_activation_buffer)
+            Retained::as_ptr(activation_buffer) == leader_activation_id
                 && activation_offset == leader_activation_offset,
             "row 572: two positions admitted on the same activation NodeId must resolve to the \
              same buffer and offset"
