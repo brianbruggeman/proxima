@@ -146,6 +146,7 @@ metal = [
     "cached-attention-streaming",
     "metal-packed-row-nsg2",
     "metal-q4_0-native",
+    "metal-reduction-literal",
     "gated-delta-net-fusion",
     "moe-stacked-experts",
     "metal-attn-split-decode",
@@ -291,7 +292,8 @@ kv-capacity-bucket = [
 ]
 # passthrough to `omega/metal-q4_0-native` so the decode harness can measure that arm.
 metal-q4_0-native = ["omega?/metal-q4_0-native"]
-# passthrough to `omega/metal-reduction-literal` so the gate can measure that arm.
+# Compile support for the serving plan's literal reduction hint. The
+# default plan still reads the reduction length from the runtime uniforms.
 metal-reduction-literal = ["omega?/metal-reduction-literal"]
 memmap2 = ["dep:memmap2"]
 proxima-storage = ["dep:proxima-storage", "proxima-storage/dax"]
