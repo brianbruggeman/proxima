@@ -373,37 +373,63 @@ pub(super) fn reduce_epilogue_source_flags(resolved: &[BoundOp]) -> Vec<bool> {
     flags
 }
 
-/// How many DISTINCT resolved ops read each [`NodeId`] this program can
-/// name, via any of that consumer's own [`BoundOp::all_read_sources`] —
-/// [`reduce_epilogue_fusion`]'s own liveness gate (condition (b): "no OTHER
-/// consumer"), computed over the ALREADY-FUSED op list so a node absorbed
-/// into a `ComposedBody` upstream (never its own [`BoundOp`]) correctly
-/// counts zero rather than needing a separate raw-`Op` walk.
-///
-/// Counts CONSUMING OPERATIONS, not operand occurrences: production SiLU
-/// (`spec.rs`'s `silu` builder) reads its `gate` operand twice within the
-/// SAME consumer — directly, and again inside `exp(-gate)` — and chain
-/// composition preserves both as separate `operands` slots. Naively counting
-/// every slot would see `gate` "referenced" twice and reject condition (b)
-/// even though exactly one consumer reads it. Each `bound`'s own reads are
-/// deduped to their distinct source [`NodeId`]s before folding into the
-/// per-source total, so N reads of the same source by one consumer count as
-/// the one reference that consumer actually is.
-pub(super) fn resolved_reference_counts(resolved: &[BoundOp]) -> BTreeMap<NodeId, u32> {
-    let mut counts = BTreeMap::new();
-    for bound in resolved {
-        let mut sources_read = BTreeSet::new();
-        for (source, _, gather, _) in bound.all_read_sources() {
-            sources_read.insert(*source);
-            if let Some(lookup) = gather {
-                sources_read.insert(lookup.indices);
+/// Keep only what fusion needs. Repeated reads by one consumer (SiLU)
+/// remain exclusive. Gather indices count toward liveness but an index
+/// alone cannot supply a direct narrowing operand.
+#[derive(Clone, Copy, Default)]
+enum Reader<'a> {
+    #[default]
+    Unused,
+    One(&'a BoundOp, bool),
+    Shared,
+}
+
+impl<'a> Reader<'a> {
+    fn record(&mut self, consumer: &'a BoundOp, direct: bool) {
+        *self = match *self {
+            Self::Unused => Self::One(consumer, direct),
+            Self::One(prior, seen) if core::ptr::eq(prior, consumer) => {
+                Self::One(prior, seen || direct)
             }
-        }
-        for source in sources_read {
-            *counts.entry(source).or_insert(0u32) += 1;
+            _ => Self::Shared,
+        };
+    }
+
+    fn sole_direct(self) -> Option<&'a BoundOp> {
+        match self {
+            Self::One(consumer, true) => Some(consumer),
+            _ => None,
         }
     }
-    counts
+}
+
+#[derive(Clone, Copy, Default)]
+struct FoldUse<'a> {
+    producer: Option<&'a BoundOp>,
+    reader: Reader<'a>,
+}
+
+fn fold_uses<'a>(resolved: &'a [BoundOp], outputs: &[NodeId], slots: usize) -> Vec<FoldUse<'a>> {
+    let mut uses = vec![FoldUse::default(); slots];
+    for output in outputs {
+        if let Some(slot) = uses.get_mut(output.0 as usize) {
+            slot.reader = Reader::Shared;
+        }
+    }
+    for bound in resolved {
+        uses[bound.node.0 as usize].producer = Some(bound);
+        for (source, _, gather, _) in bound.all_read_sources() {
+            if let Some(slot) = uses.get_mut(source.0 as usize) {
+                slot.reader.record(bound, true);
+            }
+            if let Some(lookup) = gather
+                && let Some(slot) = uses.get_mut(lookup.indices.0 as usize)
+            {
+                slot.reader.record(bound, false);
+            }
+        }
+    }
+    uses
 }
 
 /// The one reduce-fold operand `consumer` can absorb into its epilogue, if
@@ -504,52 +530,37 @@ pub(super) fn find_epilogue_sources(consumer: &BoundOp, reduce_flags: &[bool]) -
 /// immaterial here — [`compose_reduce_epilogue`] widens correctly either way
 /// from the two [`BoundOp`]s' own recorded extents, never from a name or
 /// shape special-cased in this match.
-pub(super) fn reduce_epilogue_candidates(
-    resolved: &[BoundOp],
+fn reduce_epilogue_candidates<'a>(
+    resolved: &'a [BoundOp],
     outputs: &[NodeId],
     program: &[Op],
     widened: bool,
-) -> Vec<(NodeId, NodeId)> {
+) -> Vec<(&'a BoundOp, &'a BoundOp)> {
     let reduce_flags = reduce_epilogue_source_flags(resolved);
-    let reference_counts = resolved_reference_counts(resolved);
-    let by_node: BTreeMap<NodeId, &BoundOp> =
-        resolved.iter().map(|bound| (bound.node, bound)).collect();
-    let mut sole_readers: BTreeMap<NodeId, &BoundOp> = BTreeMap::new();
-    for bound in resolved {
-        for (source, ..) in bound.all_read_sources() {
-            if reference_counts.get(source).copied() == Some(1) && !outputs.contains(source) {
-                sole_readers.insert(*source, bound);
-            }
-        }
-    }
+    let uses = fold_uses(resolved, outputs, reduce_flags.len());
     let mut candidates = Vec::new();
     for bound in resolved {
-        let sources = if widened {
-            find_epilogue_sources(bound, &reduce_flags)
-        } else {
-            find_epilogue_source(bound, &reduce_flags)
-                .into_iter()
-                .collect()
-        };
-        for source in sources {
-            if reference_counts.get(&source).copied().unwrap_or(0) != 1 {
-                continue; // (b): some OTHER op still reads this fold's output.
-            }
-            if outputs.contains(&source) {
-                continue; // (b): a requested output must still materialize on its own.
-            }
-            let Some(source_bound) = by_node.get(&source).copied() else {
+        let first = (!widened)
+            .then(|| find_epilogue_source(bound, &reduce_flags))
+            .flatten();
+        let others = widened.then(|| find_epilogue_sources(bound, &reduce_flags));
+        for source in first.into_iter().chain(others.into_iter().flatten()) {
+            let slot = &uses[source.0 as usize];
+            let Some(source_bound) = slot.producer else {
                 continue;
             };
+            if slot.reader.sole_direct().is_none() {
+                continue;
+            }
             if !admits_epilogue_dtypes(
                 bound,
                 source_bound,
-                sole_readers.get(&bound.node).copied(),
+                uses[bound.node.0 as usize].reader.sole_direct(),
                 program,
             ) {
                 continue; // a merged op crosses dtypes only at a widened norm's narrow.
             }
-            candidates.push((bound.node, source));
+            candidates.push((bound, source_bound));
         }
     }
     candidates
@@ -687,35 +698,25 @@ fn fuse_epilogues_to_fixpoint(
     wide_sources_only: bool,
 ) -> Result<Vec<BoundOp>, TensorError> {
     for _ in 0..resolved.len() {
-        let mut candidates = reduce_epilogue_candidates(&resolved, outputs, program, widened);
-        if wide_sources_only {
-            let wide: BTreeSet<NodeId> = resolved
-                .iter()
-                .filter(|bound| bound.dtype == DType::FLOAT64)
-                .map(|bound| bound.node)
-                .collect();
-            candidates.retain(|(_, source)| wide.contains(source));
-        }
-        if candidates.is_empty() {
+        let wide = |bound: &BoundOp| bound.dtype == DType::FLOAT64;
+        if wide_sources_only && !resolved.iter().any(wide) {
             return Ok(resolved);
         }
-        let by_node: BTreeMap<NodeId, &BoundOp> =
-            resolved.iter().map(|bound| (bound.node, bound)).collect();
+        let candidates = reduce_epilogue_candidates(&resolved, outputs, program, widened);
         let mut fused_by_consumer: BTreeMap<NodeId, BoundOp> = BTreeMap::new();
         let mut absorbed: BTreeSet<NodeId> = BTreeSet::new();
-        for (consumer, source) in candidates {
+        for (consumer_bound, reduce_bound) in candidates {
+            if wide_sources_only && !wide(reduce_bound) {
+                continue;
+            }
+            let consumer = consumer_bound.node;
+            let source = reduce_bound.node;
             if absorbed.contains(&consumer)
                 || absorbed.contains(&source)
                 || fused_by_consumer.contains_key(&consumer)
             {
                 continue; // already spoken for by another pair this same round.
             }
-            let Some(reduce_bound) = by_node.get(&source).copied() else {
-                continue;
-            };
-            let Some(consumer_bound) = by_node.get(&consumer).copied() else {
-                continue;
-            };
             let BoundOpKind::Reduce {
                 element_body,
                 reduce_op,

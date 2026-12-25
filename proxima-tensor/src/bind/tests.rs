@@ -3984,6 +3984,23 @@ mod reduce_epilogue_fusion_tests {
     }
 
     #[test]
+    fn epilogue_keeps_a_requested_fold_with_one_reader() {
+        let (program, reduced, consumer, ..) = reduce_then_residual_add_program();
+        let shapes = shape::infer(&program, &[]).expect("residual-add program infers");
+        for outputs in [[reduced, consumer], [consumer, reduced]] {
+            let bound = bind(&program, &shapes, &outputs, NumericPolicy::bit_exact())
+                .expect("both results can be requested together");
+            assert!(bound.iter().any(|op| op.node == reduced));
+            assert!(
+                bound
+                    .iter()
+                    .any(|op| op.node == consumer && !has_real_epilogue(&op.kind))
+            );
+            assert_no_dangling_operand_references(&program, &bound);
+        }
+    }
+
+    #[test]
     fn a_required_output_consumer_still_fuses() {
         let (program, reduced, consumer, _x, extra_x_use) = reduce_then_residual_add_program();
         let shapes = shape::infer(&program, &[]).expect("residual-add program infers");
