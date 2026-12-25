@@ -555,9 +555,9 @@ pub struct PromptCacheConfig {
     pub block_tokens: u32,
     /// How many rows behind the newest row a full block's last row must be before the block is sealed. A sealed block is never rewound by an in-flight decode, so this is the deepest rewind a decode may make. `0` seals a block as soon as it is full.
     pub seal_horizon_rows: u32,
-    /// Bits of the bloom filter each entry keeps over its blocks' content, which
+    /// Bit budget of the content filter each entry keeps over its blocks' content, which
     /// says whether a block of a prompt probably appears anywhere in the entry
-    /// once the prefix has stopped matching. One filter costs `bits / 8` bytes.
+    /// once the prefix has stopped matching. The budget rounds up to whole u64 words (at least one). Short entries store sorted fingerprints within that budget.
     pub bloom_bits_per_entry: u32,
     /// Probes per block in that filter.
     pub bloom_hashes: u32,

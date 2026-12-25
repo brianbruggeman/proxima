@@ -41,7 +41,9 @@ use crate::memory_reclaim::{ReclaimSettings, RegionLedger, Released, monotonic_n
 
 use proxima_telemetry::{debug, error, warn};
 
-use super::block_bloom::{BlockBloom, content_hashes};
+#[cfg(test)]
+use super::block_bloom::content_hashes;
+use super::block_bloom::{BlockFilter, block_hashes};
 use super::chunk_shift::MovedRun;
 use super::prefix_trie::{PrefixTrie, SubBlock, TrieError};
 use super::prewarm_gate::PendingRequest;
@@ -579,8 +581,8 @@ pub(super) struct CacheEntry {
     /// before any entry a request produced.
     pub(super) branch_base: Option<usize>,
     /// Which content blocks the stored ids hold, set when the cache stores
-    /// the entry ([`PromptCache::bloom_candidates`]).
-    pub(super) bloom: Option<BlockBloom>,
+    /// the entry (`PromptCache::visit_candidates`).
+    pub(super) bloom: Option<BlockFilter>,
     /// Chunks the lookup lifted out of the stored rows before it rewound them,
     /// in prompt order; the request writes each at its position as its prefill
     /// reaches it ([`CacheEntry::apply_moved`]).
@@ -662,7 +664,7 @@ impl CacheEntry {
                 .iter()
                 .map(RingCheckpoint::byte_len)
                 .sum::<usize>()
-            + self.bloom.as_ref().map_or(0, BlockBloom::byte_len)
+            + self.bloom.as_ref().map_or(0, BlockFilter::byte_len)
     }
 
     /// The state to hand a decode loop as its seed, `None` while nothing is
@@ -768,7 +770,8 @@ pub(super) struct PromptCache {
     clock: fn() -> Duration,
 }
 
-/// What the per-entry bloom filters say about a prompt whose prefix stopped
+#[cfg(test)]
+/// What the per-entry content filters say about a prompt whose prefix stopped
 /// matching: how many entries probably hold a block of its later content, and
 /// at which of the prompt's blocks.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -777,6 +780,58 @@ pub(super) struct BloomCandidates {
     pub(super) entries: usize,
     /// `(entry stamp, prompt block index)` for every probable block.
     pub(super) blocks: Vec<(u64, usize)>,
+}
+
+/// Fan out one borrowed outcome. The first sink publishes it and releases
+/// the cache guard before the recorder can run.
+fn publish_lookup(
+    report: &CacheReport,
+    publish: impl FnOnce(&CacheReport),
+    counts: Option<(usize, usize)>,
+) {
+    use core::ops::ControlFlow;
+    use proxima_primitives::pipe::{DrainFanOut, DrainSink};
+
+    enum Sink<F> {
+        Publish(Option<F>),
+        Log(Option<(usize, usize)>),
+    }
+
+    impl<F: FnOnce(&CacheReport)> DrainSink for Sink<F> {
+        type Item = CacheReport;
+
+        fn accept(&mut self, report: &CacheReport) -> ControlFlow<()> {
+            match self {
+                Self::Publish(slot) => {
+                    if let Some(publish) = slot.take() {
+                        publish(report);
+                    }
+                }
+                Self::Log(Some((entries, blocks))) => log_lookup(report, *entries, *blocks),
+                Self::Log(None) => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    DrainFanOut::new([Sink::Publish(Some(publish)), Sink::Log(counts)]).push_best_effort(report);
+}
+
+fn log_lookup(report: &CacheReport, entries: usize, blocks: usize) {
+    debug!(
+        cache_lcp = report.lcp as u64,
+        cache_reused_tokens = report.reused_tokens as u64,
+        cache_shifted_tokens = report.shifted_tokens as u64,
+        cache_prefilled_tokens = report.prefilled_tokens as u64,
+        cache_path = report.path.as_str(),
+        cache_miss_reason = report.miss.map_or("none", MissReason::as_str),
+        prewarm_hit_tokens = report.prewarm_hit_tokens as u64,
+        follow_up_hit_tokens = report.follow_up_hit_tokens as u64,
+        prewarm_wait_ns = u64::try_from(report.prewarm_wait.as_nanos()).unwrap_or(u64::MAX),
+        bloom_candidate_entries = entries as u64,
+        bloom_candidate_blocks = blocks as u64,
+        "prompt cache lookup"
+    );
 }
 
 impl PromptCache {
@@ -1258,36 +1313,64 @@ impl PromptCache {
     /// that probably hold a block of its content that starts at or past token
     /// `from_token` (the end of the prefix already reused), and which of its
     /// blocks. A filter can say yes wrongly,
-    /// never no wrongly ([`BlockBloom`]).
+    /// never no wrongly ([`BlockFilter`]).
+    #[cfg(test)]
     pub(super) fn bloom_candidates(
         &self,
         prompt_ids: &[u32],
         key: &CacheKey,
         from_token: usize,
     ) -> BloomCandidates {
+        let mut blocks = Vec::new();
+        let (entries, _) = self.visit_candidates(prompt_ids, key, from_token, |stamp, index| {
+            blocks.push((stamp, index));
+        });
+        BloomCandidates { entries, blocks }
+    }
+
+    fn lookup_counts(&self, ids: &[u32], key: &CacheKey, reused: usize) -> Option<(usize, usize)> {
+        use proxima_telemetry::emit::{CallsiteGate, Coord, global};
+        use proxima_telemetry::level::Level;
+
+        static GATE: CallsiteGate = CallsiteGate::new();
+        GATE.is_enabled(global::current_generation(), || {
+            global::decide(module_path!(), Coord::from(Level::DEBUG))
+        })
+        .then(|| self.visit_candidates(ids, key, reused, |_, _| {}))
+    }
+
+    fn visit_candidates(
+        &self,
+        prompt_ids: &[u32],
+        key: &CacheKey,
+        from_token: usize,
+        mut visit: impl FnMut(u64, usize),
+    ) -> (usize, usize) {
         let block = self.index.block_tokens();
-        let from_block = from_token.div_ceil(block);
-        let hashes = content_hashes(prompt_ids, block);
-        let blocks: Vec<(u64, usize)> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.key == *key)
-            .filter_map(|(stamp, entry)| entry.bloom.as_ref().map(|bloom| (*stamp, bloom)))
-            .flat_map(|(stamp, bloom)| {
-                hashes
-                    .iter()
-                    .enumerate()
-                    .skip(from_block)
-                    .filter(|(_, hash)| bloom.maybe_contains(**hash))
-                    .map(move |(block_index, _)| (stamp, block_index))
-            })
-            .collect();
-        let mut stamps: Vec<u64> = blocks.iter().map(|(stamp, _)| *stamp).collect();
-        stamps.dedup();
-        BloomCandidates {
-            entries: stamps.len(),
-            blocks,
+        let first = from_token.div_ceil(block);
+        let suffix = prompt_ids
+            .get(first.saturating_mul(block)..)
+            .unwrap_or_default();
+        if suffix.len() < block {
+            return (0, 0);
         }
+        let mut entries = 0;
+        let mut blocks = 0;
+        for (&stamp, entry) in &self.entries {
+            if entry.key != *key {
+                continue;
+            }
+            let Some(filter) = &entry.bloom else { continue };
+            let before = blocks;
+            for (offset, hash) in block_hashes(suffix, block).enumerate() {
+                if filter.maybe_contains(hash) {
+                    visit(stamp, first + offset);
+                    blocks += 1;
+                }
+            }
+            entries += usize::from(blocks != before);
+        }
+        (entries, blocks)
     }
 
     /// Whole blocks of `prompt_ids` that some entry shares from the start.
@@ -1342,7 +1425,7 @@ impl PromptCache {
         self.bloom_hashes = config.bloom_hashes;
         let (bits, hashes) = (self.bloom_bits, self.bloom_hashes);
         for entry in self.entries.values_mut() {
-            entry.bloom = Some(BlockBloom::of(&entry.state.ids, block, bits, hashes));
+            entry.bloom = Some(BlockFilter::of(&entry.state.ids, block, bits, hashes));
         }
         self.rebuild_index(block, entry_capacity);
     }
@@ -1358,7 +1441,7 @@ impl PromptCache {
     ) -> Option<usize> {
         self.reconfigure(config);
         let budget = usize::try_from(config.byte_budget).unwrap_or(usize::MAX);
-        entry.bloom = Some(BlockBloom::of(
+        entry.bloom = Some(BlockFilter::of(
             &entry.state.ids,
             self.index.block_tokens(),
             self.bloom_bits,
@@ -1516,27 +1599,16 @@ impl<'file> LoadedModel<'file> {
         );
         report = relabel_after_tier(report, &restored);
         report.prewarm_wait = waited;
-        cache.last_report = Some(report);
-        let bloom = cache.bloom_candidates(prompt_ids, key, report.reused_tokens);
-        drop(cache);
+        let counts = cache.lookup_counts(prompt_ids, key, report.reused_tokens);
+        let publish = move |outcome: &CacheReport| {
+            cache.last_report = Some(*outcome);
+            drop(cache);
+        };
+        publish_lookup(&report, publish, counts);
         if let Some(taken) = entry.as_mut() {
             taken.prewarmed = None;
             taken.branch_base = None;
         }
-        debug!(
-            cache_lcp = report.lcp as u64,
-            cache_reused_tokens = report.reused_tokens as u64,
-            cache_shifted_tokens = report.shifted_tokens as u64,
-            cache_prefilled_tokens = report.prefilled_tokens as u64,
-            cache_path = report.path.as_str(),
-            cache_miss_reason = report.miss.map_or("none", MissReason::as_str),
-            prewarm_hit_tokens = report.prewarm_hit_tokens as u64,
-            follow_up_hit_tokens = report.follow_up_hit_tokens as u64,
-            prewarm_wait_ns = u64::try_from(report.prewarm_wait.as_nanos()).unwrap_or(u64::MAX),
-            bloom_candidate_entries = bloom.entries as u64,
-            bloom_candidate_blocks = bloom.blocks.len() as u64,
-            "prompt cache lookup"
-        );
         (entry, report)
     }
 
@@ -2934,9 +3006,10 @@ mod tests {
 
     #[test]
     fn the_byte_budget_evicts_older_entries_to_fit_a_newer_one() {
-        let bloom_bytes = u64::from(PromptCacheConfig::standard().bloom_bits_per_entry / 8);
+        let bloom_bytes = size_of::<u64>() as u64;
         let config = PromptCacheConfig {
             byte_budget: 24 + bloom_bytes,
+            block_tokens: 4,
             ..enabled_config()
         };
         let mut cache = PromptCache::new();
@@ -3824,7 +3897,7 @@ mod tests {
         let block = standard.block_tokens as usize;
         let held: Vec<u32> = (0..128 * block).map(|_| rng.u32(0..262_144)).collect();
         let absent: Vec<u32> = (0..10_000 * block).map(|_| rng.u32(0..262_144)).collect();
-        let bloom = BlockBloom::of(
+        let bloom = BlockFilter::of(
             &held,
             block,
             standard.bloom_bits_per_entry,
@@ -3869,7 +3942,15 @@ mod tests {
 
         assert_eq!(candidates.entries, 1);
         let blocks: Vec<usize> = candidates.blocks.iter().map(|(_, block)| *block).collect();
-        assert!(blocks.starts_with(&[1, 2, 3, 4]), "{blocks:?}");
+        assert_eq!(blocks, [1, 2, 3, 4]);
+        assert_eq!(
+            cache.visit_candidates(&squashed, &base_key(), 5, |_, _| {}),
+            (1, 3)
+        );
+        assert_eq!(
+            cache.visit_candidates(&squashed, &base_key(), usize::MAX, |_, _| {}),
+            (0, 0)
+        );
     }
 
     fn float_other_than(format: &NumericFormat) -> NumericFormat {
@@ -4088,6 +4169,22 @@ mod tests {
 
         assert!(taken.is_none());
         assert_eq!(report.miss, Some(MissReason::ConfigMismatch));
+    }
+
+    #[test]
+    fn lookup_fanout_publishes_once_with_or_without_diagnostics() {
+        for counts in [None, Some((1, 3))] {
+            let report = tier_hit_report();
+            let mut received = None;
+            publish_lookup(
+                &report,
+                |value| {
+                    assert!(received.replace(*value).is_none());
+                },
+                counts,
+            );
+            assert_eq!(received, Some(report));
+        }
     }
 
     fn tier_hit_report() -> CacheReport {

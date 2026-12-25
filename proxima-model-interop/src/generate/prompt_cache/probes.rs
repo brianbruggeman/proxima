@@ -184,7 +184,7 @@ pub fn lookup_cost(shared_header: usize) -> Vec<LookupCostRow> {
         let bloom_bytes: usize = cache
             .entries
             .values()
-            .map(|entry| entry.bloom.as_ref().map_or(0, BlockBloom::byte_len))
+            .map(|entry| entry.bloom.as_ref().map_or(0, BlockFilter::byte_len))
             .sum();
         let take_hit = timed_take(&mut cache, &extends);
         let take_miss = timed_take(&mut cache, &unrelated);

@@ -1,11 +1,11 @@
-//! A bloom filter per cached entry over its blocks hashed on content alone
+//! A bounded content index per cached entry over its blocks hashed on content alone
 //! (`proxima-tensor/specs/prefix-cache-reuse/SPEC.md`).
 //!
 //! It answers "does this entry probably hold a block with this content
 //! anywhere", the question a prompt whose history was squashed asks after its
 //! prefix stopped matching; the prefix itself is found by
 //! [`super::prefix_trie::PrefixTrie`], which is exact and position-bound.
-//! [`PromptCache::bloom_candidates`](super::PromptCache) reports the answer;
+//! `PromptCache::visit_candidates` reports the answer;
 //! moving the rows (the spec) is not built.
 //!
 //! Hashing is `xxh3` (the workspace's `xxhash-rust`) over the block's token
@@ -15,19 +15,80 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const CONTENT_SEED: u64 = 0;
 
-fn block_hash(scratch: &mut Vec<u8>, block: &[u32], seed: u64) -> u64 {
-    scratch.clear();
-    scratch.extend(block.iter().flat_map(|token| token.to_le_bytes()));
-    xxh3_64_with_seed(scratch, seed)
+/// Hash whole blocks lazily. Standard blocks fit on the stack. A larger
+/// configured block reuses one buffer, regardless of prompt length.
+pub(super) fn block_hashes(
+    ids: &[u32],
+    block_tokens: usize,
+) -> impl ExactSizeIterator<Item = u64> + '_ {
+    const INLINE_BYTES: usize =
+        crate::PromptCacheConfig::standard().block_tokens as usize * size_of::<u32>();
+    let mut local = [0u8; INLINE_BYTES];
+    let mut spill = Vec::new();
+    ids.chunks_exact(block_tokens).map(move |block| {
+        let len = size_of_val(block);
+        let bytes = if len <= local.len() {
+            &mut local[..len]
+        } else {
+            spill.resize(len, 0);
+            &mut spill[..]
+        };
+        for (dst, token) in bytes.chunks_exact_mut(size_of::<u32>()).zip(block) {
+            dst.copy_from_slice(&token.to_le_bytes());
+        }
+        xxh3_64_with_seed(bytes, CONTENT_SEED)
+    })
 }
 
-/// The content-only hash of every whole block of `ids`; the last partial
-/// block has none.
+#[cfg(test)]
 pub(super) fn content_hashes(ids: &[u32], block_tokens: usize) -> Vec<u64> {
-    let mut scratch = Vec::with_capacity(block_tokens * size_of::<u32>());
-    ids.chunks_exact(block_tokens)
-        .map(|block| block_hash(&mut scratch, block, CONTENT_SEED))
-        .collect()
+    block_hashes(ids, block_tokens).collect()
+}
+
+/// A fingerprint hit is still only a candidate. It proves neither token
+/// equality nor that the cached positions are reusable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BlockFilter {
+    Fingerprints(Vec<u64>),
+    Bloom(BlockBloom),
+}
+
+fn word_budget(bits: u32) -> usize {
+    (bits as usize).div_ceil(u64::BITS as usize).max(1)
+}
+
+impl BlockFilter {
+    pub(super) fn of(ids: &[u32], block_tokens: usize, bits: u32, hashes: u32) -> Self {
+        if ids.len() < block_tokens {
+            return Self::Fingerprints(Vec::new());
+        }
+        let blocks = block_hashes(ids, block_tokens);
+        if blocks.len() <= word_budget(bits) {
+            let mut keys = Vec::with_capacity(blocks.len());
+            keys.extend(blocks);
+            keys.sort_unstable();
+            keys.dedup();
+            Self::Fingerprints(keys)
+        } else {
+            let mut bloom = BlockBloom::new(bits, hashes);
+            blocks.for_each(|hash| bloom.insert(hash));
+            Self::Bloom(bloom)
+        }
+    }
+
+    pub(super) fn maybe_contains(&self, hash: u64) -> bool {
+        match self {
+            Self::Fingerprints(keys) => keys.binary_search(&hash).is_ok(),
+            Self::Bloom(bloom) => bloom.maybe_contains(hash),
+        }
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            Self::Fingerprints(keys) => keys.capacity() * size_of::<u64>(),
+            Self::Bloom(bloom) => bloom.byte_len(),
+        }
+    }
 }
 
 /// A fixed-size bloom filter over 64-bit hashes (which are already uniform, so
@@ -39,18 +100,9 @@ pub(super) struct BlockBloom {
 }
 
 impl BlockBloom {
-    /// The filter over the whole-block content hashes of `ids`.
-    pub(super) fn of(ids: &[u32], block_tokens: usize, bits: u32, hashes: u32) -> Self {
-        let mut bloom = Self::new(bits, hashes);
-        content_hashes(ids, block_tokens)
-            .into_iter()
-            .for_each(|hash| bloom.insert(hash));
-        bloom
-    }
-
     pub(super) fn new(bits: u32, hashes: u32) -> Self {
         Self {
-            words: vec![0; (bits as usize).div_ceil(64).max(1)],
+            words: vec![0; word_budget(bits)],
             hashes: hashes.max(1),
         }
     }
@@ -114,5 +166,32 @@ mod tests {
 
         assert_eq!(hashes.len(), 10);
         assert!(hashes.iter().all(|hash| bloom.maybe_contains(*hash)));
+    }
+
+    #[test]
+    fn bounded_filter_switches_only_after_the_last_word() {
+        let ids = [1, 2, 1, 2, 3, 4];
+        let bits = u64::BITS * 2;
+        for end in 0..=ids.len() {
+            let filter = BlockFilter::of(&ids[..end], 2, bits, 4);
+            assert_eq!(filter.byte_len(), (end / 2).min(2) * size_of::<u64>());
+            assert_eq!(matches!(filter, BlockFilter::Bloom(_)), end == ids.len());
+            assert!(block_hashes(&ids[..end], 2).all(|key| filter.maybe_contains(key)));
+            if let BlockFilter::Fingerprints(keys) = filter {
+                assert_eq!(keys.len(), usize::from(end >= 2));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_and_oversize_hashes_match_little_endian_token_bytes() {
+        let standard = crate::PromptCacheConfig::standard().block_tokens as usize;
+        for width in [standard, standard + 1] {
+            let ids: Vec<u32> = (0..(width * 2 + 1) as u32).collect();
+            for (block, key) in ids.chunks_exact(width).zip(block_hashes(&ids, width)) {
+                let bytes: Vec<u8> = block.iter().flat_map(|token| token.to_le_bytes()).collect();
+                assert_eq!(key, xxh3_64_with_seed(&bytes, CONTENT_SEED));
+            }
+        }
     }
 }
