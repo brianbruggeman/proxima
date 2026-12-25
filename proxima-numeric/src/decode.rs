@@ -935,7 +935,7 @@ mod tests {
             decoded += 1;
         }
         assert_eq!(decoded, NumericFormat::every().count());
-        assert_eq!(decoded, 38, "pinned: 36 wire-tagged formats and 2 untagged");
+        assert_eq!(decoded, 39, "pinned: 36 wire-tagged formats and 3 untagged");
     }
 
     #[test]

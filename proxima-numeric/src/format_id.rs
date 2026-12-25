@@ -7,8 +7,8 @@ use crate::format::NumericFormat;
 /// only needs to hold, hash, order or compare a format in a `const` context holds this instead
 /// and calls [`Self::format`] when it needs the layout. Index order is the table order: the
 /// wire-tagged formats of [`NumericFormat::ALL`] first, so `id.index() == format.tag()` for every
-/// one of them, then [`NumericFormat::UNTAGGED`], then the scalar twins of the `DType` constants
-/// that are in neither table. Appending to the later tables never shifts an existing index.
+/// one of them. The original two untagged formats and scalar twins retain their positions.
+/// Additional untagged layouts follow the scalar twins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FormatId(u16);
 
@@ -16,6 +16,10 @@ const _: () = assert!(core::mem::size_of::<FormatId>() == 2);
 
 const TAGGED: usize = NumericFormat::ALL.len();
 const UNTAGGED: usize = NumericFormat::UNTAGGED.len();
+// Float32 and Bool preceded the scalar twins in the original table.
+const ORIGINAL_UNTAGGED: usize = 2;
+const SCALAR_START: usize = TAGGED + ORIGINAL_UNTAGGED;
+const SCALAR_END: usize = SCALAR_START + SCALAR_TWINS.len();
 
 /// `DType` constants whose `NumericFormat` twin has neither a wire tag nor an untagged row.
 const SCALAR_TWINS: [NumericFormat; 13] = [
@@ -60,10 +64,11 @@ impl FormatId {
         let index = self.0 as usize;
         if index < TAGGED {
             NumericFormat::ALL[index]
-        } else if index < TAGGED + UNTAGGED {
-            NumericFormat::UNTAGGED[index - TAGGED].0
+        } else if index >= SCALAR_START && index < SCALAR_END {
+            SCALAR_TWINS[index - SCALAR_START]
         } else {
-            SCALAR_TWINS[index - TAGGED - UNTAGGED]
+            let skipped = if index < SCALAR_START { 0 } else { SCALAR_TWINS.len() };
+            NumericFormat::UNTAGGED[index - TAGGED - skipped].0
         }
     }
 
@@ -91,13 +96,16 @@ impl NumericFormat {
                 Self::UNTAGGED
                     .iter()
                     .position(|(named, _)| named == self)
-                    .map(|found| TAGGED + found)
+                    .map(|found| {
+                        let skipped = if found < ORIGINAL_UNTAGGED { 0 } else { SCALAR_TWINS.len() };
+                        TAGGED + found + skipped
+                    })
             })
             .or_else(|| {
                 SCALAR_TWINS
                     .iter()
                     .position(|named| named == self)
-                    .map(|found| TAGGED + UNTAGGED + found)
+                    .map(|found| SCALAR_START + found)
             })?;
         u16::try_from(position).ok().map(FormatId)
     }
@@ -180,8 +188,8 @@ mod tests {
             assert!(!seen.contains(&format), "position {index} repeats a format");
             seen.push(format);
         }
-        assert_eq!(FormatId::COUNT, 51, "pinned: 36 tagged, 2 untagged, 13 scalar twins");
-        assert_eq!(FormatId::from_index(51), None);
+        assert_eq!(FormatId::COUNT, 52, "pinned: 36 tagged, 3 untagged, 13 scalar twins");
+        assert_eq!(FormatId::from_index(52), None);
     }
 
     #[test]
@@ -195,6 +203,9 @@ mod tests {
         assert_eq!(NumericFormat::Float32.id().map(FormatId::index), Some(36));
         assert_eq!(NumericFormat::Bool.id().map(FormatId::index), Some(37));
         assert_eq!(NumericFormat::Int8.id().map(FormatId::index), Some(38));
+        for (index, twin) in SCALAR_TWINS.iter().enumerate() {
+            assert_eq!(twin.id().map(FormatId::index), Some(38 + index as u16));
+        }
     }
 
     #[test]

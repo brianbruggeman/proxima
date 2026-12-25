@@ -485,13 +485,18 @@ impl BlockLayout {
         1,
         None,
     );
-    pub const PQ2_0: Self = linear(
-        128,
-        34,
-        coded(FloatLayout::UINT2, run(2, 16, 128), None, 1),
-        1,
-        None,
-    );
+    const fn two_bit_run(elements: u16) -> Self {
+        let mut layout = Self::Q2_0;
+        let plane = layout.element.low;
+        let bits = plane.base_bits + elements as u32 * plane.bits as u32;
+        layout.elements = elements;
+        layout.block_bytes = bits.div_ceil(u8::BITS) as u16;
+        layout.element.low = run(plane.bits, plane.base_bits, elements);
+        layout
+    }
+    /// A short two-bit run for a 32-element plane with an independent scale.
+    pub const SHORT_TWO_BIT: Self = Self::two_bit_run(32);
+    pub const PQ2_0: Self = Self::two_bit_run(128);
     pub const TQ2_0: Self = Self {
         elements: 256,
         block_bytes: 66,
@@ -1152,6 +1157,7 @@ macro_rules! named_block_table {
                 (Q8_K, "q8_k"),
                 (Q1_0, "q1_0"),
                 (Q2_0, "q2_0"),
+                (SHORT_TWO_BIT, "short_two_bit"),
                 (PQ2_0, "pq2_0"),
                 (TQ2_0, "tq2_0"),
                 (MXFP4, "mxfp4"),

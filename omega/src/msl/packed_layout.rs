@@ -201,7 +201,7 @@ mod tests {
         let expected: BTreeSet<&str> = [
             "Q8K", "Iq1S", "Iq1M", "Iq2Xxs", "Iq2Xs", "Iq2S", "Iq3Xxs", "Iq3S", "Iq4Xs", "Tq10",
             "Tq20", "Mxfp4", "Nvfp4", "Q1_0", "Q2_0", "Pq2_0", "Ptq1_0", "BFloat8", "Bf8E5M2",
-            "Bf4E2M1", "Fp6E3M2", "Q8_1Grouped", "Float32", "Bool",
+            "Bf4E2M1", "Fp6E3M2", "Q8_1Grouped", "Float32", "Bool", "ShortTwoBit",
         ]
         .into_iter()
         .collect();

@@ -1492,10 +1492,18 @@ fn card_19_simd_topology_plans_match_cpu_and_keep_axes_fixed() {
 
 #[test]
 fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
-    use proxima_numeric::NumericFormat;
+    use proxima_numeric::{LevelFormat, NumericFormat, block_layout::BlockLayout};
     let policy = production_numeric_policy();
-    for rows in [3, 8] {
-        let geometry = Geometry { kv_heads: 2, query_heads: 4, ..Geometry::TWO_QUERY_GROUPS };
+    for (rows, key, value, geometry) in [3, 8].into_iter().flat_map(|rows| {
+        let wide = Geometry { kv_heads: 2, query_heads: 4, ..Geometry::TWO_QUERY_GROUPS };
+        let narrow = Geometry { sliding_head_dim: 64, global_head_dim: 64, ..wide };
+        [
+            (rows, BlockLayout::Q2_0, BlockLayout::Q4_0, wide),
+            (rows, BlockLayout::SHORT_TWO_BIT, BlockLayout::FP6_E3M2, narrow),
+        ]
+    }) {
+        let key = NumericFormat::Levels(LevelFormat::ladder_of(&key));
+        let value = NumericFormat::Block(value);
         let mut fixture = fixture_with(rows, 31, geometry);
         let root = bound_attention(&fixture, policy)
             .iter()
@@ -1508,11 +1516,7 @@ fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
             if !name.starts_with("kv_cache.") {
                 continue;
             }
-            let format = if name.ends_with(".v") {
-                NumericFormat::Block(proxima_numeric::block_layout::BlockLayout::Q4_0)
-            } else {
-                NumericFormat::Levels(proxima_numeric::LevelFormat::ladder_of(&proxima_numeric::block_layout::BlockLayout::Q2_0))
-            };
+            let format = if name.ends_with(".v") { value } else { key };
             let mut values = Vec::new();
             input.decode_all(&mut values).unwrap();
             let encoded = PackedRows::from_values(&format, &values).unwrap();
@@ -1546,7 +1550,7 @@ fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
         }
         // Keep values intact so an implementation ignoring K cannot pass.
         for (_, bytes) in &mut packed {
-            if bytes.format() == &NumericFormat::Levels(proxima_numeric::LevelFormat::ladder_of(&proxima_numeric::block_layout::BlockLayout::Q2_0)) {
+            if bytes.format() == &key {
                 let len = bytes.elements();
                 bytes.clear();
                 bytes.grow_zeroed(len).unwrap();

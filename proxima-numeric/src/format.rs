@@ -609,8 +609,11 @@ impl NumericFormat {
     /// Named formats that carry no wire tag, with their `Debug` spelling. Lives beside
     /// [`Self::ALL`] and [`Self::DEBUG_NAMES`] so [`Self::debug_name`] resolves every named
     /// constant, tagged or not, in one place.
-    pub const UNTAGGED: [(Self, &'static str); 2] =
-        [(Self::Float32, "Float32"), (Self::Bool, "Bool")];
+    pub const UNTAGGED: [(Self, &'static str); 3] = [
+        (Self::Float32, "Float32"),
+        (Self::Bool, "Bool"),
+        (Self::ShortTwoBit, "ShortTwoBit"),
+    ];
 
     /// Every named format, wire-tagged first then untagged.
     pub fn every() -> impl Iterator<Item = Self> {
@@ -704,6 +707,7 @@ impl NumericFormat {
             .or_else(|| match self {
                 Self::Scalar(layout) => layout.name(),
                 Self::Levels(_) if *self == Self::Bool => Some(Self::BOOL_NAME),
+                Self::Levels(_) if *self == Self::ShortTwoBit => Some(Self::SHORT_TWO_BIT_NAME),
                 Self::Block(_) | Self::Levels(_) => None,
             })
     }
@@ -728,6 +732,9 @@ impl NumericFormat {
     /// [`Self::name`] over every format that has one.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
+        if name == Self::SHORT_TWO_BIT_NAME {
+            return Some(Self::ShortTwoBit);
+        }
         if name == Self::BOOL_NAME {
             return Some(Self::Bool);
         }
@@ -882,6 +889,9 @@ impl NumericFormat {
     pub const Q1_0: Self = Self::Levels(LevelFormat::ladder_of(&BlockLayout::Q1_0));
     /// q2_0: 64 two-bit levels over {-1, 0, +1, +2}.
     pub const Q2_0: Self = Self::Levels(LevelFormat::ladder_of(&BlockLayout::Q2_0));
+    const SHORT_TWO_BIT_NAME: &'static str = "short_two_bit";
+    /// Thirty-two two-bit levels per scale. Cache layout only, with no wire tag.
+    pub const ShortTwoBit: Self = Self::Levels(LevelFormat::ladder_of(&BlockLayout::SHORT_TWO_BIT));
     pub const Pq2_0: Self = Self::Levels(LevelFormat::ladder_of(&BlockLayout::PQ2_0));
     pub const Ptq1_0: Self = Self::Levels(LevelFormat::ladder_of(&BlockLayout::PTQ1_0));
     /// tq1_0: 256 ternary trits packed base-3, 54 bytes per super-block.

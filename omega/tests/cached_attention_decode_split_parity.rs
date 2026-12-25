@@ -857,12 +857,17 @@ fn cached_attention_decode_split_reads_a_q8_0_k_cache_through_the_same_rendered_
 /// block K cell holds.
 #[test]
 fn cached_attention_decode_split_reads_a_block_v_cache_as_the_host_codec_decodes_it() {
+    use proxima_numeric::{LevelFormat, block_layout::BlockLayout};
     let mut cells = 0_usize;
     for (key_format, value_format) in [
         (NumericFormat::Q8_0, NumericFormat::Q8_0),
         (NumericFormat::Q4_0, NumericFormat::Q4_0),
         (NumericFormat::Q8_0, NumericFormat::Q4_0),
         (NumericFormat::Q4_0, NumericFormat::Q8_0),
+        (
+            NumericFormat::Levels(LevelFormat::ladder_of(&BlockLayout::SHORT_TWO_BIT)),
+            NumericFormat::Block(BlockLayout::FP6_E3M2),
+        ),
     ] {
         for head_dim in HEAD_DIMS {
             for cached_len in CACHED_LENGTHS {
@@ -881,7 +886,7 @@ fn cached_attention_decode_split_reads_a_block_v_cache_as_the_host_codec_decodes
             }
         }
     }
-    assert_eq!(cells, 48, "4 pairings x 3 head dims x 4 cached lengths");
+    assert_eq!(cells, 60, "5 pairings x 3 head dims x 4 cached lengths");
 }
 
 /// The float-coded scaled blocks as the K cache, the V cache, and both: a shared exponent over 32
