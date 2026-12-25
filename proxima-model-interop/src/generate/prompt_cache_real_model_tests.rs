@@ -5,7 +5,6 @@ use std::fs::File;
 
 use memmap2::Mmap;
 use proxima_gguf::parse_complete;
-use proxima_numeric::NumericFormat;
 
 use super::prefix_resume_long_prompt_tests::{chat_prompt, corpus_document, greedy_config};
 use super::prompt_cache::longest_common_prefix;
@@ -631,8 +630,8 @@ fn a_request_rejected_by_the_serving_config_leaves_the_stored_entry_for_the_next
             ..cached_config(SpeculativeConfig::none())
         };
         let rejected = ServingConfig {
-            kv_cache_key_quant: NumericFormat::Q8_0,
-            kv_cache_value_quant: NumericFormat::Q8_0,
+            // This entry point serves exactly one sequence. Q8 KV is supported.
+            parallel_sequences: 2,
             ..valid
         };
         let mut prompt_ids = encode_opening(model, "The quick brown fox jumps over the lazy dog. ");
@@ -648,7 +647,7 @@ fn a_request_rejected_by_the_serving_config_leaves_the_stored_entry_for_the_next
         assert!(stored_bytes > 0, "the first request must store an entry");
         assert!(
             matches!(refusal, Err(InteropError::UnsupportedServingConfig(_))),
-            "Q8 KV must be rejected, got {refusal:?}"
+            "multiple sequences must be rejected, got {refusal:?}"
         );
         assert_ne!(
             second.report.path,

@@ -41,8 +41,6 @@ use crate::memory_reclaim::{ReclaimSettings, RegionLedger, Released, monotonic_n
 
 use proxima_telemetry::{debug, error, warn};
 
-#[cfg(test)]
-use super::block_bloom::content_hashes;
 use super::block_bloom::{BlockFilter, block_hashes};
 use super::chunk_shift::MovedRun;
 use super::prefix_trie::{PrefixTrie, SubBlock, TrieError};
@@ -2206,6 +2204,7 @@ mod tests {
 
     use super::probes::*;
     use super::*;
+    use super::super::block_bloom::content_hashes;
     use crate::generate::chunk_shift::ChunkRun;
     use crate::serving::{ContextLength, GdnPrefillBackend};
 
