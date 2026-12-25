@@ -508,6 +508,7 @@ impl ColdSlot {
             "prompt cache entry moved to its cold tier"
         );
         entry.state.layer_caches = Vec::new();
+        entry.prediction = None;
         entry.checkpoints = Vec::new();
         entry.moved = Vec::new();
         entry.prewarmed = None;
@@ -560,6 +561,7 @@ impl ColdRead {
 /// One cached conversation: the state, the checkpoints that let it rewind
 /// past its ring's slack, and where the rings were last restored to.
 pub(super) struct CacheEntry {
+    prediction: Option<prediction::Prefix>,
     pub(super) state: PrefixState,
     /// What `state` was built under; only a request with an equal key may
     /// resume it.
@@ -589,6 +591,7 @@ pub(super) struct CacheEntry {
 impl CacheEntry {
     pub(super) const fn new(state: PrefixState, key: CacheKey) -> Self {
         Self {
+            prediction: None,
             state,
             key,
             checkpoints: Vec::new(),
@@ -653,6 +656,7 @@ impl CacheEntry {
 
     pub(super) fn byte_len(&self) -> usize {
         self.state.byte_len()
+            + self.prediction.as_ref().map_or(0, prediction::Prefix::bytes)
             + self
                 .checkpoints
                 .iter()
@@ -703,6 +707,9 @@ impl CacheEntry {
         } else {
             CachePath::Rewind
         };
+        if resume_len != self.state.cached_len {
+            self.prediction = None;
+        }
         match self.state.rewind_to(resume_len, self.restored_at, widths) {
             Ok(()) => {
                 self.checkpoints
@@ -1357,6 +1364,10 @@ impl PromptCache {
             self.bloom_bits,
             self.bloom_hashes,
         ));
+        // Optional proposal state must never displace an otherwise admissible target.
+        if entry.prediction.is_some() && entry.byte_len() > budget {
+            entry.prediction = None;
+        }
         let state = &entry.state;
         if state.cached_len == 0 || state.layer_caches.is_empty() || entry.byte_len() > budget {
             return None;
@@ -1678,7 +1689,8 @@ impl<'file> LoadedModel<'file> {
             let held = entry.state.cached_len;
             if position > held {
                 let seed = entry.take_state();
-                let (_, _, _, advanced) = self.run_decode_loop_from_ids(
+                entry.prediction = None;
+                let (_, _, _, advanced) = self.run_with_prediction_prefix(
                     ids[held..position].to_vec(),
                     1,
                     serving_config,
@@ -1691,6 +1703,7 @@ impl<'file> LoadedModel<'file> {
                     true,
                     None,
                     forced_draft_width,
+                    (position == ids.len()).then_some(prediction::Replay::Prepare(&mut entry.prediction)),
                 )?;
                 entry.state = advanced;
                 entry
@@ -1884,7 +1897,7 @@ impl<'file> LoadedModel<'file> {
             }
         };
         let (generated_ids, text, stopped_by_eos, final_state) = self
-            .run_decode_loop_from_ids(
+            .run_with_prediction_prefix(
                 ids[resumed_at..].to_vec(),
                 max_tokens,
                 serving_config,
@@ -1897,6 +1910,7 @@ impl<'file> LoadedModel<'file> {
                 true,
                 speculative_stats,
                 forced_draft_width,
+                entry.prediction.take().map(prediction::Replay::Resume),
             )
             .inspect_err(log_entry_dropped)?;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]

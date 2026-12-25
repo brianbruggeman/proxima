@@ -4,6 +4,21 @@ use super::*;
 
 type Edge = (&'static str, NodeId, usize);
 
+impl<const N: usize> SegmentRows<proxima_numeric::decode::HostElement, N> {
+    /// A host snapshot belongs to this request. Upload it once when the
+    /// segment acquires placed buffers, then release its host storage.
+    pub(super) fn restore_host_prefix(&mut self) -> Result<(), InteropError> {
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        for ((_, buffer, _), rows) in self.buffers.iter().zip(&mut self.host) {
+            if !rows.is_empty() {
+                omega::try_write_placed_buffer_host(buffer, 0, rows)?;
+                *rows = Vec::new();
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct SegmentRows<T, const N: usize> {
     pub(super) host: [Vec<T>; N],
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]

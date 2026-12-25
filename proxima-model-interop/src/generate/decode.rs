@@ -1936,6 +1936,7 @@ impl<'file> LoadedModel<'file> {
                 None,
                 None,
                 &mut evaluator,
+                None,
             )
             .await?;
         Ok((generated_ids, text, stopped_by_eos))
@@ -3022,6 +3023,30 @@ impl<'file> LoadedModel<'file> {
         speculative_stats: Option<&mut SpeculativeDecodeStats>,
         forced_draft_width: Option<u16>,
     ) -> Result<(Vec<u32>, String, bool, PrefixState), InteropError> {
+        self.run_with_prediction_prefix(
+            ids, max_tokens, serving_config, runtime, token_override, logits_sink,
+            node_values_sink, on_token, seed, force_two_range, speculative_stats,
+            forced_draft_width, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_with_prediction_prefix(
+        &self,
+        ids: Vec<u32>,
+        max_tokens: usize,
+        serving_config: &ServingConfig,
+        runtime: &mut BackendRuntime,
+        token_override: Option<&[u32]>,
+        logits_sink: &mut LogitsSink,
+        node_values_sink: &mut NodeValuesSink,
+        on_token: &mut dyn FnMut(TokenEvent<'_>) -> ControlFlow<(), ()>,
+        seed: Option<PrefixState>,
+        force_two_range: bool,
+        speculative_stats: Option<&mut SpeculativeDecodeStats>,
+        forced_draft_width: Option<u16>,
+        replay: Option<prediction::Replay<'_>>,
+    ) -> Result<(Vec<u32>, String, bool, PrefixState), InteropError> {
         let _pinned = self.pin_evaluation();
         let mut token_producer = SyncDecodeTokenProducer { callback: on_token };
         let outcome = self.with_draft_model(serving_config, |model_proposer| {
@@ -3040,6 +3065,7 @@ impl<'file> LoadedModel<'file> {
                 forced_draft_width,
                 model_proposer,
                 &mut SyncDecodeStepEvaluator,
+                replay,
             ))
         });
         #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -3086,6 +3112,7 @@ impl<'file> LoadedModel<'file> {
         forced_draft_width: Option<u16>,
         mut model_proposer: Option<&mut ModelProposer<'_>>,
         evaluator: &mut Evaluator,
+        replay: Option<prediction::Replay<'_>>,
     ) -> Result<(Vec<u32>, String, bool, PrefixState), InteropError> {
         let expert_protocol = self.has_experts && evaluator.runs_expert_protocol();
         let mut local_speculative_stats = SpeculativeDecodeStats::default();
@@ -3612,6 +3639,16 @@ impl<'file> LoadedModel<'file> {
         } else {
             None
         };
+        let prepare_prefix = match replay {
+            Some(prediction::Replay::Resume(seed)) => {
+                if let Some(session) = prediction.as_mut() {
+                    session.resume(seed, seed_cached_len, serving_config.speculative.mtp_prefill_rows);
+                }
+                None
+            }
+            Some(prediction::Replay::Prepare(slot)) => Some(slot),
+            None => None,
+        };
         let speculative_enabled = (!drafter_set.is_empty()
             || model_proposer.is_some()
             || forced_draft_width.is_some()
@@ -3901,7 +3938,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 bucket: serving_config.kv_bucket_tokens,
                                 factors: rope_freq_factors(&self.weights),
                             };
-                            let first = proposal.call((session, runtime)).await?;
+                            let missing = || InteropError::InvalidRecurrentConfig {
+                                reason: "missing prediction token",
+                            };
+                            let first = proposal.call((session, runtime)).await?.ok_or_else(missing)?;
                             speculative_draft.push(first);
                             if pair {
                                 let continuation = prediction::byte_continuation(
@@ -3918,7 +3958,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     id
                                 } else {
                                     proposal.pass = prediction::Pass::Last(first);
-                                    proposal.call((session, runtime)).await?
+                                    proposal.call((session, runtime)).await?.ok_or_else(missing)?
                                 };
                                 speculative_draft.push(second);
                             }
@@ -7160,6 +7200,22 @@ not read this cache format; only the single-row decode kernel reads it from the 
             "recurrent state pcie bytes after device carry flush"
         );
         let cached_len = settled_len - undelivered;
+        if let Some(slot) = prepare_prefix
+            && let Some(mut session) = prediction
+            && cached_len == initial_history_len
+            && cached_len.saturating_sub(session.origin) > 1
+        {
+            prediction::Proposal {
+                pass: prediction::Pass::Prepare,
+                session: core::marker::PhantomData,
+                positions: &position_plan,
+                history: &token_history[..cached_len],
+                capacity: cached_len - session.origin,
+                bucket: serving_config.kv_bucket_tokens,
+                factors: rope_freq_factors(&self.weights),
+            }.call((&mut session, runtime)).await?;
+            *slot = Some(session.into_prefix());
+        }
         if undelivered > 0 {
             for (widths, state) in layer_row_widths.iter().zip(&mut layer_caches) {
                 match (widths, state) {

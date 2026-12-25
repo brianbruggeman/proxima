@@ -125,6 +125,48 @@ fn replay_keeps_only_new_prompt_rows_and_always_includes_the_last() {
     }
 }
 
+/// A prefill of N tokens can form N-1 shifted pairs. The final target
+/// residual pairs with the first new token on a cache hit.
+pub(super) struct Prefix {
+    origin: usize,
+    committed: usize,
+    last: Vec<HostElement>,
+    planes: [Vec<HostElement>; CACHE_PLANES],
+}
+
+impl Prefix {
+    pub(super) fn bytes(&self) -> usize {
+        let elements = self.planes.iter().map(Vec::capacity).sum::<usize>() + self.last.capacity();
+        elements * size_of::<HostElement>()
+    }
+
+    fn covers(&self, end: usize, width: usize, limit: usize) -> bool {
+        self.origin.checked_add(self.committed).and_then(|n| n.checked_add(1)) == Some(end)
+            && self.last.len() == width
+            && (limit == 0 || self.committed < limit)
+    }
+}
+
+#[test]
+fn shifted_prefix_requires_the_exact_boundary_and_replay_budget() {
+    let prefix = Prefix {
+        origin: 5, committed: 3, last: vec![0.; 2],
+        planes: core::array::from_fn(|_| vec![0.; 3]),
+    };
+    assert!(prefix.covers(9, 2, 0));
+    assert!(prefix.covers(9, 2, 4));
+    assert!(!prefix.covers(9, 2, 3));
+    assert!(!prefix.covers(9, 1, 0));
+    assert!(!prefix.covers(8, 2, 0));
+    assert!(!prefix.covers(10, 2, 0));
+    assert!(prefix.bytes() >= (3 * CACHE_PLANES + 2) * size_of::<HostElement>());
+}
+
+pub(super) enum Replay<'a> {
+    Prepare(&'a mut Option<Prefix>),
+    Resume(Prefix),
+}
+
 pub(super) struct Session<'m, 'file> {
     pub(super) index: DraftIndex,
     head: &'m Head<'file>,
@@ -160,6 +202,26 @@ impl<'m, 'file> Session<'m, 'file> {
 
     pub(super) fn discard_tentative(&mut self) {
         self.hidden.clear();
+    }
+
+    pub(super) fn resume(&mut self, seed: Prefix, end: usize, limit: usize) {
+        if self.origin == end && seed.covers(end, self.head.width, limit) {
+            #[cfg(test)]
+            eprintln!("prediction prefix restored={} origin={} bytes={}", seed.committed, seed.origin, seed.bytes());
+            self.origin = seed.origin;
+            self.committed = seed.committed;
+            self.hidden = seed.last;
+            self.kv.host = seed.planes;
+        }
+    }
+
+    pub(super) fn into_prefix(self) -> Prefix {
+        Prefix {
+            origin: self.origin,
+            committed: self.committed,
+            last: self.hidden,
+            planes: self.kv.host,
+        }
     }
 
     // A rejected verification tail can be overwritten. Never append it to KV.
@@ -221,6 +283,7 @@ pub(super) struct Proposal<'a, 'm, 'file> {
 /// Only rows backed by target residuals may advance the prediction cache.
 #[derive(Clone, Copy)]
 pub(super) enum Pass {
+    Prepare,
     Single,
     First,
     Last(u32),
@@ -228,10 +291,10 @@ pub(super) enum Pass {
 
 impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
     type In = (&'a mut Session<'m, 'file>, &'a mut BackendRuntime);
-    type Out = u32;
+    type Out = Option<u32>;
     type Err = InteropError;
 
-    async fn call(&self, (session, runtime): Self::In) -> Result<u32, InteropError> {
+    async fn call(&self, (session, runtime): Self::In) -> Result<Self::Out, InteropError> {
         let head = session.head;
         let start = session.committed;
         // History and rotary positions are absolute. Cache bindings and
@@ -274,6 +337,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
         let committed = [token, finite, a, b, c, v];
         let chained = [token, finite, a, b, c, v, residual];
         let outputs: &[NodeId] = match self.pass {
+            Pass::Prepare => &[a, b, c, v],
             Pass::Single => &committed,
             Pass::First => &chained,
             Pass::Last(_) => &picks,
@@ -300,10 +364,19 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             extent,
             outputs,
             resident: &session.resident,
-            link: (!matches!(self.pass, Pass::Single))
+            link: matches!(self.pass, Pass::First | Pass::Last(_))
                 .then_some((head.residual_input, residual, head.width)),
         };
-        let host_planes = session.kv.prepare(runtime, &call, self.capacity, self.bucket)?;
+        let preparing = matches!(self.pass, Pass::Prepare);
+        let host_planes = if preparing {
+            CACHE_PLANES
+        } else {
+            let count = session.kv.prepare(runtime, &call, self.capacity, self.bucket)?;
+            if count == 0 {
+                session.kv.restore_host_prefix()?;
+            }
+            count
+        };
         let hidden = if host_planes == 0 && call.link.is_some() && matches!(self.pass, Pass::Last(_)) {
             None
         } else {
@@ -311,7 +384,7 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
                 .ok_or_else(|| invalid("missing shifted residual"))?;
             Some((RESIDUAL_INPUT, QuantizedBlock::from(rows)))
         };
-        let eval = {
+        let mut eval = {
             let host = &mut session.kv.host[..host_planes];
             for ((_, _, width), data) in call.edges.iter().zip(host.iter_mut()) {
                 data.resize(call.extent * width, 0.);
@@ -337,13 +410,30 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             session.bindings = super::decode::recycle_bindings(named);
             result?
         };
+        if preparing {
+            // The prefix owns these results outright. Move the exact output
+            // planes instead of copying into padded attention input buffers.
+            for ((_, root, width), data) in call.edges.iter().zip(&mut session.kv.host) {
+                *data = eval.take_host(*root)
+                    .ok_or(InteropError::MissingEvaluatedNode { node: *root })?;
+                if data.len() != n * width {
+                    return Err(invalid("prediction prefix row width"));
+                }
+            }
+            if session.hidden.len() != (n + 1) * head.width {
+                return Err(invalid("missing final prediction row"));
+            }
+            session.hidden = session.hidden.split_off(n * head.width);
+            session.committed = n;
+            return Ok(None);
+        }
         let read = |node| {
             eval.get(node)
                 .map(|(data, _)| data)
                 .ok_or(InteropError::MissingEvaluatedNode { node })
         };
-        let proposal = device_token(&eval, token, finite, head.vocab)
-            .ok_or_else(|| invalid("invalid prediction logits"))?;
+        let proposal = Some(device_token(&eval, token, finite, head.vocab)
+            .ok_or_else(|| invalid("invalid prediction logits"))?);
         session.hidden.clear();
         if matches!(self.pass, Pass::Last(_)) {
             return Ok(proposal);
