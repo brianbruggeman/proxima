@@ -31,6 +31,8 @@ pub enum KvCarryError<Key: Debug> {
         kept: u64,
         appended: u64,
     },
+    #[error("kv carry: input {input:?} cannot append {appended} rows after {cached} cached rows")]
+    RowCountOverflow { input: Key, cached: u64, appended: u64 },
     #[error("kv carry: step began at {cached_rows} cached rows but input {input:?} holds {valid_rows}")]
     RowsDesynchronized {
         input: Key,
@@ -122,6 +124,34 @@ impl<Key: Ord + Copy + Debug> Default for KvCarry<Key> {
 }
 
 impl<Key: Ord + Copy + Debug> KvCarry<Key> {
+    /// Stream the acceptance commands for an already appended rectangular batch.
+    /// The caller owns the lanes and supplies distinct inputs in execution order.
+    /// A fully accepted batch does not visit any inputs.
+    ///
+    /// # Errors
+    /// Reject invalid row counts before emitting any command.
+    pub fn accept_uniform(
+        inputs: impl Iterator<Item = Key>,
+        cached: u64,
+        appended: u64,
+        kept: u64,
+    ) -> Result<impl Iterator<Item = KvCommand<Key>>, KvCarryError<Key>> {
+        let mut inputs = inputs;
+        if (kept > appended || cached.checked_add(appended).is_none())
+            && let Some(input) = inputs.next()
+        {
+            if kept > appended {
+                return Err(KvCarryError::KeptBeyondAppended { input, kept, appended });
+            }
+            return Err(KvCarryError::RowCountOverflow { input, cached, appended });
+        }
+        let rollback = (kept < appended).then_some(inputs);
+        Ok(rollback.into_iter().flatten().map(move |input| KvCommand::Truncate {
+            input,
+            to_rows: cached + kept,
+        }))
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -573,7 +603,27 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(settled, expected_settled);
+        let streamed = KvCarry::accept_uniform(core::iter::once(INPUT), cached_rows, new_rows, kept)
+            .expect("uniform acceptance");
+        assert!(streamed.eq(settled));
         assert_eq!(carry.valid_rows(&INPUT), Some(cached_rows + kept));
+    }
+
+    #[test]
+    fn uniform_acceptance_only_visits_lanes_on_rollback() {
+        let untouched = core::iter::from_fn(|| -> Option<u32> { panic!("visited a settled lane") });
+        assert_eq!(KvCarry::accept_uniform(untouched, 5, 3, 3).unwrap().next(), None);
+        let lanes = [1, 3, 8];
+        let commands = KvCarry::accept_uniform(lanes.into_iter(), 5, 3, 1).unwrap();
+        assert!(commands.eq(lanes.map(|input| KvCommand::Truncate { input, to_rows: 6 })));
+        assert!(matches!(
+            KvCarry::accept_uniform(lanes.into_iter(), 5, 3, 4),
+            Err(KvCarryError::KeptBeyondAppended { input: 1, kept: 4, appended: 3 })
+        ));
+        assert!(matches!(
+            KvCarry::accept_uniform(lanes.into_iter(), u64::MAX, 2, 1),
+            Err(KvCarryError::RowCountOverflow { input: 1, .. })
+        ));
     }
 
     #[proxima::test]

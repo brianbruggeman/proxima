@@ -6,9 +6,7 @@ use std::borrow::Cow;
 use std::thread;
 
 use proxima_core::accept_rule::AcceptRule;
-use proxima_core::kv_carry::{
-    Appended, Extent, KvCarry, KvCarryError, KvCommand, KvEvent, RowPair,
-};
+use proxima_core::kv_carry::{KvCarry, KvCommand};
 use proxima_core::{ServingFsmError, ServingState};
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use proxima_numeric::{NumericFormat, PackedRows};
@@ -3104,6 +3102,9 @@ impl<'file> LoadedModel<'file> {
         // reads this parameter otherwise, and would warn on it as unused.
         let _ = force_two_range;
         let seed_cached_len = seed.as_ref().map_or(0, PrefixState::len);
+        // Validate the complete prompt before allocating caches or dispatching
+        // the first chunk. Generated rows are still checked as they arrive.
+        apply_serving_config(serving_config, seed_cached_len + ids.len())?;
         // Reuse the owned prefix buffer for history and eventual handoff.
         let mut seed = seed;
         // The repetition-penalty filter's own window: prompt tokens included,
@@ -3476,7 +3477,7 @@ impl<'file> LoadedModel<'file> {
 
         let prompt_token_count = ids.len();
         let mut serving: Option<ServingState<u32, usize>> =
-            Some(ServingState::start(ids.clone(), seed_cached_len));
+            Some(ServingState::start(ids, seed_cached_len));
         let vocab_size = self.architecture.vocab as usize;
         // Reused across every step ([`sliding_rope_inputs`]'s
         // output) -- cleared, never reallocated from scratch, at the top of
@@ -3595,7 +3596,7 @@ impl<'file> LoadedModel<'file> {
         let unsupported_placement = false;
         // The target retains the full prefix. Only the proposal head starts
         // a fresh KV segment at the first newly evaluated residual.
-        let mut prediction = if prediction::requested(serving_config) && !ids.is_empty() {
+        let mut prediction = if prediction::requested(serving_config) && prompt_token_count != 0 {
             let head = self
                 .prediction
                 .as_ref()
@@ -3604,7 +3605,7 @@ impl<'file> LoadedModel<'file> {
                 })?;
             let origin = prediction::replay_origin(
                 seed_cached_len,
-                ids.len(),
+                prompt_token_count,
                 serving_config.speculative.mtp_prefill_rows,
             );
             Some(prediction::Session::new(head, &self.weights, origin))
@@ -3678,7 +3679,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // the widest evaluation of the call, a prefill batch included: the first evaluation
         // places its K and V rows straight into the device buffers instead of reading them back
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let device_kv_step_rows = device_step_rows(serving_config, draft_limit, ids.len());
+        let device_kv_step_rows = device_step_rows(serving_config, draft_limit, prompt_token_count);
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let device_kv_early_adopt = self.device_kv_early_adopt(serving_config);
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -6548,28 +6549,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // `qkv_mixed` rows and the state its program kept after
                         // the last of them.
                         if let Some(verify) = recurrent_verify {
-                            let keep_positions = cached_len_before_step + emitted.len();
-                            // State commitment follows callback delivery below.
-                            for (layer, widths) in layer_row_widths.iter().enumerate() {
-                                match (widths, &mut layer_caches[layer], &active_layer_roots[layer])
-                                {
-                                    (
-                                        LayerPadRowWidths::DenseAttention {
-                                            even_odd_row,
-                                            pass_row,
-                                            v_row,
-                                        },
-                                        LayerCacheState::DenseAttention(cache),
-                                        _,
-                                    ) => {
-                                        cache.k_first.truncate(keep_positions * even_odd_row)?;
-                                        cache.k_second.truncate(keep_positions * even_odd_row)?;
-                                        cache.k_pass.truncate(keep_positions * pass_row)?;
-                                        cache.v.truncate(keep_positions * v_row)?;
-                                    }
-                                    _ => {}
-                                }
-                            }
                             // KV store casts only rewrite attention roots.
                             pending_verify =
                                 Some((evaluated, verify.layer_roots.as_slice(), new_count));
@@ -6582,53 +6561,59 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         if kv_on_device {
                             runtime.accept_kv_rows(emitted.len() as u64)?;
                         }
-                        let host_layers: Vec<usize> = layer_row_widths
-                            .iter()
-                            .enumerate()
-                            .filter(|(layer, widths)| {
-                                matches!(widths, LayerPadRowWidths::Attention { .. })
-                                    && !device_resident_view.get(*layer).copied().unwrap_or(false)
-                            })
-                            .map(|(layer, _)| layer)
-                            .collect();
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                         if let Some(device) = device_kv.as_ref() {
-                            let resident: Vec<usize> = device_resident_view
+                            let resident = device_resident_view
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, resident)| **resident)
-                                .map(|(layer, _)| layer)
-                                .collect();
-                            let commands = host_kv_truncations(
-                                &resident,
+                                .filter_map(|(layer, &live)| live.then_some(layer));
+                            for command in KvCarry::accept_uniform(
+                                resident,
                                 cached_len_before_step as u64,
                                 new_count as u64,
                                 emitted.len() as u64,
-                            )?;
-                            for command in &commands {
-                                device.apply(command)?;
+                            )? {
+                                device.apply(&command)?;
                             }
                         }
-                        let truncations = host_kv_truncations(
-                            &host_layers,
+                        let host_layers = layer_row_widths.iter().enumerate().filter_map(
+                            |(layer, widths)| match widths {
+                                LayerPadRowWidths::Attention { .. }
+                                    if !device_resident_view.get(layer).copied().unwrap_or(false) =>
+                                {
+                                    Some(layer)
+                                }
+                                LayerPadRowWidths::DenseAttention { .. } if recurrent_verify.is_some() => {
+                                    Some(layer)
+                                }
+                                _ => None,
+                            },
+                        );
+                        for command in KvCarry::accept_uniform(
+                            host_layers,
                             cached_len_before_step as u64,
                             new_count as u64,
                             emitted.len() as u64,
-                        )?;
-                        for command in truncations {
-                            if let KvCommand::Truncate {
-                                input: layer,
-                                to_rows,
-                            } = command
-                                && let (
-                                    LayerPadRowWidths::Attention {
-                                        even_odd_row,
-                                        v_row,
-                                    },
+                        )? {
+                            let KvCommand::Truncate { input: layer, to_rows } = command else {
+                                continue;
+                            };
+                            let rows = to_rows as usize;
+                            match (&layer_row_widths[layer], &mut layer_caches[layer]) {
+                                (
+                                    LayerPadRowWidths::Attention { even_odd_row, v_row },
                                     LayerCacheState::Attention(cache),
-                                ) = (&layer_row_widths[layer], &mut layer_caches[layer])
-                            {
-                                cache.try_truncate(to_rows as usize, *even_odd_row, *v_row)?;
+                                ) => cache.try_truncate(rows, *even_odd_row, *v_row)?,
+                                (
+                                    LayerPadRowWidths::DenseAttention { even_odd_row, pass_row, v_row },
+                                    LayerCacheState::DenseAttention(cache),
+                                ) => {
+                                    cache.k_first.truncate(rows * even_odd_row)?;
+                                    cache.k_second.truncate(rows * even_odd_row)?;
+                                    cache.k_pass.truncate(rows * pass_row)?;
+                                    cache.v.truncate(rows * v_row)?;
+                                }
+                                _ => {}
                             }
                         }
                         // The verify batch evaluated one row past the last
@@ -8556,48 +8541,6 @@ fn kv_carry_leaves(
         .collect()
 }
 
-fn host_kv_truncations(
-    layers: &[usize],
-    cached_rows: u64,
-    appended_rows: u64,
-    kept_rows: u64,
-) -> Result<Vec<KvCommand<usize>>, KvCarryError<usize>> {
-    let mut carry = KvCarry::new();
-    let pairs = layers
-        .iter()
-        .map(|layer| RowPair {
-            input: *layer,
-            output: *layer,
-            row_width: 1,
-        })
-        .collect();
-    carry.step(KvEvent::Select { pairs })?;
-    for layer in layers {
-        carry.step(KvEvent::Resident {
-            input: *layer,
-            valid_rows: cached_rows,
-            capacity_elements: u64::MAX,
-        })?;
-    }
-    let extents = layers
-        .iter()
-        .map(|layer| Extent {
-            input: *layer,
-            cached_rows: Some(cached_rows),
-            extent_elements: 0,
-        })
-        .collect();
-    carry.step(KvEvent::StepBegan { extents })?;
-    let appended = layers
-        .iter()
-        .map(|layer| Appended {
-            input: *layer,
-            new_rows: appended_rows,
-        })
-        .collect();
-    carry.step(KvEvent::RowsAppended { appended })?;
-    carry.step(KvEvent::Accepted { kept: kept_rows })
-}
 
 fn kv_leaves_share_inputs(carried: &[KvCarryLeaf], next: &[KvCarryLeaf]) -> bool {
     carried.len() == next.len()
