@@ -732,6 +732,39 @@ mod tests {
         assert_eq!(ran, 1, "cases run");
     }
 
+    #[test]
+    fn checkpoint_only_keeps_rows_without_emitting_a_token() {
+        with_dense_model(|model| {
+            let config = stopping_config();
+            let prompt = prompt_of(16);
+            let mut runtime = model.backend_runtime(&config);
+            runtime.prefix_retention = PrefixRetention::Keep;
+            let mut serving = proxima_primitives::driver::block_on(model.serving.lock());
+            let _active = serving.activate();
+            runtime.resume_active();
+            let (ids, text, eos, prefix) = model.run_with_prediction_prefix(
+                prompt.clone(),
+                1,
+                &config,
+                &mut runtime,
+                None,
+                &mut crate::generate::LogitsSink::Discard,
+                &mut crate::generate::NodeValuesSink::Discard,
+                &mut |_| panic!("intermediate checkpoint emitted a token"),
+                None,
+                true,
+                None,
+                None,
+                Some(crate::generate::prediction::Replay::Checkpoint),
+            ).expect("checkpoint prefill");
+            runtime.park_active();
+            assert!(ids.is_empty() && text.is_empty() && !eos);
+            assert_eq!(prefix.cached_len, prompt.len());
+            assert_eq!(prefix.ids, prompt);
+            assert!(!prefix.layer_caches.is_empty());
+        });
+    }
+
     /// the stop loop under either caller retention runs its stretches on host state: the entry it returns holds the rows up
     /// to the last stop, no slot is leased, and the caller's retention is back as it was. The dense fixture has no ring
     /// layers, so `RingCheckpoint::capture` has nothing to snapshot on it and no checkpoint is counted here.

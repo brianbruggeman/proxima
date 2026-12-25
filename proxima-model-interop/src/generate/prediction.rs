@@ -163,6 +163,8 @@ fn shifted_prefix_requires_the_exact_boundary_and_replay_budget() {
 }
 
 pub(super) enum Replay<'a> {
+    /// An intermediate cache stop consumes only the target state.
+    Checkpoint,
     Prepare(&'a mut Option<Prefix>),
     Resume(Prefix),
 }

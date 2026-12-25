@@ -3623,7 +3623,14 @@ impl<'file> LoadedModel<'file> {
         let unsupported_placement = false;
         // The target retains the full prefix. Only the proposal head starts
         // a fresh KV segment at the first newly evaluated residual.
-        let mut prediction = if prediction::requested(serving_config) && prompt_token_count != 0 {
+        // A checkpoint with live cache roots needs neither a proposal nor a
+        // sampled token. Keep cacheless execution on the ordinary FSM path.
+        let checkpoint_only = matches!(replay, Some(prediction::Replay::Checkpoint))
+            && !self.layer_roots.is_empty();
+        let mut prediction = if !checkpoint_only
+            && prediction::requested(serving_config)
+            && prompt_token_count != 0
+        {
             let head = self
                 .prediction
                 .as_ref()
@@ -3647,7 +3654,7 @@ impl<'file> LoadedModel<'file> {
                 None
             }
             Some(prediction::Replay::Prepare(slot)) => Some(slot),
-            None => None,
+            Some(prediction::Replay::Checkpoint) | None => None,
         };
         let speculative_enabled = (!drafter_set.is_empty()
             || model_proposer.is_some()
@@ -3818,7 +3825,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         let mut kv_carry_program = 0usize;
         let mut kv_carry_step_reported: Option<bool> = None;
         let mut kv_live = false;
-        while step < max_tokens {
+        'decode: while step < max_tokens {
             let mut pending_verify = None;
             settled_tokens.clear();
             'evaluate: {
@@ -4225,6 +4232,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         self.logits_root
                     };
                     let is_last_step_batch = batch_index == last_batch_index;
+                    let needs_logits = !checkpoint_only
+                        && step_batch_needs_logits(split_prefill, is_last_step_batch);
                     #[cfg(feature = "instrument")]
                     proxima_tensor::instrument::reset_step();
                     #[cfg(feature = "instrument")]
@@ -4693,7 +4702,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             .as_ref()
                             .is_none_or(|held| !matches_graph(held))
                         && !greedy_declined
-                        && step_batch_needs_logits(split_prefill, is_last_step_batch)
+                        && needs_logits
                     {
                         if let Some(replaced) = greedy_program.take() {
                             runtime.programs.keep_greedy(replaced);
@@ -4727,7 +4736,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let greedy_step = greedy_program.as_ref().is_some_and(matches_graph)
                         && greedy_shape
-                        && step_batch_needs_logits(split_prefill, is_last_step_batch)
+                        && needs_logits
                         && token_override.is_none_or(|forced| forced.get(step).is_none());
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let active_program: &[Op] = match &greedy_program {
@@ -4806,7 +4815,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             && runtime.uses_gpu()
                             && step == 0
                             && serving_config.moe_monolithic_all_low;
-                    if step_batch_needs_logits(split_prefill, is_last_step_batch) {
+                    if needs_logits {
                         roots.push(active_logits_root);
                     }
                     // attn_parity followon (2026-09-22, OWNER_BRIEF_gemma_head):
@@ -4830,7 +4839,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     // compiled with the unrelated `instrument` telemetry
                     // feature; `duplicate_head_roots` is `Vec::new()` (a no-op
                     // extend) on every checkpoint that never sets that env var.
-                    if step_batch_needs_logits(split_prefill, is_last_step_batch) {
+                    if needs_logits {
                         roots.extend(self.duplicate_head_roots.iter().copied());
                     }
                     roots.extend_from_slice(node_values_sink.nodes());
@@ -6672,7 +6681,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         serving = Some(resumed);
                         break 'evaluate;
                     }
-                    if is_last_step_batch {
+                    if is_last_step_batch && !checkpoint_only {
                         // the debug level being enabled gates both the O(vocab_size)
                         // non-finite scan below and the logits_hash FNV fold --
                         // neither feeds sample_next_token (it reads `last_position`
@@ -7067,6 +7076,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         .store(high, core::sync::atomic::Ordering::Relaxed);
                     self.moe_low_decisions
                         .store(low, core::sync::atomic::Ordering::Relaxed);
+                }
+
+                if checkpoint_only {
+                    serving = Some(ServingState::Done { cache: cached_len });
+                    break 'decode;
                 }
 
                 // a cacheless architecture carries no KV between steps, so each

@@ -1812,7 +1812,11 @@ impl<'file> LoadedModel<'file> {
                     true,
                     None,
                     forced_draft_width,
-                    (position == ids.len()).then_some(prediction::Replay::Prepare(&mut entry.prediction)),
+                    Some(if position == ids.len() {
+                        prediction::Replay::Prepare(&mut entry.prediction)
+                    } else {
+                        prediction::Replay::Checkpoint
+                    }),
                 )?;
                 entry.state = advanced;
                 entry
