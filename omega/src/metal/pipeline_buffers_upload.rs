@@ -1,6 +1,8 @@
 #[cfg(test)]
 use super::warm_resident_buffers::release_all_mapping_residency;
-use super::warm_resident_buffers::{release_mapping_residency, request_mapping_residency};
+use super::warm_resident_buffers::{
+    release_mapping_residency, release_warm_residency, request_mapping_residency,
+};
 use super::*;
 use proxima_numeric::float_layout::FloatLayout;
 use std::sync::atomic::AtomicU64;
@@ -1922,9 +1924,12 @@ pub(super) fn mapping_buffer(
 /// the residency set first so the set never outlives the mapping.
 fn evict_mapping_buffer(name: &str) {
     release_mapping_residency(name);
-    NOCOPY_BUFFERS.with(|cache| {
-        cache.borrow_mut().remove(name);
-    });
+    // Warm-up also holds a snapshot of the no-copy buffers. Retiring only
+    // the per-mapping set would keep the old span wired alongside its replacement.
+    let retired = NOCOPY_BUFFERS.with(|cache| cache.borrow_mut().remove(name));
+    if retired.is_some() {
+        release_warm_residency();
+    }
 }
 
 pub(super) fn expert_mapping_offset(

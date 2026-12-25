@@ -494,6 +494,35 @@ fn clear_detaches_the_mapping_and_warm_residency_sets() {
     assert_eq!(held_residency_allocations(), None, "no warm set outlives clear");
 }
 
+#[test]
+fn shrinking_a_warmed_mapping_releases_the_full_residency_set() {
+    let Ok((device, _queue)) = device_and_queue() else { return };
+    if !device.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
+        return;
+    }
+    let page = page_size();
+    let bytes = page * 2;
+    let mapping = proxima_tensor::AlignedBuffer::new(bytes / size_of::<u32>(), page)
+        .expect("two aligned pages");
+    // SAFETY: the allocation outlives the context and owns both pages.
+    let data = unsafe { core::slice::from_raw_parts(mapping.as_ptr().cast::<u8>(), bytes) };
+    let mut context = MetalContext::default();
+    let mut active = context.activate();
+    register_checkpoint_mapping(data);
+    let warm = || warm_active_context_in(None, &MetalDiagnostics::default()).expect("warm");
+    assert_eq!(warm(), 1);
+    assert!(!set_checkpoint_prefix(data, bytes));
+    assert_eq!(held_residency_allocations(), Some(1));
+    assert!(set_checkpoint_prefix(data, page));
+    assert_eq!(held_residency_allocations(), None);
+    assert!(held_mapping_residency_allocations().is_empty());
+    assert_eq!(warm(), 1);
+    assert_eq!(checkpoint_span(), Some((data.as_ptr() as usize, page)));
+    unregister_checkpoint_mapping(data);
+    assert_eq!(held_residency_allocations(), None);
+    active.clear();
+}
+
 /// the uniform blob a decode plan would bind: real extents and strides, 16 longs.
 fn uniform_blob() -> Vec<u8> {
     (0_i64..16).flat_map(|value| (value * 4096).to_le_bytes()).collect()
