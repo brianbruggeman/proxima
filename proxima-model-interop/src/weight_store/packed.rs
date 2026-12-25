@@ -86,14 +86,15 @@ impl core::fmt::Debug for PackedBytes {
     }
 }
 
-pub(crate) struct PackedStore {
+pub(crate) struct PackedStore<'a> {
+    sources: &'a [crate::CheckpointMapping],
     dir: PathBuf,
     budget: u64,
     admitted: core::cell::Cell<u64>,
     age: Duration,
 }
 
-impl PackedStore {
+impl<'a> PackedStore<'a> {
     pub(crate) fn configured() -> Option<Self> {
         if std::env::var_os(MAP_SETTING)?.is_empty() {
             return None;
@@ -103,11 +104,75 @@ impl PackedStore {
             return None;
         }
         Some(Self {
+            sources: &[],
             dir: settings.weight_store_dir()?,
             budget: settings.weight_store_budget_bytes,
             admitted: core::cell::Cell::new(0),
             age: Duration::from_secs(settings.weight_store_torn_age_secs),
         })
+    }
+
+    /// Only bypass whole-file read-ahead when the store can cover the directory.
+    pub(crate) fn attach(&mut self, sources: &'a [crate::CheckpointMapping], len: usize) -> bool {
+        if len as u64 <= self.budget {
+            self.sources = sources;
+        }
+        !self.sources.is_empty()
+    }
+
+    /// Identify a plane by its checked span in an open mapping. A copied
+    /// plane, a missing file identity or a partial overlap requires hashing
+    /// the bytes instead. No pathname is reopened.
+    fn span(&self, bytes: &[u8]) -> Option<(&memmap2::Mmap, FileIdentity, usize)> {
+        self.sources.iter().find_map(|source| {
+            let all = source.file_mapping()?;
+            let start = bytes.as_ptr().addr().checked_sub(all.as_ptr().addr())?;
+            all.get(start..start.checked_add(bytes.len())?)?;
+            let id = source.identity()?;
+            (id.length == all.len() as u64).then_some((all, id, start))
+        })
+    }
+
+    /// The small index points into the content-addressed store. Both files
+    /// retain the normal length and checksum checks. A miss can still reuse
+    /// a payload published by an earlier content-only loader.
+    pub(crate) fn resolve(
+        &self,
+        mut hash: Xxh3,
+        planes: [&[u8]; 3],
+        content: impl FnOnce() -> u128,
+    ) -> u128 {
+        hash.update(b"mapped-plane-spans-v1");
+        for plane in planes {
+            let Some((_, id, offset)) = self.span(plane) else { return content() };
+            hash.update(&store_key(&[], &id, &[], device_alignment()).to_le_bytes());
+            hash.update(&offset.to_le_bytes());
+            hash.update(&plane.len().to_le_bytes());
+        }
+        let index = hash.digest128();
+        const WIDTH: usize = size_of::<u128>();
+        if self.admit(WIDTH).is_none() {
+            return content();
+        }
+        if let Some(entry) = self.read(index, WIDTH)
+            && let Ok(bytes) = entry.as_slice().try_into()
+        {
+            return u128::from_le_bytes(bytes);
+        }
+        // On a cold miss the hash consumes these exact planes. Read ahead
+        // here so a hit never asks the OS for pages of the source payload.
+        #[cfg(unix)]
+        for plane in planes {
+            if let Some((mapping, _, offset)) = self.span(plane) {
+                let _ = mapping.advise_range(memmap2::Advice::WillNeed, offset, plane.len());
+            }
+        }
+        let key = content();
+        let mut record = [0; WIDTH + TRAILER];
+        record[..WIDTH].copy_from_slice(&key.to_le_bytes());
+        record[WIDTH..].copy_from_slice(&Self::checksum(index, &key.to_le_bytes()));
+        let _ = publish_entry(&self.dir, index, &record, self.budget, self.age, EXTENSION);
+        key
     }
 
     fn checksum(key: u128, bytes: &[u8]) -> [u8; TRAILER] {
@@ -125,6 +190,10 @@ impl PackedStore {
         // SAFETY: publish_entry replaces files by atomic rename and eviction
         // only unlinks them. No writer mutates an already published inode.
         let mapping = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        #[cfg(unix)]
+        if len > size_of::<u128>() {
+            let _ = mapping.advise(memmap2::Advice::WillNeed);
+        }
         if mapping.len() != total || mapping[len..] != Self::checksum(key, &mapping[..len]) {
             return None;
         }
@@ -149,9 +218,11 @@ impl PackedStore {
 
     /// A dependent graph shares the same disk budget as its bound inputs.
     /// Count only file-backed payloads, including their integrity trailers.
-    pub(crate) fn account_for<'a>(&self, prior: impl Iterator<Item = &'a PackedBytes>) {
+    pub(crate) fn account_for<'b>(&self, prior: impl Iterator<Item = &'b PackedBytes>) {
         for bytes in prior.filter(|bytes| bytes.is_mapped()) {
-            if self.admit(bytes.len()).is_none() {
+            if self.admit(bytes.len()).is_none()
+                || (!self.sources.is_empty() && self.admit(size_of::<u128>()).is_none())
+            {
                 self.admitted.set(self.budget);
                 break;
             }
@@ -171,7 +242,7 @@ impl PackedStore {
     }
 }
 
-impl Pipe for PackedStore {
+impl Pipe for PackedStore<'_> {
     type In = (u128, usize);
     type Out = Option<PackedBytes>;
     type Err = core::convert::Infallible;
@@ -189,6 +260,47 @@ impl Pipe for PackedStore {
 mod tests {
     use super::*;
     use proxima_primitives::driver::block_on;
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_plane_keys_require_the_same_file_span_and_layout() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        fs::write(&path, b"abcdefgh")?;
+        let mappings = [crate::CheckpointMapping::open_file(&path)?];
+        let mut store = PackedStore {
+            sources: &[],
+            dir: dir.path().to_owned(),
+            budget: 4096,
+            admitted: core::cell::Cell::new(0),
+            age: Duration::ZERO,
+        };
+        let bytes = mappings[0].bytes();
+        assert!(store.attach(&mappings, bytes.len()));
+        let planes = [&bytes[..2], &bytes[2..4], &bytes[4..]];
+        assert_eq!(store.resolve(Xxh3::new(), planes, || 17), 17);
+        assert_eq!(store.resolve(Xxh3::new(), planes, || 18), 17);
+        let index = fs::read_dir(dir.path())?.flatten().map(|entry| entry.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == EXTENSION)).unwrap();
+        fs::write(index, [0; 2 * TRAILER])?;
+        assert_eq!(store.resolve(Xxh3::new(), planes, || 19), 19);
+        assert_eq!(store.resolve(Xxh3::new(), [planes[1], planes[0], planes[2]], || 20), 20);
+        let mut layout = Xxh3::new();
+        layout.update(b"another packing");
+        assert_eq!(store.resolve(layout, planes, || 21), 21);
+        let copied = [b"ab".as_slice(), planes[1], planes[2]];
+        assert_eq!(store.resolve(Xxh3::new(), copied, || 22), 22);
+        assert_eq!(store.resolve(Xxh3::new(), copied, || 23), 23);
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"ABCDEFGH")?;
+        fs::rename(replacement, &path)?;
+        let new_source = [crate::CheckpointMapping::open_file(&path)?];
+        let bytes = new_source[0].bytes();
+        let new_planes = [&bytes[..2], &bytes[2..4], &bytes[4..]];
+        let new_store = PackedStore { sources: &new_source, ..store };
+        assert_eq!(new_store.resolve(Xxh3::new(), new_planes, || 24), 24);
+        Ok(())
+    }
 
     #[test]
     fn aligned_stream_exposes_only_complete_payload() {
@@ -211,6 +323,7 @@ mod tests {
     fn mapped_payload_survives_replacement_and_rejects_damage() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = PackedStore {
+            sources: &[],
             dir: dir.path().to_owned(),
             budget: 1024,
             admitted: core::cell::Cell::new(0),
@@ -249,6 +362,7 @@ mod tests {
         let capacity = first.len() + last.len() + 2 * TRAILER;
         for warm in [false, true] {
             let store = PackedStore {
+                sources: &[],
                 dir: dir.path().to_owned(),
                 budget: capacity as u64,
                 admitted: core::cell::Cell::new(0),
@@ -281,6 +395,7 @@ mod tests {
     fn failed_publication_keeps_only_the_payload() -> std::io::Result<()> {
         let occupied = tempfile::NamedTempFile::new()?;
         let store = PackedStore {
+            sources: &[],
             dir: occupied.path().to_owned(),
             budget: 1024,
             admitted: core::cell::Cell::new(0),

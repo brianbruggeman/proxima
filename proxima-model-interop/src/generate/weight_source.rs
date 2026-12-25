@@ -42,6 +42,7 @@ pub(super) enum WeightSource<'shards, 'file> {
     Directory {
         header_bytes: &'file [u8],
         shards: &'shards [HfShard<'file>],
+        mappings: &'shards [crate::CheckpointMapping],
         binding: Option<&'shards crate::profiles::BindingProfile>,
         table: Option<(&'file str, crate::AffineRows<'file>)>,
         host_bytes: usize,
@@ -73,12 +74,13 @@ impl<'file> WeightSource<'_, 'file> {
             Self::Directory {
                 header_bytes,
                 shards,
+                mappings,
                 table,
                 binding,
                 ..
             } => bind_hf_configured(
                 parsed, header_bytes, kv_layout, shards, descriptor, weight_precision,
-                (*binding, table.as_ref()),
+                (*binding, table.as_ref(), mappings),
             ),
         }
     }

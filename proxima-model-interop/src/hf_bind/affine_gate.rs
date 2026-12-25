@@ -465,7 +465,7 @@ pub(super) fn matrix(
 impl Groups<'_> {
     // Hash the exact selected planes and every decision that changes their
     // byte order. Logical interpretation always comes from the live graph.
-    fn store_key(&self, codes: &[u8], rows: usize, interleave: Option<usize>) -> u128 {
+    fn packing_hash(&self, rows: usize, interleave: Option<usize>) -> xxhash_rust::xxh3::Xxh3 {
         const PACKING_VERSION: &[u8] = b"affine-plane-interleave-v1";
         let mut hash = xxhash_rust::xxh3::Xxh3::new();
         hash.update(PACKING_VERSION);
@@ -474,6 +474,11 @@ impl Groups<'_> {
         for field in [self.width, rows, interleave.unwrap_or_default()] {
             hash.update(&(field as u64).to_le_bytes());
         }
+        hash
+    }
+
+    fn store_key(&self, codes: &[u8], rows: usize, interleave: Option<usize>) -> u128 {
+        let mut hash = self.packing_hash(rows, interleave);
         for plane in [self.scales, self.biases, codes] {
             hash.update(&(plane.len() as u64).to_le_bytes());
             hash.update(plane);
@@ -538,7 +543,12 @@ impl Groups<'_> {
         let len = view.bytes.len() + self.scales.len() + self.biases.len();
         let store = store.and_then(|store| {
             let capacity = store.admit(len)?;
-            Some((store, self.store_key(view.bytes, rows, interleave), capacity))
+            let key = store.resolve(
+                self.packing_hash(rows, interleave),
+                [self.scales, self.biases, view.bytes],
+                || self.store_key(view.bytes, rows, interleave),
+            );
+            Some((store, key, capacity))
         });
         let codec = Codec::Block(self.layout);
         if let Some((store, key, _)) = &store {

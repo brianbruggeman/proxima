@@ -85,7 +85,7 @@ struct ValidatedConfig<'a, 'file> {
 /// The consumer owns this cursor. No task, queue or lock is needed to
 /// pause between requests. The checkpoint bytes remain borrowed.
 struct ShardPipe<'a, 'file> {
-    store: Option<crate::weight_store::PackedStore>,
+    store: Option<crate::weight_store::PackedStore<'a>>,
     precision: &'a [crate::serving::WeightPrecisionRule<'a>],
     shards: &'a [HfShard<'file>],
     remaining: core::cell::Cell<&'a [HfShard<'file>]>,
@@ -244,7 +244,7 @@ pub(crate) fn bind_with_advice<'file>(
     binding: &BindingProfile,
     advise: impl FnMut(&[u8]),
 ) -> Result<BoundWeights<'file>, InteropError> {
-    bind_configured_shards(shards, program, binding, &[], None, advise)
+    bind_configured_shards(shards, program, binding, &[], None, &[], advise)
 }
 
 pub(crate) fn bind_configured_shards<'file>(
@@ -253,6 +253,7 @@ pub(crate) fn bind_configured_shards<'file>(
     binding: &BindingProfile,
     precision: &[crate::serving::WeightPrecisionRule<'_>],
     prior: Option<&BoundWeights<'_>>,
+    mappings: &[crate::CheckpointMapping],
     mut advise: impl FnMut(&[u8]),
 ) -> Result<BoundWeights<'file>, InteropError> {
     proxima_primitives::driver::block_on(async {
@@ -260,6 +261,10 @@ pub(crate) fn bind_configured_shards<'file>(
         let (validated, mut pipe) = config.validate(program, binding)?;
         pipe.precision = precision;
         pipe.store = crate::weight_store::PackedStore::configured();
+        let mut read_source = true;
+        if let Some(store) = &mut pipe.store {
+            read_source = !store.attach(mappings, validated.mapped_bytes);
+        }
         if let (Some(store), Some(weights)) = (&pipe.store, prior) {
             store.account_for(weights.packed_owned().iter().map(|(_, bytes, _)| bytes));
         }
@@ -270,7 +275,7 @@ pub(crate) fn bind_configured_shards<'file>(
         }
         let mut consumed = 0;
         while let Some((manifest, bytes, _)) = pipe.remaining.get().first() {
-            if program.iter().any(|op| {
+            if read_source && program.iter().any(|op| {
                 matches!(op, Op::Input { name: Some(name), .. } if stores(manifest, binding, name))
             }) {
                 advise(bytes);

@@ -53,7 +53,7 @@ impl<'file> Head<'file> {
             limit => limit.min(trunk.vocab),
         };
         let stage = crate::bind_leaves::PredictionRows(&bind, match source {
-            WeightSource::Directory { shards, binding, .. } => Some((*shards, *binding)),
+            WeightSource::Directory { shards, binding, mappings, .. } => Some((*shards, *binding, *mappings)),
             WeightSource::Gguf => None,
         }, Some(target));
         let (mut graph, weights, shared) = proxima_primitives::driver::block_on(stage.call(rows))?;
@@ -570,8 +570,8 @@ fn replay_completion(same_cache: bool) {
             )).expect("table bind");
             (leaf, table)
         });
-        LoadedModel::load_from_hf_directory_with_binding(
-            &header, &source, &mut shards, vocab, &config, layout, table,
+        LoadedModel::load_from_hf_directory_with_mappings(
+            &header, &source, (&mut shards, &mappings), vocab, &config, layout, table,
         ).expect("directory load")
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")

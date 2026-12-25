@@ -352,8 +352,10 @@ pub struct ServingSettings {
     /// store off. Entries are keyed on the mapped source file's device, inode, length, mtime and ctime, its header and the
     /// `weight_precision` rules, so a replaced or edited checkpoint or a changed rule never reads a stale entry.
     pub weight_store: Option<String>,
-    /// Opt in to mapping packed affine matrices across processes. Verification
-    /// touches both the source and packed pages. Leave off on memory-limited hosts.
+    /// Opt in to mapping packed affine matrices across processes. When the
+    /// directory fits the budget, open checkpoint mappings can identify a
+    /// cached plane by file identity and byte span. Other views hash their
+    /// contents. All packed payloads are checksum verified.
     #[setting(default = false)]
     #[builder(default = false)]
     pub map_affine_weights: bool,

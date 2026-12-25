@@ -2892,6 +2892,7 @@ impl<'file> LoadedModel<'file> {
             WeightSource::Directory {
                 header_bytes,
                 shards,
+                mappings: &[],
                 table: None,
                 binding: None,
                 host_bytes: 0,
@@ -2949,7 +2950,7 @@ impl<'file> LoadedModel<'file> {
     ) -> Result<Self, InteropError> {
         let registered = Self::largest_shard(shards);
         let source = WeightSource::Directory {
-            header_bytes, shards, table: None, binding: None, host_bytes: 0,
+            header_bytes, shards, mappings: &[], table: None, binding: None, host_bytes: 0,
         };
         Self::load_configured(parsed, registered, source, Some(vocab), config, None)
     }
@@ -2987,6 +2988,25 @@ impl<'file> LoadedModel<'file> {
         layout: impl Into<DirectoryLayout>,
         table: Option<(&'file str, crate::AffineRows<'file>)>,
     ) -> Result<Self, InteropError> {
+        Self::load_from_hf_directory_with_mappings(
+            parsed, header_bytes, (shards, &[]), vocab, config, layout, table,
+        )
+    }
+
+    /// Bind directory views with their open source mappings. A plane outside
+    /// those mappings uses the full content key. Mapping order is immaterial.
+    ///
+    /// # Errors
+    /// Returns the same validation and binding errors as the slice-only loader.
+    pub fn load_from_hf_directory_with_mappings(
+        parsed: &ParsedGguf,
+        header_bytes: &'file [u8],
+        (shards, mappings): (&mut [HfShard<'file>], &[crate::CheckpointMapping]),
+        vocab: Vocab,
+        config: &ServingConfig<'_>,
+        layout: impl Into<DirectoryLayout>,
+        table: Option<(&'file str, crate::AffineRows<'file>)>,
+    ) -> Result<Self, InteropError> {
         let mut layout = layout.into();
         let mut profile = crate::profiles::binding_profile(metadata_str(parsed, "general.architecture")?)?;
         if !layout.aliases.is_empty() || !layout.decode_host.is_empty() {
@@ -3001,7 +3021,7 @@ impl<'file> LoadedModel<'file> {
             None => shards.split_at(shards.len()),
         };
         let source = WeightSource::Directory {
-            header_bytes, shards, table, binding: Some(&profile),
+            header_bytes, shards, mappings, table, binding: Some(&profile),
             host_bytes: host.iter().map(|file| file.1.len()).sum(),
         };
         Self::load_configured(parsed, Self::largest_shard(shards), source, Some(vocab), config, Some(layout))

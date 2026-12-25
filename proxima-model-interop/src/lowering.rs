@@ -616,7 +616,7 @@ pub fn bind_hf_checkpoint<'file>(
     layout: KvLayout,
     shards: &[HfShard<'file>],
 ) -> Result<BoundProgram<'file>, InteropError> {
-    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[], (None, None))
+    bind_hf_configured(header_source, header_bytes, layout, shards, None, &[], (None, None, &[]))
 }
 
 pub(crate) fn bind_hf_configured<'file>(
@@ -626,7 +626,11 @@ pub(crate) fn bind_hf_configured<'file>(
     shards: &[HfShard<'file>],
     config: Option<&ModelDescriptor>,
     precision: &[crate::serving::WeightPrecisionRule<'_>],
-    (profile, table): (Option<&crate::profiles::BindingProfile>, Option<&(&str, crate::AffineRows<'file>)>),
+    (profile, table, mappings): (
+        Option<&crate::profiles::BindingProfile>,
+        Option<&(&str, crate::AffineRows<'file>)>,
+        &[crate::CheckpointMapping],
+    ),
 ) -> Result<BoundProgram<'file>, InteropError> {
     let (default, architecture) = header(header_source, layout)?;
     let descriptor = config.unwrap_or(&default);
@@ -666,7 +670,9 @@ pub(crate) fn bind_hf_configured<'file>(
     } else {
         None
     };
-    let mut weights = bind_configured_shards(shards, &forward.program, binding, precision, None, advise)?;
+    let mut weights = bind_configured_shards(
+        shards, &forward.program, binding, precision, None, mappings, advise,
+    )?;
     if let Some((leaf, _)) = table
         && weights.precision.iter().any(|rule| rule.matches(leaf))
     {

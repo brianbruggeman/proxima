@@ -78,7 +78,11 @@ impl<'file> proxima_primitives::pipe::Pipe for BindPrediction<'_, 'file> {
 
 pub(crate) struct PredictionRows<'a, 'file>(
     pub(crate) &'a BindPrediction<'a, 'file>,
-    pub(crate) Option<(&'a [crate::HfShard<'file>], Option<&'a crate::profiles::BindingProfile>)>,
+    pub(crate) Option<(
+        &'a [crate::HfShard<'file>],
+        Option<&'a crate::profiles::BindingProfile>,
+        &'a [crate::CheckpointMapping],
+    )>,
     pub(crate) Option<(&'a [Op], &'a BoundWeights<'file>)>,
 );
 
@@ -116,9 +120,9 @@ impl<'file> proxima_primitives::pipe::Pipe for PredictionRows<'_, 'file> {
         let family = metadata_str(bind.header, "general.architecture")?;
         let profile = crate::profiles::binding_profile(family)?;
         let weights = match self.1 {
-            Some((shards, directory)) => crate::hf_bind::shards::bind_configured_shards(
+            Some((shards, directory, mappings)) => crate::hf_bind::shards::bind_configured_shards(
                 shards, &draft.program, directory.unwrap_or(&profile), bind.precision,
-                self.2.map(|(_, weights)| weights), |_| {},
+                self.2.map(|(_, weights)| weights), mappings, |_| {},
             ),
             None => bind_program_leaves(
                 bind.header, bind.bytes, &draft.program, &profile, bind.precision,
