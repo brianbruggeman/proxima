@@ -60,11 +60,12 @@ use proxima_core::ProximaError;
 
 pub(super) type VerificationGraph = (ForwardProgram, u64);
 
-/// A model owns the configured verification width. Short tails and other
-/// draft sources can still select different widths within a request.
+/// Retain the configured graph and, on first use, its one-row-shorter
+/// tail. Other draft widths stay request-local. No prompt state is shared.
 pub(super) struct PreparedVerification {
     width: usize,
     graph: VerificationGraph,
+    tail: proxima_primitives::sync::OnceCell<VerificationGraph>,
 }
 
 impl PreparedVerification {
@@ -72,6 +73,17 @@ impl PreparedVerification {
         descriptor: &ModelDescriptor,
         width: usize,
     ) -> Result<Self, InteropError> {
+        Ok(Self {
+            width,
+            graph: Self::build(descriptor, width)?,
+            tail: Default::default(),
+        })
+    }
+
+    fn build(
+        descriptor: &ModelDescriptor,
+        width: usize,
+    ) -> Result<VerificationGraph, InteropError> {
         let verify = u32::try_from(width)
             .ok()
             .and_then(|width| descriptor.verify_at_width(width))
@@ -83,10 +95,7 @@ impl PreparedVerification {
             })?;
         let forward = build_forward(&verify)?;
         let hash = program_hash(&forward.program);
-        Ok(Self {
-            width,
-            graph: (forward, hash),
-        })
+        Ok((forward, hash))
     }
 }
 
@@ -103,14 +112,21 @@ impl<'a> Pipe for VerifyWidth<'a> {
 
     async fn call(&self, graphs: Self::In) -> Result<Self::Out, Self::Err> {
         use alloc::collections::btree_map::Entry;
-        if let Some(prepared) = self.prepared.filter(|p| p.width == self.width) {
-            return Ok(&prepared.graph);
+        if let Some(prepared) = self.prepared {
+            if self.width == prepared.width {
+                return Ok(&prepared.graph);
+            }
+            if prepared.width.checked_sub(1) == Some(self.width) {
+                return prepared.tail.get_or_try_init(|| async {
+                    PreparedVerification::build(self.descriptor, self.width)
+                }).await;
+            }
         }
         match graphs.entry(self.width) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let compiled = PreparedVerification::compile(self.descriptor, self.width)?;
-                Ok(entry.insert(compiled.graph))
+                let graph = PreparedVerification::build(self.descriptor, self.width)?;
+                Ok(entry.insert(graph))
             }
         }
     }
@@ -118,7 +134,7 @@ impl<'a> Pipe for VerifyWidth<'a> {
 
 #[test]
 #[allow(clippy::expect_used)]
-fn prepared_verification_borrows_across_requests_and_builds_only_short_tails() {
+fn prepared_verification_reuses_full_and_lazy_tail_across_requests() {
     use super::recurrent_checkpoint_fixture::recurrent_checkpoint;
     use crate::lowering::{KvLayout, header_descriptor};
     use proxima_primitives::driver::block_on;
@@ -129,6 +145,7 @@ fn prepared_verification_borrows_across_requests_and_builds_only_short_tails() {
     descriptor.speculative_verify = true;
     let prepared =
         PreparedVerification::compile(&descriptor, 3).expect("prepared full verification");
+    let mut previous = None;
     for _ in 0..2 {
         let mut graphs = BTreeMap::new();
         let lookup = |width| VerifyWidth {
@@ -141,13 +158,13 @@ fn prepared_verification_borrows_across_requests_and_builds_only_short_tails() {
         assert!(graphs.is_empty());
         let tail = block_on(lookup(2).call(&mut graphs)).expect("short tail lookup");
         assert_ne!(tail.1, prepared.graph.1);
-        let tail_hash = tail.1;
-        assert_eq!(
-            block_on(lookup(2).call(&mut graphs))
-                .expect("cached tail lookup")
-                .1,
-            tail_hash
-        );
+        let address = core::ptr::from_ref(tail);
+        if let Some(first) = previous.replace(address) {
+            assert_eq!(first, address);
+        }
+        assert!(graphs.is_empty());
+        let other = block_on(lookup(4).call(&mut graphs)).expect("unrelated draft width");
+        assert_ne!(other.1, prepared.graph.1);
         assert_eq!(graphs.len(), 1);
     }
 }
