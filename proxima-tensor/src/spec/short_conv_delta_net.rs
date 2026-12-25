@@ -1958,6 +1958,7 @@ pub enum GdnOutputGate {
 /// the `ssm_out` projection's reduce, before the residual add that
 /// produces `mixer_out`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct SsmMixerTaps {
     /// Every unrolled position's own recurrence `state_out`, in position
     /// order (`per_position_state_out[0]` is position 0's carried state) --

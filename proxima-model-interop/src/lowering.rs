@@ -22,9 +22,10 @@ use proxima_tensor::cpu::QuantizedBlock;
 use proxima_tensor::op::{NodeId, Op};
 use proxima_tensor::spec::{
     CacheStrategy, ForwardProgram, LayerCacheRoots, LayerKind, LoopCdConfig, ModelDescriptor, RecurrenceConfig,
-    RecurrentReadoutRoots, ScheduleSource, build_forward, build_forward_with_row_cut,
+    RecurrentReadoutRoots, ScheduleSource,
 };
 
+use crate::weight_store::graph::{build_forward, build_forward_with_row_cut};
 use crate::bind::{BoundWeights, ModelHparams, bind_native_f32, metadata_str};
 use crate::bind_leaves::{bind_census, bind_missing_leaves, bind_program_leaves};
 use crate::error::InteropError;

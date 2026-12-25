@@ -137,6 +137,7 @@ pub struct NgramStage {
 /// is the caller's choice; ordinary serving requests only the logits and cache
 /// roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct RecurrentReadoutRoots {
     /// the reference pass's state before any output norm.
     pub reference_raw: Option<NodeId>,
@@ -906,6 +907,7 @@ pub fn gqa_descriptor_from_shape(
 /// reads back out of it. A root an engine does not produce is the empty value
 /// of its type (`None`, an empty `Vec`), never a placeholder node.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct ForwardProgram {
     pub program: Vec<Op>,
     /// The root a decode step samples from.

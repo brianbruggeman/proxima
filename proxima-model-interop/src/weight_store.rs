@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime};
 
 use xxhash_rust::xxh3::Xxh3;
 
+pub(crate) mod graph;
 mod packed;
 pub use packed::PackedBytes;
 pub(crate) use packed::PackedStore;
@@ -252,7 +253,7 @@ pub fn evict_to_budget(dir: &Path, budget_bytes: u64, keep: &Path) {
             entry
                 .path()
                 .extension()
-                .is_some_and(|ext| ext == STORE_EXTENSION || ext == packed::EXTENSION)
+                .is_some_and(|ext| ext == STORE_EXTENSION || ext == packed::EXTENSION || ext == graph::EXTENSION)
         })
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;

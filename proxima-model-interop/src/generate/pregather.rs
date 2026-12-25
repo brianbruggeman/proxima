@@ -3193,7 +3193,7 @@ impl<'file> LoadedModel<'file> {
         // These variants change row extents only. Reuse the validated decode
         // bindings, including any precision overrides, for both sources.
         let lower_rows = |config: &ModelDescriptor, cut| {
-            let mut forward = proxima_tensor::spec::build_forward_with_row_cut(config, cut)?;
+            let mut forward = crate::weight_store::graph::build_forward_with_row_cut(config, cut)?;
             crate::retarget_recoded_leaves(&mut forward.program, &bound.weights);
             Ok::<_, InteropError>((forward.program, forward.logits, forward.layer_roots))
         };

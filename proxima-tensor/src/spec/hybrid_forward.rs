@@ -1035,6 +1035,7 @@ pub(super) fn append_shared_expert_moe_ffn(
 /// that result added back onto this layer's `block_input` (what the mixer
 /// builders themselves call `mixer_out`/`x_next`/`residual1`).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct MoeLayerDiagnostics {
     pub block_input: NodeId,
     pub ssm_taps: Option<SsmMixerTaps>,

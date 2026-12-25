@@ -719,6 +719,7 @@ pub struct MoeFfnSpec {
 /// `weight_total` node used to renormalize them -- so `weights.len() ==
 /// selected.len() + 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct MoeSite {
     pub layer: u32,
     pub selected: Vec<NodeId>,
@@ -733,6 +734,7 @@ pub struct MoeSite {
 /// routing event per gathered position the way
 /// `crate::instrument::notify_expert_routed` used to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct MoeSites(pub Vec<MoeSite>);
 
 /// The routed feed-forward `specs/moe_block.toml`/`specs/moe_topk2_probe.toml`

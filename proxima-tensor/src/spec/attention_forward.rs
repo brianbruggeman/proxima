@@ -3000,6 +3000,7 @@ pub fn gqa_cached_forward_program_with_experts_and_layer_taps(
 /// caller's cache-threading loop, and its `LayerCache`, are unaffected by
 /// this checkpoint's own partial-rotary gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub enum LayerCacheRoots {
     Attention(CachedLayerRoots),
     DenseAttention(DenseAttentionRoots),

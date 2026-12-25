@@ -78,9 +78,10 @@ use proxima_tensor::op::{Extent, NodeId, Op};
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use proxima_tensor::spec::CachedLayerRoots;
 use proxima_tensor::spec::{
-    ForwardProgram, LayerCacheRoots, ModelDescriptor, ScheduleSource, build_forward,
+    ForwardProgram, LayerCacheRoots, ModelDescriptor, ScheduleSource,
     gqa_descriptor_from_shape,
 };
+use crate::weight_store::graph::build_forward;
 use proxima_tokenizer::{SamplingConfig, TokenType, Vocab, sample_next_token};
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use serving_context::ServingContext;

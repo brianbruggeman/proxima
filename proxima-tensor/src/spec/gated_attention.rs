@@ -1505,6 +1505,7 @@ pub fn append_gated_attention_only(
 /// mathematically identical to a fused-then-chunked projection since matmul
 /// distributes over disjoint output columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 pub struct DenseAttentionTaps {
     /// `x_normed`: the RMS-normalized dense-attention input consumed by the
     /// q/gate, key, and value projections.
