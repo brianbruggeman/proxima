@@ -336,15 +336,41 @@ impl DeviceKvLayer {
         even_odd_row: usize,
         v_row: usize,
     ) -> Result<(), InteropError> {
-        let mut wide = alloc::vec![0.0f32; rows * even_odd_row.max(v_row)];
-        let even_odd = &mut wide[..rows * even_odd_row];
-        cache.k_even.decode_range(slot_start * even_odd_row, even_odd)?;
-        self.store_f32(&self.k_even, target_row * self.even_odd_row_bytes, even_odd)?;
-        cache.k_odd.decode_range(slot_start * even_odd_row, even_odd)?;
-        self.store_f32(&self.k_odd, target_row * self.even_odd_row_bytes, even_odd)?;
-        let value = &mut wide[..rows * v_row];
-        cache.v.decode_range(slot_start * v_row, value)?;
-        self.store_value_f32(&self.v, target_row * self.v_row_bytes, value)
+        let write = |plane: &proxima_numeric::PackedRows,
+                     buffer: &PlacedBuffer,
+                     width: usize,
+                     row_bytes: usize,
+                     codec: &FormatCodec,
+                     format: &NumericFormat| {
+            plane
+                .visit_decoded_range(slot_start * width, rows * width, codec, |offset, values| {
+                    omega::write_placed_buffer(
+                        buffer,
+                        target_row * row_bytes + offset,
+                        codec,
+                        values,
+                    )
+                })
+                .map_err(|error| numeric_failure(format, error))
+        };
+        for (plane, buffer) in [(&cache.k_even, &self.k_even), (&cache.k_odd, &self.k_odd)] {
+            write(
+                plane,
+                buffer,
+                even_odd_row,
+                self.even_odd_row_bytes,
+                &self.key_codec,
+                &self.key_format,
+            )?;
+        }
+        write(
+            &cache.v,
+            &self.v,
+            v_row,
+            self.v_row_bytes,
+            &self.value_codec,
+            &self.value_format,
+        )
     }
 
     fn make_room(
@@ -422,6 +448,7 @@ impl DeviceKvLayer {
     }
 
     /// Writes f32 rows into a key plane through the key format's codec.
+    #[cfg(test)]
     fn store_f32(
         &self,
         buffer: &PlacedBuffer,
@@ -444,6 +471,7 @@ impl DeviceKvLayer {
     }
 
     /// Writes f32 rows into the value buffer through the value format's codec.
+    #[cfg(test)]
     fn store_value_f32(
         &self,
         buffer: &PlacedBuffer,
@@ -1503,6 +1531,29 @@ pub(in crate::generate) mod tests {
         .expect("device kv allocates on the real Metal device")
         .expect("a plain attention cache is adoptable");
         (device, caches)
+    }
+
+    #[test]
+    fn adopt_streams_multiple_windows_and_a_tail_into_all_planes() {
+        let count = proxima_numeric::sized::CONVERT_WINDOW_ELEMENTS / EVEN_ODD_ROW + 1;
+        let (device, _) = adopted_half(count, count + 1);
+        let layer = device.layers[0].as_ref().expect("resident");
+        for (leaf, buffer, width, format) in [
+            (0, &layer.k_even, EVEN_ODD_ROW, &layer.key_format),
+            (1, &layer.k_odd, EVEN_ODD_ROW, &layer.key_format),
+            (2, &layer.v, V_ROW, &layer.value_format),
+        ] {
+            let actual = if leaf == 2 {
+                layer.load_value_f32(buffer, 0, count * width)
+            } else {
+                layer.load_f32(buffer, 0, count * width)
+            }.expect("read back plane");
+            let expected = proxima_numeric::PackedRows::from_values(
+                format,
+                &half_exact_rows(0, count, width, leaf),
+            ).expect("one-shot encode");
+            assert_eq!(actual, wide(&expected));
+        }
     }
 
     fn bf16_exact_rows(first: usize, count: usize, width: usize, leaf: usize) -> Vec<f32> {

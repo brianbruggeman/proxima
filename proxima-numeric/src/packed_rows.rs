@@ -458,6 +458,53 @@ impl PackedRows {
         self.decode_range(0, out)
     }
 
+    /// Stream a checked range through whole source and destination blocks.
+    /// Each callback gets a destination byte offset relative to the range
+    /// and host values borrowed until it returns. Scratch is independent of
+    /// the length of the range.
+    ///
+    /// # Errors
+    /// Returns invalid range or alignment errors before visiting any window,
+    /// then propagates the first decoder or sink error.
+    pub fn visit_decoded_range(
+        &self,
+        start: usize,
+        len: usize,
+        target: &FormatCodec,
+        mut visit: impl FnMut(usize, &[crate::decode::HostElement]) -> Result<(), NumericError>,
+    ) -> Result<(), NumericError> {
+        let range = self.range_bytes(start, len)?;
+        target
+            .packed_len(len)
+            .ok_or_else(|| Self::not_whole_blocks(target, len))?;
+        if len == 0 {
+            return Ok(());
+        }
+        let source = self.codec()?;
+        let window = Self::window(source.elements(), target.elements()).min(len);
+        let step = source
+            .packed_len(window)
+            .ok_or_else(|| Self::not_whole_blocks(&source, window))?;
+        let stride = target
+            .packed_len(window)
+            .ok_or_else(|| Self::not_whole_blocks(target, window))?;
+        let mut local = [0.; CONVERT_WINDOW_ELEMENTS];
+        // A custom build can configure less space than one common block.
+        let mut spill;
+        let scratch = if window <= local.len() {
+            &mut local[..window]
+        } else {
+            spill = alloc::vec![0.; window];
+            &mut spill[..]
+        };
+        for (index, chunk) in self.bytes[range].chunks(step).enumerate() {
+            let values = &mut scratch[..window.min(len - index * window)];
+            decode_blocks(&self.format, chunk, values)?;
+            visit(index * stride, values)?;
+        }
+        Ok(())
+    }
+
     /// This run re-encoded in [`NumericFormat::host_element`]: one decode and one encode now, so
     /// no later view of the bytes needs either.
     ///
@@ -548,6 +595,56 @@ impl PackedRows {
 mod tests {
     use super::*;
     use crate::float_layout::NAMED_LAYOUTS;
+
+    #[test]
+    fn decoded_windows_preserve_nonzero_start_tail_and_destination_offsets() {
+        let len = CONVERT_WINDOW_ELEMENTS * 2 + 1;
+        let input = activations(len + 1);
+        let source = PackedRows::from_values(&NumericFormat::host_element(), &input).unwrap();
+        let target = PackedRows::resolve(&compact_scalar(2)).unwrap();
+        let mut seen = 0;
+        source
+            .visit_decoded_range(1, len, &target, |offset, values| {
+                assert_eq!(Some(offset), target.packed_len(seen));
+                assert!(values.len() <= CONVERT_WINDOW_ELEMENTS);
+                assert_eq!(values, &input[1 + seen..1 + seen + values.len()]);
+                seen += values.len();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, len);
+        assert!(
+            source
+                .visit_decoded_range(2, len, &target, |_, _| panic!())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn every_block_destination_gets_whole_windows_and_correct_byte_offsets()
+    -> Result<(), NumericError> {
+        for format in encodable_blocks() {
+            let codec = PackedRows::resolve(&format)?;
+            let block = codec.elements();
+            let len = (CONVERT_WINDOW_ELEMENTS / block + 2) * block;
+            let src = host_rows(len);
+            let mut seen = 0;
+            src.visit_decoded_range(0, len, &codec, |offset, values| {
+                assert_eq!(codec.packed_len(seen), Some(offset));
+                assert!(values.len().is_multiple_of(block));
+                seen += values.len();
+                Ok(())
+            })?;
+            assert_eq!(seen, len);
+            if block > 1 {
+                assert!(
+                    src.visit_decoded_range(0, len - 1, &codec, |_, _| panic!())
+                        .is_err()
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn every_format() -> impl Iterator<Item = NumericFormat> {
         NAMED_LAYOUTS
