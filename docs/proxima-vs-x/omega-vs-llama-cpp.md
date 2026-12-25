@@ -405,7 +405,7 @@ Prerequisites, all outside this repo:
 - Models: `openbmb/MiniCPM5-2B` is the public MiniCPM5 repository (`proxima-tokenizer/tests/minicpm5_hf_ids.rs:2`). The ggml benches need a Q4_K GGUF of openchat-3.5-1210 (`proxima-tensor/benches/bench_q4k_matmul.rs:1-3`). The other GGUFs have no recorded download source (see Gaps).
 - Stage prompts: `DIR/wp_84.txt`, `wp_510.txt`, `wp_2024.txt`, `wp_4069.txt` (`kv_scoreboard.rs:49-50`); not vendored.
 
-Features: `kv_scoreboard` requires `std` (`proxima-model-interop/Cargo.toml:569-570`).
+Features: `kv_scoreboard` requires `std` (`proxima-model-interop/Cargo.toml:571-572`).
 The proxima child is `decode_gbps_baseline`, required-features `std`
 (`proxima-model-interop/Cargo.toml:557-558`), plus the backend feature `metal` or `cuda`
 (`kv_scoreboard.rs:67-70`); `bench_local` (`std`, `proxima-model-interop/Cargo.toml:457-458`) is the
