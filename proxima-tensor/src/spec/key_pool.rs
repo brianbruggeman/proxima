@@ -83,6 +83,17 @@ pub fn pooled_key_mask(
     scale: NodeId,
     keep: NodeId,
 ) -> Result<NodeId, TensorError> {
+    pooled_mask_at(program, keys, queries, scale, keep, Extent::Symbolic(0))
+}
+
+fn pooled_mask_at(
+    program: &mut Vec<Op>,
+    keys: NodeId,
+    queries: NodeId,
+    scale: NodeId,
+    keep: NodeId,
+    extent: Extent,
+) -> Result<NodeId, TensorError> {
     let products = elementwise_like(
         program,
         keys,
@@ -118,7 +129,7 @@ pub fn pooled_key_mask(
         "ph->ph",
         "p->ph",
     )?;
-    top_fraction_mask(program, scores, keep, None)
+    primitives::top_fraction_mask_at(program, scores, keep, None, extent)
 }
 
 /// Inputs to a learned index projection. Position tables use the first
@@ -464,5 +475,73 @@ impl KeyPool {
             ScalarOp::Select,
             &[(partial, "st->st"), (tail, "st->st"), (selected, "st->st")],
         )
+    }
+}
+
+impl KeyPool {
+    /// Lower the cache read for a single new query. The index keys cover
+    /// complete pools including a pool just closed by the current row.
+    /// The attention mixer reads that row separately from the prefix.
+    ///
+    /// # Errors
+    /// Refuses a zero visible length or an unrepresentable address map.
+    pub fn decode_history(
+        self,
+        program: &mut Vec<Op>,
+        visible: usize,
+        cached_len: NodeId,
+        keys: NodeId,
+        queries: NodeId,
+        scale: NodeId,
+    ) -> Result<AttentionHistory, TensorError> {
+        let Some(prefix) = visible.checked_sub(1) else {
+            return Err(TensorError::UnsupportedInBuilder {
+                builder: "KeyPool::decode_history",
+                feature: "a query must have a visible row",
+            });
+        };
+        if visible <= self.dense_limit() {
+            return Ok(cached_len.into());
+        }
+        let keep = scalar_constant_like(program, self.keep(visible) as op::ConstantLiteral, keys)?;
+        let blocks = u32::try_from(visible / self.width).map_err(|_| TensorError::UnsupportedInBuilder {
+            builder: "KeyPool::decode_history",
+            feature: "pool count exceeds the address range",
+        })?;
+        let mask = pooled_mask_at(program, keys, queries, scale, keep, Extent::Static(blocks))?;
+        if !visible.is_multiple_of(self.width) {
+            // A partial tail is always visible. Its final row is the query.
+            return Ok(AttentionHistory::Selected {
+                cached: AttentionSelection {
+                    rows: self.row_map(program, prefix, mask)?,
+                    padding: None,
+                },
+                exclude_current: None,
+            });
+        }
+        // At a boundary the newest pool can lose. When it wins, the
+        // final address belongs to the new range. Redirect that lane to a
+        // valid cache address and mask it out before either reduction.
+        let addresses = self.row_map(program, visible, mask)?;
+        let last = scalar_constant_like(program, (prefix - 1) as op::ConstantLiteral, addresses)?;
+        let operands = [(addresses, "st->st"), (last, "->st")];
+        let padding = elementwise_like(program, addresses, ScalarOp::Greater, &operands)?;
+        let rows = elementwise_like(program, addresses, ScalarOp::Minimum, &operands)?;
+        let excluded = scalar_constant_like(program, f32::NEG_INFINITY, padding)?;
+        let present = reduce_like(
+            program, ScalarOp::Add, ReduceInit::Zero, padding, "st->st", "s->st",
+        )?;
+        let one = scalar_constant_like(program, 1., present)?;
+        let absent = elementwise_like(
+            program, present, ScalarOp::Subtract, &[(one, "->s"), (present, "s->s")],
+        )?;
+        // A one-row verifier uses [query, new position] for its mask.
+        let exclude_current = elementwise_like(
+            program, absent, ScalarOp::Multiply, &[(absent, "s->sw"), (absent, "w->sw")],
+        )?;
+        Ok(AttentionHistory::Selected {
+            cached: AttentionSelection { rows, padding: Some((padding, excluded)) },
+            exclude_current: Some(exclude_current),
+        })
     }
 }

@@ -1658,11 +1658,22 @@ pub fn top_fraction_mask(
     keep_count: NodeId,
     keep_rows: Option<NodeId>,
 ) -> Result<NodeId, TensorError> {
+    top_fraction_mask_at(program, scores, keep_count, keep_rows, Extent::Symbolic(0))
+}
+
+// The score axis need not be the query axis, e.g. pooled cache selection.
+pub(super) fn top_fraction_mask_at(
+    program: &mut Vec<Op>,
+    scores: NodeId,
+    keep_count: NodeId,
+    keep_rows: Option<NodeId>,
+    extent: Extent,
+) -> Result<NodeId, TensorError> {
     let iota = op::append(
         program,
         Op::Iota {
             dtype: DType::FLOAT32,
-            extent: Extent::Symbolic(0),
+            extent,
         },
     );
     let greater = elementwise(

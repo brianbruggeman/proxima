@@ -570,3 +570,85 @@ fn selected_history_matches_compacted_gated_attention() {
         }
     }
 }
+
+#[test]
+fn pooled_decode_matches_dense_compaction_across_the_first_sparse_boundary() {
+    use proxima_tensor::spec::KeyPool;
+    let pool = KeyPool::new(2048, 4).unwrap();
+    let first = pool.dense_limit() + 1;
+    for visible in (first..first + 4).chain([8192]) {
+        let prefix = visible - 1;
+        let blocks = visible / 4;
+        let dropped = blocks - pool.keep(visible);
+        let skip = (blocks - dropped) / 2;
+        let omitted = skip..skip + dropped;
+        let (program, symbols, roots, mut source) =
+            support::partial_rotary_with_history::<64, 32>(1, prefix as u64, prefix as u64, 2, |p, len| {
+                let keys = input_leaf(p, SCORE_TYPE, vec![Extent::Static(blocks as u32), Extent::Static(1)], "index_keys");
+                let query = input_leaf(p, SCORE_TYPE, vec![Extent::Static(1), Extent::Static(1)], "index_query");
+                let scale = input_leaf(p, SCORE_TYPE, vec![], "index_scale");
+                pool.decode_history(p, visible, len, keys, query, scale).unwrap()
+            });
+        let retained = (prefix - dropped * 4) as u64;
+        let (dense, dims, outputs, mut packed) =
+            support::partial_rotary_fixture::<64, 32>(1, retained, retained, 2);
+        for (name, data) in &mut source {
+            match name.as_str() {
+                "index_keys" => {
+                    data.fill(1.);
+                    data[omitted.clone()].fill(-1.);
+                }
+                "index_query" | "index_scale" => data.fill(1.),
+                _ if name.ends_with("_cache") => {
+                    let width = data.len() / prefix;
+                    let (_, dest) = packed.iter_mut().find(|(n, _)| n == name).unwrap();
+                    for (out, row) in dest.chunks_exact_mut(width).zip((0..prefix).filter(|i| !omitted.contains(&(i / 4)))) {
+                        out.copy_from_slice(&data[row * width..(row + 1) * width]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let named = support::as_named_blocks(&source);
+        let plan = omega::plan_named(&program, &symbols, &named, &roots, NumericPolicy::default()).unwrap();
+        let actual = omega::execute_plan_named(&plan, &named).unwrap();
+        let packed_named = support::as_named_blocks(&packed);
+        let expected = support::evaluate_gpu_oracle(&dense, &dims, &packed_named, &outputs);
+        for (node, reference) in roots.into_iter().zip(outputs) {
+            let target = expected.get(reference).unwrap().0;
+            let values = actual.get(node).unwrap().0;
+            let magnitude = target.iter().map(|v| v.abs()).fold(HostElement::MIN_POSITIVE, HostElement::max);
+            assert_eq!(values.len(), target.len());
+            for (&x, &y) in values.iter().zip(target) {
+                assert!((x-y).abs() < 1e-4 * magnitude, "visible={visible} {node:?} {x} vs {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn losing_the_newest_pool_excludes_the_uncommitted_query() {
+    use proxima_tensor::spec::{AttentionHistory, KeyPool};
+    let mut program = Vec::new();
+    let keys = input_leaf(&mut program, SCORE_TYPE, vec![Extent::Static(3), Extent::Static(1)], "keys");
+    let query = input_leaf(&mut program, SCORE_TYPE, vec![Extent::Static(1), Extent::Static(1)], "query");
+    let scale = input_leaf(&mut program, SCORE_TYPE, vec![], "scale");
+    let len = input_leaf(&mut program, SCORE_TYPE, vec![], "len");
+    let pool = KeyPool::new(8, 4).unwrap();
+    let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } =
+        pool.decode_history(&mut program, 12, len, keys, query, scale).unwrap()
+    else { panic!("expected sparse boundary") };
+    let named = [
+        ("keys", QuantizedBlock::from(&[1., 2., -1.][..])),
+        ("query", QuantizedBlock::from(&[1.][..])),
+        ("scale", QuantizedBlock::from(&[1.][..])),
+        ("len", QuantizedBlock::from(&[11.][..])),
+    ];
+    let (padding, _) = cached.padding.unwrap();
+    let roots = [cached.rows, padding, exclude];
+    let plan = omega::plan_named(&program, &[], &named, &roots, NumericPolicy::default()).unwrap();
+    let values = omega::execute_plan_named(&plan, &named).unwrap();
+    assert_eq!(values.get(cached.rows).unwrap().0, &[0., 1., 2., 3., 4., 5., 6., 7.]);
+    assert_eq!(values.get(padding).unwrap().0, &[0.; 8]);
+    assert_eq!(values.get(exclude).unwrap().0, &[1.]);
+}
