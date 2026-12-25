@@ -139,7 +139,7 @@ pub(super) fn push_affine_runs(
         }
     }
     if wide && let Some(cap) = tokens {
-        // The shared schedule proves contiguous byte codes and full waves.
+        // The shared schedule proves paired runs and full waves.
         // Load both activation vectors once, before traversing features.
         source.push_str(&format!(
             "{element_type}4 lo[{cap}], hi[{cap}];\n\
@@ -182,11 +182,29 @@ pub(super) fn push_affine_runs(
         source.push_str("2>(uint2(*(device const packed_ushort2 *)blk) << 16u);\n");
     }
     if wide && let Some(cap) = tokens {
+        if run.paired_word(group, bytes) {
+            // Two three-byte runs share the middle halfword. Read exactly
+            // the six payload bytes, including at the last pair of a group.
+            source.push_str(&format!(
+                "ushort3 pair = ushort3(*(device const packed_ushort3 *)codes);\n\
+                 {element_type}4 low, high;\n"
+            ));
+            for (name, fields, shift) in [("low", "xy", 0), ("high", "yz", u8::BITS)] {
+                source.push_str(&format!(
+                    "{{ uint bits = as_type<uint>(pair.{fields}) >> {shift}u;\n"
+                ));
+                unpack(source);
+                source.push_str(&format!("{name} = values * {scale} + {bias}; }}\n"));
+            }
+        } else {
+            source.push_str(&format!(
+                "device const packed_uchar4 *pair = (device const packed_uchar4 *)codes;\n\
+                 {element_type}4 low = {element_type}4(uchar4(pair[0])) * {scale} + {bias};\n\
+                 {element_type}4 high = {element_type}4(uchar4(pair[1])) * {scale} + {bias};\n"
+            ));
+        }
         source.push_str(&format!(
-            "device const packed_uchar4 *pair = (device const packed_uchar4 *)codes;\n\
-             {element_type}4 low = {element_type}4(uchar4(pair[0])) * {scale} + {bias};\n\
-             {element_type}4 high = {element_type}4(uchar4(pair[1])) * {scale} + {bias};\n\
-             #pragma unroll\n\
+            "#pragma unroll\n\
              for (uint s = 0; s < {cap}u; ++s) {{\n\
                 sumf[s][q] += dot(lo[s], low) + dot(hi[s], high);\n\
              }}\n}}\n}}\n"

@@ -27,7 +27,7 @@ use proxima_tensor::{
 #[test]
 fn affine_runs_match_integer_products_on_device() {
     let fold = omega::sized::PACKED_ROW_ACTIVATION_GROUP as usize;
-    for tokens in [1, 3, fold + 1] {
+    for tokens in [1, 2, 3, 4, fold + 1] {
         affine_product::<1536, 256>(tokens);
         temp_env::with_var("PROXIMA_PACKED_K_SPLIT", Some("8"), || {
             affine_product::<4096, 128>(tokens);
@@ -58,7 +58,9 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
             8 => "uint bits = *(device const uint *)codes",
             _ => unreachable!(),
         };
+        let paired = bits == 6 && matches!(tokens, 2 | 3) && K == 1536;
         let wide = match bits {
+            6 if paired => "packed_ushort3 *)codes",
             6 => "packed_uint3 *)codes",
             8 if tokens > 1 => "packed_uchar4 *)codes",
             8 => "packed_uint4 *)codes",
@@ -71,12 +73,12 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         }
         assert_eq!(
             kernel.source.contains("dot(hi[s], high)"),
-            tokens > 1 && bits == 8,
+            paired || (tokens > 1 && bits == 8),
             "paired byte sweep for {bits}-bit K={K}, tokens={tokens}",
         );
         assert_eq!(
             kernel.source.contains("dot(activation[s], values)"),
-            tokens > 1 && tokens <= omega::sized::PACKED_ROW_ACTIVATION_GROUP as usize && bits != 8,
+            tokens > 1 && tokens <= omega::sized::PACKED_ROW_ACTIVATION_GROUP as usize && bits != 8 && !paired,
             "single-run activation reuse for {bits}-bit K={K}, tokens={tokens}",
         );
         if K == 4096 {

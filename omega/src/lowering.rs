@@ -313,6 +313,15 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             op.packed_row_k_split = Some(split);
             op.packed_row_rows = Some(1);
             op.packed_row_simdgroup_rows = Some(1);
+        } else if let (Some(block), Some(lanes), Some(rows)) =
+            (op.packed_row_block.as_ref(), executes.wave_width, op.packed_row_rows)
+            && packed_row_block_token_total(block, &op.extents) == PAIRED_ACTIVATIONS
+            && paired_affine_sweep(op, op.extents[block.reduce_dim], lanes).is_some()
+        {
+            // Two unpacked vectors per feature increase live register demand.
+            let rows = rows.min(AFFINE_PAIR_FEATURES);
+            op.packed_row_rows = Some(rows);
+            op.packed_row_simdgroup_rows = Some(rows);
         }
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
@@ -2099,6 +2108,36 @@ pub(crate) fn shared_route_axes(op: &BoundOp) -> Option<&[u16]> {
     Some(output_axes)
 }
 
+// Keep the paired tile bounded. Wider tiles and split reductions retain
+// the single-run schedule, which leaves more lanes available per output.
+const PAIRED_ACTIVATIONS: u64 = 3;
+const AFFINE_PAIR_FEATURES: u32 = 3;
+
+fn paired_affine_sweep(
+    op: &BoundOp,
+    depth: u64,
+    lanes: u32,
+) -> Option<proxima_numeric::run_plan::AffineSweep> {
+    use proxima_numeric::run_plan::{AffineRun, AffineSweep};
+    let block = op.packed_row_block.as_ref()?;
+    let tokens = packed_row_block_token_total(block, &op.extents);
+    if op.packed_row_body != Some(proxima_tensor::PackedRowBody::Planes)
+        || !op.reduce_folds_as_tree
+        || op.packed_row_k_split.is_some()
+        || !(2..=PAIRED_ACTIVATIONS).contains(&tokens)
+        || op.activation_rows_per_fold.map(u64::from) != Some(tokens)
+        || gather_slot(op, block.weight).is_some()
+    {
+        return None;
+    }
+    let layout = block.codec.block_layout()?;
+    let run = AffineRun::derive(block.codec, |_| true)?;
+    if !run.paired_word(layout.elements, layout.block_bytes) {
+        return None;
+    }
+    AffineSweep::derive(block.codec, depth, lanes, 2 * run.shifts.len() as u32, 1)
+}
+
 /// Select complete affine waves using the target's lane count. The proof
 /// covers every partition, even when the trip count comes from a uniform.
 pub(crate) fn affine_row_sweep(
@@ -2113,13 +2152,16 @@ pub(crate) fn affine_row_sweep(
     let groups = op.packed_row_k_split.unwrap_or(1);
     let basic = run.shifts.len() as u32;
     let sweep = |width| AffineSweep::derive(block.codec, depth, lanes, width, groups);
-    // Dense rows share a code stream. Pair byte runs only when reassociation
+    // Dense rows share a code stream. Pair aligned runs only when reassociation
     // is permitted. A single run keeps the scalar loop's lane and fold order
     // while moving the block addressing out of the reduction.
     let tokens = packed_row_block_token_total(block, &op.extents);
     if tokens != 1 {
         if gather_slot(op, block.weight).is_some() {
             return None;
+        }
+        if let Some(plan) = paired_affine_sweep(op, depth, lanes) {
+            return Some(plan);
         }
         if op.reduce_folds_as_tree
             && layout.contiguous_byte_codes().is_some_and(|codes| codes.code_bytes == 1)
