@@ -84,6 +84,10 @@ pub(crate) struct Materialized {
 }
 
 impl Materialized {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stores.owned.is_empty() && self.stores.packed_owned.is_empty()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             stores: BoundWeights::new(&[]),

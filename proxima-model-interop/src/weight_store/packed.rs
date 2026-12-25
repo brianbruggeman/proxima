@@ -182,6 +182,27 @@ impl<'a> PackedStore<'a> {
 
     fn read(&self, key: u128, len: usize) -> Option<PackedBytes> {
         let path = store_path(&self.dir, key).with_extension(EXTENSION);
+        Self::read_path(path, key, len)
+    }
+
+    /// Only the path and expected identity cross the worker boundary.
+    /// Dropping a pending request cannot outlive a borrowed source plane.
+    pub(crate) fn start_read(
+        &self,
+        key: u128,
+        len: usize,
+    ) -> Option<std::sync::mpsc::Receiver<Option<PackedBytes>>> {
+        let pool = crate::loader::prefault_pool().ok()?;
+        let path = store_path(&self.dir, key).with_extension(EXTENSION);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(pool.spawn(move || {
+            let _ = sender.send(Self::read_path(path, key, len));
+            Ok::<(), proxima_core::ProximaError>(())
+        }));
+        Some(receiver)
+    }
+
+    fn read_path(path: PathBuf, key: u128, len: usize) -> Option<PackedBytes> {
         let file = File::open(&path).ok()?;
         let total = len.checked_add(TRAILER)?;
         if file.metadata().ok()?.len() != total as u64 {
@@ -337,6 +358,8 @@ mod tests {
         assert!(first.is_mapped());
         assert_eq!(first.as_slice(), data);
         assert_eq!(hit().as_deref(), Some(data.as_slice()));
+        let pending = store.start_read(key, data.len()).unwrap();
+        assert_eq!(pending.recv().unwrap().as_deref(), Some(data.as_slice()));
         assert!(store.read(key, data.len() - 1).is_none());
         let path = store_path(&store.dir, key).with_extension(EXTENSION);
         let mut damaged = fs::read(&path)?;
@@ -344,6 +367,7 @@ mod tests {
         fs::remove_file(&path)?;
         fs::write(&path, &damaged)?;
         assert!(hit().is_none());
+        assert!(store.start_read(key, data.len()).unwrap().recv().unwrap().is_none());
         assert_eq!(first.as_slice(), data);
         fs::write(&path, b"short")?;
         assert!(hit().is_none());

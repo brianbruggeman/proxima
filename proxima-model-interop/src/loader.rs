@@ -185,7 +185,7 @@ fn claim_and_touch(
 /// crate's own module, not part of its public surface, so this crate builds
 /// its own instance of the same primitive rather than reaching across a
 /// crate boundary into another crate's private state.
-fn prefault_pool() -> Result<Arc<ProximaBackgroundPool>, InteropError> {
+pub(crate) fn prefault_pool() -> Result<Arc<ProximaBackgroundPool>, InteropError> {
     if let Some(pool) = PREFAULT_POOL.get() {
         return Ok(Arc::clone(pool));
     }

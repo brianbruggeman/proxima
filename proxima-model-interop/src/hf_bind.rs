@@ -167,8 +167,7 @@ pub fn bind_safetensors_program_views<'manifest, 'file>(
 }
 
 /// Deliver expert metadata in program order while its source remains borrowed.
-// Each event is consumed synchronously and never queued. Boxing the inline
-// view would add a heap allocation for every ordinary tensor.
+// Keep the bounded read window inline without boxing individual tensors.
 #[allow(clippy::large_enum_variant)]
 enum ProgramView<'manifest, 'file, 'program> {
     Tensor(SafetensorsTensorView<'manifest, 'file>),
@@ -344,32 +343,57 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
     weights.resident_bytes = file_bytes.len();
     let started = std::time::Instant::now();
     let mut tally = RecodeTally::default();
+    // Cap outstanding mappings per shard. The owner admits entries in graph
+    // order and consumes in that order even when workers finish out of order.
+    const READ_WINDOW: usize = 8;
+    let overlap = store.is_some() && reuse.is_empty();
+    let mut window: [_; READ_WINDOW] = core::array::from_fn(|_| None);
+    let mut cursor = 0;
+    let mut consume = |item, read, weights: &mut BoundWeights<'file>| match item {
+        ProgramView::Tensor(view) => {
+            let before = (weights.owned.len(), weights.packed_owned.len());
+            bind_safetensors_leaf(manifest, file_bytes, data_start, binding, &view, weights, read)?;
+            tally.note_leaf(view.leaf.as_str(), view.bytes.len(), weights, before);
+            Ok(())
+        }
+        ProgramView::Stack(leaf, shape) => {
+            bind_safetensors_expert_stack(
+                manifest, file_bytes, data_start, binding, leaf, shape, weights,
+            )
+        }
+    };
     let filled = visit_program_views(
         shards,
         (manifest, file_bytes, data_start),
         consumers,
         binding,
         runtime_inputs,
-        |item| match item {
-            ProgramView::Tensor(view) => {
-                if reuse.adopt_into(view.leaf.as_str(), &mut weights) {
-                    return Ok(());
-                }
-                let before = (weights.owned.len(), weights.packed_owned.len());
-                bind_safetensors_leaf(manifest, file_bytes, data_start, binding, &view, &mut weights, store)?;
-                tally.note_leaf(view.leaf.as_str(), view.bytes.len(), &weights, before);
-                Ok(())
+        |item| {
+            let leaf = match &item {
+                ProgramView::Tensor(view) => view.leaf.as_str(),
+                ProgramView::Stack(leaf, _) => *leaf,
+            };
+            if !overlap && reuse.adopt_into(leaf, &mut weights) {
+                return Ok(());
             }
-            ProgramView::Stack(leaf, shape) => {
-                if reuse.adopt_into(leaf, &mut weights) {
-                    return Ok(());
-                }
-                bind_safetensors_expert_stack(
-                    manifest, file_bytes, data_start, binding, leaf, shape, &mut weights,
-                )
+            let read = match (&item, store) {
+                (ProgramView::Tensor(view), Some(store)) => view.affine.as_ref()
+                    .and_then(|groups| groups.prepare(view, None, store, overlap)),
+                _ => None,
+            };
+            if !overlap {
+                return consume(item, read, &mut weights);
             }
+            if let Some((prior, job)) = window[cursor].replace((item, read)) {
+                consume(prior, job, &mut weights)?;
+            }
+            cursor = (cursor + 1) % READ_WINDOW;
+            Ok(())
         },
-    );
+    ).and_then(|()| {
+        window.rotate_left(cursor);
+        window.into_iter().flatten().try_for_each(|(item, read)| consume(item, read, &mut weights))
+    });
     match filled {
         Ok(()) => {
             emit_bind_materialized(&tally, started.elapsed().as_micros());
@@ -882,7 +906,7 @@ fn bind_safetensors_leaf<'file>(
     binding: &BindingProfile,
     view: &SafetensorsTensorView<'_, 'file>,
     weights: &mut BoundWeights<'file>,
-    store: Option<&crate::weight_store::PackedStore>,
+    store: Option<affine_gate::Read<'_>>,
 ) -> Result<(), InteropError> {
     // Only transform the actual selected source. A native graph-name match
     // always takes precedence over the physical directory's aliases.

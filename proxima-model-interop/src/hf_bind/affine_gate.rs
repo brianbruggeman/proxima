@@ -458,8 +458,16 @@ pub(super) fn matrix(
     let Some(groups) = &view.affine else {
         return Ok(false);
     };
-    groups.bind(&view, weights, interleave, store)?;
+    let read = store.and_then(|store| groups.prepare(&view, interleave, store, false));
+    groups.bind(&view, weights, interleave, read)?;
     Ok(true)
+}
+
+pub(super) struct Read<'a> {
+    store: &'a crate::weight_store::PackedStore<'a>,
+    key: u128,
+    capacity: usize,
+    pending: Option<std::sync::mpsc::Receiver<Option<crate::weight_store::PackedBytes>>>,
 }
 
 impl Groups<'_> {
@@ -514,12 +522,31 @@ impl Groups<'_> {
         ]
     }
 
+    pub(super) fn prepare<'a>(
+        &self,
+        view: &SafetensorsTensorView<'_, '_>,
+        interleave: Option<usize>,
+        store: &'a crate::weight_store::PackedStore<'a>,
+        overlap: bool,
+    ) -> Option<Read<'a>> {
+        let rows = view.shape.first().copied().unwrap_or_default() as usize;
+        let len = view.bytes.len() + self.scales.len() + self.biases.len();
+        let capacity = store.admit(len)?;
+        let key = store.resolve(
+            self.packing_hash(rows, interleave),
+            [self.scales, self.biases, view.bytes],
+            || self.store_key(view.bytes, rows, interleave),
+        );
+        let pending = if overlap { store.start_read(key, len) } else { None };
+        Some(Read { store, key, capacity, pending })
+    }
+
     pub(super) fn bind(
         &self,
         view: &SafetensorsTensorView<'_, '_>,
         weights: &mut BoundWeights<'_>,
         interleave: Option<usize>,
-        store: Option<&crate::weight_store::PackedStore>,
+        read: Option<Read<'_>>,
     ) -> Result<(), InteropError> {
         let invalid = |feature: &'static str| InteropError::SafetensorsBindingUnsupported {
             leaf: view.leaf.as_str().into(),
@@ -541,18 +568,18 @@ impl Groups<'_> {
             return Err(invalid("invalid rotary head geometry"));
         }
         let len = view.bytes.len() + self.scales.len() + self.biases.len();
-        let store = store.and_then(|store| {
-            let capacity = store.admit(len)?;
-            let key = store.resolve(
-                self.packing_hash(rows, interleave),
-                [self.scales, self.biases, view.bytes],
-                || self.store_key(view.bytes, rows, interleave),
-            );
-            Some((store, key, capacity))
-        });
         let codec = Codec::Block(self.layout);
-        if let Some((store, key, _)) = &store {
-            let Ok(hit) = proxima_primitives::driver::block_on(store.call((*key, len)));
+        if let Some(Read { store, key, pending, .. }) = &read {
+            let hit = if let Some(job) = pending {
+                let hit = job.recv().ok().flatten();
+                if hit.is_some() {
+                    crate::weight_store::emit_weight_store_hit(*key, len);
+                }
+                hit
+            } else {
+                let Ok(hit) = proxima_primitives::driver::block_on(store.call((*key, len)));
+                hit
+            };
             if let Some(bytes) = hit {
                 weights.resident_bytes += len;
                 weights.packed_owned.push((view.leaf.as_str().into(), bytes, codec));
@@ -583,8 +610,8 @@ impl Groups<'_> {
             }
         };
         weights.resident_bytes += len;
-        let packed = match store {
-            Some((store, key, capacity)) => {
+        let packed = match read {
+            Some(Read { store, key, capacity, .. }) => {
                 let mut packed = Vec::with_capacity(capacity);
                 fill(&mut packed);
                 store.publish(key, packed)
