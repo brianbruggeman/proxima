@@ -5058,17 +5058,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         bound_program = Some(active_program_hash);
                     }
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                    let mut ssm_input_placements: Vec<(
-                        NodeId,
-                        &PlacedBuffer,
-                        usize,
-                    )> = Vec::new();
-                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                    let mut ssm_output_placements: Vec<(
-                        NodeId,
-                        &PlacedBuffer,
-                        usize,
-                    )> = Vec::new();
+                    let mut placements = super::device_kv::KvPlacements::default();
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     if speculative_step && ssm_placement_enabled {
                         verify_buffers.resize_with(
@@ -5102,7 +5092,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             } else {
                                 (output_buffer, input_buffer)
                             };
-                            ssm_input_placements.push((state_input, input_buffer, 0));
+                            placements.inputs.push((state_input, input_buffer, 0));
                             if speculative_step {
                                 let invalid =
                                     || InteropError::MissingEvaluatedNode { node: *state_out };
@@ -5114,10 +5104,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     per_position_state_out,
                                     |spare| allocate_placed_buffer(omega::placed_buffer_len(spare)),
                                 )?;
-                                ssm_output_placements
+                                placements.outputs
                                     .extend(outputs.map(|(&node, buffer)| (node, buffer, 0)));
                             } else {
-                                ssm_output_placements.push((*state_out, output_buffer, 0));
+                                placements.outputs.push((*state_out, output_buffer, 0));
                             }
                             #[cfg(feature = "instrument")]
                             if layer == 0 {
@@ -5142,11 +5132,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         step = (cached_len + batch_index) as u64,
                         roots = ?roots,
                         sink_nodes = ?node_values_sink.nodes(),
-                        ssm_inputs = ?ssm_input_placements
+                        ssm_inputs = ?placements.inputs
                             .iter()
                             .map(|(node, _, _)| *node)
                             .collect::<Vec<_>>(),
-                        ssm_outputs = ?ssm_output_placements
+                        ssm_outputs = ?placements.outputs
                             .iter()
                             .map(|(node, _, _)| *node)
                             .collect::<Vec<_>>(),
@@ -5170,14 +5160,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         };
                         let leaves = leaves
                             .get_or_insert_with(|| kv_leaf_nodes(active_program, &cache_names));
-                        let placements = device.placements(cached_len, leaves, active_layer_roots);
+                        device.append_placements(cached_len, leaves, active_layer_roots, &mut placements);
                         runtime.set_encoded_outputs(&placements.encoded);
-                        ssm_input_placements.extend(placements.inputs);
-                        ssm_output_placements.extend(placements.outputs);
                     }
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     if let (true, Some(held)) = (greedy_step, &greedy_program) {
-                        ssm_output_placements.push((active_logits_root, &held.logits, 0));
+                        placements.outputs.push((active_logits_root, &held.logits, 0));
                     }
                     // The `StepGuard` (`step_guard`, below) closes this
                     // step on every exit -- normal return and an early `?`
@@ -5514,12 +5502,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             dispatch_profile_target,
                             pre_gather,
                             use_placements = use_metal_output_placements(
-                                !ssm_input_placements.is_empty()
-                                    || !ssm_output_placements.is_empty(),
+                                !placements.inputs.is_empty()
+                                    || !placements.outputs.is_empty(),
                                 monolithic_all_low,
                             ),
-                            ssm_input_placements = ssm_input_placements.len() as u64,
-                            ssm_output_placements = ssm_output_placements.len() as u64,
+                            ssm_input_placements = placements.inputs.len() as u64,
+                            ssm_output_placements = placements.outputs.len() as u64,
                             "evaluate_arm_inputs: which executor arm this step selects"
                         );
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -5544,8 +5532,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                             &named_blocks,
                                             &roots,
                                             &resident_names,
-                                            &ssm_input_placements,
-                                            &ssm_output_placements,
+                                            &placements.inputs,
+                                            &placements.outputs,
                                             device_cache_codec,
                                         )
                                     }?;
@@ -5599,7 +5587,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 &mut before_moe_gather,
                             )?)
                         } else if use_metal_output_placements(
-                            !ssm_input_placements.is_empty() || !ssm_output_placements.is_empty(),
+                            !placements.inputs.is_empty() || !placements.outputs.is_empty(),
                             monolithic_all_low,
                         ) {
                             // the greedy step places its logits buffer, so it lands here before
@@ -5617,8 +5605,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                         &named_blocks,
                                         &roots,
                                         &resident_names,
-                                        &ssm_input_placements,
-                                        &ssm_output_placements,
+                                        &placements.inputs,
+                                        &placements.outputs,
                                         device_cache_codec,
                                     )?;
                                 info!(
@@ -5641,8 +5629,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     &named_blocks,
                                     &roots,
                                     &resident_names,
-                                    &ssm_input_placements,
-                                    &ssm_output_placements,
+                                    &placements.inputs,
+                                    &placements.outputs,
                                     expert_source_substitutions,
                                     device_cache_codec,
                                     speculative_step,
@@ -5700,7 +5688,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             feature = "instrument",
                             target_os = "macos"
                         ))]
-                        if let Some((_, output_buffer, _)) = ssm_output_placements.first() {
+                        if let Some((_, output_buffer, _)) = placements.outputs.first() {
                             debug!(
                                 step = (cached_len + batch_index) as u64,
                                 layer = 0_u64,
@@ -5759,7 +5747,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             };
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                         let (ssm_input_count, ssm_output_count) =
-                            (ssm_input_placements.len(), ssm_output_placements.len());
+                            (placements.inputs.len(), placements.outputs.len());
                         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
                         let (ssm_input_count, ssm_output_count) = (0, 0);
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -6232,7 +6220,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     feature = "metal-output-placement",
                                     target_os = "macos"
                                 ))]
-                                let state_is_placed = ssm_output_placements
+                                let state_is_placed = placements.outputs
                                     .iter()
                                     .any(|(node, _, _)| node == state_out);
                                 #[cfg(not(all(

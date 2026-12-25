@@ -71,6 +71,7 @@ pub(super) struct KvLeafNodes {
 
 /// One step's placements for every device-resident layer, ready to hand to
 /// [`BackendRuntime::evaluate_with_placements`].
+#[derive(Default)]
 pub(super) struct KvPlacements<'buffers> {
     pub(super) inputs: Vec<(NodeId, &'buffers PlacedBuffer, usize)>,
     pub(super) outputs: Vec<(NodeId, &'buffers PlacedBuffer, usize)>,
@@ -803,15 +804,21 @@ impl DeviceKv {
     }
 
     /// Names the placements a step runs under, after [`Self::ready_step`].
-    pub(super) fn placements<'buffers>(
+    /// Append directly after recurrent bindings without intermediate vectors.
+    pub(super) fn append_placements<'buffers>(
         &'buffers self,
         cached_len: usize,
         leaves: &[Option<KvLeafNodes>],
         layer_roots: &[LayerCacheRoots],
-    ) -> KvPlacements<'buffers> {
-        let mut inputs = Vec::with_capacity(self.layers.len() * 3);
-        let mut outputs = Vec::with_capacity(self.layers.len() * 3);
-        let mut encoded = Vec::new();
+        placements: &mut KvPlacements<'buffers>,
+    ) {
+        let KvPlacements { inputs, outputs, encoded } = placements;
+        // One even key, odd key and value per resident attention layer.
+        // Recurrent layers already occupy the prefix of these same vectors.
+        const PLANES_PER_LAYER: usize = 3;
+        let planes = self.layers.iter().flatten().count() * PLANES_PER_LAYER;
+        inputs.reserve(planes);
+        outputs.reserve(planes);
         for (index, slot) in self.layers.iter().enumerate() {
             let (
                 Some(layer),
@@ -845,7 +852,6 @@ impl DeviceKv {
                 encoded.push((*value, layer.value_format));
             }
         }
-        KvPlacements { inputs, outputs, encoded }
     }
 
     /// Hands the rows back to the host caches so [`PrefixState`] and the
@@ -1903,11 +1909,16 @@ pub(in crate::generate) mod tests {
         let roots = [LayerCacheRoots::Attention((NodeId(10), NodeId(11), NodeId(12)))];
 
         device.ready_step(cached_len, 1, 0).expect("a linear layer never moves rows");
-        let placements = device.placements(cached_len, &leaves, &roots);
+        let mut placements = KvPlacements::default();
+        let prefix = (NodeId(0), &device.layers[0].as_ref().expect("resident").v, 0);
+        placements.inputs.push(prefix);
+        device.append_placements(cached_len, &leaves, &roots, &mut placements);
 
         let layer = device.layers[0].as_ref().expect("layer 0 is resident");
-        assert!(core::ptr::eq(placements.inputs[0].1, &layer.k_even));
-        assert_eq!(placements.inputs[0].2, 0, "a full layer reads from row 0");
+        assert_eq!(placements.inputs.len(), 4);
+        assert_eq!(placements.inputs[0].0, prefix.0);
+        assert!(core::ptr::eq(placements.inputs[1].1, &layer.k_even));
+        assert_eq!(placements.inputs[1].2, 0, "a full layer reads from row 0");
         assert!(core::ptr::eq(placements.outputs[0].1, &layer.k_even));
         assert_eq!(
             placements.outputs[0].2,
@@ -1933,7 +1944,8 @@ pub(in crate::generate) mod tests {
         ))];
 
         device.ready_step(cached_len, 1, 0).expect("a linear layer never moves rows");
-        let placements = device.placements(cached_len, &leaves, &roots);
+        let mut placements = KvPlacements::default();
+        device.append_placements(cached_len, &leaves, &roots, &mut placements);
 
         let layer = device.layers[0].as_ref().expect("layer 0 is resident");
         assert!(!layer.key_encoded && !layer.value_encoded, "an f32 cache needs no encode");
