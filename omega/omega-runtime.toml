@@ -667,10 +667,11 @@ head_dims_per_simdgroup = 64
 # alone; two halve it at no cost in accumulators (head dim 64: 1454 us against 1094 us per
 # layer at 1000 rows). override via OMEGA_ATTENTION_ROWS_MIN_SIMDGROUPS.
 min_simdgroups = 2
-# smallest K that takes the MMA form; below it K rows replicate the decode split body.
-# must be >= 2 (K = 1 is always the decode split form). the crossover sweep moves this, not
-# code. override via OMEGA_ATTENTION_ROWS_MMA_MIN_QUERY_ROWS.
-mma_min_query_rows = 2
+# Keep the sampled row and up to two speculative rows on the decode
+# reduction schedule. The tiled merge changed a greedy selection on a
+# three-row verification with a full-precision cache. Larger batches use
+# the tiled form when admitted. Override via OMEGA_ATTENTION_ROWS_MMA_MIN_QUERY_ROWS.
+mma_min_query_rows = 4
 # 8x8 vector blocks a threadgroup shares each K and V fragment load across, when its query
 # rows can fill the GPU with them. 2 is the measured knee on head dims 64, 256 and 512; one
 # is faster at a verify of a few rows, where the extra block halves the threadgroups.

@@ -9,7 +9,7 @@
 //! The program is the sliding-and-global two-layer two-range cached forward
 //! (`sliding_global_rows_support`): a sliding layer (head_dim 256, window 512) and a
 //! global layer (head_dim 512), eight query heads on one kv head. It is swept
-//! over `K in {2, 5, 17, 49}` new rows and the cached lengths
+//! over `K in {4, 5, 17, 49}` new rows and the cached lengths
 //! `{31, 33, 199, 511, 1099, 2047}` (capacity buckets of 32 to 2048, so every
 //! split regime from one direct-output split to the capped 32). 48 cells.
 //!
@@ -84,7 +84,7 @@ fn plan_under(
     )
 }
 
-const VERIFY_ROWS: [usize; 4] = [2, 5, 17, 49];
+const VERIFY_ROWS: [usize; 4] = [4, 5, 17, 49];
 const CACHED_LENGTHS: [usize; 6] = [31, 33, 199, 511, 1099, 2047];
 const TOLERANCE: f32 = 1e-4;
 
@@ -235,6 +235,19 @@ fn one_cell(
          wrong_mask_relative={control_relative}"
     );
     (relative, control_relative)
+}
+
+#[test]
+fn short_speculative_batches_keep_the_decode_schedule_at_cache_boundaries() {
+    for rows in [2, 3] {
+        for cached in [31, 33, 199, 255, 256, 257, 511, 1099, 2047] {
+            let (relative, wrong_mask) = one_cell(
+                "short verify", Geometry::ONE_KV_HEAD, rows, cached, "_ds",
+            );
+            assert!(relative < TOLERANCE, "{rows} rows at {cached}: {relative}");
+            assert!(wrong_mask > 10.0 * TOLERANCE, "{rows} rows at {cached}: {wrong_mask}");
+        }
+    }
 }
 
 #[test]

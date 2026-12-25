@@ -54,7 +54,7 @@ struct Cell {
 fn all_cells() -> Vec<Cell> {
     let one_kv_head = Geometry::ONE_KV_HEAD;
     let two_groups = Geometry::TWO_QUERY_GROUPS;
-    let verify = [(2, 33), (5, 199), (17, 511), (49, 1099)].map(|(rows, cached_len)| Cell {
+    let verify = [(4, 33), (5, 199), (17, 511), (49, 1099)].map(|(rows, cached_len)| Cell {
         label: "one kv head verify",
         geometry: one_kv_head,
         rows,
@@ -394,10 +394,19 @@ fn the_kernel_transcription_reproduces_the_cpu_oracle_on_the_programs_own_activa
 #[test]
 fn rows_under_one_fragment_of_a_two_group_head_take_the_decode_split_and_the_cpu_oracle_agrees()
  {
+    assert_decode_split(5, 33, Geometry::TWO_QUERY_GROUPS);
+}
+
+#[test]
+fn short_verifiers_match_the_unfused_chain_even_when_a_query_tile_fits() {
+    for rows in [2, 3] {
+        assert_decode_split(rows, 33, Geometry::ONE_KV_HEAD);
+    }
+}
+
+fn assert_decode_split(rows: usize, cached_len: usize, geometry: Geometry) {
     let policy = oracle_policy();
-    let rows = 5;
-    let cached_len = 33;
-    let fixture = fixture_with(rows, cached_len, Geometry::TWO_QUERY_GROUPS);
+    let fixture = fixture_with(rows, cached_len, geometry);
     let roots = [fixture.logits];
     let shapes = infer(&fixture.program, &fixture.symbols).expect("the program infers");
     let resolved = bind_with_fusion(&fixture.program, &shapes, &roots, true, policy)
@@ -410,7 +419,7 @@ fn rows_under_one_fragment_of_a_two_group_head_take_the_decode_split_and_the_cpu
             .expect("the bound attention op emits");
         assert!(
             kernel.entry.ends_with("_ds"),
-            "rows {rows}: under eight rows the op takes the per-row decode split, got {}",
+            "rows {rows}: expected the per-row decode split, got {}",
             kernel.entry
         );
     }
