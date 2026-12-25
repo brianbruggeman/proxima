@@ -63,7 +63,7 @@ use crate::op::{self, Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp};
 #[macro_use]
 mod primitives;
 mod key_pool;
-pub use key_pool::{IndexProjection, KeyPool, pooled_key_mask};
+pub use key_pool::{IndexCommit, IndexProjection, IndexUpdates, KeyPool, pooled_key_mask};
 #[macro_use]
 mod gqa_layer_routed;
 #[macro_use]

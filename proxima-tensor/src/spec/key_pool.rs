@@ -58,6 +58,10 @@ impl KeyPool {
             "pmd->pmd",
             "pd->pmd",
         )?;
+        self.scale_sum(program, sum)
+    }
+
+    fn scale_sum(self, program: &mut Vec<Op>, sum: NodeId) -> Result<NodeId, TensorError> {
         let scale = scalar_constant_like(program, 1.0 / self.width as op::ConstantLiteral, sum)?;
         elementwise_like(
             program,
@@ -214,5 +218,114 @@ impl IndexProjection {
         )?;
         let rows = pool.mean(program, raw)?;
         self.finish(program, rows)
+    }
+}
+
+/// Candidate roots for one verification segment. A segment spans at most
+/// one pool boundary, so only one row can be a normalized key. All other
+/// roots are inclusive sums of the open pool, never averages of averages.
+pub struct IndexUpdates<const ROWS: usize> {
+    roots: [NodeId; ROWS],
+    boundary: usize,
+}
+
+/// Cache writes for a delivered prefix. A completed pool clears the old sum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexCommit {
+    /// Append this key to the complete-pool cache, if present.
+    pub key: Option<NodeId>,
+    /// Replace the partial sum with this row, or clear it at a boundary.
+    pub sum: Option<NodeId>,
+}
+
+impl<const ROWS: usize> IndexUpdates<ROWS> {
+    /// Evaluate these roots once before verification. The cache only needs
+    /// the roots selected by the subsequent commit.
+    pub fn roots(&self) -> &[NodeId; ROWS] {
+        &self.roots
+    }
+}
+
+impl<const ROWS: usize> proxima_primitives::pipe::Pipe for IndexUpdates<ROWS> {
+    type In = usize;
+    type Out = Option<IndexCommit>;
+    type Err = TensorError;
+
+    /// Zero delivered rows leave both the partial sum and key cache intact.
+    async fn call(&self, delivered: usize) -> Result<Self::Out, Self::Err> {
+        if delivered > ROWS {
+            return Err(TensorError::UnsupportedInBuilder {
+                builder: "IndexUpdates",
+                feature: "delivered rows exceed the staged segment",
+            });
+        }
+        Ok((delivered != 0).then(|| IndexCommit {
+            key: (delivered >= self.boundary).then(|| self.roots[self.boundary - 1]),
+            sum: (delivered != self.boundary).then(|| self.roots[delivered - 1]),
+        }))
+    }
+}
+
+impl IndexProjection {
+    /// Lower one batched `[row, input]` projection. The graph depends only on
+    /// the position within the pool. Bind the completed pool's first rotary
+    /// position at execution, and supply a previous sum only for an open pool.
+    pub fn stage<const ROWS: usize>(
+        self,
+        program: &mut Vec<Op>,
+        pool: KeyPool,
+        past: usize,
+        hidden: NodeId,
+        mut previous: Option<NodeId>,
+    ) -> Result<IndexUpdates<ROWS>, TensorError> {
+        let offset = past % pool.width;
+        if ROWS == 0
+            || ROWS > pool.width
+            || ROWS > u32::MAX as usize
+            || past.checked_add(ROWS).is_none()
+            || previous.is_some() != (offset != 0)
+        {
+            return Err(TensorError::UnsupportedInBuilder {
+                builder: "IndexProjection",
+                feature: "invalid key pool segment or incomplete history",
+            });
+        }
+        let product = elementwise_like(
+            program,
+            hidden,
+            ScalarOp::Multiply,
+            &[(hidden, "si->sdi"), (self.weight, "di->sdi")],
+        )?;
+        let raw = reduce_like(
+            program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "sdi->sdi",
+            "sd->sdi",
+        )?;
+        let boundary = pool.width - offset;
+        let mut roots = [raw; ROWS];
+        for (index, root) in roots.iter_mut().enumerate() {
+            let row = slice_rows(program, raw, index as u32, 1)?;
+            let sum = match previous {
+                Some(prior) => elementwise_like(
+                    program,
+                    row,
+                    ScalarOp::Add,
+                    &[(prior, "sd->sd"), (row, "sd->sd")],
+                )?,
+                None => row,
+            };
+            if index + 1 == boundary {
+                let mean = pool.scale_sum(program, sum)?;
+                *root = self.finish(program, mean)?;
+                previous = None;
+            } else {
+                *root = sum;
+                previous = Some(sum);
+            }
+        }
+        Ok(IndexUpdates { roots, boundary })
     }
 }

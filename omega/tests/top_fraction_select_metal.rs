@@ -396,3 +396,67 @@ fn learned_pool_projects_before_ranking_and_keeps_the_causal_tail() {
         assert!(pool.cells(7, |id| selected[id] == 1.).eq([2, 3, 6]));
     }
 }
+
+#[test]
+fn speculative_pool_commits_only_the_delivered_prefix() {
+    use proxima_primitives::{block_on, pipe::Pipe};
+    use proxima_tensor::spec::{IndexCommit, IndexProjection, KeyPool, count_constant};
+    let pool = KeyPool::new(8, 4).unwrap();
+    let mut program = Vec::new();
+    let dimension = count_constant(&mut program, 2);
+    let d = Extent::Static(2);
+    let row = Extent::Static(1);
+    let index_dtype = proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype();
+    let partner = input_leaf(&mut program, index_dtype, vec![d], "partner");
+    let mut leaf = |name, shape| input_leaf(&mut program, SCORE_TYPE, shape, name);
+    let hidden = leaf("hidden", vec![Extent::Static(4), d]);
+    let past_sum = leaf("sum", vec![row, d]);
+    let key = IndexProjection {
+        weight: leaf("weight", vec![d, d]),
+        gamma: leaf("gamma", vec![d]),
+        dimension,
+        epsilon: leaf("epsilon", vec![]),
+        partner,
+        cosine: leaf("cos", vec![row, d]),
+        signed_sine: leaf("sin", vec![row, d]),
+    };
+    let before = program.len();
+    assert!(key.stage::<4>(&mut program, pool, 2, hidden, None).is_err());
+    assert!(key.stage::<4>(&mut program, pool, 0, hidden, Some(past_sum)).is_err());
+    assert!(key.stage::<5>(&mut program, pool, 0, hidden, None).is_err());
+    assert_eq!(before, program.len());
+    let stage = key.stage::<4>(&mut program, pool, 2, hidden, Some(past_sum)).unwrap();
+    let [first, complete, next, last] = *stage.roots();
+    assert_eq!(block_on(stage.call(0)).unwrap(), None);
+    for (delivered, key, sum) in [
+        (1, None, Some(first)),
+        (2, Some(complete), None),
+        (3, Some(complete), Some(next)),
+        (4, Some(complete), Some(last)),
+    ] {
+        assert_eq!(block_on(stage.call(delivered)).unwrap(), Some(IndexCommit { key, sum }));
+    }
+    assert!(block_on(stage.call(5)).is_err());
+    let inputs: [(&str, &[HostElement]); 7] = [
+        ("hidden", &[1., 2., 1., 0., 3., -4., 10., 20.]),
+        ("sum", &[2., 2.]),
+        ("weight", &[1., 0., 0., 1.]),
+        ("gamma", &[1., 1.]),
+        ("epsilon", &[1.]),
+        ("cos", &[0., 0.]),
+        ("sin", &[-1., 1.]),
+    ];
+    let mut named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data))).to_vec();
+    named.push(("partner", QuantizedBlock::Int32(&[1, 0])));
+    let cpu = proxima_tensor::cpu::evaluate_named_operands(&program, &[], &named, stage.roots()).unwrap();
+    let plan = omega::plan_named(&program, &[], &named, stage.roots(), NumericPolicy::default()).unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for result in [&cpu, &gpu] {
+        assert_eq!(result.get(first).unwrap().0, &[3., 4.]);
+        let rotated = result.get(complete).unwrap().0;
+        assert!((rotated[0] + HEAD_SCALE).abs() < 1e-5);
+        assert!((rotated[1] - HEAD_SCALE).abs() < 1e-5);
+        assert_eq!(result.get(next).unwrap().0, &[3., -4.]);
+        assert_eq!(result.get(last).unwrap().0, &[13., 16.]);
+    }
+}
