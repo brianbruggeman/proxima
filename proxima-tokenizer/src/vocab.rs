@@ -94,6 +94,47 @@ impl AddedTokenNode {
     }
 }
 
+/// Sorted fingerprints and IDs into the original display table. The bytes
+/// break hash ties, so lookup remains logarithmic even in a single bucket.
+#[derive(Debug, Clone, PartialEq)]
+struct DisplayIndex(Vec<(u32, u32)>);
+
+impl DisplayIndex {
+    fn fingerprint(left: &[u8], right: &[u8]) -> u32 {
+        // FNV-1a over the concatenation. No separator is part of a merge.
+        const OFFSET_BASIS: u32 = 0x811c_9dc5;
+        const PRIME: u32 = 0x0100_0193;
+        left.iter().chain(right).fold(OFFSET_BASIS, |hash, &byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(PRIME)
+        })
+    }
+
+    fn new(tokens: &[String]) -> Self {
+        let mut entries = Vec::with_capacity(tokens.len());
+        for (id, token) in tokens.iter().enumerate() {
+            entries.push((Self::fingerprint(token.as_bytes(), &[]), id as u32));
+        }
+        entries.sort_unstable_by(|&(a, i), &(b, j)| {
+            a.cmp(&b)
+                .then_with(|| tokens[i as usize].as_bytes().cmp(tokens[j as usize].as_bytes()))
+                .then_with(|| i.cmp(&j))
+        });
+        Self(entries)
+    }
+
+    fn find(&self, tokens: &[String], left: &[u8], right: &[u8]) -> Option<u32> {
+        let hash = Self::fingerprint(left, right);
+        // Upper bound selects the last duplicate, just like insertion in order.
+        let end = self.0.partition_point(|&(key, id)| {
+            key < hash || (key == hash && tokens[id as usize].as_bytes().iter()
+                .cmp(left.iter().chain(right)).is_le())
+        });
+        let &(key, id) = self.0.get(end.checked_sub(1)?)?;
+        (key == hash && tokens[id as usize].as_bytes().strip_prefix(left) == Some(right))
+            .then_some(id)
+    }
+}
+
 /// A byte-level BPE vocabulary: every token's display-domain string, its
 /// decoded raw bytes, the merge table, and the handful of special token
 /// ids callers care about (BOS/EOS/unknown).
@@ -101,7 +142,7 @@ impl AddedTokenNode {
 pub struct Vocab {
     id_to_token: Vec<String>,
     id_to_bytes: Vec<Vec<u8>>,
-    token_to_id: BTreeMap<String, u32>,
+    token_to_id: DisplayIndex,
     merge_ranks: BTreeMap<(u32, u32), MergeRule>,
     scores: Vec<f32>,
     base_byte_token_id: [Option<u32>; 256],
@@ -197,11 +238,8 @@ impl Vocab {
         eos_token_id: Option<u32>,
         unknown_token_id: Option<u32>,
     ) -> Result<Self, TokenizerError> {
-        let token_to_id: BTreeMap<String, u32> = tokens
-            .iter()
-            .enumerate()
-            .map(|(id, token)| (token.clone(), id as u32))
-            .collect();
+        let token_to_id = DisplayIndex::new(&tokens);
+        let lookup = |bytes: &[u8]| token_to_id.find(&tokens, bytes, &[]);
 
         // Probed once, here, against the vocab's own token list -- never the
         // model name or which constructor (`new`/`new_unigram`) built it.
@@ -211,7 +249,7 @@ impl Vocab {
         let space_marker = {
             let mut marker = String::new();
             marker.push(crate::unigram::SPACE_MARKER);
-            if token_to_id.contains_key(&marker) {
+            if lookup(marker.as_bytes()).is_some() {
                 SpaceMarker::SentencePiece
             } else {
                 SpaceMarker::Gpt2ByteLevel
@@ -223,7 +261,7 @@ impl Vocab {
         // shape probe as `space_marker`, read off the vocab's own tokens.
         let char_level_bpe = !merges.is_empty()
             && space_marker == SpaceMarker::SentencePiece
-            && token_to_id.contains_key(hex_fallback_token(b'\n').as_str());
+            && lookup(hex_fallback_token(b'\n').as_bytes()).is_some();
 
         let id_to_bytes: Vec<Vec<u8>> = tokens
             .iter()
@@ -257,7 +295,7 @@ impl Vocab {
         for byte in 0..=255u8 {
             if char_level_bpe {
                 base_byte_token_id[byte as usize] =
-                    token_to_id.get(hex_fallback_token(byte).as_str()).copied();
+                    lookup(hex_fallback_token(byte).as_bytes());
                 continue;
             }
             // A SentencePiece byte-BPE vocab (e.g. a char-level vocab) spells the
@@ -276,17 +314,16 @@ impl Vocab {
             let space_marker_id = if byte == b' ' && space_marker == SpaceMarker::SentencePiece {
                 let mut marker = String::new();
                 marker.push(crate::unigram::SPACE_MARKER);
-                token_to_id.get(&marker).copied()
+                lookup(marker.as_bytes())
             } else {
                 None
             };
 
             let display = byte_to_char(byte);
-            let mut single_char = String::new();
-            single_char.push(display);
+            let mut single_char = [0; char::MAX.len_utf8()];
             let token_id = space_marker_id
-                .or_else(|| token_to_id.get(&single_char).copied())
-                .or_else(|| token_to_id.get(hex_fallback_token(byte).as_str()).copied());
+                .or_else(|| lookup(display.encode_utf8(&mut single_char).as_bytes()))
+                .or_else(|| lookup(hex_fallback_token(byte).as_bytes()));
             base_byte_token_id[byte as usize] = token_id;
         }
 
@@ -300,33 +337,18 @@ impl Vocab {
                     merge: merge.clone(),
                 });
             };
-            let left_id =
-                token_to_id
-                    .get(left)
-                    .copied()
-                    .ok_or_else(|| TokenizerError::UnresolvedMerge {
-                        index: rank,
-                        left: String::from(left),
-                        right: String::from(right),
-                    })?;
-            let right_id =
-                token_to_id
-                    .get(right)
-                    .copied()
-                    .ok_or_else(|| TokenizerError::UnresolvedMerge {
-                        index: rank,
-                        left: String::from(left),
-                        right: String::from(right),
-                    })?;
-            let mut merged = String::with_capacity(left.len() + right.len());
-            merged.push_str(left);
-            merged.push_str(right);
-            let merged_id = token_to_id.get(merged.as_str()).copied().ok_or(
-                TokenizerError::UnresolvedMergeResult {
+            let unresolved = || TokenizerError::UnresolvedMerge {
+                index: rank,
+                left: String::from(left),
+                right: String::from(right),
+            };
+            let left_id = lookup(left.as_bytes()).ok_or_else(unresolved)?;
+            let right_id = lookup(right.as_bytes()).ok_or_else(unresolved)?;
+            let merged_id = token_to_id.find(&tokens, left.as_bytes(), right.as_bytes())
+                .ok_or_else(|| TokenizerError::UnresolvedMergeResult {
                     index: rank,
-                    merged,
-                },
-            )?;
+                    merged: format!("{left}{right}"),
+                })?;
             merge_ranks.insert(
                 (left_id, right_id),
                 MergeRule {
@@ -599,7 +621,7 @@ impl Vocab {
     /// The token id for an exact display-domain string, if present.
     #[must_use]
     pub fn token_id(&self, token: &str) -> Option<u32> {
-        self.token_to_id.get(token).copied()
+        self.token_to_id.find(&self.id_to_token, token.as_bytes(), &[])
     }
 
     #[must_use]
@@ -719,6 +741,22 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::byte_level::byte_to_char;
+
+    #[test]
+    fn display_index_checks_collisions_and_uses_the_last_duplicate() {
+        let words = ["liquid", "costarring", "liquid", "é界", ""].map(String::from);
+        let index = DisplayIndex::new(&words);
+        assert_eq!(
+            DisplayIndex::fingerprint(b"cost", b"arring"),
+            DisplayIndex::fingerprint(b"liquid", &[])
+        );
+        assert_eq!(index.find(&words, b"cost", b"arring"), Some(1));
+        assert_eq!(index.find(&words, b"liq", b"uid"), Some(2));
+        assert_eq!(index.find(&words, &[], &[]), Some(4));
+        assert_eq!(index.find(&words, "é".as_bytes(), "界".as_bytes()), Some(3));
+        let only = DisplayIndex::new(&words[..1]);
+        assert_eq!(only.find(&words[..1], b"cost", b"arring"), None);
+    }
 
     /// A tiny vocab covering the base 256 byte tokens plus enough merges
     /// to combine "h" + "i" -> "hi", used across this crate's tests.
