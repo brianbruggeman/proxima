@@ -48,7 +48,22 @@ impl LoadedModel<'_> {
         #[cfg(feature = "metal-output-placement")]
         {
             let mut serving = proxima_primitives::driver::block_on(self.serving.lock());
-            serving.metal_mut().warm().map_err(InteropError::from)
+            let metal = serving.metal_mut();
+            {
+                let _active = metal.activate();
+                let prefix = crate::host_rows::warm_prefix(
+                    self.checkpoint_mapping,
+                    &self.program,
+                    &omega::msl::executes(),
+                    &self.weights,
+                    self.affine_rows.as_ref().map(|(name, _)| *name),
+                    omega::backend::no_copy_alignment(),
+                );
+                if omega::backend::set_checkpoint_prefix(self.checkpoint_mapping, prefix) {
+                    crate::mapping_residency::advise_partition(self.checkpoint_mapping, prefix);
+                }
+            }
+            metal.warm().map_err(InteropError::from)
         }
         #[cfg(not(feature = "metal-output-placement"))]
         omega::metal::warm_resident_buffers().map_err(InteropError::from)

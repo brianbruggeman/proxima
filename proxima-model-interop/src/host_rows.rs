@@ -13,7 +13,7 @@ use alloc::collections::btree_map::Entry;
 use alloc::vec::Vec;
 
 use proxima_tensor::cpu::QuantizedBlock;
-use proxima_tensor::partition::{Hoisted, hoist_row_gather, row_gathers};
+use proxima_tensor::partition::{Hoisted, RowGather, hoist_row_gather, row_gathers};
 use proxima_tensor::{DeviceMemory, Executes, Extent, Op};
 
 use crate::bind::BoundWeights;
@@ -55,9 +55,18 @@ pub(crate) fn device_prefix(
     hoisted: &[Hoisted],
     alignment: usize,
 ) -> usize {
+    let sources = hoisted.iter().filter_map(|rows| weight_source(weights, table_name(rows)));
+    prefix_before_sources(mapping, sources, alignment)
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn prefix_before_sources(
+    mapping: &[u8],
+    sources: impl Iterator<Item = SourceIdentity>,
+    alignment: usize,
+) -> usize {
     let base = mapping.as_ptr() as usize;
-    hoisted.iter().filter_map(|rows| {
-        let (address, length) = weight_source(weights, table_name(rows))?;
+    sources.filter_map(|(address, length)| {
         let start = address.checked_sub(base)?;
         let end = start.checked_add(length)?;
         let page = alignment.max(1);
@@ -67,6 +76,26 @@ pub(crate) fn device_prefix(
         let prefix = start.checked_next_multiple_of(page)?;
         (prefix > 0 && prefix < end).then_some(prefix)
     }).min().unwrap_or(mapping.len())
+}
+
+/// Warm only the pages needed by the device. With no request yet, use
+/// the largest possible step so a cost-dependent hoist cannot trim a table
+/// that a longer request might need. Decode still resolves its actual span.
+#[cfg(any(all(feature = "metal-output-placement", target_os = "macos"), test))]
+pub(crate) fn warm_prefix(
+    mapping: &[u8],
+    program: &[Op],
+    executes: &Executes,
+    weights: &BoundWeights<'_>,
+    deferred: Option<&str>,
+    alignment: usize,
+) -> usize {
+    let gathers = host_gathers(program, executes, weights, u64::MAX, deferred);
+    let sources = gathers.iter().filter_map(|gather| {
+        let name = program.get(gather.table.0 as usize)?.name()?;
+        weight_source(weights, name)
+    });
+    prefix_before_sources(mapping, sources, alignment)
 }
 
 /// Bytes of one f32 row of a `[vocab, row...]` table; `None` when a row
@@ -151,25 +180,33 @@ pub(crate) fn host_rows(
     max_new_count: u64,
     deferred: Option<&str>,
 ) -> Result<Option<HostRows>, InteropError> {
+    let gathers = host_gathers(program, executes, weights, max_new_count, deferred);
+    if gathers.is_empty() {
+        return Ok(None);
+    }
+    rewrite_gathers(program, &gathers)
+}
+
+fn host_gathers(
+    program: &[Op],
+    executes: &Executes,
+    weights: &BoundWeights<'_>,
+    max_new_count: u64,
+    deferred: Option<&str>,
+) -> Vec<RowGather> {
     let separate = executes.memory() == DeviceMemory::Separate;
     let wide = |shape: &[Extent]| matches!(shape.first(), Some(Extent::Static(rows))
         if executes.word_layout.is_some_and(|word| u128::from(*rows) > word.exact_integer_limit()));
     if deferred.is_none() && !separate && !program.iter().any(|op| matches!(op, Op::Input { shape, .. } if wide(shape))) {
-        return Ok(None);
+        return Vec::new();
     }
-    let gathers = row_gathers(program);
-    let shared_sources: Vec<SourceIdentity> = program
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| gathers.iter().all(|gather| gather.table.0 as usize != *position))
-        .filter_map(|(_, op)| match op {
-            Op::Input { name: Some(name), .. } => weight_source(weights, name),
-            _ => None,
-        })
-        .collect();
-    let mut device_program = program.to_vec();
-    let mut hoisted = Vec::new();
-    for gather in &gathers {
+    let mut gathers = row_gathers(program);
+    // Keep every table ID visible to the alias check until the last
+    // candidate. Swapping accepted gathers forward preserves their order
+    // and reuses the discovery buffer without a second list of addresses.
+    let mut selected = 0;
+    for index in 0..gathers.len() {
+        let gather = gathers[index];
         let Some(Op::Input { name: Some(name), shape, .. }) = program.get(gather.table.0 as usize) else {
             continue;
         };
@@ -178,10 +215,28 @@ pub(crate) fn host_rows(
                 continue;
             };
             let step_bytes = max_new_count.saturating_mul(row_bytes as u64);
-            if shared_sources.contains(&source) || (!wide(shape) && (!separate || step_bytes >= source.1 as u64)) {
+            if !wide(shape) && (!separate || step_bytes >= source.1 as u64) {
+                continue;
+            }
+            if program.iter().enumerate().any(|(position, op)| {
+                matches!(op, Op::Input { name: Some(other), .. }
+                    if gathers.iter().all(|row| row.table.0 as usize != position)
+                        && weight_source(weights, other) == Some(source))
+            }) {
                 continue;
             }
         }
+        gathers.swap(selected, index);
+        selected += 1;
+    }
+    gathers.truncate(selected);
+    gathers
+}
+
+fn rewrite_gathers(program: &[Op], gathers: &[RowGather]) -> Result<Option<HostRows>, InteropError> {
+    let mut device_program = program.to_vec();
+    let mut hoisted = Vec::with_capacity(gathers.len());
+    for gather in gathers {
         hoisted.push(hoist_row_gather(&mut device_program, gather)?);
         // Preserve node IDs for cache roots. A host-only index must no longer
         // require a device input, but another gather may still share it.
@@ -304,6 +359,13 @@ mod tests {
             .expect("partition").expect("host gather");
         let prefix = |bytes: &[u8]| super::device_prefix(bytes, &weights, &rows.hoisted, 16);
         assert_eq!(prefix(&mapped), 48);
+        let program = gemma4_shaped_program();
+        let warm = |target: &Executes, deferred| {
+            super::warm_prefix(&mapped, &program, target, &weights, deferred, 16)
+        };
+        assert_eq!(warm(&separate(), None), mapped.len());
+        assert_eq!(warm(&Executes::BASE, None), mapped.len());
+        assert_eq!(warm(&Executes::BASE, Some(PER_LAYER)), 48);
         assert_eq!(prefix(&mapped[..4093]), 48);
         assert_eq!(prefix(&mapped[..4092]), 4092);
         assert_eq!(prefix(&mapped[33..]), 4063);
