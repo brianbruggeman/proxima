@@ -7,7 +7,7 @@ use proxima_tensor::spec::{ForwardProgram, ModelDescriptor};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 pub(super) const EXTENSION: &str = "graph";
-const GRAPH_VERSION: u32 = 1;
+const GRAPH_VERSION: u32 = 2;
 const TRAILER: usize = size_of::<u128>();
 
 struct GraphStore {
@@ -123,10 +123,15 @@ mod tests {
         let mut program = Vec::new();
         let logits = proxima_tensor::spec::input_leaf(
             &mut program,
-            proxima_numeric::DType::FLOAT32,
+            proxima_numeric::NumericFormat::host_element().to_dtype().expect("host dtype"),
             alloc::vec![proxima_tensor::Extent::Static(1)],
             "scores",
         );
+        program.push(proxima_tensor::Op::Constant {
+            dtype: program[logits.0 as usize].dtype(),
+            shape: Vec::new(),
+            value: proxima_tensor::op::ConstantLiteral::NEG_INFINITY,
+        });
         let graph = ForwardProgram {
             program,
             logits,

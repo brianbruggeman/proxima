@@ -382,6 +382,7 @@ pub enum Op {
     Constant {
         dtype: DType,
         shape: Vec<Extent>,
+        #[cfg_attr(feature = "config", serde(with = "literal_wire"))]
         value: ConstantLiteral,
     },
 }
@@ -389,6 +390,42 @@ pub enum Op {
 /// The one type a program constant's value takes, so a config scalar that
 /// becomes a constant names it here and nowhere else.
 pub type ConstantLiteral = f32;
+
+// JSON has no non-finite numbers. Keep the normal numeric spelling for
+// finite literals and preserve the sign and payload of exceptional values.
+#[cfg(feature = "config")]
+mod literal_wire {
+    use super::ConstantLiteral;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Literal {
+        Number(ConstantLiteral),
+        Exact { bits: u32 },
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &ConstantLiteral,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire = if value.is_finite() {
+            Literal::Number(*value)
+        } else {
+            Literal::Exact { bits: value.to_bits() }
+        };
+        wire.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ConstantLiteral, D::Error> {
+        Ok(match Literal::deserialize(deserializer)? {
+            Literal::Number(value) => value,
+            Literal::Exact { bits } => ConstantLiteral::from_bits(bits),
+        })
+    }
+}
 
 /// A program constant's exact value: its bits in the dtype its
 /// [`Op::Constant`] carries, low bits for a narrower type, so an `int64`
