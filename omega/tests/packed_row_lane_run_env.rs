@@ -328,7 +328,8 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
     let layout = codec.block_layout().unwrap();
     let stride = usize::from(layout.block_bytes);
     let width = usize::from(layout.elements);
-    let columns = IN_DIM as usize;
+    const REDUCTION: u32 = 4096;
+    let columns = REDUCTION as usize;
     // Integer products small enough for an exact HostElement oracle in either reduction order.
     let code = |row: usize, k: usize| (row + k % width) as i8 - width as i8;
     let input = |token: usize, k: usize| ((token + k) % (width + 1)) as HostElement;
@@ -342,8 +343,9 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
             *byte = code(row, index * width + k) as u8;
         }
     }
-    for count in [2, 3, 5] {
-        let (mut program, output) = matvec_program(false, OUT_ROWS, IN_DIM);
+    let full_tile = u32::try_from(omega::sized::PACKED_ROW_ACTIVATION_GROUP).unwrap();
+    for count in [2, 3, 5, full_tile, full_tile + 1] {
+        let (mut program, output) = matvec_program(false, OUT_ROWS, REDUCTION);
         let Op::Input { shape, .. } = &mut program[1] else {
             unreachable!()
         };
@@ -359,7 +361,8 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
             QuantizedBlock::from(activation.as_slice()),
         ];
         for setting in ["0", "8"] {
-            temp_env::with_var(LANE_RUN_ENV, Some(setting), || {
+            let settings = [(LANE_RUN_ENV, Some(setting)), ("PROXIMA_PACKED_K_SPLIT", Some("8"))];
+            temp_env::with_vars(settings, || {
                 let plan = omega::plan(
                     &program,
                     &[],
@@ -370,10 +373,18 @@ fn dense_short_folds_share_weight_codes_and_preserve_each_activation() {
                 .unwrap();
                 let keys = plan.kernel_keys().unwrap();
                 let tile = format!("_ac{count}");
-                assert!(keys.iter().any(|k| k.contains(&tile)), "{keys:?}");
+                // Only shorter folds need a width override in the pipeline key.
+                assert_eq!(
+                    keys.iter().any(|k| k.contains(&tile)),
+                    count < full_tile,
+                    "{keys:?}"
+                );
+                if count == full_tile && setting == "8" {
+                    assert!(keys.iter().any(|key| key.contains("_ks2r1_lr8")), "{keys:?}");
+                }
                 assert_eq!(
                     keys.iter().any(|k| k.contains("_lr8")),
-                    setting == "8",
+                    setting == "8" && count <= full_tile,
                     "{keys:?}"
                 );
                 let evaluated = omega::execute_plan(&plan, &blocks).unwrap();

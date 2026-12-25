@@ -889,9 +889,7 @@ fn packed_row_k_split(
 // Long, narrow projections expose too few independent outputs. Split
 // admitted lane runs only when the reduction permits a tree sum.
 fn multi_run_split(op: &BoundOp, executes: &Executes) -> Option<u32> {
-    const SWEEPS_PER_GROUP: u64 = 8;
     let block = op.packed_row_block.as_ref()?;
-    let wave = u64::from(executes.wave_width?);
     if !op.reduce_folds_as_tree || op.packed_row_simdgroup_rows.is_none() {
         return None;
     }
@@ -909,10 +907,22 @@ fn multi_run_split(op: &BoundOp, executes: &Executes) -> Option<u32> {
         }
         _ => return None,
     };
-    let features = block.feature_axes.iter().try_fold(1_u64, |count, &axis| {
+    projection_split(op, executes, &block.feature_axes, block.reduce_dim, run)
+}
+
+fn projection_split(
+    op: &BoundOp,
+    executes: &Executes,
+    feature_axes: &[u16],
+    reduce_dim: usize,
+    run: u64,
+) -> Option<u32> {
+    const SWEEPS_PER_GROUP: u64 = 8;
+    let wave = u64::from(executes.wave_width?);
+    let features = feature_axes.iter().try_fold(1_u64, |count, &axis| {
         count.checked_mul(op.extents[axis as usize])
     })?;
-    let k = op.extents[block.reduce_dim];
+    let k = op.extents[reduce_dim];
     if features > k / SWEEPS_PER_GROUP || features > wave * wave / 2 {
         return None;
     }
@@ -958,16 +968,36 @@ fn packed_row_schedule(
     if tokens > 1 {
         // Only share codes across a single dense tile. Routes may read
         // different weights per activation, even with identical strides.
-        let run = packed_row_lane_run(&codec, policy, executes).filter(|_| {
+        let run = packed_row_lane_run(&codec, policy, executes).filter(|&bytes| {
             let Some(layout) = codec.block_layout() else {
                 return false;
             };
             let width = i64::from(layout.elements);
             let address = &op.operands()[weight].1;
+            // At full activation width, share codes only when a split
+            // distributes the reduction across waves. Otherwise retain
+            // the existing wide prefill schedule.
+            if executes.activation_rows_per_fold.map(u64::from) == Some(tokens) {
+                let Some((_, features)) = token_split::split_token_feature_axes(
+                    output_axes,
+                    address,
+                    &op.operands()[1 - weight].1,
+                    out_layout,
+                    &op.extents,
+                ) else {
+                    return false;
+                };
+                let split = with_reduction_dims(op, output_axes, |dims| {
+                    let &[axis] = dims else { return None };
+                    projection_split(op, executes, features, usize::from(axis), u64::from(bytes))
+                });
+                if !op.reduce_folds_as_tree || split.is_none() {
+                    return false;
+                }
+            }
             gather_count(op) == 0
-                && executes
-                    .activation_rows_per_fold
-                    .is_some_and(|cap| tokens < u64::from(cap))
+                // The resolved fold is clamped to the device limit. Equality
+                // proves one tile even when it fills every available slot.
                 && op.activation_rows_per_fold.map(u64::from) == Some(tokens)
                 && width > 0
                 && address.base % width == 0
@@ -4073,6 +4103,26 @@ pub(crate) mod tests {
                 let packed = reading_packed(op, weight, Codec::Block(proxima_numeric::block_layout::BlockLayout::Q8_0));
                 let plan = lowered(packed, NumericPolicy::llama_relaxed(), &facts);
                 assert_eq!(plan.packed_row_k_split, expected);
+            }
+        }
+
+        #[test]
+        fn packed_lane_run_accepts_one_complete_tile_but_not_a_second() {
+            let facts = crate::msl::executes()
+                .with_activation_rows_per_fold(Some(3))
+                .with_packed_lane_run_bytes(Some(8))
+                .with_packed_k_split_max(Some(8));
+            for (tokens, features, expected) in [
+                (2, 64, Some(8)),
+                (3, 64, Some(8)),
+                (3, 2048, None),
+                (4, 64, None),
+            ] {
+                let op = tiled_gemm_op(tokens, 4096, features);
+                let weight = op.operands()[0].0;
+                let packed = reading_packed(op, weight, Codec::Block(proxima_numeric::block_layout::BlockLayout::Q8_0));
+                let plan = lowered(packed, NumericPolicy::llama_relaxed(), &facts);
+                assert_eq!(plan.packed_row_lane_run_bytes, expected);
             }
         }
 
