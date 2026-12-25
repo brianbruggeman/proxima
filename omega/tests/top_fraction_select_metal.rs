@@ -297,6 +297,7 @@ fn first_sparse_pool_uses_the_fused_selector() {
     let scale = input_leaf(&mut program, SCORE_TYPE, vec![], "scale");
     let keep = input_leaf(&mut program, SCORE_TYPE, vec![], "keep");
     let mask = pooled_key_mask(&mut program, keys, queries, scale, keep).unwrap();
+    let addresses = pool.row_map(&mut program, visible, mask).unwrap();
     let mut data = vec![1.; rows * 2];
     let omitted = rows / 2;
     data[2 * omitted..2 * omitted + 2].fill(-1.);
@@ -314,12 +315,14 @@ fn first_sparse_pool_uses_the_fused_selector() {
         &program,
         &[rows as u64],
         &named,
-        &[mask],
+        &[mask, addresses],
         NumericPolicy::default(),
     )
     .unwrap();
     let evaluated = omega::execute_plan_named(&plan, &named).unwrap();
     let selected = evaluated.get(mask).unwrap().0;
+    assert!(evaluated.get(addresses).unwrap().0.iter().copied()
+        .eq(pool.cells(visible, |id| selected[id] == 1.).map(|id| id as HostElement)));
     assert!(
         pool.cells(visible, |id| selected[id] == 1.)
             .eq((0..visible).filter(|i| i / 4 != omitted))
@@ -365,7 +368,18 @@ fn learned_pool_projects_before_ranking_and_keeps_the_causal_tail() {
     let keys = key.keys(&mut program, pool, hidden).unwrap();
     let queries = query.query(&mut program, current).unwrap();
     let mask = pooled_key_mask(&mut program, keys, queries, scale, keep).unwrap();
-    let inputs: [(&str, &[HostElement]); 12] = [
+    let rows = pool.row_map(&mut program, 7, mask).unwrap();
+    let one = Extent::Static(1);
+    let cache = vec![Extent::Static(7), one, one];
+    let q = input_leaf(&mut program, SCORE_TYPE, vec![one; 4], "q");
+    let k = input_leaf(&mut program, SCORE_TYPE, cache.clone(), "k");
+    let v = input_leaf(&mut program, SCORE_TYPE, cache, "v");
+    let attention = proxima_tensor::spec::AttentionSelection { rows, padding: None }
+        .attend(&mut program, (q, k), &[], v, scale).unwrap();
+    let inputs: [(&str, &[HostElement]); 15] = [
+        ("q", &[1.]),
+        ("k", &[100., 100., 0., 0., 100., 100., 0.]),
+        ("v", &[900., 900., 3., 6., 900., 900., 12.]),
         ("hidden", &[2., 2., 0., 0., 0., -3., 0., -1., -1., -1., -1., -1.]),
         ("current", &[1., 0.]),
         ("kw", &[1., 0., 0., 1.]),
@@ -381,7 +395,7 @@ fn learned_pool_projects_before_ranking_and_keeps_the_causal_tail() {
     ];
     let mut named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data))).to_vec();
     named.push(("partner", QuantizedBlock::Int32(&[1, 0])));
-    let outputs = [keys, queries, mask];
+    let outputs = [keys, queries, mask, rows, attention];
     let cpu = proxima_tensor::cpu::evaluate_named_operands(&program, &[3], &named, &outputs).unwrap();
     let plan = omega::plan_named(&program, &[3], &named, &outputs, NumericPolicy::default()).unwrap();
     let gpu = omega::execute_plan_named(&plan, &named).unwrap();
@@ -393,6 +407,8 @@ fn learned_pool_projects_before_ranking_and_keeps_the_causal_tail() {
         }
         let selected = result.get(mask).unwrap().0;
         assert_eq!(selected, &[0., 1., 0.]);
+        assert_eq!(result.get(rows).unwrap().0, &[2., 3., 6.]);
+        assert!((result.get(attention).unwrap().0[0] - 7.).abs() < 1e-5);
         assert!(pool.cells(7, |id| selected[id] == 1.).eq([2, 3, 6]));
     }
 }
@@ -458,5 +474,49 @@ fn speculative_pool_commits_only_the_delivered_prefix() {
         assert!((rotated[1] - HEAD_SCALE).abs() < 1e-5);
         assert_eq!(result.get(next).unwrap().0, &[3., -4.]);
         assert_eq!(result.get(last).unwrap().0, &[13., 16.]);
+    }
+}
+
+#[test]
+fn selected_attention_uses_per_query_rows_for_keys_and_values() {
+    use proxima_tensor::spec::AttentionSelection;
+    let mut program = Vec::new();
+    let one = Extent::Static(1);
+    let two = Extent::Static(2);
+    let four = Extent::Static(4);
+    let index_dtype = proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype();
+    let rows = input_leaf(&mut program, index_dtype, vec![two, two], "rows");
+    let mut leaf = |name, shape| input_leaf(&mut program, SCORE_TYPE, shape, name);
+    let q = leaf("q", vec![two, one, one, one]);
+    let k = leaf("k", vec![four, one, one]);
+    let pass = leaf("pass", vec![four, one, one]);
+    let v = leaf("v", vec![four, one, two]);
+    let scale = leaf("scale", vec![]);
+    let padding = leaf("padding", vec![two, two]);
+    let excluded = leaf("excluded", vec![]);
+    let selection = AttentionSelection { rows, padding: Some((padding, excluded)) };
+    let output = selection.attend(&mut program, (q, k), &[(q, pass)], v, scale).unwrap();
+    // The first query sees just cell two. The second sees cells zero and
+    // three with odds 1:3. Cell one would dominate if either read were dense.
+    let inputs: [(&str, &[HostElement]); 7] = [
+        ("q", &[1., 1.]),
+        ("k", &[0., 100., -1., 1.]),
+        ("pass", &[0., 100., 1., (3. as HostElement).ln() - 1.]),
+        ("v", &[4., 8., 900., 999., 6., 9., 12., 24.]),
+        ("scale", &[1.]),
+        ("padding", &[0., 1., 0., 0.]),
+        ("excluded", &[HostElement::NEG_INFINITY]),
+    ];
+    let mut named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data))).to_vec();
+    named.push(("rows", QuantizedBlock::Int32(&[2, 1, 0, 3])));
+    let cpu = proxima_tensor::cpu::evaluate_named_operands(&program, &[], &named, &[output]).unwrap();
+    let plan = omega::plan_named(&program, &[], &named, &[output], NumericPolicy::default()).unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for result in [&cpu, &gpu] {
+        let values = result.get(output).unwrap().0;
+        assert_eq!(values.len(), 4);
+        for (&actual, expected) in values.iter().zip([6., 9., 10., 20.]) {
+            assert!((actual - expected).abs() < 1e-4, "{values:?}");
+        }
     }
 }

@@ -1086,6 +1086,88 @@ pub(super) fn append_masked_softmax_mix(
     group: u32,
     v: NodeId,
 ) -> Result<NodeId, TensorError> {
+    let probabilities = attention_probabilities(
+        program, scores, inv_sqrt_head_dim, mask, attention_sink, group,
+    )?;
+    let product = elementwise_like(
+        program, probabilities, ScalarOp::Multiply,
+        &[(probabilities, "stug->stugd"), (v, "tud->stugd")],
+    )?;
+    mix_values(program, product)
+}
+
+fn mix_values(program: &mut Vec<Op>, product: NodeId) -> Result<NodeId, TensorError> {
+    reduce_like(program, ScalarOp::Add, ReduceInit::Zero, product, "stugd->stugd", "sugd->stugd")
+}
+
+/// Per-query cache addresses shared by the score and value contractions.
+/// Each row of slots must contain at least one live address. Padding points
+/// at a finite in-bounds row and is excluded before the softmax reduction.
+pub struct AttentionSelection {
+    /// Row IDs with shape `[query, slot]` in logical cache order.
+    pub rows: NodeId,
+    /// Optional `(is_padding, negative_infinity)` mask and scalar.
+    pub padding: Option<(NodeId, NodeId)>,
+}
+
+impl AttentionSelection {
+    // The domain is [query, slot, KV head, query group, channel]. Attach
+    // indirection to the product so we never build a gathered K or V copy.
+    fn product(&self, program: &mut Vec<Op>, lhs: NodeId, axes: &[u16], cache: NodeId) -> NodeId {
+        let mut base = map::projection(5, &[1, 2, 4]);
+        base.axes[0] = AxisIndex::default();
+        let dtype = primitives::produced_dtype_or_binary32(program, lhs);
+        op::append(program, Op::Elementwise {
+            dtype,
+            body: ScalarOp::Multiply,
+            operands: alloc::vec![
+                (lhs, IndexMap::Affine(map::projection(5, axes))),
+                (cache, IndexMap::Computed {
+                    indices: self.rows,
+                    index_map: map::projection(5, &[0, 1]),
+                    base,
+                    gathered_dim: 0,
+                }),
+            ],
+            name: None,
+        })
+    }
+
+    /// Combine a whole query/key plane or several rotary and pass-through
+    /// pairs. Each query has shape `[query, head, group, channel]`, each
+    /// cache plane has shape `[position, head, channel]`.
+    pub fn attend(
+        &self,
+        program: &mut Vec<Op>,
+        first: (NodeId, NodeId),
+        rest: &[(NodeId, NodeId)],
+        value: NodeId,
+        scale: NodeId,
+    ) -> Result<NodeId, TensorError> {
+        let score = |program: &mut Vec<Op>, (query, key)| {
+            let product = self.product(program, query, &[0, 2, 3, 4], key);
+            reduce_like(program, ScalarOp::Add, ReduceInit::Zero, product, "stugd->stugd", "stug->stugd")
+        };
+        let mut scores = score(program, first)?;
+        for &pair in rest {
+            let next = score(program, pair)?;
+            scores = elementwise_like(program, scores, ScalarOp::Add,
+                &[(scores, "stug->stug"), (next, "stug->stug")])?;
+        }
+        let probabilities = attention_probabilities(program, scores, scale, self.padding, None, 1)?;
+        let product = self.product(program, probabilities, &[0, 1, 2, 3], value);
+        mix_values(program, product)
+    }
+}
+
+fn attention_probabilities(
+    program: &mut Vec<Op>,
+    scores: NodeId,
+    inv_sqrt_head_dim: NodeId,
+    mask: Option<(NodeId, NodeId)>,
+    attention_sink: Option<NodeId>,
+    group: u32,
+) -> Result<NodeId, TensorError> {
     let scores_scaled = elementwise(
         program,
         DType::FLOAT32,
@@ -1152,29 +1234,12 @@ pub(super) fn append_masked_softmax_mix(
         ScalarOp::Reciprocal,
         &[(weight_sum, "sug->sug")],
     )?;
-    let probabilities = elementwise(
+    elementwise(
         program,
         DType::FLOAT32,
         ScalarOp::Multiply,
         &[(weights, "stug->stug"), (inv_weight_sum, "sug->stug")],
-    )?;
-
-    let attended_product = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(probabilities, "stug->stugd"), (v, "tud->stugd")],
-    )?;
-    let attended = reduce(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        ReduceInit::Zero,
-        attended_product,
-        "stugd->stugd",
-        "sugd->stugd",
-    )?;
-    Ok(attended)
+    )
 }
 
 /// The dense-triple SwiGLU FFN branch [`scheduled_forward_program_with_experts`]

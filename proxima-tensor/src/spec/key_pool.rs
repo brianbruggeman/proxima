@@ -329,3 +329,140 @@ impl IndexProjection {
         Ok(IndexUpdates { roots, boundary })
     }
 }
+
+impl KeyPool {
+    /// Compact a complete-pool mask into a single query's cache addresses
+    /// on the target. Supply exactly `keep(visible)` winners. Integer slots
+    /// must be exact in the selector's arithmetic and division by the pool
+    /// width must be exact, including at the first incomplete slot.
+    pub fn row_map(
+        self,
+        p: &mut Vec<Op>,
+        visible: usize,
+        mask: NodeId,
+    ) -> Result<NodeId, TensorError> {
+        let invalid = || TensorError::UnsupportedInBuilder {
+            builder: "KeyPool::row_map",
+            feature: "device map requires a nonempty exact index range and power-of-two blocks",
+        };
+        let block = self.width;
+        if visible == 0
+            || visible > 1 << op::ConstantLiteral::MANTISSA_DIGITS
+            || !block.is_power_of_two()
+            || block > u32::MAX as usize
+        {
+            return Err(invalid());
+        }
+        let winners = self.keep(visible) as u32;
+        let visible = visible as u32;
+        let block = block as u32;
+        let blocks = visible / block;
+        let retained = winners * block;
+        let slots = retained + visible % block;
+        let f = primitives::produced_dtype_or_binary32(p, mask);
+        let axis = op::append(
+            p,
+            Op::Iota {
+                dtype: f,
+                extent: Extent::Static(slots),
+            },
+        );
+        let singleton = op::append(
+            p,
+            Op::Iota {
+                dtype: f,
+                extent: Extent::Static(1),
+            },
+        );
+        let slot = elementwise(
+            p,
+            f,
+            ScalarOp::Add,
+            &[(singleton, "s->st"), (axis, "t->st")],
+        )?;
+        if winners == blocks {
+            return Ok(slot);
+        }
+        let prefix = op::append(
+            p,
+            Op::Reduce(Reduce {
+                dtype: f,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: mask,
+                in_map: IndexMap::Affine(map::projection(1, &[0])),
+                out_map: IndexMap::Affine(map::projection(1, &[0])),
+                keep: Keep::Scan,
+                name: None,
+            }),
+        );
+        let scalar = |p: &mut Vec<Op>, body, x, value| {
+            let c = scalar_constant(p, value);
+            elementwise(p, f, body, &[(x, "st->st"), (c, "->st")])
+        };
+        let divided = scalar(
+            p,
+            ScalarOp::Multiply,
+            slot,
+            1. / block as op::ConstantLiteral,
+        )?;
+        let rank = elementwise(p, f, ScalarOp::Floor, &[(divided, "st->st")])?;
+        let wanted = scalar(p, ScalarOp::Add, rank, 1.)?;
+        let wanted = scalar(p, ScalarOp::Minimum, wanted, winners as op::ConstantLiteral)?;
+        let mut first = scalar(p, ScalarOp::Multiply, slot, 0.)?;
+        // Binary lifting finds the number of leading blocks whose
+        // inclusive count is smaller than the requested one-based rank.
+        // Clamping probes to the final (winning) count prevents overshoot.
+        let mut step = 1u32 << blocks.ilog2();
+        while step != 0 {
+            let probe = scalar(p, ScalarOp::Add, first, (step - 1) as op::ConstantLiteral)?;
+            let probe = scalar(
+                p,
+                ScalarOp::Minimum,
+                probe,
+                (blocks - 1) as op::ConstantLiteral,
+            )?;
+            let mut base = map::projection(2, &[1]);
+            base.axes[0] = AxisIndex::default();
+            let count = gather_computed(p, prefix, probe, map::projection(2, &[0, 1]), base, 0, f);
+            let advance = elementwise(
+                p,
+                f,
+                ScalarOp::Greater,
+                &[(wanted, "st->st"), (count, "st->st")],
+            )?;
+            let delta = scalar(p, ScalarOp::Multiply, advance, step as op::ConstantLiteral)?;
+            first = elementwise(p, f, ScalarOp::Add, &[(first, "st->st"), (delta, "st->st")])?;
+            step >>= 1;
+        }
+        let skipped = elementwise(
+            p,
+            f,
+            ScalarOp::Subtract,
+            &[(first, "st->st"), (rank, "st->st")],
+        )?;
+        let shift = scalar(p, ScalarOp::Multiply, skipped, block as op::ConstantLiteral)?;
+        let selected = elementwise(p, f, ScalarOp::Add, &[(slot, "st->st"), (shift, "st->st")])?;
+        if slots == retained {
+            return Ok(selected);
+        }
+        let tail = scalar(
+            p,
+            ScalarOp::Add,
+            slot,
+            ((blocks - winners) * block) as op::ConstantLiteral,
+        )?;
+        let partial = scalar(
+            p,
+            ScalarOp::Greater,
+            slot,
+            (retained - 1) as op::ConstantLiteral,
+        )?;
+        elementwise(
+            p,
+            f,
+            ScalarOp::Select,
+            &[(partial, "st->st"), (tail, "st->st"), (selected, "st->st")],
+        )
+    }
+}
