@@ -527,7 +527,7 @@ impl KeyPool {
         let operands = [(addresses, "st->st"), (last, "->st")];
         let padding = elementwise_like(program, addresses, ScalarOp::Greater, &operands)?;
         let rows = elementwise_like(program, addresses, ScalarOp::Minimum, &operands)?;
-        let excluded = scalar_constant_like(program, f32::NEG_INFINITY, padding)?;
+        let excluded = scalar_constant_like(program, op::ConstantLiteral::NEG_INFINITY, padding)?;
         let present = reduce_like(
             program, ScalarOp::Add, ReduceInit::Zero, padding, "st->st", "s->st",
         )?;
