@@ -741,7 +741,12 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
             model.vocab.add_eos_token().unwrap_or(false),
         ).expect("tokenize turn source");
         assert_eq!(ids.len(), completion.tokens_evaluated);
-        let width = config.prefill_chunk_positions;
+        let mut width = config.prefill_chunk_positions;
+        if config.prompt_cache.align_turns {
+            let stage = super::prompt_cache::TurnGrid { ids: &ids, end: |id| model.vocab.is_eog(id) };
+            let Ok(fitted) = proxima_primitives::driver::block_on(stage.call(width));
+            width = fitted;
+        }
         assert_ne!(width, 0);
         let mut turns = (width..=ids.len()).filter(|&n| model.vocab.is_eog(ids[n - 1]));
         let count = turns.clone().count();
@@ -780,6 +785,7 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
                                 assert_eq!(prompt_tokens, completion.tokens_evaluated - prefix_len);
                             }
                             prefill = Some(prompt_tokens);
+                            eprintln!("prefill_event rows={prompt_tokens} elapsed_ns={}", event.elapsed_ns);
                         }
                         Phase::Token => {
                             first.get_or_insert_with(|| start.elapsed());

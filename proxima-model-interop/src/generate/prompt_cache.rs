@@ -53,6 +53,37 @@ use super::*;
 const CHAT_ANCHORS: usize = 3;
 type ChatStops = arrayvec::ArrayVec<usize, CHAT_ANCHORS>;
 
+/// Keep a uniform evaluation grid. Fit it once to the first reusable
+/// terminator so appending more turns preserves the cache key. A request
+/// without a complete turn keeps the caller's maximum width.
+pub(super) struct TurnGrid<'a, F> {
+    pub(super) ids: &'a [u32],
+    pub(super) end: F,
+}
+
+impl<F: Fn(u32) -> bool> Pipe for TurnGrid<'_, F> {
+    type In = usize;
+    type Out = usize;
+    type Err = core::convert::Infallible;
+
+    async fn call(&self, width: usize) -> Result<usize, Self::Err> {
+        if width == 0 || self.ids.len() <= width {
+            return Ok(width);
+        }
+        let Some(offset) = self.ids[width - 1..self.ids.len() - 1]
+            .iter().position(|&id| (self.end)(id))
+        else {
+            return Ok(width);
+        };
+        let anchor = width + offset;
+        let parts = anchor.div_ceil(width);
+        let fitted = anchor / parts;
+        // Keep the larger tile on a tie. A short remainder may already
+        // be smaller than the cost of rounding all parts down.
+        Ok(if anchor % fitted < anchor % width { fitted } else { width })
+    }
+}
+
 fn shared_turn_chunks(ids: &[u32], width: usize, limit: usize, end: impl Fn(u32) -> bool) -> ChatStops {
     let mut stops = ChatStops::new();
     if width == 0 || limit == 0 || ids.len() <= width {
@@ -1982,6 +2013,24 @@ impl<'file> LoadedModel<'file> {
         // before the lookup: a request this rejects must not take an entry out
         apply_serving_config(serving_config, ids.len())?;
         let (_, widths) = self.declared_layer_cache_names_and_widths()?;
+        // Resolve before lookup so restored state, checkpoints and the
+        // verifier all use the width in the numeric cache identity.
+        let turn_checkpoints = runtime.prefix_retention == PrefixRetention::Lease
+            && config.max_checkpoints > 0
+            && config.ring_rewind_slack > 0
+            && super::decode::prefill_one_evaluation_requested(serving_config)
+            && widths.iter().any(|width| {
+                matches!(width, LayerPadRowWidths::Ssm { .. } | LayerPadRowWidths::ShortConv { .. })
+            });
+        let aligned;
+        let serving_config = if config.align_turns && turn_checkpoints {
+            let grid = TurnGrid { ids: &ids, end: |id| self.vocab.is_eog(id) };
+            let Ok(width) = proxima_primitives::driver::block_on(grid.call(serving_config.prefill_chunk_positions));
+            aligned = ServingConfig { prefill_chunk_positions: width, ..*serving_config };
+            &aligned
+        } else {
+            serving_config
+        };
         let key = self.cache_key(serving_config, runtime, forced_draft_width);
         // the live conversation first: its device rows serve the request in place, else it is
         // flushed to a host entry the lookup below then finds
@@ -2009,13 +2058,7 @@ impl<'file> LoadedModel<'file> {
                 let automatic;
                 let planned;
                 let positions = if runtime.prefix_retention == PrefixRetention::Lease {
-                    automatic = if config.max_checkpoints > 0
-                        && config.ring_rewind_slack > 0
-                        && widths.iter().any(|width| {
-                            matches!(width, LayerPadRowWidths::Ssm { .. } | LayerPadRowWidths::ShortConv { .. })
-                        })
-                        && super::decode::prefill_one_evaluation_requested(serving_config)
-                    {
+                    automatic = if turn_checkpoints {
                         chat_stops(
                             &ids,
                             entry.state.cached_len,
@@ -3321,6 +3364,31 @@ mod tests {
         assert_eq!(plan(&chat, 3, 1).as_slice(), &[3]);
         assert_eq!(plan(&chat, 3, 2).as_slice(), &[3, 15]);
         assert_eq!(plan(&chat, 3, 3).as_slice(), &[3, 9, 15]);
+    }
+
+    #[test]
+    fn turn_grid_never_loses_reusable_rows_or_changes_after_append() {
+        let fit = |ids: &[u32], width| {
+            let grid = TurnGrid { ids, end: |id| id == 0 };
+            let Ok(value) = proxima_primitives::driver::block_on(grid.call(width));
+            value
+        };
+        let mut ids = [1; 128];
+        assert_eq!(fit(&ids, 0), 0);
+        assert_eq!(fit(&ids, usize::MAX), usize::MAX);
+        assert_eq!(fit(&ids, 16), 16);
+        for anchor in 1..ids.len() {
+            ids[anchor - 1] = 0;
+            for width in 1..=anchor {
+                let actual = fit(&ids[..=anchor], width);
+                assert!((1..=width).contains(&actual));
+                assert_eq!(actual, fit(&ids, width));
+                assert!(anchor % actual <= anchor % width);
+                assert_eq!(fit(&ids[..anchor], width), width);
+            }
+            ids[anchor - 1] = 1;
+        }
+        assert_eq!(fit(&[1, 1, 1, 1, 1, 0, 1], 4), 3);
     }
 
     #[test]

@@ -30,6 +30,11 @@ pub struct PromptCacheSettings {
     #[setting(default = 256)]
     #[builder(default = 256)]
     pub ring_rewind_slack: u32,
+    /// See [`crate::PromptCacheConfig::align_turns`].
+    #[setting(default = false)]
+    #[builder(default = false)]
+    #[serde(default)]
+    pub align_turns: bool,
     /// See [`crate::PromptCacheConfig::checkpoint_interval`].
     #[setting(default = 2048)]
     #[builder(default = 2048)]
@@ -88,6 +93,7 @@ impl PromptCacheSettings {
             byte_budget: self.byte_budget,
             max_entries: self.max_entries,
             ring_rewind_slack: self.ring_rewind_slack,
+            align_turns: self.align_turns,
             checkpoint_interval: self.checkpoint_interval,
             max_checkpoints: self.max_checkpoints,
             cache_reuse_min: self.cache_reuse_min,
@@ -118,10 +124,11 @@ mod tests {
 
     use super::*;
 
-    const PROMPT_CACHE_ENV_KEYS: [&str; 15] = [
+    const PROMPT_CACHE_ENV_KEYS: [&str; 16] = [
         "PROXIMA_PROMPT_CACHE_BYTE_BUDGET",
         "PROXIMA_PROMPT_CACHE_MAX_ENTRIES",
         "PROXIMA_PROMPT_CACHE_RING_REWIND_SLACK",
+        "PROXIMA_PROMPT_CACHE_ALIGN_TURNS",
         "PROXIMA_PROMPT_CACHE_CHECKPOINT_INTERVAL",
         "PROXIMA_PROMPT_CACHE_MAX_CHECKPOINTS",
         "PROXIMA_PROMPT_CACHE_CACHE_REUSE_MIN",
@@ -152,6 +159,7 @@ mod tests {
             .byte_budget(1_073_741_824)
             .max_entries(8)
             .ring_rewind_slack(512)
+            .align_turns(true)
             .checkpoint_interval(1024)
             .max_checkpoints(4)
             .cache_reuse_min(64)
@@ -169,7 +177,7 @@ mod tests {
         let mut toml_file = NamedTempFile::with_suffix(".toml").expect("create temp toml file");
         writeln!(
             toml_file,
-            "byte_budget = 1073741824\nmax_entries = 8\nring_rewind_slack = 512\n\
+            "byte_budget = 1073741824\nmax_entries = 8\nalign_turns = true\nring_rewind_slack = 512\n\
              checkpoint_interval = 1024\nmax_checkpoints = 4\ncache_reuse_min = 64\n\
              prewarm_chunk_tokens = 128\nfollow_up_branches = 3\nfollow_up_max_tokens = 64\n\
              follow_up_temperature_milli = 700\nmin_similarity_milli = 250\nblock_tokens = 32\nseal_horizon_rows = 512\nbloom_bits_per_entry = 8192\nbloom_hashes = 6"
@@ -184,6 +192,7 @@ mod tests {
             *value = match *key {
                 "PROXIMA_PROMPT_CACHE_BYTE_BUDGET" => Some("1073741824"),
                 "PROXIMA_PROMPT_CACHE_MAX_ENTRIES" => Some("8"),
+                "PROXIMA_PROMPT_CACHE_ALIGN_TURNS" => Some("true"),
                 "PROXIMA_PROMPT_CACHE_RING_REWIND_SLACK" => Some("512"),
                 "PROXIMA_PROMPT_CACHE_CHECKPOINT_INTERVAL" => Some("1024"),
                 "PROXIMA_PROMPT_CACHE_MAX_CHECKPOINTS" => Some("4"),
@@ -208,6 +217,7 @@ mod tests {
         let lowered = via_builder.as_prompt_cache_config();
         assert_eq!(lowered.byte_budget, 1_073_741_824);
         assert_eq!(lowered.ring_rewind_slack, 512);
+        assert!(lowered.align_turns);
         assert_eq!(lowered.prewarm_chunk_tokens, 128);
         assert_eq!(lowered.follow_up_branches, 3);
         assert_eq!(lowered.follow_up_max_tokens, 64);

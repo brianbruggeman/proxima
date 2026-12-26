@@ -494,6 +494,9 @@ pub struct PromptCacheConfig {
     /// than the slack. Applied on top of any speculative-decode slack as a
     /// maximum, never a sum.
     pub ring_rewind_slack: u32,
+    /// Fit the recurrent prefill grid to the first reusable turn. Off by
+    /// default because changing evaluation widths can change rounding.
+    pub align_turns: bool,
     /// Tokens between sliding-window checkpoints (the spec): a request
     /// stops its prefill at every multiple of this inside the range it
     /// prefills and snapshots the ring layers, so a later rewind past
@@ -577,6 +580,7 @@ impl PromptCacheConfig {
             byte_budget: 2 << 30,
             max_entries: 4,
             ring_rewind_slack: 256,
+            align_turns: false,
             checkpoint_interval: 2048,
             max_checkpoints: 4,
             cache_reuse_min: 0,
