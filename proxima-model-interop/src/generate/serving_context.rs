@@ -1035,7 +1035,10 @@ mod tests {
 
         let first = held[0];
         assert_eq!(first.greedy_entries, 1, "the fixture's decode and prefill cut share one greedy program: {first:?}");
-        assert_eq!(first.greedy_ops, 256, "{first:?}");
+        // Direct vocabulary indexing emits one Iota in place of two Iotas,
+        // a stride constant, a multiply and an add (four fewer operations).
+        const GREEDY_OPS: usize = 252;
+        assert_eq!(first.greedy_ops, GREEDY_OPS, "{first:?}");
         assert_eq!(first.greedy_logits_bytes, 257 * size_of::<f32>(), "one logits row of the fixture vocabulary: {first:?}");
         assert_eq!(first.direct_kv_entries, 1, "{first:?}");
         assert_eq!(first.direct_kv_ops, 235, "{first:?}");
