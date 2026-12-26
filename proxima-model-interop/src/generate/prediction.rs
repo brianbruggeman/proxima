@@ -181,7 +181,7 @@ pub(super) struct Session<'m, 'file> {
     seed: Option<&'m Prefix>,
     // Empty between proposals. Only descriptor capacity survives a step.
     bindings: Vec<(&'static str, QuantizedBlock<'static>)>,
-    hidden: Vec<HostElement>,
+    pub(super) hidden: Vec<HostElement>,
     kv: segment_rows::SegmentRows<HostElement, CACHE_PLANES>,
 }
 
@@ -228,22 +228,75 @@ impl<'m, 'file> Session<'m, 'file> {
         }
     }
 
-    // A rejected verification tail can be overwritten. Never append it to KV.
-    pub(super) fn observe(&mut self, start: usize, rows: &[HostElement]) -> Result<(), InteropError> {
-        // A chunk straddling the boundary contributes only its retained suffix.
-        let skip = self.origin.saturating_sub(start);
-        let rows = skip.checked_mul(self.head.width).and_then(|offset| rows.get(offset..))
-            .ok_or_else(|| invalid("short prediction residual"))?;
-        let start = start.max(self.origin);
-        let offset = start
+    pub(super) fn residual<'a>(&self, start: usize, node: NodeId, exclusive: bool) -> Residual<'a> {
+        Residual {
+            start, node, exclusive, origin: self.origin, committed: self.committed,
+            width: self.head.width, marker: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Move a complete verifier output into the next proposal. Partial prefill
+/// chunks and outputs shared with another consumer retain their borrowed path.
+pub(super) struct Residual<'a> {
+    start: usize,
+    node: NodeId,
+    exclusive: bool,
+    origin: usize,
+    committed: usize,
+    width: usize,
+    marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> Pipe for Residual<'a> {
+    type In = (&'a mut Vec<HostElement>, &'a mut Evaluated);
+    type Out = ();
+    type Err = InteropError;
+
+    async fn call(&self, (hidden, evaluated): Self::In) -> Result<(), InteropError> {
+        let missing = || InteropError::MissingEvaluatedNode { node: self.node };
+        let skip = self.origin.saturating_sub(self.start);
+        let offset = self.start.max(self.origin)
             .checked_sub(self.origin)
             .and_then(|local| local.checked_sub(self.committed))
-            .and_then(|n| n.checked_mul(self.head.width))
-            .filter(|&i| i <= self.hidden.len())
+            .and_then(|n| n.checked_mul(self.width))
+            .filter(|&i| i <= hidden.len())
             .ok_or_else(|| invalid("noncontiguous prediction rows"))?;
-        self.hidden.truncate(offset);
-        self.hidden.extend_from_slice(rows);
+        if self.exclusive && skip == 0 && offset == 0 {
+            *hidden = evaluated.take_host(self.node).ok_or_else(missing)?;
+            return Ok(());
+        }
+        let (rows, _) = evaluated.get(self.node).ok_or_else(missing)?;
+        let rows = skip.checked_mul(self.width).and_then(|offset| rows.get(offset..))
+            .ok_or_else(|| invalid("short prediction residual"))?;
+        hidden.truncate(offset);
+        hidden.extend_from_slice(rows);
         Ok(())
+    }
+}
+
+#[test]
+fn residual_moves_only_complete_exclusive_outputs() {
+    let node = NodeId(1);
+    for (start, exclusive, expected) in [
+        (2, true, &[1., 2., 3., 4.][..]),
+        (2, false, &[1., 2., 3., 4.][..]),
+        (1, true, &[3., 4.][..]),
+        (3, true, &[9., 9., 1., 2., 3., 4.][..]),
+    ] {
+        let rows = vec![1., 2., 3., 4.];
+        let address = rows.as_ptr();
+        let mut outputs = Evaluated::from_parts(node, vec![(node, vec![2, 2], rows)], None);
+        let mut hidden = vec![9.; 4];
+        let stage = Residual {
+            start, node, exclusive, origin: 2, committed: 0, width: 2,
+            marker: core::marker::PhantomData,
+        };
+        proxima_primitives::driver::block_on(stage.call((&mut hidden, &mut outputs))).unwrap();
+        assert_eq!(hidden, expected);
+        let moved = exclusive && start == 2;
+        assert_eq!(hidden.as_ptr() == address, moved);
+        assert_eq!(outputs.get(node).is_none(), moved);
     }
 }
 

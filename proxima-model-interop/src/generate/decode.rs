@@ -5045,6 +5045,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         }
                     }
                     roots.sort_unstable_by_key(|node| node.0);
+                    // Check for another consumer before deduplication erases it.
+                    let residual_owned = residual.is_some_and(|node| {
+                        let first = roots.partition_point(|other| other.0 < node.0);
+                        roots.get(first + 1) != Some(&node)
+                    });
                     roots.dedup();
                     // Only requested when a routing observer is actually
                     // registered (`instrument::expert_observer`'s own doc): the
@@ -5806,7 +5811,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         evaluated_in_step
                     };
                     let step_eval_started = std::time::Instant::now();
-                    let evaluated = match evaluated_in_step {
+                    let mut evaluated = match evaluated_in_step {
                         Some(value) => value,
                         None => {
                             evaluator
@@ -6033,10 +6038,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
 
                     node_values_sink.observe(&evaluated)?;
                     if let (Some(session), Some(node)) = (prediction.as_mut(), residual) {
-                        let (rows, _) = evaluated
-                            .get(node)
-                            .ok_or(InteropError::MissingEvaluatedNode { node })?;
-                        session.observe(cached_len, rows)?;
+                        session.residual(cached_len, node, residual_owned && !observe_routing)
+                            .call((&mut session.hidden, &mut evaluated)).await?;
                     }
 
                     if monolithic_all_low {
