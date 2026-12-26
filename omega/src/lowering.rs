@@ -1,3 +1,5 @@
+#[cfg(any(feature = "cuda-driver", test))]
+pub(crate) mod gather_window;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 

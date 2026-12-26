@@ -8,6 +8,8 @@
 //! marshalling, launch, synchronization, and device-to-host readback before
 //! the full graph binding layer is connected.
 
+mod gather_window;
+
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -401,6 +403,7 @@ pub(crate) struct CachedCudaModule {
 /// event that replaces a node's device buffer.
 #[derive(Debug)]
 pub struct CudaF32Arena<R: GpuRuntime = CudarcRuntime> {
+    streamed: BTreeMap<NodeId, usize>,
     buffers: BTreeMap<NodeId, CudaGraphBuffer<R>>,
     route_compaction: BTreeMap<NodeId, R::Buffer<u32>>,
     uniforms: BTreeMap<NodeId, R::Buffer<u8>>,
@@ -415,6 +418,7 @@ impl<R: GpuRuntime> Default for CudaF32Arena<R> {
     fn default() -> Self {
         Self {
             buffers: BTreeMap::new(),
+            streamed: BTreeMap::new(),
             route_compaction: BTreeMap::new(),
             uniforms: BTreeMap::new(),
             uniform_host: BTreeMap::new(),
@@ -1531,6 +1535,16 @@ where
         let emit_us = elapsed_micros(emit_started);
         let assemble_started = Instant::now();
         let pool = Box::new(PoolSchedule::build(&resolved, &kernels, outputs));
+        let mut arena = self.new_arena();
+        if blocks
+            .iter()
+            .any(|b| matches!(b, QuantizedBlock::Packed { .. }))
+            && let Ok((_, total)) = self.memory_info()
+        {
+            let capacity = total.saturating_sub(self.baseline_used_bytes as usize);
+            arena.streamed =
+                gather_window::plan(&block_nodes, blocks, &resolved, outputs, capacity);
+        }
         let mut plan = DevicePlan {
             pool,
             constraints: config.map(|value| value.constraints.clone()),
@@ -1547,7 +1561,7 @@ where
             uniforms,
             block_nodes,
             outputs: outputs.into(),
-            arena: Box::new(self.new_arena()),
+            arena: Box::new(arena),
             numeric_policy,
             activation_storage,
             leaf_formats,
@@ -4322,6 +4336,15 @@ where
         }
         self.validate_resources(&blocks, resident_names)?;
         for (node, block) in self.block_nodes.iter().copied().zip(blocks.iter()) {
+            if let Some(&slot) = self.arena.streamed.get(&node) {
+                if cuda_input_contract(block)? != self.block_contract[slot] {
+                    return Err(CudaDriverError::InputContractChanged {
+                        node,
+                        reason: "streamed input differs from planned codec or shape",
+                    });
+                }
+                continue;
+            }
             let name = match self.program.get(node.0 as usize) {
                 Some(Op::Input {
                     name: Some(name), ..
@@ -4502,6 +4525,7 @@ where
         let dispatch_started = host_timing.then(std::time::Instant::now);
         let mut function_lookups = 0u64;
         let mut function_lookup_us = 0u64;
+        let mut windows = gather_window::Windows::default();
         let release_plan = &self.pool.plan;
         for (position, (bound, (kernel, uniforms))) in self
             .resolved
@@ -4584,6 +4608,9 @@ where
                     self.arena
                         .seat_pooled(bound.node, device_bytes(bound), bound.dtype);
                 }
+                if !self.arena.streamed.is_empty() {
+                    windows.stage(&self.driver, &mut self.arena, bound, &blocks)?;
+                }
                 let launch_started = host_timing.then(Instant::now);
                 let operand_bytes_before = if op_events.is_some() {
                     self.operand_buffer_bytes(bound)
@@ -4614,6 +4641,9 @@ where
                         )
                     })
                 };
+                if !self.arena.streamed.is_empty() {
+                    windows.retire(&mut self.arena, bound);
+                }
                 if let Some(started) = launch_started {
                     let row = kind_rows.entry(bound.kind.name()).or_default();
                     row.0 += 1;
