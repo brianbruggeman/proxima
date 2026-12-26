@@ -786,7 +786,8 @@ impl CacheEntry {
 pub(super) type Lift<'lift> = &'lift mut dyn FnMut(&CacheEntry, usize) -> Vec<MovedRun>;
 
 /// Keep a uniform evaluation grid. Fit it once to the first reusable
-/// terminator so appending more turns preserves the cache key. A request
+/// full-width terminator, falling back to a short turn only while no
+/// full-width anchor exists. A request
 /// without a complete turn keeps the caller's maximum width.
 pub(super) struct TurnGrid<'a, F> {
     pub(super) ids: &'a [u32],
@@ -807,12 +808,17 @@ impl<F: Fn(u32) -> bool> Pipe for TurnGrid<'_, F> {
         if width == 0 || self.ids.len() <= minimum {
             return Ok(width);
         }
-        let Some(offset) = self.ids[minimum - 1..self.ids.len() - 1]
-            .iter().position(|&id| (self.end)(id))
+        let complete = &self.ids[..self.ids.len() - 1];
+        // Preserve an established multi-tile grid. A short system preamble
+        // must not displace the first full turn and increase replay work.
+        let Some(offset) = complete.get(width - 1..)
+            .and_then(|tail| tail.iter().position(|&id| (self.end)(id)))
         else {
-            return Ok(width);
+            let head = &complete[minimum - 1..complete.len().min(width - 1)];
+            return Ok(head.iter().position(|&id| (self.end)(id))
+                .map_or(width, |offset| minimum + offset));
         };
-        let anchor = minimum + offset;
+        let anchor = width + offset;
         let parts = anchor.div_ceil(width);
         let fitted = anchor / parts;
         // Keep the larger tile on a tie. A short remainder may already
@@ -3418,6 +3424,11 @@ mod tests {
         }
         assert_eq!(fit(&[1, 1, 1, 1, 1, 0, 1], 4), 3);
         let chat = [0, 1, 1, 1, 0, 1, 1];
+        // A short preamble must not hijack a later full-width anchor.
+        let mut multi = [1; 30];
+        multi[4] = 0;
+        multi[20] = 0;
+        assert_eq!(fit(&multi, 8), 7);
         let fitted = fit(&chat, 8);
         assert_eq!(fitted, 5);
         assert_eq!(shared_turn_chunks(&chat, fitted, CHAT_ANCHORS, |id| id == 0).as_slice(), &[5]);
