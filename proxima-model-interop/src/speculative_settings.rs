@@ -279,7 +279,7 @@ pub struct SpeculativeSettings {
     #[builder(default = 0)]
     #[serde(default)]
     pub mtp_vocab_rows: u32,
-    /// Number of suffix bytes to match before running a second head pass.
+    /// Suffix bytes for a second slot. A complete pair requires twice that width.
     #[setting(default = 0)]
     #[builder(default = 0)]
     #[serde(default)]

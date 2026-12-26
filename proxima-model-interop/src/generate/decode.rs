@@ -3880,7 +3880,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 };
                 let mut model_drafted = false;
                 let mut predicted = false;
-                let mut byte_tail = false;
+                let mut byte_tail = 0usize;
                 // Speculative decode's draft half (`drafter.rs`'s
                 // `DrafterSet`, a faithful port of llama.cpp's own
                 // `common_speculative_draft` priority walk, then the draft
@@ -3961,42 +3961,50 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             let settings = &serving_config.speculative;
                             let pair = prediction::paired(settings)
                                 && step_draft_limit.min(history_limit) > 1;
-                            let mut proposal = prediction::Proposal {
-                                pass: if pair {
-                                    prediction::Pass::First
-                                } else {
-                                    prediction::Pass::Single
-                                },
-                                session: core::marker::PhantomData,
-                                positions: &position_plan,
-                                history: &token_history,
-                                capacity: kv_capacity.saturating_sub(session.origin),
-                                bucket: serving_config.kv_bucket_tokens,
-                                factors: rope_freq_factors(&self.weights),
-                            };
-                            let missing = || InteropError::InvalidRecurrentConfig {
-                                reason: "missing prediction token",
-                            };
-                            let first = proposal.call((session, runtime)).await?.ok_or_else(missing)?;
-                            speculative_draft.push(first);
-                            if pair {
-                                let continuation = prediction::byte_continuation(
-                                    &mut session.index,
-                                    &self.vocab,
-                                    &token_history,
-                                    &speculative_draft,
-                                    settings.mtp_byte_suffix,
-                                )
-                                .await?;
-                                let second = if let Some(id) = continuation {
-                                    byte_tail = true;
-                                    session.discard_tentative();
-                                    id
-                                } else {
-                                    proposal.pass = prediction::Pass::Last(first);
-                                    proposal.call((session, runtime)).await?.ok_or_else(missing)?
+                            if pair && let Some(ids) = prediction::byte_pair(
+                                &mut session.index, &self.vocab, &token_history,
+                                settings.mtp_byte_suffix,
+                            ).await? {
+                                byte_tail = ids.len();
+                                speculative_draft.extend_from_slice(&ids);
+                            } else {
+                                let mut proposal = prediction::Proposal {
+                                    pass: if pair {
+                                        prediction::Pass::First
+                                    } else {
+                                        prediction::Pass::Single
+                                    },
+                                    session: core::marker::PhantomData,
+                                    positions: &position_plan,
+                                    history: &token_history,
+                                    capacity: kv_capacity.saturating_sub(session.origin),
+                                    bucket: serving_config.kv_bucket_tokens,
+                                    factors: rope_freq_factors(&self.weights),
                                 };
-                                speculative_draft.push(second);
+                                let missing = || InteropError::InvalidRecurrentConfig {
+                                    reason: "missing prediction token",
+                                };
+                                let first = proposal.call((session, runtime)).await?.ok_or_else(missing)?;
+                                speculative_draft.push(first);
+                                if pair {
+                                    let continuation = prediction::byte_continuation(
+                                        &mut session.index,
+                                        &self.vocab,
+                                        &token_history,
+                                        &speculative_draft,
+                                        settings.mtp_byte_suffix,
+                                    )
+                                    .await?;
+                                    let second = if let Some(id) = continuation {
+                                        byte_tail = 1;
+                                        session.discard_tentative();
+                                        id
+                                    } else {
+                                        proposal.pass = prediction::Pass::Last(first);
+                                        proposal.call((session, runtime)).await?.ok_or_else(missing)?
+                                    };
+                                    speculative_draft.push(second);
+                                }
                             }
                             predicted = true;
                         }
@@ -6583,10 +6591,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             "speculative_verify"
                         );
                         speculative_stats.record_verify_step(verified_draft.len(), accepted);
-                        if byte_tail {
-                            speculative_stats.mtp_bytes.drafted += 1;
+                        if byte_tail != 0 {
+                            let learned = verified_draft.len() - byte_tail;
+                            speculative_stats.mtp_bytes.drafted += byte_tail as u64;
                             speculative_stats.mtp_bytes.accepted +=
-                                u64::from(accepted == verified_draft.len());
+                                accepted.saturating_sub(learned) as u64;
                         }
                         if let Some(type_id) = drafting_type {
                             speculative_stats.record_per_type(

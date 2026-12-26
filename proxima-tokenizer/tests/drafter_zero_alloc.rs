@@ -288,7 +288,7 @@ fn byte_window_streams_without_allocations() {
     use proxima_primitives::{block_on, pipe::Pipe};
     use proxima_tokenizer::{
         Vocab,
-        draft::byte_window::{ByteIndex, ByteWindow, IndexedWindow, ResolveWindow, WindowError},
+        draft::byte_window::{ByteIndex, ByteWindow, CopySpan, IndexedWindow, ResolveWindow, WindowError},
     };
     let vocab = Vocab::new(
         [
@@ -381,6 +381,16 @@ fn byte_window_streams_without_allocations() {
     assert_eq!(
         block_on(ambiguous.call((&mut postings, &mut scratch_miss, 8))),
         Ok(Some(1))
+    );
+    assert_eq!(allocations(), before);
+    let pair = CopySpan::<64, 2>(ByteWindow {
+        vocab: &vocab,
+        history: &history,
+        suffix: &[8],
+    });
+    assert_eq!(
+        block_on(pair.call((&mut postings, &mut scratch_miss, 8))),
+        Ok(Some([1, 8]))
     );
     assert_eq!(allocations(), before);
     // The four-byte suffix "tion" collides. The full "function" selects 1.

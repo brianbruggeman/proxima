@@ -302,6 +302,45 @@ fn residual_moves_only_complete_exclusive_outputs() {
     }
 }
 
+const MAX_DRAFT_BYTES: usize = 128;
+
+/// Only bypass the learned pair when a twice-as-long suffix agrees on
+/// both slots. The target verifies this pair like any other proposal.
+pub(super) async fn byte_pair(
+    index: &mut DraftIndex,
+    vocab: &Vocab,
+    history: &[u32],
+    width: usize,
+) -> Result<Option<[u32; 2]>, InteropError> {
+    use proxima_tokenizer::draft::byte_window::{ByteWindow, CopySpan};
+    if width == 0 || width > MAX_DRAFT_BYTES / 2 {
+        return Ok(None);
+    }
+    CopySpan(ByteWindow { vocab, history, suffix: &[] })
+        .call((index, &mut [0; MAX_DRAFT_BYTES], width))
+        .await
+        .map_err(|_| invalid("invalid byte pair input"))
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn copy_pair_requires_a_complete_unambiguous_continuation() {
+    let vocab = Vocab::new(
+        vec!["ab".into(), "c".into(), "d".into(), "e".into()],
+        &[], None, None, None,
+    ).expect("fixture vocabulary");
+    let search = |ids: &[u32], width| {
+        proxima_primitives::driver::block_on(byte_pair(
+            &mut DraftIndex::default(), &vocab, ids, width,
+        )).expect("valid history")
+    };
+    assert_eq!(search(&[0, 1, 2, 0], 1), Some([1, 2]));
+    assert_eq!(search(&[0, 1, 2, 0, 1, 3, 0], 1), None);
+    assert_eq!(search(&[0, 0], 1), None);
+    assert_eq!(search(&[0, 1, 2, 0], 0), None);
+    assert_eq!(search(&[0, 1, 2, 0], MAX_DRAFT_BYTES), None);
+}
+
 pub(super) async fn byte_continuation(
     index: &mut DraftIndex,
     vocab: &Vocab,
@@ -311,7 +350,6 @@ pub(super) async fn byte_continuation(
 ) -> Result<Option<u32>, InteropError> {
     use proxima_tokenizer::draft::byte_window::{ByteWindow, ResolveWindow};
     // Bound the search per proposal and keep the query entirely on the stack.
-    const MAX_DRAFT_BYTES: usize = 128;
     if width == 0 {
         return Ok(None);
     }

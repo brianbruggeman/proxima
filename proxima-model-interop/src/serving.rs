@@ -380,7 +380,7 @@ pub struct SpeculativeConfig<'model> {
     pub mtp_pair: bool,
     /// Draft projection row budget. Zero keeps the full vocabulary.
     pub mtp_vocab_rows: u32,
-    /// Exact byte suffix for the second slot. Zero always uses the learned head.
+    /// Suffix bytes for the second slot. Twice this width can supply a complete pair. Zero disables lookup.
     pub mtp_byte_suffix: usize,
     /// Maximum newly evaluated prompt rows replayed by the proposal head.
     /// Zero replays all new rows. Target attention retains the full prompt.
