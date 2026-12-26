@@ -87,6 +87,10 @@ pub trait GpuRuntime: core::fmt::Debug + Clone {
     where
         Self: 'a;
 
+    /// Prepare the current worker to drop a batch of device buffers.
+    /// Runtimes without a thread-local device context need no setup.
+    fn bind_for_release(&self) {}
+
     /// A zero-filled device buffer of `len` elements.
     ///
     /// # Errors
@@ -276,6 +280,12 @@ impl GpuRuntime for CudarcRuntime {
     type Module = CudaModule;
     type Image = Ptx;
     type Launch<'a> = LaunchArgs<'a>;
+
+    fn bind_for_release(&self) {
+        // With event tracking disabled, CudaSlice queues its free directly.
+        // An idle reclaimer can be on a different thread from the last launch.
+        self.context.record_err(self.context.bind_to_thread());
+    }
 
     fn alloc_zeros<Element: DeviceElement>(&self, len: usize) -> Result<CudaSlice<Element>, DriverError> {
         self.stream.alloc_zeros::<Element>(len)

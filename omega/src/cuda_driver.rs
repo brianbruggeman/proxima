@@ -997,8 +997,9 @@ where
 
     /// Removes device copies for resident input nodes after their host source changes.
     pub fn invalidate_resident_buffers(&self, nodes: &[NodeId]) -> Result<(), CudaDriverError> {
-        let mut buffers = self.resident_buffers.lock();
         if !nodes.is_empty() {
+            self.runtime.bind_for_release();
+            let mut buffers = self.resident_buffers.lock();
             // graph-local node ids cannot identify entries keyed by host source identity.
             buffers.clear();
         }
@@ -1022,6 +1023,7 @@ where
     /// dropped model frees its device memory and its address range cannot
     /// alias a later mapping.
     pub fn release_resident_names<'name>(&self, names: impl IntoIterator<Item = &'name str>) {
+        self.runtime.bind_for_release();
         self.resident_buffers.lock().advance_names(names);
     }
 
@@ -1032,6 +1034,7 @@ where
     /// ([`ResidentLedger`]) already refuses a recycled address, so this is
     /// the reclaim of device memory, not the only guard.
     pub fn release_resident_ranges(&self, ranges: &[Range<usize>]) {
+        self.runtime.bind_for_release();
         self.resident_buffers.lock().release_ranges(ranges);
     }
 
@@ -5051,6 +5054,45 @@ mod tests {
         BoundOp, BoundOpKind, Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce,
         ReduceInit, ScalarOp, append, bind_with_fusion, infer, map,
     };
+
+    #[test]
+    fn idle_worker_releases_resident_buffers_without_a_prior_launch() {
+        let driver = CudaDriver::new(0).expect("a cuda device");
+        let host = [0_u8; 4096];
+        let address = host.as_ptr() as usize;
+        let identity = super::ResidentIdentity::new(address, host.len());
+        for by_range in [true, false] {
+            let buffer = driver.runtime.upload(&host).expect("upload resident");
+            driver.runtime.synchronize().expect("finish upload");
+            driver
+                .resident_buffers
+                .lock()
+                .insert(
+                    "resident",
+                    identity,
+                    super::CudaGraphBuffer::Bytes(std::sync::Arc::new(buffer)),
+                )
+                .expect("new resident");
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    if by_range {
+                        driver.release_resident_ranges(std::slice::from_ref(
+                            &(address..address + host.len()),
+                        ));
+                    } else {
+                        driver.release_resident_names(["resident"]);
+                    }
+                    driver
+                        .runtime
+                        .context
+                        .check_err()
+                        .expect("idle worker queued free");
+                });
+            });
+            driver.runtime.synchronize().expect("free completed");
+            assert_eq!(driver.resident_buffer_count(), 0);
+        }
+    }
 
     const KERNEL_CACHE_DIR_VAR: &str = "PROXIMA_CUDA_KERNEL_CACHE_DIR";
 
