@@ -664,7 +664,7 @@ impl DeviceKv {
     pub(super) fn adopt_resident(
         slot: ResidentSlot,
         keep: usize,
-    ) -> Result<(Self, RewindOutcome), InteropError> {
+    ) -> Result<(Self, RewindOutcome, Vec<u32>), InteropError> {
         let ResidentSlot { ids, key: _, device, checkpoints } = slot;
         let held = ids.len();
         if keep > held {
@@ -673,7 +673,7 @@ impl DeviceKv {
             )));
         }
         let outcome = device.rewind_outcome(keep, held, checkpoints);
-        Ok((device, outcome))
+        Ok((device, outcome, ids))
     }
 
     fn rewind_outcome(&self, keep: usize, held: usize, checkpoints: Vec<RingCheckpoint>) -> RewindOutcome {
@@ -2283,7 +2283,7 @@ pub(in crate::generate) mod tests {
         for back in [1, 12, furthest] {
             let keep = len - back;
             let slot = decoded_slot(|_, next| next == len).0;
-            let (device, outcome) = DeviceKv::adopt_resident(slot, keep).expect("keep lies inside the slot");
+            let (device, outcome, _) = DeviceKv::adopt_resident(slot, keep).expect("keep lies inside the slot");
             assert!(matches!(outcome, RewindOutcome::InPlace), "a rewind of {back} rows is inside the {furthest} the buffer holds: {outcome:?}");
             let compared = kept_rows_match_what_was_written(&device, keep);
             assert_eq!(compared, UNSEEDED_RETAIN + keep, "retain rows of the sliding layer plus every row of the full layer, compared for a rewind of {back}");
@@ -2292,7 +2292,7 @@ pub(in crate::generate) mod tests {
         assert_eq!(compared_total, 3 * UNSEEDED_RETAIN + (len - 1) + (len - 12) + (len - furthest), "every kept row of three rewinds was compared");
 
         let keep = len - furthest - 1;
-        let (_, outcome) = DeviceKv::adopt_resident(decoded_slot(|_, next| next == len).0, keep).expect("keep lies inside the slot");
+        let (_, outcome, _) = DeviceKv::adopt_resident(decoded_slot(|_, next| next == len).0, keep).expect("keep lies inside the slot");
         assert!(
             matches!(outcome, RewindOutcome::Refused(MissReason::RingSlackExceeded { .. })),
             "one row past the slack needs a row the buffer no longer holds, and no checkpoint covers it: {outcome:?}"
@@ -2307,7 +2307,7 @@ pub(in crate::generate) mod tests {
         let mut counted = 0;
         for keep in 1..=len {
             let slot = decoded_slot(|_, next| next == len).0;
-            let (_, outcome) = DeviceKv::adopt_resident(slot, keep).expect("keep lies inside the slot");
+            let (_, outcome, _) = DeviceKv::adopt_resident(slot, keep).expect("keep lies inside the slot");
             assert!(matches!(outcome, RewindOutcome::InPlace), "keep {keep} of {len}: row 0 is held, so every rewind is in place: {outcome:?}");
             counted += 1;
         }
@@ -2332,7 +2332,10 @@ pub(in crate::generate) mod tests {
         let slot = grown_slot(GROWN_LEN);
         assert_eq!(slot.key, CacheKey::of(&ServingConfig::default(), false, RopeScaling::None, 0, 0), "into_slot keeps the identity the rows were built under");
         assert_eq!(slot.ids.len(), GROWN_LEN, "and the positions they cover");
-        let (device, outcome) = DeviceKv::adopt_resident(slot, keep).expect("keep lies inside the slot");
+        let original = slot.ids.as_ptr();
+        let (device, outcome, ids) = DeviceKv::adopt_resident(slot, keep).expect("keep lies inside the slot");
+        assert_eq!(ids.as_ptr(), original);
+        assert_eq!(ids.len(), GROWN_LEN);
         assert!(matches!(outcome, RewindOutcome::InPlace), "both layers still hold every row a rewind to 40 keeps: {outcome:?}");
 
         let references = [host_cache(Some(SLIDING_WINDOW), keep), host_cache(None, keep)];
@@ -2375,7 +2378,7 @@ pub(in crate::generate) mod tests {
 
     #[test]
     fn a_keep_past_the_sliding_retained_rows_is_never_in_place() {
-        let (device, outcome) = DeviceKv::adopt_resident(grown_slot(GROWN_LEN), 14).expect("keep lies inside the slot");
+        let (device, outcome, _) = DeviceKv::adopt_resident(grown_slot(GROWN_LEN), 14).expect("keep lies inside the slot");
         assert!(
             matches!(
                 outcome,
@@ -2387,7 +2390,7 @@ pub(in crate::generate) mod tests {
 
         let mut slot = grown_slot(GROWN_LEN);
         slot.checkpoints = alloc::vec![checkpoint_at(6), checkpoint_at(12), checkpoint_at(30)];
-        let (_, outcome) = DeviceKv::adopt_resident(slot, 14).expect("keep lies inside the slot");
+        let (_, outcome, _) = DeviceKv::adopt_resident(slot, 14).expect("keep lies inside the slot");
         let RewindOutcome::Checkpoint(checkpoint) = outcome else {
             panic!("a checkpoint at 12 covers keep 14, got {outcome:?}");
         };
@@ -2395,7 +2398,7 @@ pub(in crate::generate) mod tests {
 
         let mut slot = grown_slot(GROWN_LEN);
         slot.checkpoints = alloc::vec![checkpoint_at(20), checkpoint_at(30)];
-        let (_, outcome) = DeviceKv::adopt_resident(slot, 14).expect("keep lies inside the slot");
+        let (_, outcome, _) = DeviceKv::adopt_resident(slot, 14).expect("keep lies inside the slot");
         assert!(
             matches!(outcome, RewindOutcome::Refused(MissReason::RingSlackExceeded { .. })),
             "both checkpoints lie past keep 14, so none qualifies: {outcome:?}"
@@ -2404,7 +2407,7 @@ pub(in crate::generate) mod tests {
 
     #[test]
     fn adopt_resident_refuses_a_zero_keep_and_errors_on_a_keep_past_the_slot() {
-        let (_, outcome) = DeviceKv::adopt_resident(grown_slot(GROWN_LEN), 0).expect("zero lies inside the slot");
+        let (_, outcome, _) = DeviceKv::adopt_resident(grown_slot(GROWN_LEN), 0).expect("zero lies inside the slot");
         assert!(matches!(outcome, RewindOutcome::Refused(MissReason::NoCommonPrefix)), "{outcome:?}");
         assert!(DeviceKv::adopt_resident(grown_slot(GROWN_LEN), GROWN_LEN + 1).is_err(), "46 positions are not held");
     }

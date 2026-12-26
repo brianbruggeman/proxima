@@ -2211,9 +2211,8 @@ impl<'file> LoadedModel<'file> {
         if let Err(refusal) = admitted {
             return Ok(self.refuse_resident(slot, refusal, serving_config, forced_draft_width));
         }
-        let held_ids = slot.ids.clone();
         let mut checkpoints = core::mem::take(&mut slot.checkpoints);
-        let (device, outcome) = DeviceKv::adopt_resident(slot, keep)?;
+        let (device, outcome, mut held_ids) = DeviceKv::adopt_resident(slot, keep)?;
         match outcome {
             RewindOutcome::InPlace => {}
             RewindOutcome::Checkpoint(checkpoint) => {
@@ -2240,7 +2239,10 @@ impl<'file> LoadedModel<'file> {
             cache_path = report.path.as_str(),
             "prompt cache lookup"
         );
-        let seed = PrefixState { ids: ids[..keep].to_vec(), layer_caches: hollow, cached_len: keep };
+        // Slot selection already established the common prefix. Keep the entire
+        // history for refusal above and transfer its allocation on success.
+        held_ids.truncate(keep);
+        let seed = PrefixState { ids: held_ids, layer_caches: hollow, cached_len: keep };
         Ok(Some((entry, keep, seed)))
     }
 
