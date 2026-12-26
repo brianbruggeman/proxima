@@ -27,7 +27,7 @@ pub(super) struct Head<'file> {
     hash: u64,
     pick: (NodeId, NodeId),
     vocab: usize,
-    weights: BoundWeights<'file>,
+    weights: SharedWeights<'file>,
     shared: Vec<usize>,
     width: usize,
     residual_input: NodeId,
@@ -99,7 +99,9 @@ impl<'file> Head<'file> {
             hash,
             pick,
             vocab: rows as usize,
-            weights,
+            // Only private draft tensors belong here. The trunk owns the file mapping
+            // and the shared slots, even when it outlives this prediction head.
+            weights: SharedWeights::new(weights, &[]),
             shared,
             width,
             planes,
@@ -682,7 +684,15 @@ fn streaming_matches_same_cache_greedy() {
 #[test]
 #[ignore = "requires a recurrent prediction checkpoint and a multi-turn PROXIMA_GENERATION_ORACLE"]
 fn streaming_restores_turn_checkpoint() {
+    #[cfg(feature = "cuda")]
+    let before = omega::backend::cuda_resident_buffer_count().unwrap_or_default();
     replay_completion(false, true);
+    #[cfg(feature = "cuda")]
+    assert_eq!(
+        omega::backend::cuda_resident_buffer_count().unwrap_or_default(),
+        before,
+        "both target and draft weights must leave the resident ledger on unload"
+    );
 }
 
 #[cfg(all(test, feature = "std"))]
