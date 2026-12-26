@@ -61,7 +61,7 @@ a typed error and exits successfully, `omega/examples/cuda_smoke.rs:1-4`),
 |---|---|
 | any llvmlite row | a Python environment with llvmlite on a recorded machine, building and JIT-compiling a fused multiply-add reduction over a 1024-element buffer, reporting `ir` build, `parse_assembly`, and `finalize_object` times with run count |
 | omega compile time in isolation | a bench that calls `msl::emit` then `newLibraryWithSource` on one `BoundOp` with the Metal disk cache disabled, reading `PIPELINE_COMPILE_NANOS` (`omega/src/backend/stage_totals.rs:30,88-91`) |
-| omega CUDA and wgpu compile time | CUDA records `nvrtc_micros` (`omega/src/cuda_driver.rs:961,1312`) and wgpu records the miss time in `pipeline_for` (`omega/src/wgpu_driver.rs:767-789`), both into the shared `PIPELINE_COMPILE_NANOS` counter; a harness that runs one cold compile per backend and prints the counter does not exist |
+| omega CUDA and wgpu compile time | CUDA records `nvrtc_micros` (`omega/src/cuda_driver.rs:966,1317`) and wgpu records the miss time in `pipeline_for` (`omega/src/wgpu_driver.rs:767-789`), both into the shared `PIPELINE_COMPILE_NANOS` counter; a harness that runs one cold compile per backend and prints the counter does not exist |
 | emitted-code inspection | no dump switch exists; a flag or example that writes `Kernel::source` per op would give llvmlite's `str(module)` equivalent |
 | incumbent version and docs | a llvmlite install or source checkout, so incumbent cells can name a version |
 
