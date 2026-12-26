@@ -383,7 +383,7 @@ impl GpuDriver {
 
     /// Whether this driver's cached attention reads a K cache stored as `key` and a V cache
     /// stored as `value`. Metal answers with the MSL classifier its emitter runs; CUDA and HIP answer
-    /// with the cached-attention render's own acceptance: the graph format or a whole-byte scalar layout.
+    /// with the cached-attention render's own acceptance: the graph format or a readable scalar or block layout.
     ///
     /// # Errors
     /// A message naming the driver and the format it does not read.
@@ -3496,7 +3496,8 @@ mod tests {
         for driver in [GpuDriver::Cuda, hip] {
             for format in NumericFormat::every() {
                 let reads = format.is_identity_of(&NumericFormat::default())
-                    || crate::msl::layout_render::readable_scalar_cache(&format).is_some();
+                    || proxima_numeric::FormatCodec::for_format(&format)
+                        .is_some_and(|codec| codec.can_encode());
                 let format = &format;
                 let answer = driver.admits_kv_cache(format, format);
                 assert_eq!(answer.is_ok(), reads, "{} {format:?}", driver.name());

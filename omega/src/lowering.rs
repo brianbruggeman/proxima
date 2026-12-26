@@ -1,8 +1,8 @@
+pub(crate) mod cache;
 #[cfg(any(feature = "cuda-driver", test))]
 pub(crate) mod gather_window;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-
 use crate::attention_geometry::{
     attention_form, attention_row_decision, effective_context_chunk_cap,
 };

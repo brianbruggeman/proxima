@@ -288,12 +288,12 @@ mod tests {
 
     #[cfg(all(feature = "gpu", feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
     #[test]
-    fn a_cuda_build_admits_the_graph_output_and_every_scalar_the_render_reads() {
+    fn a_cuda_build_admits_the_graph_output_and_every_cache_layout_the_render_reads() {
         for format in NumericFormat::every() {
             let format = &format;
             assert_eq!(
                 admit_pair(format, format).is_ok(),
-                stores_graph_output_format(format) || omega::msl::layout_render::readable_scalar_cache(format).is_some(),
+                stores_graph_output_format(format) || proxima_numeric::FormatCodec::for_format(format).is_some_and(|codec| codec.can_encode()),
                 "{format:?}"
             );
         }
@@ -304,7 +304,7 @@ mod tests {
     fn a_refused_cache_format_names_the_backend_and_the_format() {
         let refused = NumericFormat::ALL
             .iter()
-            .find(|format| !stores_graph_output_format(format))
+            .find(|format| !stores_graph_output_format(format) && !proxima_numeric::FormatCodec::for_format(format).is_some_and(|codec| codec.can_encode()))
             .expect("a format other than the graph output exists");
         let message = admit_pair(refused, refused).expect_err("refused").to_string();
         assert!(message.contains("cuda") && message.contains(&format!("{refused:?}")), "{message}");

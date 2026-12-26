@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::{BlockLayout, CodeRegion, Coded, Field, Plane};
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_numeric::{DType, FormatCodec, LevelFormat, LevelTable, NumericFormat};
+use proxima_numeric::{DType, LevelFormat, LevelTable, NumericFormat};
 
 use crate::render::{self, Dialect, HARDWARE_COUNT, HardwareScalar, Refusal};
 
@@ -563,18 +563,14 @@ pub fn readable_block_layout(format: &NumericFormat) -> Option<&BlockLayout> {
 /// Decided from the layout's width, never from a format name.
 #[must_use]
 pub fn readable_scalar_cache(format: &NumericFormat) -> Option<(FloatLayout, &'static str)> {
-    let NumericFormat::Scalar(layout) = format else {
-        return None;
-    };
+    let layout = crate::lowering::cache::CacheLayout::lower(format).ok()?.scalar()?;
     let storage = match layout.width() {
         8 => "uchar",
         16 => "ushort",
         32 => "uint",
         _ => return None,
     };
-    FormatCodec::for_format(format)
-        .is_some_and(|codec| codec.can_encode())
-        .then_some((*layout, storage))
+    Some((layout, storage))
 }
 
 /// What a kernel needs to read a whole-byte scalar K/V cache: the buffer element type, the
@@ -634,12 +630,7 @@ pub fn block_k_refusal(format: &NumericFormat) -> Result<&BlockLayout, &'static 
     if layout.scale_runs.is_some() && layout.scale.layout.width() % 8 != 0 {
         return Err("a scale run field that does not fill whole bytes has no flat address");
     }
-    let Some(codec) = FormatCodec::for_format(format) else {
-        return Err("no host codec resolves the layout");
-    };
-    if !codec.can_encode() {
-        return Err("the host codec has no encode, so the device cache cannot be filled");
-    }
+    crate::lowering::cache::CacheLayout::lower(format)?;
     Ok(layout)
 }
 

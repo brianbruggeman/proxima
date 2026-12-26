@@ -5121,6 +5121,40 @@ mod tests {
     }
 
     #[test]
+    fn cached_attention_block_formats_share_accessors_and_distinguish_kernel_keys() {
+        for format in Codec::every() {
+            if proxima_numeric::FormatCodec::for_format(&format).is_some_and(|c| c.can_encode()) {
+                let base = attention_op_with(attention_kind(9, 5, 256, 256));
+                let packed = [2, 3, 6].into_iter().fold(base, |op, n| {
+                    reading_packed(op, NodeId(n), format)
+                });
+                emit_cuda(&packed).unwrap_or_else(|e| panic!("{format:?}: {e:?}"));
+            }
+        }
+        let op = || attention_op_with(attention_kind(9, 5, 256, 256));
+        let packed = |key, value| {
+            let even = reading_packed(op(), NodeId(2), key);
+            let both = reading_packed(even, NodeId(3), key);
+            emit_cuda(&reading_packed(both, NodeId(6), value)).expect("packed attention")
+        };
+        let mut blocks = Codec::every().filter(|format| {
+            format.block_layout_ref().is_some()
+                && proxima_numeric::FormatCodec::for_format(format).is_some_and(|c| c.can_encode())
+        });
+        let first = blocks.next().expect("encodable block");
+        let second = blocks.find(|f| *f != first).expect("distinct block");
+        let same = packed(first, first);
+        let mixed = packed(first, second);
+        assert!(same.source.contains("packed_element_0("));
+        assert!(!same.source.contains("packed_element_1("));
+        assert!(mixed.source.contains("packed_element_1("));
+        assert_ne!(same.entry, mixed.entry);
+        assert_ne!(same.entry, emit_cuda(&op()).expect("plain").entry);
+        assert_ne!(mixed.entry, packed(second, first).entry);
+        assert!(emit_cuda(&reading_packed(op(), NodeId(2), first)).is_err());
+    }
+
+    #[test]
     fn cached_bound_source_reads_cached_len_and_rescales_online_softmax() {
         let op = attention_op_with(attention_kind(9, 5, 256, 256));
 

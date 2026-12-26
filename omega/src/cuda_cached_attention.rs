@@ -9,7 +9,7 @@ use proxima_tensor::{BoundOp, BoundOpKind, ScorePlanes};
 use crate::backend::cuda::dialect::Cuda;
 use crate::cuda_layout::layout_load_cuda;
 use crate::identity::description_fingerprint;
-use crate::msl::layout_render::readable_scalar_cache;
+use crate::lowering::cache::CacheLayout;
 use crate::render::float_text;
 
 use crate::cuda::mma_gemm::MMA_INSTRUCTION;
@@ -184,8 +184,8 @@ pub(crate) fn render_attention(
     let params: String = (0..operands.len())
         .map(|index| {
             let element = match index {
-                2 | 3 => reads.key.element,
-                6 => reads.value.element,
+                2 | 3 => storage(reads.key, reads.compute),
+                6 => storage(reads.value, reads.compute),
                 _ => reads.compute,
             };
             format!("const {element}* __restrict__ in{index}")
@@ -396,28 +396,20 @@ fn signed_name_part(value: i64) -> String {
 
 const CACHED_KV_OPERANDS: [usize; 3] = [2, 3, 6];
 
-struct CacheRead {
-    element: &'static str,
-    format: Option<Codec>,
-}
-
 pub(crate) struct KvReads {
     compute: &'static str,
-    key: CacheRead,
-    value: CacheRead,
+    key: Option<CacheLayout>,
+    value: Option<CacheLayout>,
 }
 
-fn cache_read(format: Option<&Codec>, compute: &'static str) -> Option<CacheRead> {
-    let Some(format) = format else {
-        return Some(CacheRead {
-            element: compute,
-            format: None,
-        });
-    };
-    readable_scalar_cache(format).map(|(_, element)| CacheRead {
-        element,
-        format: Some(*format),
-    })
+fn storage(read: Option<CacheLayout>, compute: &str) -> &str {
+    let Some(layout) = read else { return compute };
+    match layout.scalar().map(|s| s.width()) {
+        Some(8) => "uchar",
+        Some(16) => "ushort",
+        Some(32) => "uint",
+        _ => "unsigned char",
+    }
 }
 
 fn load_name(layout: &impl core::fmt::Debug) -> String {
@@ -431,14 +423,12 @@ fn load_name(layout: &impl core::fmt::Debug) -> String {
 #[cfg(feature = "std")]
 pub(crate) fn cached_attention_kv_admits(key: &Codec, value: &Codec) -> Result<(), String> {
     [key, value].into_iter().try_for_each(|format| {
-        let plain = format.is_identity_of(&Codec::default());
-        if plain || readable_scalar_cache(format).is_some() {
-            Ok(())
-        } else {
-            Err(format!(
-                "a {format:?} cache is not a whole-byte scalar layout the typed load reads"
-            ))
+        if format.is_identity_of(&Codec::default()) {
+            return Ok(());
         }
+        CacheLayout::lower(format)
+            .map(|_| ())
+            .map_err(|reason| format!("{format:?}: {reason}"))
     })
 }
 
@@ -461,8 +451,8 @@ pub(crate) fn cached_attention_kv_reads(
         .then(|| {
             Some(KvReads {
                 compute,
-                key: cache_read(even, compute)?,
-                value: cache_read(value, compute)?,
+                key: even.map(CacheLayout::lower).transpose().ok()?,
+                value: value.map(CacheLayout::lower).transpose().ok()?,
             })
         })
         .flatten();
@@ -470,59 +460,74 @@ pub(crate) fn cached_attention_kv_reads(
         Some(reads) if !packed_elsewhere => Ok(reads),
         _ => Err(EmitError::CachedAttentionKvCodecNotSupported {
             node: resolved.node,
-            reason: "only the cached K even/odd planes and V rows (operands 2, 3, 6) may be packed, each as a whole-byte scalar layout",
+            reason: "only the cached K even/odd planes and V rows (operands 2, 3, 6) may be packed, each with a readable scalar or block layout",
         }),
     }
 }
 
 fn cache_helpers(target: Target, reads: &KvReads) -> Result<String, EmitError> {
     let mut text = String::new();
-    let layouts: Vec<_> = [&reads.key, &reads.value]
-        .into_iter()
-        .filter_map(|read| read.format.as_ref().and_then(readable_scalar_cache))
-        .map(|(layout, _)| layout)
-        .collect();
-    if !layouts.is_empty() {
+    let formats = [reads.key, reads.value];
+    let blocks = formats.map(|item| item.filter(|f| f.scalar().is_none()).map(|f| f.0));
+    if blocks.iter().any(Option::is_some) {
+        crate::cuda::push_packed_accessors(target, &mut text, &blocks)?;
+    }
+    let scalars = formats.map(|item| item.and_then(CacheLayout::scalar));
+    if scalars.iter().any(Option::is_some) {
         text.push_str("typedef unsigned char uchar;\ntypedef unsigned short ushort;\ntypedef unsigned int uint;\n");
     }
-    let mut named: Vec<String> = Vec::new();
-    for layout in layouts {
-        let name = load_name(&layout);
-        if !named.contains(&name) {
-            let load = layout_load_cuda(target, layout, &name)
+    for (idx, scalar) in scalars.iter().enumerate() {
+        if let Some(layout) = scalar
+            && !scalars[..idx].contains(scalar)
+        {
+            let load = layout_load_cuda(target, *layout, &load_name(layout))
                 .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
             text.push_str(&load);
-            named.push(name);
         }
     }
-    text.push_str(&role_helpers("key", &reads.key, reads.compute));
-    text.push_str(&role_helpers("value", &reads.value, reads.compute));
+    for (role, read) in [("key", reads.key), ("value", reads.value)] {
+        text.push_str(&role_helpers(target, role, read, reads.compute, &blocks));
+    }
     Ok(text)
 }
 
-fn role_helpers(role: &str, read: &CacheRead, compute: &str) -> String {
-    let element = read.element;
-    let layout = read
-        .format
-        .as_ref()
-        .and_then(readable_scalar_cache)
-        .map(|(layout, _)| layout);
-    let (scalar, quad) = match &layout {
-        None => (String::from("p[i]"), format!("*(const {compute}4*)&p[i]")),
-        Some(layout) => {
-            let load = load_name(layout);
-            let at = |offset: &str| format!("{load}((unsigned int)p[i + {offset}])");
-            (
-                at("0"),
-                format!(
-                    "make_{compute}4({}, {}, {}, {})",
-                    at("0"),
-                    at("1"),
-                    at("2"),
-                    at("3")
-                ),
-            )
+fn role_helpers(
+    target: Target,
+    role: &str,
+    read: Option<CacheLayout>,
+    compute: &str,
+    blocks: &[Option<Codec>],
+) -> String {
+    let element = storage(read, compute);
+    let at = |offset: &str| {
+        let index = format!("i + {offset}");
+        match read {
+            None => format!("p[{index}]"),
+            Some(cache) => {
+                let format = &cache.0;
+                if let Some(layout) = cache.scalar() {
+                    let load = load_name(&layout);
+                    format!("{load}((unsigned int)p[{index}])")
+                } else {
+                    let name = crate::backend::cuda::dialect::packed_accessor_name(blocks, format);
+                    crate::render::read(&Cuda { target }, format, "p", &index, &name)
+                }
+            }
         }
+    };
+    let (scalar, quad) = if read.is_none() {
+        (String::from("p[i]"), format!("*(const {compute}4*)&p[i]"))
+    } else {
+        (
+            at("0"),
+            format!(
+                "make_{compute}4({}, {}, {}, {})",
+                at("0"),
+                at("1"),
+                at("2"),
+                at("3")
+            ),
+        )
     };
     format!(
         "__device__ __forceinline__ {compute} cached_{role}_at(const {element}* p, long long i) {{ return {scalar}; }}\n\
@@ -531,13 +536,10 @@ fn role_helpers(role: &str, read: &CacheRead, compute: &str) -> String {
 }
 
 fn kv_entry_token(reads: &KvReads) -> String {
-    let part = |tag: &str, read: &CacheRead| {
-        read.format
-            .as_ref()
-            .and_then(readable_scalar_cache)
-            .map_or_else(String::new, |(layout, _)| {
-                format!("_{tag}{}", description_fingerprint(&layout))
-            })
+    let part = |tag: &str, read: Option<CacheLayout>| {
+        read.map_or_else(String::new, |layout| {
+            format!("_{tag}{}", description_fingerprint(&layout.0))
+        })
     };
-    format!("{}{}", part("k", &reads.key), part("v", &reads.value))
+    format!("{}{}", part("k", reads.key), part("v", reads.value))
 }
