@@ -2208,6 +2208,7 @@ fn copy_into_padded(
 /// name for the plain single-section-RoPE checkpoints.
 #[derive(Clone)]
 pub(super) struct DenseAttentionCache {
+    pub(super) index: Option<alloc::boxed::Box<super::pooled_cache::IndexCache>>,
     pub(super) k_first: PackedRows,
     pub(super) k_second: PackedRows,
     pub(super) k_pass: PackedRows,
@@ -2226,6 +2227,7 @@ impl DenseAttentionCache {
     /// [`InteropError::Numeric`] when a format has no codec that encodes.
     pub(super) fn new(formats: &KvFormats) -> Result<Self, InteropError> {
         Ok(Self {
+            index: None,
             k_first: PackedRows::new(&formats.key)?,
             k_second: PackedRows::new(&formats.key)?,
             k_pass: PackedRows::new(&formats.key)?,

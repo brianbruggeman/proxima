@@ -464,6 +464,7 @@ impl PrefixState {
                 }
                 LayerCacheState::DenseAttention(cache) => {
                     packed_bytes(&[&cache.k_first, &cache.k_second, &cache.k_pass, &cache.v])
+                        + cache.index.as_ref().map_or(0, |index| index.byte_len())
                 }
                 LayerCacheState::ShortConv(cache) => {
                     float_bytes(&[cache.history.capacity()])

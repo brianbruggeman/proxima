@@ -332,6 +332,7 @@ mod resident_slot;
 #[cfg(all(test, feature = "cuda"))]
 mod resident_weights_tests;
 mod ring_checkpoint;
+mod pooled_cache;
 #[cfg(all(test, feature = "cuda"))]
 mod row_refit_oracle_tests;
 #[cfg(all(test, feature = "cuda"))]

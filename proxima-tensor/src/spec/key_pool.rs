@@ -237,6 +237,8 @@ impl IndexProjection {
 /// roots are inclusive sums of the open pool, never averages of averages.
 pub struct IndexUpdates<const ROWS: usize> {
     roots: [NodeId; ROWS],
+    past: usize,
+    width: usize,
     boundary: usize,
 }
 
@@ -250,6 +252,12 @@ pub struct IndexCommit {
 }
 
 impl<const ROWS: usize> IndexUpdates<ROWS> {
+    /// Prefix position and pooling width used to lower this segment.
+    #[must_use]
+    pub const fn origin(&self) -> (usize, usize) {
+        (self.past, self.width)
+    }
+
     /// Evaluate these roots once before verification. The cache only needs
     /// the roots selected by the subsequent commit.
     pub fn roots(&self) -> &[NodeId; ROWS] {
@@ -337,7 +345,7 @@ impl IndexProjection {
                 previous = Some(sum);
             }
         }
-        Ok(IndexUpdates { roots, boundary })
+        Ok(IndexUpdates { roots, boundary, past, width: pool.width })
     }
 }
 

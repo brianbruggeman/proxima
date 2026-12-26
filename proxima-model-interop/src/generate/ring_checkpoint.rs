@@ -37,6 +37,7 @@ pub(super) struct RingCheckpoint {
     position: usize,
     layers: Vec<LayerRows>,
     fixed_layers: Vec<(usize, LayerCacheState)>,
+    indexes: Vec<super::pooled_cache::IndexMark>,
 }
 
 impl RingCheckpoint {
@@ -59,6 +60,7 @@ impl RingCheckpoint {
                 .iter()
                 .map(|(_, cache)| fixed_layer_bytes(cache))
                 .sum::<usize>()
+            + self.indexes.iter().map(|index| index.bytes()).sum::<usize>()
     }
 
     /// Snapshots `state` at its current `cached_len`. `None` when a snapshot
@@ -86,6 +88,7 @@ impl RingCheckpoint {
             position,
             layers,
             fixed_layers: Vec::new(),
+            indexes: Vec::new(),
         })
     }
 
@@ -96,10 +99,8 @@ impl RingCheckpoint {
             return None;
         }
         if state.layer_caches.iter().any(|layer| {
-            matches!(
-                layer,
-                LayerCacheState::Ssm(_) | LayerCacheState::ShortConv(_)
-            )
+            matches!(layer, LayerCacheState::Ssm(_) | LayerCacheState::ShortConv(_))
+                || matches!(layer, LayerCacheState::DenseAttention(cache) if cache.index.is_some())
         }) {
             Self::capture_for_speculation(state)
         } else {
@@ -117,6 +118,7 @@ impl RingCheckpoint {
         let position = state.cached_len;
         let mut layers = Vec::new();
         let mut fixed_layers = Vec::new();
+        let mut indexes = Vec::new();
         for (layer, entry) in state.layer_caches.iter().enumerate() {
             match entry {
                 LayerCacheState::Attention(cache) => {
@@ -127,13 +129,19 @@ impl RingCheckpoint {
                 LayerCacheState::Ssm(_) | LayerCacheState::ShortConv(_) => {
                     fixed_layers.push((layer, entry.clone()));
                 }
-                LayerCacheState::DenseAttention(_) | LayerCacheState::SharedFromLayer => {}
+                LayerCacheState::DenseAttention(cache) => {
+                    if let Some(index) = &cache.index {
+                        indexes.push(index.mark(layer, position)?);
+                    }
+                }
+                LayerCacheState::SharedFromLayer => {}
             }
         }
         Some(Self {
             position,
             layers,
             fixed_layers,
+            indexes,
         })
     }
 }
@@ -184,6 +192,16 @@ impl PrefixState {
         widths: &[LayerPadRowWidths],
     ) -> Result<(), InteropError> {
         let position = checkpoint.position;
+        for mark in &checkpoint.indexes {
+            mark.restore(self, position)?;
+        }
+        if position == 0 {
+            for layer in &mut self.layer_caches {
+                if let LayerCacheState::DenseAttention(cache) = layer {
+                    cache.index = None;
+                }
+            }
+        }
         for (state, width) in self.layer_caches.iter_mut().zip(widths) {
             match (state, width) {
                 (
@@ -502,6 +520,68 @@ mod tests {
                 v_row: 3,
             },
         ]
+    }
+
+    #[test]
+    fn pooled_prefix_restores_partial_sum_after_a_speculative_close() {
+        use proxima_primitives::driver::block_on;
+        use proxima_tensor::spec::{IndexProjection, KeyPool, count_constant, input_leaf};
+        let mut graph = Vec::new();
+        let pool = KeyPool::new(8, 4).unwrap();
+        let d = Extent::Static(2);
+        let row = Extent::Static(1);
+        let dimension = count_constant(&mut graph, 2);
+        let int = proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype();
+        let partner = input_leaf(&mut graph, int, vec![d], "partner");
+        let dtype = KvFormats::binary32().key.to_dtype().expect("fixture uses scalar keys");
+        let mut leaf = |name, shape| input_leaf(&mut graph, dtype, shape, name);
+        let hidden = leaf("hidden", vec![Extent::Static(4), d]);
+        let sum = leaf("sum", vec![row, d]);
+        let key = IndexProjection {
+            weight: leaf("weight", vec![d, d]),
+            gamma: leaf("gamma", vec![d]),
+            dimension,
+            epsilon: leaf("epsilon", vec![]),
+            partner,
+            cosine: leaf("cos", vec![row, d]),
+            signed_sine: leaf("sin", vec![row, d]),
+        };
+        let first = key.stage::<4>(&mut graph, pool, 0, hidden, None).unwrap();
+        let next = key.stage::<4>(&mut graph, pool, 2, hidden, Some(sum)).unwrap();
+        let format = KvFormats::binary32().key;
+        let mut branch = PrefixState {
+            ids: vec![1, 2],
+            layer_caches: vec![LayerCacheState::DenseAttention(dense_layer(2))],
+            cached_len: 2,
+        };
+        let initial = [1., 2.];
+        block_on(branch.commit_pooled_history(0, &first, 2, &format, |n| {
+            (n == first.roots()[1]).then_some(initial.as_slice())
+        })).unwrap();
+        assert!(block_on(branch.commit_pooled_history(0, &first, 2, &format, |_| None)).is_err());
+        let saved = RingCheckpoint::capture_for_prompt(&branch).unwrap();
+        let LayerCacheState::DenseAttention(cache) = &mut branch.layer_caches[0] else { unreachable!() };
+        for _ in 2..5 {
+            cache.append(&[0.; 2], &[0.; 2], &[0.], &[0.; 3]).unwrap();
+        }
+        branch.ids.extend_from_slice(&[3, 4, 5]);
+        branch.cached_len = 5;
+        let closed = [4., 6.];
+        let partial = [5., 7.];
+        assert!(block_on(branch.commit_pooled_history(0, &next, 3, &format, |n| {
+            (n == next.roots()[1]).then_some(closed.as_slice())
+        })).is_err());
+        block_on(branch.commit_pooled_history(0, &next, 3, &format, |n| {
+            if n == next.roots()[1] { Some(&closed) }
+            else { (n == next.roots()[2]).then_some(partial.as_slice()) }
+        })).unwrap();
+        let (rows, sum) = branch.pooled_history(0).unwrap();
+        assert_eq!(wide(rows), closed);
+        assert_eq!(sum, partial);
+        branch.restore_checkpoint(&saved, &recurrent_dense_widths()[1..]).unwrap();
+        let (rows, sum) = branch.pooled_history(0).unwrap();
+        assert_eq!(rows.elements(), 0);
+        assert_eq!(sum, initial);
     }
 
     #[test]
