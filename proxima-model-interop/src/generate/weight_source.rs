@@ -258,7 +258,6 @@ fn exercise_directory(stream: bool, folded: bool) {
     }.expect("directory with no GGUF payload");
     assert_eq!(model.affine_rows.is_some(), stream);
     assert!(model.recurrent_speculative_verify.is_some());
-    let reference = LoadedModel::load_with_serving(&header, &source, &config).expect("gguf");
     let mut stats = crate::SpeculativeDecodeStats::default();
     let (ids, ..) = model.generate_streaming_with_speculative_stats(
         "test", 5, config, &mut |_| core::ops::ControlFlow::Continue(()),
@@ -266,6 +265,10 @@ fn exercise_directory(stream: bool, folded: bool) {
     ).expect("verify two draft rows");
     assert!(stats.verify_steps > 0);
     assert!(!ids.is_empty());
+    // Both checkpoints use the same tensor names with different backing.
+    // Release the directory residency before binding the GGUF reference.
+    drop(model);
+    let reference = LoadedModel::load_with_serving(&header, &source, &config).expect("gguf");
     let expected = reference.generate_with_serving_config("test", 5, config).expect("greedy").0;
     assert_eq!(ids, expected);
 }

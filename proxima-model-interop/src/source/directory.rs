@@ -21,6 +21,17 @@ pub struct MappedDirectory {
     table: Option<DirectoryTable>,
 }
 
+// SAFETY: The private files vector is built only by open() below, exclusively
+// from CheckpointMapping::open_file (File + immutable Mmap, both Send + Sync).
+// No API accepts a caller-supplied mapping or exposes mutable access. In
+// particular a Linux Pmem mapping can never enter this collection.
+#[cfg(target_os = "linux")]
+unsafe impl Send for MappedDirectory {}
+// SAFETY: The same file-only invariant holds for shared access. Loading
+// borrows read-only slices and builds its own descriptors per call.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for MappedDirectory {}
+
 fn invalid(reason: &'static str) -> InteropError {
     InteropError::InvalidRecurrentConfig { reason }
 }
@@ -129,6 +140,12 @@ impl MappedDirectory {
 mod tests {
     use super::MappedDirectory;
     use std::fs;
+
+    #[test]
+    fn directory_can_be_shared_by_inference_workers() {
+        fn assert_shareable<T: Send + Sync>() {}
+        assert_shareable::<MappedDirectory>();
+    }
 
     #[test]
     fn directory_requires_shards_and_checks_their_headers() -> std::io::Result<()> {
