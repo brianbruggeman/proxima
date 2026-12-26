@@ -14,12 +14,17 @@ use crate::test_support::{
 
 #[test]
 #[ignore = "requires a real, local checkpoint GGUF; set PROXIMA_HYPER_CONNECTION_GGUF"]
-fn hyper_connection_checkpoint_profile_names_its_open_fields() {
+fn hyper_connection_checkpoint_profile_names_its_open_fields_with_empty_facts() {
     let path = hyper_connection_gguf_path();
     require_fixture(&path, Some("PROXIMA_HYPER_CONNECTION_GGUF"));
     let parsed = parsed_gguf_header(&path);
 
-    match inferred_profile(&parsed, "qwen4exp", &ProfileSourceSettings::default()) {
+    let empty = tempfile::NamedTempFile::new().unwrap();
+    let settings = ProfileSourceSettings {
+        facts_file: Some(empty.path().to_str().unwrap().to_owned()),
+        ..ProfileSourceSettings::default()
+    };
+    match inferred_profile(&parsed, "qwen4exp", &settings) {
         Err(InteropError::FamilyFacts(FactsError::Unresolved {
             architecture,
             fields,
@@ -65,7 +70,7 @@ fn a_routed_header_with_no_facts_section_and_an_unknown_gating_code_is_refused()
 
 #[test]
 #[ignore = "requires a real, local checkpoint GGUF; set PROXIMA_HYPER_CONNECTION_GGUF"]
-fn a_hyper_connection_checkpoint_with_no_row_reports_its_open_fields() {
+fn a_hyper_connection_checkpoint_resolves_from_builtin_facts_without_a_row() {
     let path = hyper_connection_gguf_path();
     require_fixture(&path, Some("PROXIMA_HYPER_CONNECTION_GGUF"));
     let parsed = parsed_gguf_header(&path);
@@ -78,18 +83,8 @@ fn a_hyper_connection_checkpoint_with_no_row_reports_its_open_fields() {
             ("PROXIMA_FAMILY_PROFILE_FACTS_FILE", None),
             ("PROXIMA_ARCH_CONFIG_DIR", Some(directory_text)),
         ],
-        || match resolved_profile(&parsed, "qwen4exp") {
-            Err(InteropError::FamilyFacts(FactsError::Unresolved {
-                architecture,
-                fields,
-            })) => {
-                assert_eq!(architecture, "qwen4exp");
-                assert_eq!(
-                    fields,
-                    "embedding_scale, routed_gating, activation, score_scale_inverse_sqrt_head_dim, value_norm, rope_layout, ssm_v_head_reordered, recurrent_output_gate"
-                );
-            }
-            other => panic!("expected the Unresolved facts refusal, got {other:?}"),
+        || {
+            resolved_profile(&parsed, "qwen4exp").expect("embedded facts complete the inferred profile");
         },
     );
 }

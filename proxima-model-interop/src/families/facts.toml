@@ -163,3 +163,14 @@ score_scale_inverse_sqrt_head_dim = true
 embedding_scale = "None"
 recurrence = { normalize_each_iteration = true }
 routed_gating = "Softmax"
+
+# Qwen4 GGUF, checked against the greedy coding oracle with reordered value heads.
+[qwen4exp]
+activation = "Silu"
+rope_layout = "split_half"
+value_norm = false
+score_scale_inverse_sqrt_head_dim = true
+embedding_scale = "None"
+routed_gating = "Softmax"
+ssm_v_head_reordered = true
+recurrent_output_gate = "Sigmoid"
