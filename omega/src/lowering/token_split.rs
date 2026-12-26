@@ -100,7 +100,8 @@ pub(crate) fn routed_axes_leave_one_token_row<'a>(
             && rows > 1
             && rows < limits.early_tiled_min_tokens
             && limits.early_tiled_min_tokens < limits.tiled_min_tokens
-            && limits.tiled_min_tokens_for(resolved.operands()[weight].3.as_ref()) == limits.early_tiled_min_tokens
+            && limits.tiled_min_tokens_for(resolved.operands()[weight].3.as_ref())
+                == limits.early_tiled_min_tokens
             && let proxima_tensor::BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind
             && super::is_plain_product_reduce(resolved, *reduce_op, weight, 1 - weight)
         {
@@ -109,7 +110,18 @@ pub(crate) fn routed_axes_leave_one_token_row<'a>(
         return (token_axes, feature_axes);
     }
     let experts = weight_expert_count(resolved, weight);
-    if rows <= 1 || rows.div_ceil(experts) >= limits.grouped_min_tokens {
+    // Occupancy alone cannot reserve a grouped tile. If the target's
+    // decode table omits this packed layout, keep the independent route
+    // addresses even above the threshold. Unstaged targets keep their
+    // own scheduling rules.
+    let needs_rows = !limits.tiled.decode_block_extent.is_empty()
+        && resolved.operands()[weight]
+            .3
+            .as_ref()
+            .is_some_and(|format| {
+                format.block_layout_ref().is_some() && limits.tiled.block_extent(format).is_none()
+            });
+    if rows <= 1 || (!needs_rows && rows.div_ceil(experts) >= limits.grouped_min_tokens) {
         return (token_axes, feature_axes);
     }
     let single_row = token_axes.iter().all(|&axis| {
@@ -241,6 +253,29 @@ mod tests {
 
         assert_eq!(token_axes, vec![0]);
         assert_eq!(feature_axes, vec![1]);
+    }
+
+    #[test]
+    fn a_full_expert_tile_requires_a_decoder_for_the_bound_weight() {
+        use crate::fixture_format::reading_packed;
+        use proxima_numeric::{NumericFormat, block_layout::BlockLayout};
+        use proxima_tensor::TiledContractionFacts;
+
+        const STAGED: NumericFormat = NumericFormat::Block(BlockLayout::Q4_K);
+        const ROW_ONLY: NumericFormat = NumericFormat::Block(BlockLayout::Q6_K);
+        let limits = ContractionLimits::new(64, 2).with_tiled(TiledContractionFacts {
+            decode_block_extent: &[(STAGED, BlockLayout::Q4_K.elements as u32)],
+            ..TiledContractionFacts::NONE
+        });
+        for (format, expected_tokens) in [(STAGED, 1), (ROW_ONLY, 0)] {
+            let bound = gathered_matmul_op(DECODE_ROUTED_ROWS, 4, 512, 2048);
+            let weight = bound.operands()[0].0;
+            let bound = reading_packed(bound, weight, format);
+            let (tokens, features) =
+                routed_axes_leave_one_token_row(&bound, 0, &[0], &[1], &[0, 1], Some(limits));
+            assert_eq!(tokens.len(), expected_tokens);
+            assert_eq!(features.len(), 2 - expected_tokens);
+        }
     }
 
     #[test]
