@@ -799,15 +799,20 @@ impl<F: Fn(u32) -> bool> Pipe for TurnGrid<'_, F> {
     type Err = core::convert::Infallible;
 
     async fn call(&self, width: usize) -> Result<usize, Self::Err> {
-        if width == 0 || self.ids.len() <= width {
+        // The configured width is a ceiling. A turn ending just below it
+        // can fill one tile and leave the reply header for a cache hit.
+        // Reuse the lower bound of a two-tile fit so a short preamble
+        // cannot shrink every subsequent evaluation to a handful of rows.
+        let minimum = width.div_ceil(2);
+        if width == 0 || self.ids.len() <= minimum {
             return Ok(width);
         }
-        let Some(offset) = self.ids[width - 1..self.ids.len() - 1]
+        let Some(offset) = self.ids[minimum - 1..self.ids.len() - 1]
             .iter().position(|&id| (self.end)(id))
         else {
             return Ok(width);
         };
-        let anchor = width + offset;
+        let anchor = minimum + offset;
         let parts = anchor.div_ceil(width);
         let fitted = anchor / parts;
         // Keep the larger tile on a tie. A short remainder may already
@@ -3399,16 +3404,23 @@ mod tests {
         assert_eq!(fit(&ids, 16), 16);
         for anchor in 1..ids.len() {
             ids[anchor - 1] = 0;
-            for width in 1..=anchor {
+            for width in 1..=ids.len() {
                 let actual = fit(&ids[..=anchor], width);
                 assert!((1..=width).contains(&actual));
                 assert_eq!(actual, fit(&ids, width));
                 assert!(anchor % actual <= anchor % width);
+                if anchor < width {
+                    assert_eq!(actual, if anchor >= width.div_ceil(2) { anchor } else { width });
+                }
                 assert_eq!(fit(&ids[..anchor], width), width);
             }
             ids[anchor - 1] = 1;
         }
         assert_eq!(fit(&[1, 1, 1, 1, 1, 0, 1], 4), 3);
+        let chat = [0, 1, 1, 1, 0, 1, 1];
+        let fitted = fit(&chat, 8);
+        assert_eq!(fitted, 5);
+        assert_eq!(shared_turn_chunks(&chat, fitted, CHAT_ANCHORS, |id| id == 0).as_slice(), &[5]);
     }
 
     #[test]
