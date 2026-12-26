@@ -545,3 +545,162 @@ impl KeyPool {
         })
     }
 }
+
+impl KeyPool {
+    /// Build per-query attention for one verifier segment. Supply complete
+    /// pooled keys through the segment end and one rotated query per row.
+    /// The speculative keys remain candidates until the IndexUpdates pipe commits a prefix.
+    ///
+    /// # Errors
+    /// Refuses empty segments, more than one pool width, or inexact addresses.
+    pub fn verify_history<const ROWS: usize>(
+        self,
+        p: &mut Vec<Op>,
+        past: usize,
+        cached_len: NodeId,
+        keys: NodeId,
+        queries: [NodeId; ROWS],
+        scale: NodeId,
+    ) -> Result<AttentionHistory, TensorError> {
+        let invalid = || TensorError::UnsupportedInBuilder {
+            builder: "KeyPool::verify_history",
+            feature: "expected a nonempty segment no wider than one pool",
+        };
+        let end = past.checked_add(ROWS).ok_or_else(invalid)?;
+        if ROWS == 0 || ROWS > self.width || end > 1 << op::ConstantLiteral::MANTISSA_DIGITS {
+            return Err(invalid());
+        }
+        if end <= self.dense_limit() {
+            return Ok(cached_len.into());
+        }
+        if ROWS == 1 {
+            return self.decode_history(p, end, cached_len, keys, queries[0], scale);
+        }
+        let offset = past % self.width;
+        let until_close = self.width - offset;
+        let closes = ROWS >= until_close;
+        let prior = if closes && until_close > 1 && past > self.dense_limit() {
+            slice_rows(p, keys, 0, (past / self.width) as u32)?
+        } else {
+            keys
+        };
+        let keep = scalar_constant_like(p, self.keep(end) as op::ConstantLiteral, keys)?;
+        let mut columns = queries;
+        for (index, (column, query)) in columns.iter_mut().zip(queries).enumerate() {
+            let closed = index + 1 >= until_close;
+            // Preserve a fixed slot count across the boundary. The extra
+            // tail slots point beyond the prefix and are masked below.
+            let span = if closed { past.checked_add(self.width).ok_or_else(invalid)? } else { past };
+            let mask = if span <= self.dense_limit() {
+                // row_map only needs a dtype for an unfiltered range.
+                keep
+            } else {
+                let blocks = u32::try_from(span / self.width).map_err(|_| invalid())?;
+                pooled_mask_at(p, if closed { keys } else { prior }, query, scale, keep, Extent::Static(blocks))?
+            };
+            let row = self.row_map(p, span, mask)?;
+            *column = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, row, "st->st", "t->st")?;
+        }
+        let stacked = gqa_layer_routed::stack_selected_routes(p, &columns)?;
+        let addresses = elementwise_like(p, stacked, ScalarOp::Identity, &[(stacked, "ts->st")])?;
+        if !closes {
+            return Ok(AttentionHistory::Selected {
+                cached: AttentionSelection { rows: addresses, padding: None },
+                exclude_current: None,
+            });
+        }
+        let last = scalar_constant_like(p, (past - 1) as op::ConstantLiteral, addresses)?;
+        let operands = [(addresses, "st->st"), (last, "->st")];
+        let padding = elementwise_like(p, addresses, ScalarOp::Greater, &operands)?;
+        let rows = elementwise_like(p, addresses, ScalarOp::Minimum, &operands)?;
+        let excluded = scalar_constant_like(p, op::ConstantLiteral::NEG_INFINITY, padding)?;
+        let count = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, padding, "st->st", "s->st")?;
+        // A winning pool includes until_close uncommitted addresses in
+        // addition to the offset padding. A losing pool has only padding.
+        let tail = scalar_constant_like(p, offset as op::ConstantLiteral, count)?;
+        let lost = elementwise_like(p, count, ScalarOp::Equal, &[(count, "s->s"), (tail, "->s")])?;
+        let index = op::append(p, Op::Iota {
+            dtype: primitives::produced_dtype_or_binary32(p, count),
+            extent: Extent::Static(ROWS as u32),
+        });
+        let split = scalar_constant_like(p, until_close as op::ConstantLiteral, count)?;
+        let in_pool = elementwise_like(p, index, ScalarOp::Greater, &[(split, "->s"), (index, "s->s")])?;
+        // At an aligned start, zero padding also describes all earlier
+        // queries. Only the final query can have rejected a completed pool.
+        let lost = if offset == 0 {
+            let end = scalar_constant_like(p, (ROWS - 1) as op::ConstantLiteral, count)?;
+            let final_row = elementwise_like(p, index, ScalarOp::Equal, &[(index, "s->s"), (end, "->s")])?;
+            elementwise_like(p, lost, ScalarOp::Multiply, &[(lost, "s->s"), (final_row, "s->s")])?
+        } else {
+            lost
+        };
+        let exclusion = elementwise_like(p, lost, ScalarOp::Multiply, &[(lost, "s->sw"), (in_pool, "w->sw")])?;
+        Ok(AttentionHistory::Selected {
+            cached: AttentionSelection { rows, padding: Some((padding, excluded)) },
+            exclude_current: Some(exclusion),
+        })
+    }
+}
+
+/// Per-layer graph inputs for a proposed segment. The completed key cache
+/// excludes the open pool. The partial sum includes only delivered rows.
+pub struct PooledIndex<const ROWS: usize> {
+    /// Normalized, rotated keys for the complete prefix pools.
+    pub completed: NodeId,
+    /// Raw running sum, present only for a partial pool.
+    pub partial: Option<NodeId>,
+    /// Position coefficients refer to the start of the open pool.
+    pub key: IndexProjection,
+    /// Per-query coefficients refer to the actual token positions.
+    pub queries: [IndexProjection; ROWS],
+    /// Inverse square root of the index head dimension.
+    pub scale: NodeId,
+}
+
+impl<const ROWS: usize> PooledIndex<ROWS> {
+    /// Lower projections, tentative cache updates and attention selection
+    /// together. Only the returned commit pipe can promote tentative rows.
+    ///
+    /// # Errors
+    /// Refuses invalid segments, missing partial sums or malformed projections.
+    pub fn lower(
+        self,
+        p: &mut Vec<Op>,
+        pool: KeyPool,
+        past: usize,
+        cached_len: NodeId,
+        hidden: NodeId,
+    ) -> Result<(AttentionHistory, IndexUpdates<ROWS>), TensorError> {
+        let updates = self.key.stage::<ROWS>(p, pool, past, hidden, self.partial)?;
+        if past + ROWS <= pool.dense_limit() {
+            return Ok((cached_len.into(), updates));
+        }
+        let keys = if updates.boundary <= ROWS {
+            let count = past / pool.width;
+            let extent = u32::try_from(count + 1).map_err(|_| TensorError::UnsupportedInBuilder {
+                builder: "PooledIndex::lower",
+                feature: "index cache exceeds the address range",
+            })?;
+            let axis = op::append(p, Op::Iota {
+                dtype: primitives::produced_dtype_or_binary32(p, self.completed),
+                extent: Extent::Static(extent),
+            });
+            let limit = scalar_constant_like(p, count as op::ConstantLiteral, axis)?;
+            let last = scalar_constant_like(p, (count - 1) as op::ConstantLiteral, axis)?;
+            let zero = scalar_constant_like(p, 0., axis)?;
+            let prior = elementwise_like(p, axis, ScalarOp::Minimum, &[(axis, "t->t"), (last, "->t")])?;
+            let fresh = elementwise_like(p, axis, ScalarOp::Multiply, &[(axis, "t->t"), (zero, "->t")])?;
+            let cached = elementwise_like(p, axis, ScalarOp::Greater, &[(limit, "->t"), (axis, "t->t")])?;
+            concat_rows(p, self.completed, updates.roots[updates.boundary - 1], prior, fresh, cached, "d")?
+        } else {
+            self.completed
+        };
+        let mut queries = [hidden; ROWS];
+        for (i, projection) in self.queries.into_iter().enumerate() {
+            let row = slice_rows(p, hidden, i as u32, 1)?;
+            let vector = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, row, "si->si", "i->si")?;
+            queries[i] = projection.query(p, vector)?;
+        }
+        Ok((pool.verify_history(p, past, cached_len, keys, queries, self.scale)?, updates))
+    }
+}

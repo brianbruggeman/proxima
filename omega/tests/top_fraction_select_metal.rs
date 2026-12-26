@@ -652,3 +652,173 @@ fn losing_the_newest_pool_excludes_the_uncommitted_query() {
     assert_eq!(values.get(padding).unwrap().0, &[0.; 8]);
     assert_eq!(values.get(exclude).unwrap().0, &[1.]);
 }
+
+#[test]
+fn verifier_masks_new_rows_only_after_the_pool_closes() {
+    use proxima_tensor::spec::{AttentionHistory, KeyPool};
+    const WIDTH: usize = 4;
+    const BUDGET: usize = 8;
+    let pool = KeyPool::new(BUDGET, WIDTH).unwrap();
+    for past in BUDGET..BUDGET + 2 * WIDTH {
+        let offset = past % WIDTH;
+        let boundary = WIDTH - offset;
+        let blocks = past / WIDTH + 1;
+        let mut p = Vec::new();
+        let keys = input_leaf(&mut p, SCORE_TYPE, vec![Extent::Static(blocks as u32), Extent::Static(2)], "keys");
+        let q = input_leaf(&mut p, SCORE_TYPE, vec![Extent::Static(1), Extent::Static(2)], "q");
+        let r = input_leaf(&mut p, SCORE_TYPE, vec![Extent::Static(1), Extent::Static(2)], "r");
+        let scale = input_leaf(&mut p, SCORE_TYPE, vec![], "scale");
+        let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } =
+            pool.verify_history(&mut p, past, scale, keys, [q, r, q, r], scale).unwrap()
+        else { panic!("segment crosses a sparse boundary") };
+        let roots = [cached.rows, cached.padding.unwrap().0, exclude];
+        let scores: Vec<HostElement> = (0..blocks).flat_map(|i| [(i+1) as HostElement, (blocks-i) as HostElement]).collect();
+        let named = [
+            ("keys", QuantizedBlock::from(scores.as_slice())),
+            ("q", QuantizedBlock::from(&[1., 0.][..])),
+            ("r", QuantizedBlock::from(&[0., 1.][..])),
+            ("scale", QuantizedBlock::from(&[1.][..])),
+        ];
+        let cpu = proxima_tensor::cpu::evaluate_named_operands(&p, &[], &named, &roots).unwrap();
+        let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
+        let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+        for result in [&cpu, &gpu] {
+            let [rows, pads, excluded] = roots.map(|id| result.get(id).unwrap().0);
+            let slots = BUDGET + offset;
+            assert_eq!(rows.len(), WIDTH * slots);
+            assert_eq!(pads.len(), rows.len());
+            assert_eq!(excluded.len(), WIDTH * WIDTH);
+            for i in 0..WIDTH {
+                let closed = i + 1 >= boundary;
+                let complete = past / WIDTH + usize::from(closed);
+                let first = if i % 2 == 0 { complete - BUDGET / WIDTH } else { 0 };
+                let wanted = (0..past).filter(|t| {
+                    let block = t / WIDTH;
+                    block >= complete || (first..first + BUDGET / WIDTH).contains(&block)
+                });
+                let actual = (i*slots..(i+1)*slots).filter_map(|j| {
+                    assert!(rows[j] < past as HostElement);
+                    (pads[j] == 0.).then_some(rows[j] as usize)
+                });
+                assert!(actual.eq(wanted), "past {past}, query {i}, {rows:?}, {pads:?}");
+                for j in 0..WIDTH {
+                    let reject = closed && i % 2 == 1 && j < boundary;
+                    assert_eq!(excluded[i*WIDTH+j] != 0., reject, "past {past}, query {i}, new {j}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_verifier_reads_tentative_pool_and_commits_only_accepted_rows() {
+    use proxima_primitives::{block_on, pipe::Pipe};
+    use proxima_tensor::spec::{AttentionHistory, IndexProjection, KeyPool, PooledIndex, count_constant};
+    let pool = KeyPool::new(4, 2).unwrap();
+    let mut p = Vec::new();
+    let d = Extent::Static(2);
+    let one = Extent::Static(1);
+    let dimension = count_constant(&mut p, 2);
+    let partner = input_leaf(&mut p, proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype(), vec![d], "partner");
+    let mut leaf = |name, shape| input_leaf(&mut p, SCORE_TYPE, shape, name);
+    let key = IndexProjection {
+        weight: leaf("kw", vec![d, d]),
+        gamma: leaf("gamma", vec![d]),
+        dimension,
+        epsilon: leaf("epsilon", vec![]),
+        partner,
+        cosine: leaf("cos", vec![one, d]),
+        signed_sine: leaf("sin", vec![one, d]),
+    };
+    let query = IndexProjection { weight: leaf("qw", vec![one, d, d]), ..key };
+    let index = PooledIndex {
+        completed: leaf("completed", vec![d, d]),
+        partial: Some(leaf("partial", vec![one, d])),
+        key,
+        queries: [query; 2],
+        scale: leaf("scale", vec![]),
+    };
+    let hidden = leaf("hidden", vec![d, d]);
+    let len = count_constant(&mut p, 5);
+    let (history, updates) = index.lower(&mut p, pool, 5, len, hidden).unwrap();
+    let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } = history else { panic!() };
+    let first = block_on(updates.call(1)).unwrap().unwrap();
+    assert_eq!(first.sum, None);
+    let both = block_on(updates.call(2)).unwrap().unwrap();
+    assert_eq!(both.key, first.key);
+    let roots = [cached.rows, cached.padding.unwrap().0, exclude, first.key.unwrap(), both.sum.unwrap()];
+    let inputs: [(&str, &[HostElement]); 10] = [
+        ("completed", &[0.5, 0.5, 0., 1.]),
+        ("partial", &[2., 0.]),
+        ("hidden", &[2., 0., 0., 1.]),
+        ("kw", &[1., 0., 0., 1.]),
+        ("qw", &[1., 0., 0., 1.]),
+        ("gamma", &[1., 1.]),
+        ("epsilon", &[1.]),
+        ("cos", &[1., 1.]),
+        ("sin", &[0., 0.]),
+        ("scale", &[1.]),
+    ];
+    let mut named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data))).to_vec();
+    named.push(("partner", QuantizedBlock::Int32(&[1, 0])));
+    let cpu = proxima_tensor::cpu::evaluate_named_operands(&p, &[], &named, &roots).unwrap();
+    let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for result in [&cpu, &gpu] {
+        let [rows, pads, excluded, key, sum] = roots.map(|id| result.get(id).unwrap().0);
+        assert_eq!(rows, &[0., 1., 4., 4., 4., 0., 1., 2., 3., 4.]);
+        assert_eq!(pads, &[0., 0., 0., 1., 1., 0., 0., 0., 0., 1.]);
+        assert_eq!(excluded, &[0., 0., 1., 0.]);
+        assert!(key[0] > 1. && key[1] == 0.);
+        assert_eq!(sum, &[0., 1.]);
+    }
+}
+
+#[test]
+fn four_row_verifier_matches_compacted_attention_at_the_first_sparse_token() {
+    use proxima_tensor::spec::KeyPool;
+    const WIDTH: usize = 4;
+    let pool = KeyPool::new(2048, WIDTH).unwrap();
+    let prefix = pool.dense_limit();
+    let blocks = (prefix + WIDTH) / WIDTH;
+    let (program, symbols, roots, mut source) = support::partial_rotary_with_history::<64, 32>(
+        WIDTH as u64, prefix as u64, prefix as u64, 2, |p, len| {
+            let one = Extent::Static(1);
+            let keys = input_leaf(p, SCORE_TYPE, vec![Extent::Static(blocks as u32), one], "index_keys");
+            let query = input_leaf(p, SCORE_TYPE, vec![one, one], "index_query");
+            let scale = input_leaf(p, SCORE_TYPE, vec![], "index_scale");
+            pool.verify_history(p, prefix, len, keys, [query; WIDTH], scale).unwrap()
+        },
+    );
+    let retained = (prefix - WIDTH) as u64;
+    let (dense, dims, outputs, mut packed) =
+        support::partial_rotary_fixture::<64, 32>(WIDTH as u64, retained, retained, 2);
+    for (name, data) in &mut source {
+        match name.as_str() {
+            "index_keys" => {
+                data.fill(1.);
+                data[0] = -1.;
+            }
+            "index_query" | "index_scale" => data.fill(1.),
+            _ if name.ends_with("_cache") => {
+                let width = data.len() / prefix;
+                let (_, dest) = packed.iter_mut().find(|(n, _)| n == name).unwrap();
+                dest.copy_from_slice(&data[WIDTH * width..]);
+            }
+            _ => {}
+        }
+    }
+    let expected = support::evaluate_gpu_oracle(&dense, &dims, &support::as_named_blocks(&packed), &outputs);
+    let named = support::as_named_blocks(&source);
+    let plan = omega::plan_named(&program, &symbols, &named, &roots, NumericPolicy::default()).unwrap();
+    let actual = omega::execute_plan_named(&plan, &named).unwrap();
+    for (node, reference) in roots.into_iter().zip(outputs) {
+        let target = expected.get(reference).unwrap().0;
+        let measured = actual.get(node).unwrap().0;
+        assert_eq!(measured.len(), target.len());
+        let magnitude = target.iter().map(|x| x.abs()).fold(HostElement::MIN_POSITIVE, HostElement::max);
+        for (&a, &b) in measured.iter().zip(target) {
+            assert!((a-b).abs() < 1e-5 * magnitude, "{node:?}: {a} vs {b}");
+        }
+    }
+}
