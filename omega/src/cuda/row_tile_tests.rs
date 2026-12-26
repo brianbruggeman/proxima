@@ -114,7 +114,7 @@ fn row_tile_lowering_matches_the_cuda_decision_over_the_packed_reduce_families()
     assert!(declined > 0, "declined={declined}");
     assert_eq!(
         (compared, admitted, declined),
-        (26, 14, 12),
+        (27, 15, 12),
         "compared={compared} admitted={admitted} declined={declined}"
     );
 }

@@ -908,6 +908,33 @@ pub(super) fn stacked_gathered_matmul_op(
     .expect("one fused bound emitted")
 }
 
+// These projections exercise the below-threshold routed matvec. A build
+// without tiled kernels has no threshold of its own to classify them.
+fn route_facts() -> proxima_tensor::Executes {
+    let facts = executes();
+    if facts.contraction.is_some() {
+        facts
+    } else {
+        facts.with_packed_row_references(&[(
+            proxima_numeric::block_layout::BlockLayout::Q4_K,
+            proxima_tensor::PackedRowReference::SubBlock,
+        )])
+            .with_contraction(proxima_tensor::ContractionLimits::new(u64::MAX, u64::MAX))
+    }
+}
+
+fn emit_route(op: &BoundOp, policy: NumericPolicy) -> Result<Kernel, EmitError> {
+    if executes().contraction.is_some() {
+        return emit(op, policy);
+    }
+    // Render the explicit fixture schedule without re-lowering against
+    // the host build's absent contraction limits.
+    emit_and_classify::emit_inner_with_mma_selection(
+        op, policy, &emit_and_classify::ambient_knobs(), false,
+        emit_and_classify::AttentionKernelChoice::legacy(),
+    )
+}
+
 #[test]
 fn affine_route_reuses_only_a_proven_shared_activation() {
     use proxima_numeric::{block_layout::BlockLayout, float_layout::FloatLayout};
@@ -919,8 +946,8 @@ fn affine_route_reuses_only_a_proven_shared_activation() {
             let weight = op.operands()[0].0;
             let codec = crate::lowering::Codec::Block(layout);
             let mut packed = crate::fixture_format::reading_packed(op, weight, codec);
-            lower(core::slice::from_mut(&mut packed), policy, &executes());
-            let source = emit(&packed, policy).expect("affine projection").source;
+            lower(core::slice::from_mut(&mut packed), policy, &route_facts());
+            let source = emit_route(&packed, policy).expect("affine projection").source;
             assert_eq!(crate::lowering::factor_routed_affine(&packed, policy), shared);
             assert!(!crate::lowering::factor_routed_affine(
                 &packed, policy.with_reassociation(false)
@@ -947,9 +974,9 @@ fn shared_route_only_for_complete_power_of_two_feature_groups() {
             let op = stacked_gathered_matmul_op(3, routes, 16, rows, 512, per_route);
             let weight = op.operands()[0].0;
             let mut packed = crate::fixture_format::reading_packed(op, weight, crate::lowering::Codec::Q5K);
-            lower(core::slice::from_mut(&mut packed), policy, &executes());
+            lower(core::slice::from_mut(&mut packed), policy, &route_facts());
             assert_eq!(crate::lowering::shared_route_axes(&packed).is_some(), shared, "{routes}x{rows}");
-            let source = emit(&packed, policy).expect("routed projection").source;
+            let source = emit_route(&packed, policy).expect("routed projection").source;
             assert_eq!(source.contains("long origin["), shared);
             if shared {
                 let (_, setup) = source.split_once("long origin[").expect("shared coordinates");
@@ -969,10 +996,10 @@ fn shared_route_sweeps_cover_the_rectangle_once() {
         let op = stacked_gathered_matmul_op(positions, selected, 16, 512, 2048, true);
         let weight = op.operands()[0].0;
         let mut packed = crate::fixture_format::reading_packed(op, weight, crate::lowering::Codec::Q4K);
-        lower(core::slice::from_mut(&mut packed), policy, &executes());
+        lower(core::slice::from_mut(&mut packed), policy, &route_facts());
         let plan = crate::lowering::routed_feature_tile(&packed);
         assert_eq!(plan.is_some(), matches!(positions, 2 | 3), "{positions}x{selected}");
-        let source = emit(&packed, policy).expect("projection").source;
+        let source = emit_route(&packed, policy).expect("projection").source;
         assert_eq!(source.contains("uint route_tile ="), plan.is_some());
         if plan.is_some() {
             // Each 2048-element row holds eight 144-byte blocks.

@@ -25,7 +25,7 @@ use super::dialect::Msl;
 /// Metal gives it one, the literal suffix; a row Metal does not spell is `None`. [`Msl`] reads this
 /// table.
 pub(crate) const SCALAR_SPELLINGS: [Option<(&str, Option<&str>)>; HARDWARE_COUNT] = [
-    Some(("float", Some("f"))),
+    Some(WORD_SPELLING),
     None,
     Some(("half", Some("h"))),
     Some(("bfloat", None)),
@@ -34,10 +34,11 @@ pub(crate) const SCALAR_SPELLINGS: [Option<(&str, Option<&str>)>; HARDWARE_COUNT
 /// The row of [`SCALAR_SPELLINGS`] Metal computes every layout without a narrower row in: the
 /// first, `float`. Stated once as a position beside the table it indexes.
 pub(crate) const WORD: HardwareScalar = HardwareScalar::row(0);
+const WORD_SPELLING: (&str, Option<&str>) = ("float", Some("f"));
 
 /// Scalar spelling shared by kernels operating on the native accumulation word.
 pub(super) fn accumulation_word() -> &'static str {
-    SCALAR_SPELLINGS[WORD.index()].expect("native Metal word").0
+    WORD_SPELLING.0
 }
 
 /// The rows of [`SCALAR_SPELLINGS`] a Metal device buffer holds at their own width, `float` (the

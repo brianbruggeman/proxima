@@ -242,13 +242,13 @@ mod shape_agreement {
     fn the_shape_decides_the_lowering_for_every_block_layout_the_crate_names() {
         let named = [
             BlockLayout::Q4_0, BlockLayout::Q4_1, BlockLayout::Q5_0, BlockLayout::Q5_1, BlockLayout::Q8_0, BlockLayout::Q8_1,
-            BlockLayout::BOOL, BlockLayout::Q1_0, BlockLayout::Q2_0, BlockLayout::PQ2_0, BlockLayout::TQ2_0, BlockLayout::TQ1_0,
+            BlockLayout::BOOL, BlockLayout::Q1_0, BlockLayout::Q2_0, BlockLayout::PQ2_0, BlockLayout::SHORT_TWO_BIT, BlockLayout::TQ2_0, BlockLayout::TQ1_0,
             BlockLayout::PTQ1_0, BlockLayout::Q2_K, BlockLayout::Q3_K, BlockLayout::Q4_K, BlockLayout::Q5_K, BlockLayout::Q6_K,
             BlockLayout::Q8_1_GROUPED, BlockLayout::Q8_K, BlockLayout::IQ4_NL, BlockLayout::IQ4_XS, BlockLayout::IQ3_S,
             BlockLayout::IQ2_XXS, BlockLayout::IQ2_S, BlockLayout::IQ2_XS, BlockLayout::IQ3_XXS, BlockLayout::IQ1_S,
             BlockLayout::IQ1_M, BlockLayout::FP6_E3M2, BlockLayout::MXFP4, BlockLayout::NVFP4,
         ];
-        assert_eq!(named.len(), 32, "the named layout list");
+        assert_eq!(named.len(), 33, "the named layout list");
         let formats = NumericFormat::ALL.into_iter().chain(NumericFormat::UNTAGGED.into_iter().map(|(format, _)| format));
         for layout in formats.filter_map(|format| format.block_layout()) {
             assert!(named.contains(&layout), "{layout:?} is a format's layout the named list misses");

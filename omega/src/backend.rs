@@ -438,7 +438,7 @@ impl ProjectionTuning {
         Self {
             split: core::num::NonZeroU64::new(split).filter(|n| n.get() <= Self::MAX_SPLIT as u64),
             lane_bytes: core::num::NonZeroUsize::new(lane_bytes)
-                .filter(|n| n.get().is_power_of_two() && n.get() <= Self::MAX_LANE_BYTES),
+                .filter(|n| n.is_power_of_two() && n.get() <= Self::MAX_LANE_BYTES),
             literal_decode,
         }
     }

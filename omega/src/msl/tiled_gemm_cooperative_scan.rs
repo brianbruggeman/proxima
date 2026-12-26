@@ -2671,8 +2671,7 @@ pub(super) fn column_vector(op: &BoundOp, knobs: &EmitKnobs) -> Option<(usize, u
     let width = cooperative_reduce_width(op);
     (op.dtype.numeric_format().is_host_element()
         && width.is_multiple_of(SIMD_WIDTH)
-        && width >= SIMD_WIDTH
-        && width <= SIMD_WIDTH * SIMD_WIDTH
+        && (SIMD_WIDTH..=SIMD_WIDTH * SIMD_WIDTH).contains(&width)
         && op
             .operands()
             .iter()
