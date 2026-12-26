@@ -8031,7 +8031,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         select: fn(&proxima_tensor::spec::MoeLayerDiagnostics) -> NodeId,
         nodes: &mut [NodeId],
         serving_config: &ServingConfig,
-        mut visit: impl FnMut(usize, &[f32]) -> Result<(), InteropError> + Send,
+        mut visit: impl FnMut(usize, &[HostElement]) -> Result<(), InteropError> + Send,
     ) -> Result<(), InteropError> {
         if layers.is_empty() || layers.len() != nodes.len() || layers.iter().any(|&i| i >= self.moe_layer_diagnostics.len()) {
             return Err(InteropError::InvalidRecurrentConfig {

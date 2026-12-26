@@ -1043,7 +1043,7 @@ pub(super) static RESOLVE_PLAN_CALLS: Counter =
 pub(super) static RESOLVE_PLAN_TICKS: Counter =
     Counter::new("proxima_model_interop.residency.resolve_plan_ticks");
 
-type LayerVisitor<'a> = dyn FnMut(usize, &[f32]) -> Result<(), InteropError> + Send + 'a;
+type LayerVisitor<'a> = dyn FnMut(usize, &[HostElement]) -> Result<(), InteropError> + Send + 'a;
 
 pub enum NodeValuesSink<'sink> {
     Layers {
