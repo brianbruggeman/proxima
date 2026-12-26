@@ -995,7 +995,15 @@ pub fn greedy_argmax(
         ScalarOp::Equal,
         &[(grid, "sgw->sgw"), (peak, "s->sgw")],
     )?;
-    let index = block_index(program, blocks, width)?;
+    // Project the row-major vocabulary directly into the blocked reduction.
+    // The peak mask already supplies both iteration extents.
+    let index = op::append(
+        program,
+        Op::Iota {
+            dtype: DType::FLOAT32,
+            extent: Extent::Static(vocab),
+        },
+    );
     let past_the_end = scalar_constant(program, vocab as f32);
     let index_or_end = elementwise(
         program,
@@ -1003,7 +1011,7 @@ pub fn greedy_argmax(
         ScalarOp::Select,
         &[
             (at_peak, "sgw->sgw"),
-            (index, "gw->sgw"),
+            (index, &alloc::format!("{width}*g+w->sgw")),
             (past_the_end, "->sgw"),
         ],
     )?;
@@ -1074,38 +1082,6 @@ fn reduce_blocked(
         partial,
         "sg->sg",
         "s->sg",
-    )
-}
-
-/// `block * width + lane` for every `[block, lane]` cell, as an `f32` index
-/// tensor -- the vocabulary position each cell of the blocked row holds.
-fn block_index(program: &mut Vec<Op>, blocks: u32, width: u32) -> Result<NodeId, TensorError> {
-    let block = op::append(
-        program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Static(blocks),
-        },
-    );
-    let lane = op::append(
-        program,
-        Op::Iota {
-            dtype: DType::FLOAT32,
-            extent: Extent::Static(width),
-        },
-    );
-    let stride = scalar_constant(program, width as f32);
-    let block_start = elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Multiply,
-        &[(block, "g->g"), (stride, "->g")],
-    )?;
-    elementwise(
-        program,
-        DType::FLOAT32,
-        ScalarOp::Add,
-        &[(block_start, "g->gw"), (lane, "w->gw")],
     )
 }
 

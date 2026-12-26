@@ -20660,6 +20660,12 @@ fn greedy_argmax_over(rows: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
         "logits",
     );
     let (token, finite) = greedy_argmax(&mut program, logits, vocab).expect("argmax builds");
+    let mut indices = program.iter().filter_map(|op| match op {
+        Op::Iota { extent, .. } => Some(extent),
+        _ => None,
+    });
+    assert_eq!(indices.next(), Some(&Extent::Static(vocab)));
+    assert_eq!(indices.next(), None);
     let flat: Vec<f32> = rows.iter().flatten().copied().collect();
     let evaluated = crate::cpu::evaluate_quantized(
         &program,
