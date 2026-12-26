@@ -1043,7 +1043,15 @@ pub(super) static RESOLVE_PLAN_CALLS: Counter =
 pub(super) static RESOLVE_PLAN_TICKS: Counter =
     Counter::new("proxima_model_interop.residency.resolve_plan_ticks");
 
+type LayerVisitor<'a> = dyn FnMut(usize, &[f32]) -> Result<(), InteropError> + Send + 'a;
+
 pub enum NodeValuesSink<'sink> {
+    Layers {
+        layers: &'sink [usize],
+        select: fn(&proxima_tensor::spec::MoeLayerDiagnostics) -> NodeId,
+        nodes: &'sink mut [NodeId],
+        visit: &'sink mut LayerVisitor<'sink>,
+    },
     Discard,
     Collect {
         nodes: &'sink [NodeId],
@@ -1082,11 +1090,20 @@ impl NodeValuesSink<'_> {
     pub fn nodes(&self) -> &[NodeId] {
         match self {
             Self::Discard => &[],
+            Self::Layers { nodes, .. } => nodes,
             Self::Collect { nodes, .. } => nodes,
         }
     }
 
     pub fn observe(&mut self, evaluated: &Evaluated) -> Result<(), InteropError> {
+        if let Self::Layers { layers, nodes, visit, .. } = self {
+            for (&layer, &node) in layers.iter().zip(nodes.iter()) {
+                let (data, _) = evaluated.get(node)
+                    .ok_or(InteropError::MissingEvaluatedNode { node })?;
+                visit(layer, data)?;
+            }
+            return Ok(());
+        }
         let Self::Collect { nodes, steps } = self else {
             return Ok(());
         };

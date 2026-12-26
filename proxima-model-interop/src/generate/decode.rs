@@ -196,7 +196,7 @@ pub(super) type ChunkWidthProgram = (
     NodeId,
     Vec<LayerCacheRoots>,
     u64,
-    Option<NodeId>,
+    Vec<crate::recurrent_routed_interval::MoeLayerDiagnostics>,
 );
 
 /// The model fixes the descriptor. Only the chunk width varies. Retain at
@@ -238,7 +238,7 @@ impl<'a> Pipe for PrefillWidth<'a> {
                 roots.logits,
                 layer_roots,
                 hash,
-                diagnostics.last().map(|layer| layer.stream_residual),
+                diagnostics,
             ))
         };
         for slot in self.graphs {
@@ -4879,28 +4879,37 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     if needs_logits {
                         roots.extend(self.duplicate_head_roots.iter().copied());
                     }
-                    roots.extend_from_slice(node_values_sink.nodes());
-                    let residual = if prediction.as_ref()
-                        .is_some_and(|session| cached_len + new_count > session.origin)
-                    {
-                        let node = if let Some(graph) = recurrent_verify {
-                            graph
-                                .layer_diagnostics
-                                .last()
-                                .map(|layer| layer.stream_residual)
+                    // IDs are local to a graph. In particular a partial prefill tail
+                    // cannot reuse node IDs resolved on the full-width program.
+                    let diagnostics = || {
+                        if let Some(graph) = recurrent_verify {
+                            Some(graph.layer_diagnostics.as_slice())
                         } else if one_evaluation_prefill {
                             one_evaluation_prefill_programs
                                 .iter()
                                 .find(|p| p.0 == new_count)
-                                .and_then(|p| p.5)
+                                .map(|p| p.5.as_slice())
                         } else {
-                            self.moe_layer_diagnostics
-                                .last()
-                                .map(|layer| layer.stream_residual)
+                            Some(self.moe_layer_diagnostics.as_slice())
                         }
-                        .ok_or(InteropError::InvalidRecurrentConfig {
-                            reason: "missing trunk residual",
-                        })?;
+                    };
+                    if let NodeValuesSink::Layers { layers, nodes, select, .. } = node_values_sink {
+                        let active = diagnostics().unwrap_or_default();
+                        for (&layer, node) in layers.iter().zip(nodes.iter_mut()) {
+                            *node = select(active.get(layer).ok_or(InteropError::InvalidRecurrentConfig {
+                                reason: "requested layer outside active graph",
+                            })?);
+                        }
+                    }
+                    roots.extend_from_slice(node_values_sink.nodes());
+                    let residual = if prediction.as_ref()
+                        .is_some_and(|session| cached_len + new_count > session.origin)
+                    {
+                        let node = diagnostics().and_then(|layers| layers.last())
+                            .map(|layer| layer.stream_residual)
+                            .ok_or(InteropError::InvalidRecurrentConfig {
+                                reason: "missing trunk residual",
+                            })?;
                         roots.push(node);
                         Some(node)
                     } else {
@@ -8011,6 +8020,35 @@ not read this cache format; only the single-row decode kernel reads it from the 
         self.forward_node_values_on_backend(prompt, node_ids, 0)
     }
 
+    /// Stream selected graph outputs in the requested zero-based layer order
+    /// for each prefill chunk. The visitor borrows each flat row-major slab
+    /// until it returns. The selector resolves a diagnostic field on the active graph.
+    /// Supply one scratch node per layer. Its contents are specific to the last graph.
+    pub fn visit_prefill_layers(
+        &self,
+        prompt: &str,
+        layers: &[usize],
+        select: fn(&proxima_tensor::spec::MoeLayerDiagnostics) -> NodeId,
+        nodes: &mut [NodeId],
+        serving_config: &ServingConfig,
+        mut visit: impl FnMut(usize, &[f32]) -> Result<(), InteropError> + Send,
+    ) -> Result<(), InteropError> {
+        if layers.is_empty() || layers.len() != nodes.len() || layers.iter().any(|&i| i >= self.moe_layer_diagnostics.len()) {
+            return Err(InteropError::InvalidRecurrentConfig {
+                reason: "expected at least one available output layer",
+            });
+        }
+        let mut sink = NodeValuesSink::Layers { layers, select, nodes, visit: &mut visit };
+        let (mut runtime, _pinned) = self.pinned_runtime(serving_config);
+        self.run_decode_loop_observed_seeded(
+            prompt, 1, serving_config, &mut runtime, None,
+            &mut LogitsSink::Discard, &mut sink, &mut |_event| ControlFlow::Continue(()),
+            None, true, None, None,
+        )?;
+        Ok(())
+    }
+
+
     /// Captures `node_ids` after every stateful prompt-position evaluation
     /// through the ordinary cached decode loop, under the caller's whole
     /// [`ServingConfig`] (backend via `gpu_layers`, `exact_activations`, cache
@@ -8745,4 +8783,46 @@ fn validated_model_reuses_layer_layout_across_requests() {
     let (next_names, next_widths) = model.layer_cache_layout();
     assert!(core::ptr::eq(names, next_names));
     assert!(core::ptr::eq(widths, next_widths));
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn layer_stream_uses_active_graph_and_preserves_requested_order() {
+    let bytes = super::recurrent_checkpoint_fixture::recurrent_checkpoint(true);
+    let header = proxima_gguf::pipe::parse_complete(&bytes).expect("valid checkpoint");
+    let model = LoadedModel::load(&header, &bytes).expect("load recurrent model");
+    let layers = [2, 0];
+    let mut scratch = [NodeId(0); 2];
+    let mut config = ServingConfig {
+        gpu_layers: 0,
+        speculative: crate::SpeculativeConfig::none(),
+        prefill_chunk_positions: 1,
+        ..Default::default()
+    };
+    let prompt = "abcdefg";
+    let reference = model.forward_cached_node_values_on_backend(
+        prompt, &layers.map(|i| model.moe_layer_diagnostics[i].block_input), &config,
+    ).expect("single row reference");
+    let mut actual = [Vec::new(), Vec::new()];
+    let mut visits = 0;
+    config.prefill_one_evaluation = true;
+    config.prefill_chunk_positions = 3;
+    model.visit_prefill_layers(prompt, &layers, |d| d.block_input, &mut scratch, &config, |layer, values| {
+        let slot = visits % layers.len();
+        assert_eq!(layer, layers[slot]);
+        actual[slot].extend_from_slice(values);
+        visits += 1;
+        Ok(())
+    }).expect("layer stream");
+    assert!(visits > layers.len());
+    for (slot, rows) in actual.iter().enumerate() {
+        let expected: Vec<_> = reference.iter().flat_map(|step| &step[slot]).copied().collect();
+        assert!(!expected.is_empty());
+        assert_eq!(rows.len(), expected.len());
+        assert!(rows.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4));
+    }
+    assert!(model.visit_prefill_layers(prompt, &[usize::MAX], |d| d.block_input, &mut scratch[..1], &config,
+        |_, _| unreachable!()).is_err());
+    assert!(model.visit_prefill_layers(prompt, &layers, |d| d.block_input, &mut scratch[..1], &config,
+        |_, _| unreachable!()).is_err());
 }

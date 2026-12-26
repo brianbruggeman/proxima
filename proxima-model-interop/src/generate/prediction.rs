@@ -794,6 +794,49 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")
     };
+    if let Some(path) = std::env::var_os("PROXIMA_PROBE_DRAFT_CONFIG") {
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            target_layer_ids: Vec<usize>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Draft {
+            dflash_config: Capture,
+        }
+        let spec: Draft = serde_json::from_slice(&std::fs::read(path).expect("draft config"))
+            .expect("draft layers");
+        // Some drafters read the following attention input. Others read
+        // a completed stream mean. Never infer this from a matching width.
+        let mut layers = spec.dflash_config.target_layer_ids;
+        let select: fn(&proxima_tensor::spec::MoeLayerDiagnostics) -> NodeId =
+            match std::env::var("PROXIMA_PROBE_LAYER_SOURCE").as_deref() {
+                Ok("next_input") => {
+                    for layer in &mut layers {
+                        *layer = layer.checked_add(1).expect("next layer index");
+                    }
+                    |d| d.block_input
+                }
+                Ok("output") => |d| d.block_output,
+                _ => panic!("choose next_input or output for this checkpoint"),
+            };
+        let mut nodes = vec![NodeId(0); layers.len()];
+        let mut counts = vec![0; layers.len()];
+        let mut visits = 0;
+        let width = model.architecture.embedding as usize;
+        model.visit_prefill_layers(&completion.prompt, &layers, select, &mut nodes, &config, |layer, data| {
+            let slot = visits % layers.len();
+            assert_eq!(layer, layers[slot]);
+            assert_eq!(data.len() % width, 0);
+            assert!(data.iter().all(|v| v.is_finite()));
+            assert!(data.iter().any(|v| *v != 0.0));
+            counts[slot] += data.len() / width;
+            visits += 1;
+            Ok(())
+        }).expect("stream prefill layers");
+        assert_eq!(visits % layers.len(), 0);
+        assert!(counts.iter().all(|&rows| rows == completion.tokens_evaluated), "{counts:?}");
+        eprintln!("VERIFY-PASS: streamed layers {layers:?} with {counts:?} rows of width {width}");
+    }
     eprintln!("oracle setup including model load={:?}", startup.elapsed());
     let (entries, bytes) = model.weights.packed_owned().iter()
         .filter(|(_, payload, _)| payload.is_mapped())
