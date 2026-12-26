@@ -1,7 +1,7 @@
 //! Read split GGUFs without copying payloads or building a second inference path.
 //! Each immutable file occupies a page-aligned subrange of one reservation.
 //! The combined directory is in memory only. Never reparse the combined view.
-use memmap2::{Mmap, MmapMut};
+use memmap2::{Mmap, MmapOptions};
 use proxima_gguf::{
     pipe::{ParsedGguf, parse_complete},
     value::MetadataValue,
@@ -45,7 +45,13 @@ pub(crate) fn open(
     if total > isize::MAX as usize {
         return Err("mapping too large".into());
     }
-    let mut region = MmapMut::map_anon(total).map_err(|err| err.to_string())?;
+    // Only reserve addresses. Every page is replaced by its read-only file
+    // mapping below before use, so no swap backing is needed.
+    let mut region = MmapOptions::new()
+        .len(total)
+        .no_reserve_swap()
+        .map_anon()
+        .map_err(|err| err.to_string())?;
     let base = region.as_mut_ptr();
     for (file, offset, len) in &files {
         // SAFETY: replace only disjoint page ranges fully inside our private
