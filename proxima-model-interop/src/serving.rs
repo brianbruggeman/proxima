@@ -487,12 +487,8 @@ pub struct PromptCacheConfig {
     pub byte_budget: u64,
     /// Most entries the cache holds, whatever the byte budget allows.
     pub max_entries: u32,
-    /// Extra rows each sliding-window ring layer keeps past its window while
-    /// the cache is on, so a rewind of up to this many tokens finds the rows
-    /// the window needs. Raising it costs `slack` rows per ring layer per
-    /// entry; the ring rewinds `stored_len - lcp` only when that is no more
-    /// than the slack. Applied on top of any speculative-decode slack as a
-    /// maximum, never a sum.
+    /// Extra rows per sliding layer per entry. Rewind requires `stored_len - lcp`
+    /// to fit in this slack. The ring reserves the larger of this and speculative slack.
     pub ring_rewind_slack: u32,
     /// Fit the recurrent prefill grid to the first reusable turn. Off by
     /// default because changing evaluation widths can change rounding.

@@ -53,37 +53,6 @@ use super::*;
 const CHAT_ANCHORS: usize = 3;
 type ChatStops = arrayvec::ArrayVec<usize, CHAT_ANCHORS>;
 
-/// Keep a uniform evaluation grid. Fit it once to the first reusable
-/// terminator so appending more turns preserves the cache key. A request
-/// without a complete turn keeps the caller's maximum width.
-pub(super) struct TurnGrid<'a, F> {
-    pub(super) ids: &'a [u32],
-    pub(super) end: F,
-}
-
-impl<F: Fn(u32) -> bool> Pipe for TurnGrid<'_, F> {
-    type In = usize;
-    type Out = usize;
-    type Err = core::convert::Infallible;
-
-    async fn call(&self, width: usize) -> Result<usize, Self::Err> {
-        if width == 0 || self.ids.len() <= width {
-            return Ok(width);
-        }
-        let Some(offset) = self.ids[width - 1..self.ids.len() - 1]
-            .iter().position(|&id| (self.end)(id))
-        else {
-            return Ok(width);
-        };
-        let anchor = width + offset;
-        let parts = anchor.div_ceil(width);
-        let fitted = anchor / parts;
-        // Keep the larger tile on a tie. A short remainder may already
-        // be smaller than the cost of rounding all parts down.
-        Ok(if anchor % fitted < anchor % width { fitted } else { width })
-    }
-}
-
 fn shared_turn_chunks(ids: &[u32], width: usize, limit: usize, end: impl Fn(u32) -> bool) -> ChatStops {
     let mut stops = ChatStops::new();
     if width == 0 || limit == 0 || ids.len() <= width {
@@ -815,6 +784,37 @@ impl CacheEntry {
 /// given the entry before it is rewound and the prefix length
 /// ([`LoadedModel::lift_chunks`]).
 pub(super) type Lift<'lift> = &'lift mut dyn FnMut(&CacheEntry, usize) -> Vec<MovedRun>;
+
+/// Keep a uniform evaluation grid. Fit it once to the first reusable
+/// terminator so appending more turns preserves the cache key. A request
+/// without a complete turn keeps the caller's maximum width.
+pub(super) struct TurnGrid<'a, F> {
+    pub(super) ids: &'a [u32],
+    pub(super) end: F,
+}
+
+impl<F: Fn(u32) -> bool> Pipe for TurnGrid<'_, F> {
+    type In = usize;
+    type Out = usize;
+    type Err = core::convert::Infallible;
+
+    async fn call(&self, width: usize) -> Result<usize, Self::Err> {
+        if width == 0 || self.ids.len() <= width {
+            return Ok(width);
+        }
+        let Some(offset) = self.ids[width - 1..self.ids.len() - 1]
+            .iter().position(|&id| (self.end)(id))
+        else {
+            return Ok(width);
+        };
+        let anchor = width + offset;
+        let parts = anchor.div_ceil(width);
+        let fitted = anchor / parts;
+        // Keep the larger tile on a tie. A short remainder may already
+        // be smaller than the cost of rounding all parts down.
+        Ok(if anchor % fitted < anchor % width { fitted } else { width })
+    }
+}
 
 /// A restored stream already has the early fallback. Advance only to the
 /// completed turn before the current question. A lone terminator in the
