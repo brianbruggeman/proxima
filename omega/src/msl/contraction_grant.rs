@@ -9,11 +9,6 @@ use super::{
     EmitKnobs, tiled_decode, tiled_gemm_block_k_chunk_aligned, tiled_gemm_codec_chunk_width,
 };
 
-/// The same numeric operand drives both the grant and kernel specialization.
-pub(super) fn mma_operand() -> Option<NumericFormat> {
-    NumericFormat::from_name(crate::sized::METAL_MMA_OPERAND)
-}
-
 /// The formats `[tiled_gemm] early_formats` names, a comma separated list of format names. A name
 /// no format answers to is dropped here and caught by the unit test below.
 fn early_tiled_formats() -> Vec<NumericFormat> {
@@ -120,7 +115,7 @@ pub(crate) fn with_contraction_grants_for(base: Executes, knobs: &EmitKnobs) -> 
         &early_tiled_formats(),
         crate::sized::TILED_GEMM_EARLY_MIN_TOKENS,
     )
-    .with_mma_operand(mma_operand())
+    .with_mma_operand(NumericFormat::from_name(crate::sized::METAL_MMA_OPERAND))
     .with_tiled(tiled_facts(knobs));
     let granted = base.with(Form::TiledContraction).with_contraction(limits);
     if cfg!(feature = "metal-grouped-gemm") {

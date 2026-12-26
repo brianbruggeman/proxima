@@ -266,16 +266,6 @@ pub fn executes() -> Executes {
     executes_for(&EmitKnobs::default())
 }
 
-/// The kernel identity reads the same operand as the contraction grant.
-/// Keep this scalar query independent of the allocated device capability tables.
-#[cfg(feature = "metal-tiled-gemm")]
-pub(super) use super::contraction_grant::mma_operand;
-
-#[cfg(not(feature = "metal-tiled-gemm"))]
-pub(super) fn mma_operand() -> Option<NumericFormat> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use proxima_numeric::float_layout::HARDWARE;
@@ -283,15 +273,6 @@ mod tests {
 
     use super::*;
     use crate::msl::layout_render::{BUFFER_SCALARS, SCALAR_SPELLINGS, WORD, buffer_rows};
-
-    #[test]
-    fn specialization_operand_matches_the_lowering_grant() {
-        for tiled in [false, true] {
-            let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(tiled);
-            let grant = executes_for(&knobs).contraction;
-            assert_eq!(mma_operand(), grant.and_then(|limits| limits.mma_operand));
-        }
-    }
 
     #[test]
     fn metal_attention_fact_equals_the_sized_constants_field_by_field() {
