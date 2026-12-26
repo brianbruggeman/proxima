@@ -580,7 +580,7 @@ fn refresh_tracks_live_weights_and_forgets_retired_names() {
     assert_eq!(context.refresh_residency().expect("refresh"), 0);
     {
         let _guard = context.activate();
-        let _ = upload_named_f32(&device, TARGET_WEIGHT, &[1.0]);
+        upload_resident_copy(&device, TARGET_WEIGHT, TARGET_WEIGHT.as_ptr().cast(), TARGET_WEIGHT.len()).expect("target upload");
     }
     assert_eq!(context.refresh_residency().expect("refresh"), 1);
     let first = context.residency().expect("held set") as *const _;
@@ -588,7 +588,7 @@ fn refresh_tracks_live_weights_and_forgets_retired_names() {
     assert!(core::ptr::eq(first, context.residency().expect("held set")));
     {
         let _guard = context.activate();
-        let _ = upload_named_f32(&device, DRAFT_WEIGHT, &[2.0]);
+        upload_resident_copy(&device, DRAFT_WEIGHT, DRAFT_WEIGHT.as_ptr().cast(), DRAFT_WEIGHT.len()).expect("draft upload");
     }
     assert_eq!(context.refresh_residency().expect("refresh"), 2);
     {
