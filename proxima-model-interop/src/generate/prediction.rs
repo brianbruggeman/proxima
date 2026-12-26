@@ -317,14 +317,19 @@ pub(super) async fn byte_continuation(
     let bytes = scratch
         .get_mut(..width)
         .ok_or_else(|| invalid("byte suffix exceeds configured capacity"))?;
-    IndexedWindow(ByteWindow {
-        vocab,
-        history,
-        suffix,
-    })
-    .call((index, bytes))
-    .await
-    .map_err(|_| invalid("invalid byte continuation input"))
+    let lookup = IndexedWindow(ByteWindow { vocab, history, suffix });
+    let failure = |_| invalid("invalid byte continuation input");
+    let candidate = lookup.call((index, bytes)).await.map_err(failure)?;
+    // A longer suffix can disambiguate repeated delimiters. Only retry
+    // when both lookups share the same full-word postings. Shorter keys
+    // would rebuild the entire index on every miss.
+    if candidate.is_some() || width < size_of::<u64>() {
+        return Ok(candidate);
+    }
+    let Some(longer) = scratch.get_mut(..width * 2) else {
+        return Ok(None);
+    };
+    lookup.call((index, longer)).await.map_err(failure)
 }
 
 pub(super) struct Proposal<'a, 'm, 'file> {
@@ -545,6 +550,19 @@ fn byte_continuation_checks_tentative_suffix_and_rejects_ambiguity() {
     assert_eq!(search(history, 3).expect("unique suffix"), Some(2));
     assert_eq!(search(history, 0).expect("disabled"), None);
     assert_eq!(search(&[0, 1, 2, 0, 1, 3, 0], 3).expect("ambiguous"), None);
+    // Both eight-byte suffixes are "bcabcabc". Only the earlier
+    // occurrence has the same preceding context as the tentative one.
+    let repeated = [0, 1, 0, 1, 0, 1];
+    let context = [2; size_of::<u64>()];
+    let mut trace = context.to_vec();
+    trace.extend(repeated);
+    trace.push(2);
+    trace.extend([3; size_of::<u64>()]);
+    trace.extend(repeated);
+    trace.push(3);
+    trace.extend(context);
+    trace.extend(&repeated[..repeated.len() - 1]);
+    assert_eq!(search(&trace, size_of::<u64>()).expect("longer suffix"), Some(2));
     assert!(search(history, usize::MAX).is_err());
 }
 
