@@ -1538,8 +1538,11 @@ impl PromptCache {
             self.bloom_hashes,
         ));
         // Optional proposal state must never displace an otherwise admissible target.
-        if entry.prediction.is_some() && entry.byte_len() > budget {
+        if entry.byte_len() > budget {
             entry.prediction = None;
+            for checkpoint in &mut entry.checkpoints {
+                checkpoint.prediction = None;
+            }
         }
         let state = &entry.state;
         if state.cached_len == 0 || state.layer_caches.is_empty() || entry.byte_len() > budget {
@@ -1865,7 +1868,14 @@ impl<'file> LoadedModel<'file> {
                     true,
                     None,
                     forced_draft_width,
-                    Some(if position == ids.len() {
+                    Some(if position == ids.len()
+                        || (serving_config.speculative.mtp_checkpoint
+                            && serving_config.speculative.mtp_prefill_rows > 1
+                            && prediction::requested(serving_config)
+                            && config.align_turns
+                            && stops.last() == Some(&position)
+                            && checkpoints.contains(&position))
+                    {
                         prediction::Replay::Prepare(&mut entry.prediction)
                     } else {
                         prediction::Replay::Checkpoint
@@ -1881,8 +1891,11 @@ impl<'file> LoadedModel<'file> {
                     })?;
             }
             if checkpoints.contains(&position)
-                && let Some(checkpoint) = RingCheckpoint::capture_for_prompt(&entry.state)
+                && let Some(mut checkpoint) = RingCheckpoint::capture_for_prompt(&entry.state)
             {
+                if position < ids.len() {
+                    checkpoint.prediction = entry.prediction.take();
+                }
                 debug!(
                     cache_checkpoint_position = position as u64,
                     cache_checkpoint_bytes = checkpoint.byte_len() as u64,
@@ -2111,7 +2124,11 @@ impl<'file> LoadedModel<'file> {
                 true,
                 speculative_stats,
                 forced_draft_width,
-                entry.prediction.take().map(prediction::Replay::Resume),
+                entry.prediction.as_ref().or_else(|| {
+                    entry.checkpoints.last()
+                        .filter(|checkpoint| serving_config.speculative.mtp_checkpoint && checkpoint.position() == resumed_at)
+                        .and_then(|checkpoint| checkpoint.prediction.as_ref())
+                }).map(prediction::Replay::Resume),
             )
             .inspect_err(log_entry_dropped)?;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -2121,6 +2138,7 @@ impl<'file> LoadedModel<'file> {
             drop(pending);
             return Ok((generated_ids, text, stopped_by_eos, final_state));
         }
+        entry.prediction = None;
         entry.state = final_state;
         let stored = self.prompt_cache_store(entry, &config);
         drop(pending);

@@ -5,15 +5,20 @@ use super::*;
 type Edge = (&'static str, NodeId, usize);
 
 impl<const N: usize> SegmentRows<proxima_numeric::decode::HostElement, N> {
-    /// A host snapshot belongs to this request. Upload it once when the
-    /// segment acquires placed buffers, then release its host storage.
-    pub(super) fn restore_host_prefix(&mut self) -> Result<(), InteropError> {
+    /// Borrow the immutable checkpoint once. Placed execution writes straight
+    /// into the segment buffers. Host execution needs writable suffix space.
+    pub(super) fn restore_host_prefix(
+        &mut self,
+        planes: &[Vec<proxima_numeric::decode::HostElement>; N],
+        host_count: usize,
+    ) -> Result<(), InteropError> {
+        for (dst, rows) in self.host.iter_mut().zip(planes).take(host_count) {
+            dst.clear();
+            dst.extend_from_slice(rows);
+        }
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        for ((_, buffer, _), rows) in self.buffers.iter().zip(&mut self.host) {
-            if !rows.is_empty() {
-                omega::try_write_placed_buffer_host(buffer, 0, rows)?;
-                *rows = Vec::new();
-            }
+        for ((_, buffer, _), rows) in self.buffers.iter().zip(planes).skip(host_count) {
+            omega::try_write_placed_buffer_host(buffer, 0, rows)?;
         }
         Ok(())
     }
@@ -240,4 +245,19 @@ fn shorter_segment_reuses_the_buffer_and_selects_its_own_last_row() {
     call.count = 1;
     call.outputs = &[];
     assert_eq!(prepare(&call).expect("consumer").1, stride);
+}
+
+#[cfg(test)]
+#[test]
+fn host_segment_borrows_a_checkpoint_again_after_mutating_the_suffix() {
+    let planes = [vec![1., 2.], vec![3., 4.]];
+    let mut segment = SegmentRows::default();
+    for _ in 0..2 {
+        assert!(segment.restore_host_prefix(&planes, planes.len()).is_ok());
+        assert_eq!(segment.host, planes);
+        segment.host[0].fill(0.);
+        segment.host[1].push(5.);
+    }
+    assert_eq!(planes[0], [1., 2.]);
+    assert_eq!(planes[1], [3., 4.]);
 }

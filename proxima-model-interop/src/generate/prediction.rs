@@ -166,7 +166,7 @@ pub(super) enum Replay<'a> {
     /// An intermediate cache stop consumes only the target state.
     Checkpoint,
     Prepare(&'a mut Option<Prefix>),
-    Resume(Prefix),
+    Resume(&'a Prefix),
 }
 
 pub(super) struct Session<'m, 'file> {
@@ -178,6 +178,7 @@ pub(super) struct Session<'m, 'file> {
     /// Absolute position of row zero in the proposal-only KV planes.
     pub(super) origin: usize,
     committed: usize,
+    seed: Option<&'m Prefix>,
     // Empty between proposals. Only descriptor capacity survives a step.
     bindings: Vec<(&'static str, QuantizedBlock<'static>)>,
     hidden: Vec<HostElement>,
@@ -196,6 +197,7 @@ impl<'m, 'file> Session<'m, 'file> {
             inputs: PositionInputs::default(),
             origin,
             committed: 0,
+            seed: None,
             bindings: Vec::new(),
             hidden: Vec::new(),
             kv: Default::default(),
@@ -206,14 +208,14 @@ impl<'m, 'file> Session<'m, 'file> {
         self.hidden.clear();
     }
 
-    pub(super) fn resume(&mut self, seed: Prefix, end: usize, limit: usize) {
+    pub(super) fn resume(&mut self, seed: &'m Prefix, end: usize, limit: usize) {
         if self.origin == end && seed.covers(end, self.head.width, limit) {
             #[cfg(test)]
             eprintln!("prediction prefix restored={} origin={} bytes={}", seed.committed, seed.origin, seed.bytes());
             self.origin = seed.origin;
             self.committed = seed.committed;
-            self.hidden = seed.last;
-            self.kv.host = seed.planes;
+            self.hidden.extend_from_slice(&seed.last);
+            self.seed = Some(seed);
         }
     }
 
@@ -376,8 +378,8 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
             CACHE_PLANES
         } else {
             let count = session.kv.prepare(runtime, &call, self.capacity, self.bucket)?;
-            if count == 0 {
-                session.kv.restore_host_prefix()?;
+            if let Some(seed) = session.seed.take() {
+                session.kv.restore_host_prefix(&seed.planes, count)?;
             }
             count
         };

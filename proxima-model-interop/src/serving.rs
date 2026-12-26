@@ -386,6 +386,8 @@ pub struct SpeculativeConfig<'model> {
     /// Maximum newly evaluated prompt rows replayed by the proposal head.
     /// Zero replays all new rows. Target attention retains the full prompt.
     pub mtp_prefill_rows: usize,
+    /// Cache bounded proposal state at the latest automatic chat checkpoint.
+    pub mtp_checkpoint: bool,
     /// llama.cpp's `common_params_speculative_draft::n_min` (`common/common.h:329`):
     /// minimum draft tokens to keep.
     pub n_min: i32,
@@ -417,6 +419,7 @@ impl SpeculativeConfig<'static> {
             mtp_vocab_rows: 0,
             mtp_byte_suffix: 0,
             mtp_prefill_rows: 0,
+            mtp_checkpoint: false,
             n_min: 0,
             p_min: 0.0,
             draft_model_path: None,

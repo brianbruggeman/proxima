@@ -289,6 +289,11 @@ pub struct SpeculativeSettings {
     #[builder(default = 0)]
     #[serde(default)]
     pub mtp_prefill_rows: usize,
+    /// Save proposal state at chat boundaries when mtp_prefill_rows is at least two.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    #[serde(default)]
+    pub mtp_checkpoint: bool,
     /// llama.cpp's `common_params_speculative_draft::n_min`.
     #[setting(default = 0)]
     #[builder(default = 0)]
@@ -384,6 +389,7 @@ impl SpeculativeSettings {
             mtp_vocab_rows: self.mtp_vocab_rows,
             mtp_byte_suffix: self.mtp_byte_suffix,
             mtp_prefill_rows: self.mtp_prefill_rows,
+            mtp_checkpoint: self.mtp_checkpoint,
             n_min: self.n_min,
             p_min: self.p_min,
             draft_model_path: self.draft_model_path.as_deref(),
@@ -647,6 +653,7 @@ mod tests {
                 ("PROXIMA_SPECULATIVE_MTP_VOCAB_ROWS", Some("128")),
                 ("PROXIMA_SPECULATIVE_MTP_BYTE_SUFFIX", Some("8")),
                 ("PROXIMA_SPECULATIVE_MTP_PREFILL_ROWS", Some("12")),
+                ("PROXIMA_SPECULATIVE_MTP_CHECKPOINT", Some("true")),
             ],
             || {
                 let settings = SpeculativeSettings::from_env()
@@ -656,6 +663,7 @@ mod tests {
                 assert_eq!(config.mtp_vocab_rows, 128);
                 assert_eq!(config.mtp_byte_suffix, 8);
                 assert_eq!(config.mtp_prefill_rows, 12);
+                assert!(config.mtp_checkpoint);
             },
         );
     }

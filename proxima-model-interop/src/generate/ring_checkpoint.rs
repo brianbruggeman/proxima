@@ -34,6 +34,7 @@ pub(super) struct LayerRows {
 
 /// The ring rows every sliding layer needs at `position` tokens.
 pub(super) struct RingCheckpoint {
+    pub(super) prediction: Option<prediction::Prefix>,
     position: usize,
     layers: Vec<LayerRows>,
     fixed_layers: Vec<(usize, LayerCacheState)>,
@@ -61,6 +62,7 @@ impl RingCheckpoint {
                 .map(|(_, cache)| fixed_layer_bytes(cache))
                 .sum::<usize>()
             + self.indexes.iter().map(|index| index.bytes()).sum::<usize>()
+            + self.prediction.as_ref().map_or(0, prediction::Prefix::bytes)
     }
 
     /// Snapshots `state` at its current `cached_len`. `None` when a snapshot
@@ -85,6 +87,7 @@ impl RingCheckpoint {
             }
         }
         (position > 0 && !layers.is_empty()).then_some(Self {
+            prediction: None,
             position,
             layers,
             fixed_layers: Vec::new(),
@@ -138,6 +141,7 @@ impl RingCheckpoint {
             }
         }
         Some(Self {
+            prediction: None,
             position,
             layers,
             fixed_layers,
