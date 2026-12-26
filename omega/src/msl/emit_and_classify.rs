@@ -1867,13 +1867,10 @@ pub(super) fn metal_specialization(
                 })
         })
         .transpose()?;
-    let mma_operand_layout = executes_for(knobs)
-        .contraction
-        .and_then(|limits| limits.mma_operand)
-        .and_then(|operand| match operand {
-            Codec::Scalar(layout) => Some(layout),
-            _ => None,
-        });
+    let mma_operand_layout = match super::executes::mma_operand() {
+        Some(Codec::Scalar(layout)) => Some(layout),
+        _ => None,
+    };
     // a contraction `lower` routed to the tiled or grouped form stages its weight at the lowered
     // stage (a routed one takes the knob overrides, its dequant_out override beating the lowered
     // stage; any other the lowered stage alone, as an unrouted op's formats never read the knobs).

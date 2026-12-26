@@ -115,7 +115,7 @@ pub(crate) fn with_contraction_grants_for(base: Executes, knobs: &EmitKnobs) -> 
         &early_tiled_formats(),
         crate::sized::TILED_GEMM_EARLY_MIN_TOKENS,
     )
-    .with_mma_operand(NumericFormat::from_name(crate::sized::METAL_MMA_OPERAND))
+    .with_mma_operand(super::executes::mma_operand())
     .with_tiled(tiled_facts(knobs));
     let granted = base.with(Form::TiledContraction).with_contraction(limits);
     if cfg!(feature = "metal-grouped-gemm") {
