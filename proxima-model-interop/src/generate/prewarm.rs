@@ -220,12 +220,12 @@ impl LoadedModel<'_> {
         if self.prewarm_gate.request_waiting() {
             return Ok(PrewarmReport::idle(None, true));
         }
-        let (_, widths) = self.declared_layer_cache_names_and_widths()?;
+        let (_, widths) = self.layer_cache_layout();
         let key = self.cache_key(serving_config, runtime, forced_draft_width);
         let (found, _) = self.prompt_cache.lock().take_for_prewarm(
             ids,
             &key,
-            &widths,
+            widths,
             config.min_similarity_milli,
         );
         let entry = found.unwrap_or_else(|| CacheEntry::empty(key));
@@ -248,7 +248,7 @@ impl LoadedModel<'_> {
                 entry,
                 &stops,
                 &checkpoints,
-                &widths,
+                widths,
                 &config,
                 serving_config,
                 runtime,

@@ -22,6 +22,8 @@ use crate::serving::{admit_selection_bound, clamp_native_to_selection_bound};
 use proxima_tensor::partition::Hoisted;
 use proxima_tensor::Executes;
 
+pub(super) type LayerCacheLayout = (Vec<LayerCacheNames>, Vec<LayerPadRowWidths>);
+
 /// Return only the allocation to the next evaluation. In particular no
 /// borrow of a KV plane can cross its next append or resize.
 pub(super) fn recycle_bindings(
@@ -1066,14 +1068,20 @@ impl<'file> LoadedModel<'file> {
     /// whose program bakes that state as constants fails here, at load,
     /// instead of silently decoding from zero state
     /// ([`InteropError::LayerCacheLeavesMissing`]'s own doc).
-    pub(super) fn validated(self) -> Result<Self, InteropError> {
-        self.declared_layer_cache_names_and_widths()?;
+    pub(super) fn validated(mut self) -> Result<Self, InteropError> {
+        self.cache_layout = self.declared_layer_cache_names_and_widths()?;
         Ok(self)
+    }
+
+    /// All production constructors validate before exposing the model. Only
+    /// the cache contents vary across requests, never the graph leaf layout.
+    pub(super) fn layer_cache_layout(&self) -> (&[LayerCacheNames], &[LayerPadRowWidths]) {
+        (&self.cache_layout.0, &self.cache_layout.1)
     }
 
     pub(super) fn declared_layer_cache_names_and_widths(
         &self,
-    ) -> Result<(Vec<LayerCacheNames>, Vec<LayerPadRowWidths>), InteropError> {
+    ) -> Result<LayerCacheLayout, InteropError> {
         let program_input_names: BTreeSet<&str> = self
             .program
             .iter()
@@ -3293,7 +3301,7 @@ impl<'file> LoadedModel<'file> {
         // actually emitted (see `DeclaredCacheKind`'s own doc). The SAME
         // derivation [`Self::forward_node_values_on_backend`] calls, so
         // cache leaf names are never hard-coded twice.
-        let (cache_names, layer_row_widths) = self.declared_layer_cache_names_and_widths()?;
+        let (cache_names, layer_row_widths) = self.layer_cache_layout();
         #[cfg(feature = "gpu")]
         let moe_pre_gather_requested =
             moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol);
@@ -3328,8 +3336,8 @@ impl<'file> LoadedModel<'file> {
             Some(state) => state.layer_caches,
             None => self.fresh_layer_caches(
                 &KvFormats::of(serving_config),
-                &cache_names,
-                &layer_row_widths,
+                cache_names,
+                layer_row_widths,
                 positions_needed,
                 ring_slack,
             )?,
@@ -3451,7 +3459,7 @@ impl<'file> LoadedModel<'file> {
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         for ((buffer, widths), layer) in ssm_state_buffers
             .iter()
-            .zip(&layer_row_widths)
+            .zip(layer_row_widths)
             .zip(&layer_caches)
         {
             if let (Some((input, output)), LayerPadRowWidths::Ssm { state_len, .. }) =
@@ -4303,7 +4311,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     {
                         flush_carried_state(runtime, &mut layer_caches, &carried_layers)?;
                         let layers =
-                            ssm_carry_layers(active_program, &cache_names, active_layer_roots);
+                            ssm_carry_layers(active_program, cache_names, active_layer_roots);
                         runtime.set_state_carry(
                             layers
                                 .iter()
@@ -4348,7 +4356,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             || prefill_cut_address == Some(kv_carry_program));
                     let step_leaves = (carry_kv_this_step
                         && (kv_carried.is_empty() || crosses_verify))
-                        .then(|| kv_carry_leaves(active_program, &cache_names, active_layer_roots));
+                        .then(|| kv_carry_leaves(active_program, cache_names, active_layer_roots));
                     let leaves_follow_program = !crosses_verify
                         || step_leaves
                             .as_deref()
@@ -4505,7 +4513,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         };
                         device_kv = DeviceKv::adopt_pair(
                             &mut layer_caches,
-                            &layer_row_widths,
+                            layer_row_widths,
                             cached_len,
                             (
                                 positions_needed + device_kv_decode_rows,
@@ -4639,9 +4647,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &lm_head_row_scalar,
                         cached_len,
                         new_count,
-                        &cache_names,
+                        cache_names,
                         &layer_caches,
-                        &layer_row_widths,
+                        layer_row_widths,
                         kv_bound_extent,
                         &mut kv_pad_scratch,
                         &mut dense_attention_pad_scratch,
@@ -5078,7 +5086,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     if ssm_placement_enabled && bound_program != Some(active_program_hash) {
                         let inputs = program_input_nodes(active_program);
-                        for (node, names) in ssm_state_input_nodes.iter_mut().zip(&cache_names) {
+                        for (node, names) in ssm_state_input_nodes.iter_mut().zip(cache_names) {
                             if let LayerCacheNames::Ssm { state, .. } = names {
                                 *node = inputs.get(state.as_str()).copied();
                             }
@@ -5187,7 +5195,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             &mut device_kv_leaves_decode
                         };
                         let leaves = leaves
-                            .get_or_insert_with(|| kv_leaf_nodes(active_program, &cache_names));
+                            .get_or_insert_with(|| kv_leaf_nodes(active_program, cache_names));
                         device.append_placements(cached_len, leaves, active_layer_roots, &mut placements);
                         runtime.set_encoded_outputs(&placements.encoded);
                     }
@@ -6419,7 +6427,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         cached_len += new_count;
                         seal_attention_layers(
                             &mut layer_caches,
-                            &layer_row_widths,
+                            layer_row_widths,
                             block_tokens,
                             seal_horizon_rows,
                             summarizer,
@@ -6692,7 +6700,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         };
                         seal_attention_layers(
                             &mut layer_caches,
-                            &layer_row_widths,
+                            layer_row_widths,
                             block_tokens,
                             seal_horizon_rows,
                             summarizer,
@@ -7181,7 +7189,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 CommitVerified {
                     backend: core::marker::PhantomData,
                     roots,
-                    widths: &layer_row_widths,
+                    widths: layer_row_widths,
                     positions,
                     delivered: settled_tokens.len() - undelivered,
                 }
@@ -7208,7 +7216,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             if drained {
                 seal_attention_layers(
                     &mut layer_caches,
-                    &layer_row_widths,
+                    layer_row_widths,
                     block_tokens,
                     seal_horizon_rows,
                     summarizer,
@@ -7301,7 +7309,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             device.flush(&mut layer_caches, cached_len, positions_needed)?;
             seal_attention_layers(
                 &mut layer_caches,
-                &layer_row_widths,
+                layer_row_widths,
                 block_tokens,
                 seal_horizon_rows,
                 summarizer,
@@ -8136,11 +8144,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // decoding. `cached_len: 0`, `new_start: 0`, `new_count:
         // ids.len()` -- this is always a one-shot forward from an empty
         // cache over the WHOLE prompt (this method's own doc).
-        let (cache_names, layer_row_widths) = self.declared_layer_cache_names_and_widths()?;
+        let (cache_names, layer_row_widths) = self.layer_cache_layout();
         let layer_caches = self.fresh_layer_caches(
             &KvFormats::of(&serving_config),
-            &cache_names,
-            &layer_row_widths,
+            cache_names,
+            layer_row_widths,
             ids.len(),
             0,
         )?;
@@ -8196,9 +8204,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
             &lm_head_row_scalar,
             0,
             ids.len(),
-            &cache_names,
+            cache_names,
             &layer_caches,
-            &layer_row_widths,
+            layer_row_widths,
             kv_bound_extent,
             &mut kv_pad_scratch,
             &mut dense_attention_pad_scratch,
@@ -8708,4 +8716,19 @@ mod step_leaf_tests {
         assert!(!is_delta_input(b"gdn_prefill.1.delta_out.weight"));
         assert!(!is_delta_input(b"block.gdn_prefill.1.delta_out"));
     }
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn validated_model_reuses_layer_layout_across_requests() {
+    let bytes = super::recurrent_checkpoint_fixture::recurrent_checkpoint(true);
+    let header = proxima_gguf::pipe::parse_complete(&bytes).expect("valid checkpoint");
+    let model = LoadedModel::load(&header, &bytes).expect("load recurrent model");
+    let (names, widths) = model.layer_cache_layout();
+    assert!(!names.is_empty());
+    assert_eq!(names.len(), model.layer_roots.len());
+    assert_eq!(widths.len(), names.len());
+    let (next_names, next_widths) = model.layer_cache_layout();
+    assert!(core::ptr::eq(names, next_names));
+    assert!(core::ptr::eq(widths, next_widths));
 }

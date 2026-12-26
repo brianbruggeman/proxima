@@ -118,12 +118,12 @@ impl LoadedModel<'_> {
         if self.prewarm_gate.request_waiting() {
             return Ok(Vec::new());
         }
-        let (_, widths) = self.declared_layer_cache_names_and_widths()?;
+        let (_, widths) = self.layer_cache_layout();
         let key = self.cache_key(serving_config, runtime, forced_draft_width);
         let (found, _) = self.prompt_cache.lock().take_for_prewarm(
             base_ids,
             &key,
-            &widths,
+            widths,
             config.min_similarity_milli,
         );
         let Some(base) = found else {
@@ -148,7 +148,7 @@ impl LoadedModel<'_> {
                 serving_config,
                 runtime,
                 forced_draft_width,
-                &widths,
+                widths,
             );
             match drafted {
                 Ok(Some((entry, draft))) if !branch_ids_built.contains(&entry.state.ids) => {
@@ -173,7 +173,7 @@ impl LoadedModel<'_> {
             base,
             &[base_ids.len()],
             &[],
-            &widths,
+            widths,
             &config,
             serving_config,
             runtime,

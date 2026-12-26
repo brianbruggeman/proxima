@@ -209,13 +209,12 @@ impl LoadedModel<'_> {
         };
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let mut residency = omega::metal::MetalContext::default();
-        let (draft, widths) = {
+        let draft = {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             let _active = residency.activate();
-            let draft = self.load_draft(&mapping)?;
-            let (_, widths) = draft.declared_layer_cache_names_and_widths()?;
-            (draft, widths)
+            self.load_draft(&mapping)?
         };
+        let (_, widths) = draft.layer_cache_layout();
         let mut runtime = BackendRuntime::new(serving_config);
         let mut retained = None;
         let outcome = {
@@ -223,7 +222,7 @@ impl LoadedModel<'_> {
                 &draft,
                 &mut runtime,
                 &mut retained,
-                &widths,
+                widths,
                 serving_config,
                 self.vocab.len(),
                 #[cfg(all(feature = "metal", target_os = "macos"))]

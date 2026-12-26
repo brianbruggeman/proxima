@@ -2841,6 +2841,7 @@ pub(super) mod memory_fit_gate_tests {
             single_position_step: false,
             recurrent: crate::RecurrentConfig::neutral(),
             recurrent_readouts: None,
+            cache_layout: Default::default(),
             prefill_graphs: Default::default(),
             recurrent_routed_interval_hparams: None,
             ple_rows: None,

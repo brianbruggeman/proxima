@@ -2025,7 +2025,7 @@ impl<'file> LoadedModel<'file> {
         }
         // before the lookup: a request this rejects must not take an entry out
         apply_serving_config(serving_config, ids.len())?;
-        let (_, widths) = self.declared_layer_cache_names_and_widths()?;
+        let (_, widths) = self.layer_cache_layout();
         // Resolve before lookup so restored state, checkpoints and the
         // verifier all use the width in the numeric cache identity.
         let turn_checkpoints = runtime.prefix_retention == PrefixRetention::Lease
@@ -2063,7 +2063,7 @@ impl<'file> LoadedModel<'file> {
             Some((entry, keep, state)) => (entry, keep, Some(state)),
             None => {
                 let (found, _) =
-                    self.prompt_cache_lookup(&ids, &key, &widths, pending.waited(), serving_config);
+                    self.prompt_cache_lookup(&ids, &key, widths, pending.waited(), serving_config);
                 let entry = found.unwrap_or_else(|| CacheEntry::empty(key));
                 // A recurrent stream cannot lease attention rows alone. Save
                 // the shared history and advance it on reuse. Splitting inside
@@ -2098,7 +2098,7 @@ impl<'file> LoadedModel<'file> {
                         &ids,
                         entry,
                         positions,
-                        &widths,
+                        widths,
                         &config,
                         serving_config,
                         runtime,
@@ -2215,11 +2215,11 @@ impl<'file> LoadedModel<'file> {
             SlotTake::Reused { slot, keep } => (slot, keep),
         };
         // the loop's seed: the same caches eligibility is judged on there
-        let (names, widths) = self.declared_layer_cache_names_and_widths()?;
+        let (names, widths) = self.layer_cache_layout();
         let hollow = self.fresh_layer_caches(
             &KvFormats::of(serving_config),
-            &names,
-            &widths,
+            names,
+            widths,
             0,
             ring_slack_rows(serving_config, forced_draft_width),
         )?;
@@ -2318,19 +2318,19 @@ impl<'file> LoadedModel<'file> {
         forced_draft_width: Option<u16>,
     ) -> Result<CacheEntry, InteropError> {
         let ResidentSlot { ids, key, device, checkpoints } = slot;
-        let (names, widths) = self.declared_layer_cache_names_and_widths()?;
+        let (names, widths) = self.layer_cache_layout();
         let cached_len = ids.len();
         let mut layer_caches = self.fresh_layer_caches(
             &KvFormats::of(serving_config),
-            &names,
-            &widths,
+            names,
+            widths,
             cached_len,
             ring_slack_rows(serving_config, forced_draft_width),
         )?;
         device.flush(&mut layer_caches, cached_len, cached_len)?;
         seal_attention_layers(
             &mut layer_caches,
-            &widths,
+            widths,
             serving_config.prompt_cache.block_tokens as usize,
             serving_config.prompt_cache.seal_horizon_rows as usize,
             self.block_summarizer,
