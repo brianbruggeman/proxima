@@ -52,7 +52,11 @@ mod tests {
 
     #[test]
     fn only_independently_addressable_rows_are_streamed() {
-        let codec = Codec::Q4_0;
+        let codec = Codec::every()
+            .find(|c| {
+                c.elements_per_block() > 1 && proxima_numeric::FormatCodec::for_format(c).is_some()
+            })
+            .expect("encodable packed block");
         let row = i64::from(codec.elements_per_block());
         let len = usize::from(codec.bytes_per_block());
         let layout = Layout {

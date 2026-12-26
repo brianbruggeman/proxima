@@ -2,6 +2,7 @@
 //! device. Keep their original offsets so emitted gathers and faults agree.
 use super::*;
 use crate::lowering::gather_window::GatherWindow;
+use proxima_numeric::decode::HostElement;
 
 pub(super) fn plan(
     nodes: &[NodeId],
@@ -44,7 +45,7 @@ pub(super) fn plan(
 #[derive(Debug)]
 pub(super) struct Windows<R: GpuRuntime> {
     free: Vec<Arc<R::Buffer<u8>>>,
-    indices: Option<(NodeId, Vec<f32>)>,
+    indices: Option<(NodeId, Vec<HostElement>)>,
 }
 
 impl<R: GpuRuntime> Default for Windows<R> {
@@ -63,7 +64,7 @@ where
     pub(super) fn stage(
         &mut self,
         driver: &CudaDriver<R>,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         bound: &BoundOp,
         blocks: &[QuantizedBlock<'_>],
     ) -> Result<(), CudaDriverError> {
@@ -88,8 +89,8 @@ where
             if self.indices.as_ref().map(|v| v.0) != Some(window.indices) {
                 // The same scalar conversion as an ordinary device readback,
                 // including the emitter's word representation of integer IDs.
-                let mut rows = driver.download_values::<f32>(index.dtype, &index.bytes)?;
-                rows.sort_unstable_by(f32::total_cmp);
+                let mut rows = driver.download_values::<HostElement>(index.dtype, &index.bytes)?;
+                rows.sort_unstable_by(HostElement::total_cmp);
                 rows.dedup();
                 self.indices = Some((window.indices, rows));
             }
@@ -126,7 +127,7 @@ where
         Ok(())
     }
 
-    pub(super) fn retire(&mut self, arena: &mut CudaF32Arena<R>, bound: &BoundOp) {
+    pub(super) fn retire(&mut self, arena: &mut CudaActivationArena<R>, bound: &BoundOp) {
         // Uploads and launches are ordered by the same stream.
         for (node, ..) in bound.all_read_sources() {
             if arena.streamed.contains_key(node)
@@ -146,11 +147,17 @@ mod tests {
     #[ignore = "requires a CUDA device"]
     fn sparse_gather_matches_full_upload_on_device() {
         let driver = CudaDriver::new(0).expect("device");
-        let format = Codec::Q4_0;
+        let format = Codec::every()
+            .find(|c| {
+                c.elements_per_block() > 1 && proxima_numeric::FormatCodec::for_format(c).is_some()
+            })
+            .expect("encodable packed block");
         let width = usize::from(format.elements_per_block());
         let rows = 16;
         let program = embedding_lookup_program(rows as u32, width as u32, 4);
-        let values: Vec<f32> = (0..width * rows).map(|v| (v % 31) as f32).collect();
+        let values: Vec<HostElement> = (0..width * rows)
+            .map(|v| HostElement::from((v % 31) as u8))
+            .collect();
         let mut packed = vec![0u8; format.packed_len(values.len()).unwrap()];
         proxima_numeric::FormatCodec::for_format(&format)
             .unwrap()
@@ -206,7 +213,7 @@ mod tests {
         let table = append(
             &mut program,
             Op::Input {
-                dtype: DType::FLOAT32,
+                dtype: Codec::host_element().to_dtype().unwrap(),
                 shape: vec![Extent::Static(vocab), Extent::Static(dim)],
                 name: Some("table".into()),
             },
@@ -214,7 +221,7 @@ mod tests {
         let ids = append(
             &mut program,
             Op::Input {
-                dtype: DType::INT32,
+                dtype: DType::integer_word(u32::BITS, true).unwrap(),
                 shape: vec![Extent::Static(seq)],
                 name: Some("ids".into()),
             },
@@ -238,7 +245,7 @@ mod tests {
         append(
             &mut program,
             Op::Elementwise {
-                dtype: DType::FLOAT32,
+                dtype: Codec::host_element().to_dtype().unwrap(),
                 body: ScalarOp::Identity,
                 operands: vec![(table, gathered_map)],
                 name: None,

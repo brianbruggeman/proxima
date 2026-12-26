@@ -397,12 +397,12 @@ pub(crate) struct CachedCudaModule {
     pub(crate) functions: BTreeMap<String, CudaFunction>,
 }
 
-/// Persistent activation storage for a graph's named inputs and intermediate nodes, held as
-/// device bytes sized by the activation format's width.
-/// The map owns allocations across dispatches; a shape change is the only
-/// event that replaces a node's device buffer.
+/// Compatibility name for the format-independent activation arena.
+pub use CudaActivationArena as CudaF32Arena;
+
+/// Reuse device buffers across dispatches until the activation shape or format changes.
 #[derive(Debug)]
-pub struct CudaF32Arena<R: GpuRuntime = CudarcRuntime> {
+pub struct CudaActivationArena<R: GpuRuntime = CudarcRuntime> {
     streamed: BTreeMap<NodeId, usize>,
     buffers: BTreeMap<NodeId, CudaGraphBuffer<R>>,
     route_compaction: BTreeMap<NodeId, R::Buffer<u32>>,
@@ -414,7 +414,7 @@ pub struct CudaF32Arena<R: GpuRuntime = CudarcRuntime> {
     launch_profile: LaunchProfile,
 }
 
-impl<R: GpuRuntime> Default for CudaF32Arena<R> {
+impl<R: GpuRuntime> Default for CudaActivationArena<R> {
     fn default() -> Self {
         Self {
             buffers: BTreeMap::new(),
@@ -542,7 +542,7 @@ fn kernel_read_nodes(kernel: &CudaKernel) -> impl Iterator<Item = NodeId> + '_ {
         })
 }
 
-impl<R: GpuRuntime> CudaF32Arena<R>
+impl<R: GpuRuntime> CudaActivationArena<R>
 where
     CudaDriverError: From<R::Error> + From<R::BuildError>,
 {
@@ -717,7 +717,7 @@ pub struct DevicePlan<R: GpuRuntime = CudarcRuntime> {
     block_nodes: Vec<NodeId>,
     outputs: Box<[NodeId]>,
     // boxed: the arena is three maps (72 bytes) that only move when the plan is built, keeping CudaPlan inside clippy's large_enum_variant gap against the cpu plan
-    arena: Box<CudaF32Arena<R>>,
+    arena: Box<CudaActivationArena<R>>,
     numeric_policy: NumericPolicy,
     activation_storage: Option<NumericFormat>,
     leaf_formats: LeafFormats,
@@ -812,7 +812,7 @@ impl<'config> PlanPolicy<'config> {
     }
 }
 
-impl<R: GpuRuntime> CudaF32Arena<R>
+impl<R: GpuRuntime> CudaActivationArena<R>
 where
     CudaDriverError: From<R::Error> + From<R::BuildError>,
 {
@@ -1007,8 +1007,8 @@ where
 
     /// Creates an empty persistent buffer arena owned by this driver.
     #[must_use]
-    pub fn new_arena(&self) -> CudaF32Arena<R> {
-        CudaF32Arena::default()
+    pub fn new_arena(&self) -> CudaActivationArena<R> {
+        CudaActivationArena::default()
     }
 
     /// Host-to-device bytes of packed weights uploaded by this driver. A
@@ -1603,7 +1603,7 @@ where
     /// later dispatches when the element count is unchanged.
     pub fn upload_f32(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         dtype: DType,
         values: &[f32],
@@ -1659,7 +1659,7 @@ where
 
     fn upload_bytes(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         values: &[u8],
     ) -> Result<(), CudaDriverError> {
@@ -1689,7 +1689,7 @@ where
     /// slot of a fresh device allocation, so no host-side gather buffer exists.
     fn upload_runs(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         block: &QuantizedBlock<'_>,
     ) -> Result<(), CudaDriverError> {
@@ -1722,7 +1722,7 @@ where
     /// graph into an allocation-heavy path and prevents safe graph capture.
     fn upload_uniform(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         values: &[u8],
     ) -> Result<(), CudaDriverError> {
@@ -1754,7 +1754,7 @@ where
     /// integer dtype to `float` -- so both input kinds share this upload.
     fn upload_float_input(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         dtype: DType,
         values: &[f32],
@@ -1815,7 +1815,7 @@ where
     /// re-upload it.
     fn materialize_constant(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         value: f32,
         output_len: usize,
@@ -1941,7 +1941,7 @@ where
     /// occurs for an intermediate node already resident in the arena.
     pub fn launch_f32_persistent(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         kernel: &CudaKernel,
         dtype: DType,
         uniforms: &[u8],
@@ -1963,7 +1963,7 @@ where
     /// elements but materialize only the output shape).
     pub fn launch_f32_persistent_sized(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         kernel: &CudaKernel,
         dtype: DType,
         uniforms: &[u8],
@@ -1990,7 +1990,7 @@ where
     /// diagnostic would never be observed, so the launch is rejected.
     pub fn launch_f32_persistent_sized_async(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         kernel: &CudaKernel,
         uniforms: &[u8],
         output: (usize, DType),
@@ -2013,7 +2013,7 @@ where
     /// kernel's extra output of that node, so it is allocated once and read by the launch after.
     fn launch_prologue(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         kernel: &CudaKernel,
         uniforms: &[u8],
     ) -> Result<(), CudaDriverError> {
@@ -2047,7 +2047,7 @@ where
 
     fn launch_sized_with_sync(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         kernel: &CudaKernel,
         uniforms: &[u8],
         output: (usize, DType),
@@ -2349,7 +2349,7 @@ where
 
     fn take_extra_output(
         &self,
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         node: NodeId,
         length: usize,
     ) -> Result<ActivationBuffer<R>, CudaDriverError> {
@@ -2374,7 +2374,7 @@ where
     }
 
     fn restore_extra_outputs(
-        arena: &mut CudaF32Arena<R>,
+        arena: &mut CudaActivationArena<R>,
         buffers: Vec<(NodeId, ActivationBuffer<R>)>,
     ) {
         for (node, buffer) in buffers {
@@ -2388,7 +2388,7 @@ where
     /// final-result readback.
     pub fn read_f32(
         &self,
-        arena: &CudaF32Arena<R>,
+        arena: &CudaActivationArena<R>,
         node: NodeId,
     ) -> Result<Vec<f32>, CudaDriverError> {
         let buffer = arena
