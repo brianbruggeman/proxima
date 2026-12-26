@@ -170,19 +170,17 @@ fn disk_cache() -> Option<&'static DiskCacheLocation> {
         .as_ref()
 }
 
-/// Hex SHA-256 over `parts`, each prefixed by its byte length so two field
+type ArchiveKey = sha2::digest::Output<Sha256>;
+
+/// SHA-256 over `parts`, each prefixed by its byte length so two field
 /// lists that concatenate to the same text still digest differently.
-pub(super) fn archive_digest(parts: &[&str]) -> String {
+pub(super) fn archive_digest(parts: &[&str]) -> ArchiveKey {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finalize()
 }
 
 /// The content name of `kernel`'s archive on this device and OS build.
@@ -190,7 +188,7 @@ pub(super) fn archive_key(
     device: &ProtocolObject<dyn MTLDevice>,
     kernel: &Kernel,
     math_mode: MathMode,
-) -> String {
+) -> ArchiveKey {
     let device_name = device.name().to_string();
     let operating_system = NSProcessInfo::processInfo()
         .operatingSystemVersionString()
@@ -206,8 +204,8 @@ pub(super) fn archive_key(
     ])
 }
 
-fn archive_path(directory: &Path, key: &str) -> PathBuf {
-    directory.join(format!("{key}.{ARCHIVE_EXTENSION}"))
+fn archive_path(directory: &Path, key: &ArchiveKey) -> PathBuf {
+    directory.join(format!("{key:x}.{ARCHIVE_EXTENSION}"))
 }
 
 fn is_cache_file(path: &Path) -> bool {
@@ -228,8 +226,11 @@ pub(super) fn evict_to_budget(directory: &Path, max_bytes: u64) -> io::Result<us
             Some((metadata.modified().ok()?, entry.path(), metadata.len()))
         })
         .collect();
-    entries.sort();
     let mut total: u64 = entries.iter().map(|(_, _, length)| length).sum();
+    if total <= max_bytes {
+        return Ok(0);
+    }
+    entries.sort_unstable();
     let mut removed = 0;
     for (_, path, length) in entries {
         if total <= max_bytes {
@@ -346,7 +347,7 @@ pub(super) fn pipeline_from_function(
 pub(super) fn archived_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     function: &ProtocolObject<dyn MTLFunction>,
-    key: &str,
+    key: &ArchiveKey,
     location: &DiskCacheLocation,
 ) -> Result<(Pipeline, ArchiveOutcome), MetalError> {
     let path = archive_path(&location.directory, key);
@@ -355,11 +356,11 @@ pub(super) fn archived_pipeline(
             Ok(pipeline) => {
                 refresh_modified(&path);
                 ARCHIVE_HITS.fetch_add(1, Ordering::Relaxed);
-                trace!(key = %key, "pipeline archive loaded");
+                trace!(key = %format_args!("{key:x}"), "pipeline archive loaded");
                 return Ok((pipeline, ArchiveOutcome::Loaded));
             }
             Err(error) => {
-                debug!(key = %key, %error, "pipeline archive rejected, recompiling");
+                debug!(key = %format_args!("{key:x}"), %error, "pipeline archive rejected, recompiling");
                 let _ = fs::remove_file(&path);
             }
         }
@@ -371,7 +372,7 @@ pub(super) fn archived_pipeline(
             Ok((pipeline, ArchiveOutcome::Stored))
         }
         Err(error) => {
-            proxima_telemetry::warn!(key = %key, %error, "pipeline archive not published");
+            proxima_telemetry::warn!(key = %format_args!("{key:x}"), %error, "pipeline archive not published");
             Ok((pipeline, ArchiveOutcome::StoreFailed))
         }
     }
@@ -504,7 +505,13 @@ mod tests {
             archive_digest(&base),
             "same fields must give the same name"
         );
-        assert_eq!(baseline.len(), 64, "a hex sha256 is 64 characters");
+        let legacy: String = baseline.iter().map(|byte| format!("{byte:02x}")).collect();
+        let directory = Path::new("cache");
+        assert_eq!(
+            archive_path(directory, &baseline),
+            directory.join(format!("{legacy}.{ARCHIVE_EXTENSION}")),
+            "previously compiled archives remain addressable"
+        );
         for index in 0..base.len() {
             let mut changed = base;
             changed[index] = "different";

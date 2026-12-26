@@ -204,7 +204,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
         return EMPTY_SOURCE_SKIPPED.to_string();
     }
     let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    format!("{digest:x}")
 }
 
 /// stands in for the digest when there is no source to hash, so the event never carries the
