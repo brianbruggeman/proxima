@@ -24,7 +24,7 @@ Each line carries the llama.cpp source it came from in a comment (`proxima-model
 
 **The serving config.** `ServingSettings` (`proxima-model-interop/src/serving_settings.rs:188`) is llama.cpp's flags as a config, in four groups: how much runs and where (`-c`, `-np`, `-ngl`, `--fit`), how the KV cache is stored (`--cache-type-k`/`-v`), how execution is shaped (`-fa`, `-b`, `-ub`), and how a token is sampled. It derives `Builder`, `Settings` and `Validate`, its env prefix is `PROXIMA_SERVING` (`:185`), and `as_serving_config` lowers it to the `Copy` shape the decode loop reads.
 
-The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:771`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
+The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:784`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
 
 ## 2. Load, then generate
 
@@ -64,9 +64,10 @@ The settings that change a decode, and the field each one is:
 - How much context. `context_length` (`serving_settings.rs:196`) with `context_extrapolate` (`:200`); the memory fit then clamps whichever length results, which is why a 131072-token request either loads or fails at validation, with the field named, instead of dying halfway through a decode.
 - How the KV cache is stored. `kv_cache_key_quant` and `kv_cache_value_quant` (`:212`, `:217`), defaulting to `f16` when the `gpu` feature is on and `f32` without it. The pair is admitted by `kv_cache_format::admit_pair`, so a mismatched pair is a config error.
 - Whether attention is fused. `flash_attention` (`:221`), default `false`: the naive multiply-then-reduce graph, which is the shape every parity test can read.
-- How much is offloaded. `gpu_layers` (`:234`), `gpu_memory_fit` (`:238`) and `gpu_memory_limit_bytes` (`:240`).
-- How a prompt is chunked. `batch_size` (`:225`) and `ubatch_size` (`:229`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
-- How a token is picked. `temperature` (`:256`), `top_k` (`:260`), `top_p` (`:264`), `min_p` (`:268`), `repeat_last_n` (`:272`), `repeat_penalty` (`:276`), the two OpenAI-style penalties (`:280`, `:284`) and `seed` (`:288`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3169-3178`), so greedy is `temperature = 0.0`.
+- Which keys remain visible. `full_causal_attention` (`:226`, environment variable `PROXIMA_SERVING_FULL_CAUSAL_ATTENTION`) defaults to false. Enabling it retains all causal keys beyond a learned selection budget. Answers may differ from the checkpoint’s sparse attention. The trained window and memory checks still apply. A larger window can reduce the memory available for prompt reuse.
+- How much is offloaded. `gpu_layers` (`:239`), `gpu_memory_fit` (`:243`) and `gpu_memory_limit_bytes` (`:245`).
+- How a prompt is chunked. `batch_size` (`:230`) and `ubatch_size` (`:234`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
+- How a token is picked. `temperature` (`:261`), `top_k` (`:265`), `top_p` (`:269`), `min_p` (`:273`), `repeat_last_n` (`:277`), `repeat_penalty` (`:281`), the two OpenAI-style penalties (`:285`, `:289`) and `seed` (`:293`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3169-3178`), so greedy is `temperature = 0.0`.
 
 ## 4. What omega does not do yet
 

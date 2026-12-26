@@ -268,15 +268,12 @@ pub fn executes() -> Executes {
 
 /// The kernel identity reads the same operand as the contraction grant.
 /// Keep this scalar query independent of the allocated device capability tables.
+#[cfg(feature = "metal-tiled-gemm")]
+pub(super) use super::contraction_grant::mma_operand;
+
+#[cfg(not(feature = "metal-tiled-gemm"))]
 pub(super) fn mma_operand() -> Option<NumericFormat> {
-    #[cfg(feature = "metal-tiled-gemm")]
-    {
-        NumericFormat::from_name(crate::sized::METAL_MMA_OPERAND)
-    }
-    #[cfg(not(feature = "metal-tiled-gemm"))]
-    {
-        None
-    }
+    None
 }
 
 #[cfg(test)]
