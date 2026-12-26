@@ -383,6 +383,22 @@ fn byte_window_streams_without_allocations() {
         Ok(Some(1))
     );
     assert_eq!(allocations(), before);
+    // The four-byte suffix "tion" collides. The full "function" selects 1.
+    let short = ResolveWindow(ByteWindow::<64> {
+        vocab: &vocab,
+        history: &[8, 1, 9, 2],
+        suffix: &[8],
+    });
+    let mut postings = ByteIndex::default();
+    assert_eq!(
+        block_on(short.call((&mut postings, &mut [0; 4], 4))),
+        Ok(None)
+    );
+    assert_eq!(
+        block_on(short.call((&mut postings, &mut [0; 8], 4))),
+        Ok(Some(1))
+    );
+    assert_eq!(allocations(), before);
     // Cold builds and appends must agree with the exact scan even when
     // a single token spans the window or a match crosses the left edge.
     let mixed = [8, 1, 0, 9, 2, 8, 1, 0, 9, 2, 8, 1, 0, 9, 2, 8, 1, 0, 9, 2];
@@ -411,7 +427,7 @@ fn byte_window_streams_without_allocations() {
                 let history = &mixed[..end];
                 let mut buf = [0; 32];
                 let mut expected = find(history, suffix, &mut buf[..width]);
-                if expected == Ok(None) && width >= size_of::<u64>() {
+                if expected == Ok(None) {
                     expected = find(history, suffix, &mut buf[..width * 2]);
                 }
                 let resolve = ResolveWindow(ByteWindow::<8> {

@@ -40,7 +40,7 @@ impl<'a, const WINDOWS: usize> Pipe for ByteWindow<'a, WINDOWS> {
     type Err = WindowError;
 
     fn call(&self, query: Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
-        ready(self.search(query, None).map(Match::unique))
+        ready(self.search(query, None, query.len()).map(Match::unique))
     }
 }
 
@@ -63,6 +63,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
         &self,
         query: &mut [u8],
         index: Option<&mut ByteIndex<WINDOWS>>,
+        posting_width: usize,
     ) -> Result<Match, WindowError> {
         if query.is_empty() || WINDOWS == 0 {
             return Err(WindowError::Shape);
@@ -91,7 +92,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
             .filter(|_| WINDOWS <= u16::MAX as usize)
             .and_then(|index| {
                 index
-                    .extend(self.vocab, self.history, query.len())
+                    .extend(self.vocab, self.history, posting_width)
                     .then_some(index)
             });
         let mut cursor = indexed.as_ref().map_or(self.history.len(), |index| {
@@ -284,12 +285,17 @@ impl<'a, const WINDOWS: usize> Pipe for IndexedWindow<'a, WINDOWS> {
     type Err = WindowError;
 
     fn call(&self, (index, query): Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
-        ready(self.0.search(query, Some(index)).map(Match::unique))
+        ready(
+            self.0
+                .search(query, Some(index), query.len())
+                .map(Match::unique),
+        )
     }
 }
 
 /// Resolve a suffix, extending it only when distinct continuations compete.
-/// Both widths must share the same postings to avoid rebuilding the index.
+/// Both searches hash the original suffix, even for sub-word queries.
+/// The longer comparison filters those same postings without rebuilding.
 /// Scratch beyond the chosen width stays untouched on misses and unique hits.
 pub struct ResolveWindow<'a, const WINDOWS: usize>(pub ByteWindow<'a, WINDOWS>);
 
@@ -301,11 +307,11 @@ impl<'a, const WINDOWS: usize> Pipe for ResolveWindow<'a, WINDOWS> {
     async fn call(&self, (index, scratch, width): Self::In) -> Result<Self::Out, Self::Err> {
         let query = scratch.get_mut(..width).ok_or(WindowError::Shape)?;
         // Every longer match must also match the original suffix.
-        match self.0.search(query, Some(index))? {
+        match self.0.search(query, Some(index), width)? {
             Match::Candidate(id) => Ok(id),
-            Match::Ambiguous if width >= size_of::<u64>() && width <= scratch.len() / 2 => self
+            Match::Ambiguous if width <= scratch.len() / 2 => self
                 .0
-                .search(&mut scratch[..width * 2], Some(index))
+                .search(&mut scratch[..width * 2], Some(index), width)
                 .map(Match::unique),
             Match::Ambiguous => Ok(None),
         }
