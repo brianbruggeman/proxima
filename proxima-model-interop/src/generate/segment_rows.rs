@@ -52,6 +52,8 @@ impl<T, const N: usize> Default for SegmentRows<T, N> {
 
 pub(super) struct SegmentCall<'a, const N: usize> {
     pub program: &'a [Op],
+    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+    pub graph_hash: u64,
     pub edges: &'a [Edge; N],
     pub start: usize,
     pub count: usize,
@@ -171,7 +173,7 @@ impl<T, const N: usize> SegmentRows<T, N> {
                 }
             }
             return runtime.evaluate_segment_with_placements_keyed(
-                (call.program.as_ptr() as usize, call.program),
+                (resident_plans::SegmentKey::Graph(call.graph_hash), call.program),
                 &symbols,
                 named,
                 call.outputs,
@@ -210,6 +212,8 @@ fn shorter_segment_reuses_the_buffer_and_selects_its_own_last_row() {
     }];
     let mut call = SegmentCall {
         program: &program,
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        graph_hash: program_hash(&program),
         edges: &[("cache", NodeId(1), 1)],
         start: 0,
         count: 1,

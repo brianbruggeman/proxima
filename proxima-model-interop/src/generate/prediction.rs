@@ -360,6 +360,8 @@ impl<'a, 'm: 'a, 'file: 'm> Pipe for Proposal<'a, 'm, 'file> {
         .max(1);
         let call = segment_rows::SegmentCall {
             program: &head.graph.program,
+            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+            graph_hash: head.hash,
             edges: &head.planes,
             start,
             count: n,
@@ -755,7 +757,7 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
     } else {
         prefix_len
     };
-    for request in ["first", "warm"] {
+    for request in ["first", "warm"].into_iter().chain(restore_turn.then_some("repeat")) {
         let prefix_len = if restore_turn && request == "first" { 0 } else { boundary };
         if !restore_turn && prefix_len > 0 {
             model.clear_prompt_cache();
@@ -803,6 +805,12 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
             )
             .expect("stream");
         let elapsed = start.elapsed();
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        if restore_turn {
+            let kept = proxima_primitives::driver::block_on(model.serving.lock()).footprint();
+            assert!(kept.segment_bytes + kept.wide_bytes() <= config.resident_prefill_plan_bytes);
+            eprintln!("segments={} segment_bytes={}", kept.segment_count, kept.segment_bytes);
+        }
         if prefix_len > 0 {
             let report = model.last_prompt_cache_report().expect("cache report");
             assert_eq!(report.reused_tokens, prefix_len, "{report:?}");

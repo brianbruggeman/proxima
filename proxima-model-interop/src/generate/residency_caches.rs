@@ -4130,8 +4130,7 @@ pub struct BackendRuntime {
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(super) placed_plans: resident_plans::DecodePlans,
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-    pub(super) placed_segment_plans:
-        alloc::collections::BTreeMap<(usize, usize, usize, SegmentRoots, bool), omega::metal::Plan>,
+    pub(super) placed_segment_plans: resident_plans::SegmentPlans,
     /// The keys of [`Self::placed_plans`] in the order they were last used,
     /// least recent first; [`resident_plans::evict_to`] reads it to decide
     /// which prompt-width plan leaves when the byte budget is passed. A key
@@ -4278,6 +4277,7 @@ impl BackendRuntime {
         };
         if !self.plans.is_empty()
             || !self.decode_plans.is_empty()
+            || !self.placed_segment_plans.is_empty()
             || !self.placed_plans.is_empty()
             || !self.kv_buffers.is_empty()
         {
@@ -4286,6 +4286,7 @@ impl BackendRuntime {
         let resident = resident_plans::take(&identity, self.omega_runtime.as_ref());
         self.plans = resident.host;
         self.decode_plans = resident.decode;
+        self.placed_segment_plans = resident.segments;
         self.placed_plans = resident.wide;
         self.placed_order = resident.wide_order;
         self.kv_buffers = resident.kv_buffers;
@@ -4328,7 +4329,25 @@ impl BackendRuntime {
                 remaining = left;
                 true
             });
+            // Full graphs have first claim on the arena budget. Keep only
+            // structurally identified segments and detach request-owned KV.
+            let mut segments = core::mem::take(&mut self.placed_segment_plans);
+            segments.retain(|(key, ..), plan| {
+                if !matches!(key, resident_plans::SegmentKey::Graph(_)) {
+                    return false;
+                }
+                plan.release_caller_buffers();
+                let Some(bytes) = plan.arena_allocated_bytes() else {
+                    return false;
+                };
+                let Some(left) = remaining.checked_sub(bytes) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            });
             let plans = resident_plans::ResidentPlans {
+                segments,
                 host,
                 decode: core::mem::take(&mut self.decode_plans),
                 wide,
@@ -4477,6 +4496,7 @@ impl BackendRuntime {
             let resident = resident_plans::take(&identity, runtime.omega_runtime.as_ref());
             runtime.plans = resident.host;
             runtime.decode_plans = resident.decode;
+            runtime.placed_segment_plans = resident.segments;
             runtime.placed_plans = resident.wide;
             runtime.placed_order = resident.wide_order;
             runtime.kv_buffers = resident.kv_buffers;
@@ -4584,7 +4604,7 @@ impl BackendRuntime {
         self.segment_plans.retain(|key, _| key.0 != program_key);
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         self.placed_segment_plans
-            .retain(|key, _| key.0 != program_key);
+            .retain(|key, _| key.0 != resident_plans::SegmentKey::Local(program_key));
     }
 
     /// Drops every cached segment plan.
@@ -5364,7 +5384,7 @@ impl BackendRuntime {
         let mut planned = outputs.to_vec();
         planned.extend(written.iter().map(|(node, _, _)| *node));
         self.evaluate_segment_with_placements_keyed(
-            (program_key, program),
+            (resident_plans::SegmentKey::Local(program_key), program),
             symbols,
             named,
             &planned,
@@ -5746,7 +5766,7 @@ impl BackendRuntime {
         bindings: &SegmentMetalBindings<'_, '_>,
     ) -> Result<Evaluated, InteropError> {
         self.evaluate_segment_with_placements_keyed(
-            (program.as_ptr() as usize, program),
+            (resident_plans::SegmentKey::Local(program.as_ptr() as usize), program),
             symbols,
             named,
             outputs,
@@ -5762,7 +5782,7 @@ impl BackendRuntime {
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(super) fn evaluate_segment_with_placements_keyed(
         &mut self,
-        (program_key, program): (usize, &[Op]),
+        (program_key, program): (resident_plans::SegmentKey, &[Op]),
         symbols: &[u64],
         named: &[(&str, QuantizedBlock<'_>)],
         outputs: &[NodeId],
@@ -5876,7 +5896,7 @@ impl BackendRuntime {
             output_placements,
         )?;
         let shape = (
-            program.as_ptr() as usize,
+            resident_plans::SegmentKey::Local(program.as_ptr() as usize),
             symbols.first().copied().unwrap_or_default() as usize,
             symbols.get(1).copied().unwrap_or_default() as usize,
             outputs.into(),
@@ -6795,14 +6815,14 @@ impl BackendRuntime {
         runtime
     }
 
-    pub(super) fn resolve_segment_plan<'cache, PlanType>(
+    pub(super) fn resolve_segment_plan<'cache, PlanType, Key: Ord>(
         cache: &'cache mut alloc::collections::BTreeMap<
-            (usize, usize, usize, SegmentRoots, bool),
+            (Key, usize, usize, SegmentRoots, bool),
             PlanType,
         >,
         plan_hits: &mut usize,
         plan_misses: &mut usize,
-        shape: (usize, usize, usize, SegmentRoots, bool),
+        shape: (Key, usize, usize, SegmentRoots, bool),
         build: impl FnOnce() -> Result<PlanType, InteropError>,
     ) -> Result<&'cache mut PlanType, InteropError> {
         use alloc::collections::btree_map::Entry;

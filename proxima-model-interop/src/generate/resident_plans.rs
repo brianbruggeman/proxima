@@ -166,6 +166,17 @@ pub(super) fn probe<'a>(
 /// The plans one runtime holds for a set of shapes, keyed by [`DecodePlanKey`].
 pub(super) type DecodePlans = BTreeMap<DecodePlanKey, Plan>;
 
+/// A request-local program address or a graph fingerprint scoped to the model.
+/// Addresses may be reused after a request, so only graph keys can be parked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SegmentKey {
+    Local(usize),
+    Graph(u64),
+}
+
+pub(super) type SegmentPlans =
+    BTreeMap<(SegmentKey, usize, usize, super::SegmentRoots, bool), Plan>;
+
 /// Everything one model keeps resident on one thread: the decode plans, the
 /// wide plans, the order the wide plans were last used in (least recent
 /// first), and the device KV buffers a finished generation handed back
@@ -176,6 +187,7 @@ pub(super) struct ResidentPlans {
     /// Full graphs with host outputs, distinguished by program hash.
     pub(super) host: BTreeMap<(usize, usize, Vec<NodeId>, bool, u64), omega::backend::Plan>,
     pub(super) decode: DecodePlans,
+    pub(super) segments: SegmentPlans,
     pub(super) wide: DecodePlans,
     pub(super) wide_order: Vec<DecodePlanKey>,
     pub(super) kv_buffers: Vec<PlacedBuffer>,
@@ -187,6 +199,7 @@ impl ResidentPlans {
     fn is_empty(&self) -> bool {
         self.host.is_empty()
             && self.decode.is_empty()
+            && self.segments.is_empty()
             && self.wide.is_empty()
             && self.kv_buffers.is_empty()
             && self.programs.is_empty()
@@ -393,7 +406,7 @@ impl ResidentStore {
     /// Decode and wide plans held.
     #[cfg(test)]
     pub(super) fn plan_count(&self) -> usize {
-        self.plans.host.len() + self.plans.decode.len() + self.plans.wide.len()
+        self.plans.host.len() + self.plans.decode.len() + self.plans.wide.len() + self.plans.segments.len()
     }
 
     #[cfg(test)]
@@ -407,6 +420,8 @@ impl ResidentStore {
     pub(super) fn footprint(&self) -> ResidentFootprint {
         ResidentFootprint {
             decode: self.plans.decode.values().map(plan_bytes).sum(),
+            segment_count: self.plans.segments.len(),
+            segment_bytes: self.plans.segments.values().map(plan_bytes).sum(),
             wide: self.plans.wide.iter().map(|(key, plan)| (key.0, key.2.len(), plan_bytes(plan))).collect(),
             kv_buffers: self.plans.kv_buffers.len(),
             kv_bytes: kv_bytes(&self.plans.kv_buffers),
@@ -435,6 +450,8 @@ impl ResidentStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResidentFootprint {
     pub(super) decode: usize,
+    pub(super) segment_count: usize,
+    pub(super) segment_bytes: usize,
     pub(super) wide: Vec<(usize, usize, usize)>,
     pub(super) kv_buffers: usize,
     pub(super) kv_bytes: usize,
@@ -498,7 +515,10 @@ pub(super) fn rejoin_active_transients() -> usize {
     ACTIVE.with(|slot| {
         let mut store = slot.borrow_mut();
         let plans = &mut store.plans;
-        let moved = plans.decode.values_mut().chain(plans.wide.values_mut()).map(Plan::rejoin_transient);
+        let moved = plans.decode.values_mut()
+            .chain(plans.wide.values_mut())
+            .chain(plans.segments.values_mut())
+            .map(Plan::rejoin_transient);
         moved.filter(|moved| *moved).count()
     })
 }
