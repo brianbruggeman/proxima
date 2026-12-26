@@ -53,24 +53,24 @@ fn request_residency(
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     buffers: &[MetalBuffer],
 ) -> Result<bool, MetalError> {
-    let Some(set) = attached_residency_set(device, queue, buffers)? else {
+    let Some(set) = attached_residency_set(device, queue, buffers.iter())? else {
         return Ok(false);
     };
     WARM_RESIDENCY_SET.with(|slot| *slot.borrow_mut() = Some(set));
     Ok(true)
 }
 
-fn attached_residency_set(
+pub(super) fn attached_residency_set<'a>(
     device: &ProtocolObject<dyn MTLDevice>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
-    buffers: &[MetalBuffer],
+    buffers: impl Iterator<Item = &'a MetalBuffer>,
 ) -> Result<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>, MetalError> {
     if !device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:)) {
         return Ok(None);
     }
     let descriptor = MTLResidencySetDescriptor::new();
     // SAFETY: initialCapacity is a sizing hint the driver may exceed.
-    unsafe { descriptor.setInitialCapacity(buffers.len()) };
+    unsafe { descriptor.setInitialCapacity(buffers.size_hint().0) };
     let set = device
         .newResidencySetWithDescriptor_error(&descriptor)
         .map_err(|error| MetalError::DriverRefusedObject {
@@ -97,7 +97,7 @@ pub(super) fn request_mapping_residency(
     buffer: &MetalBuffer,
 ) -> Result<(), MetalError> {
     let (_, queue) = device_and_queue()?;
-    if let Some(set) = attached_residency_set(device, &queue, core::slice::from_ref(buffer))? {
+    if let Some(set) = attached_residency_set(device, &queue, core::iter::once(buffer))? {
         MAPPING_RESIDENCY.with(|held| held.borrow_mut().insert(name.to_string(), set));
     }
     Ok(())
@@ -213,7 +213,13 @@ pub(super) fn warm_active_context_in(
     if nothing_to_warm(expert_mapping) {
         return Ok(0);
     }
-    let (device, queue) = device_and_queue()?;
+    ensure_context_queue()?;
+    warm_body(expert_mapping, diagnostics)
+}
+
+/// Give an active model its own queue before attaching long-lived sets.
+pub(super) fn ensure_context_queue() -> Result<(), MetalError> {
+    let (device, _) = device_and_queue()?;
     ACTIVE_QUEUE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -228,9 +234,7 @@ pub(super) fn warm_active_context_in(
                 );
         }
         Ok::<(), MetalError>(())
-    })?;
-    drop(queue);
-    warm_body(expert_mapping, diagnostics)
+    })
 }
 
 fn warm_body(

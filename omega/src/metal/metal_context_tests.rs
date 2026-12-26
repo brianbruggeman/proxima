@@ -567,3 +567,36 @@ fn without_a_context_a_second_thread_rebuilds_its_own_uniform_buffer() {
     assert!(!reused, "control: thread B must not see thread A's thread-local cache");
     assert_eq!(held, 1, "control: thread B's own cache holds the one blob it uploaded");
 }
+
+#[test]
+fn refresh_tracks_live_weights_and_forgets_retired_names() {
+    let Ok((device, _)) = device_and_queue() else {
+        return;
+    };
+    if !device.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
+        return;
+    }
+    let mut context = MetalContext::default();
+    assert_eq!(context.refresh_residency().expect("refresh"), 0);
+    {
+        let _guard = context.activate();
+        let _ = upload_named_f32(&device, TARGET_WEIGHT, &[1.0]);
+    }
+    assert_eq!(context.refresh_residency().expect("refresh"), 1);
+    let first = context.residency().expect("held set") as *const _;
+    assert_eq!(context.refresh_residency().expect("refresh"), 1);
+    assert!(core::ptr::eq(first, context.residency().expect("held set")));
+    {
+        let _guard = context.activate();
+        let _ = upload_named_f32(&device, DRAFT_WEIGHT, &[2.0]);
+    }
+    assert_eq!(context.refresh_residency().expect("refresh"), 2);
+    {
+        let _guard = context.activate();
+        release_resident_names([DRAFT_WEIGHT]);
+        assert_eq!(held_residency_allocations(), None);
+    }
+    assert_eq!(context.refresh_residency().expect("refresh"), 1);
+    context.activate().clear();
+    assert_eq!(context.refresh_residency().expect("refresh"), 0);
+}

@@ -58,6 +58,38 @@ pub struct MetalContext {
 }
 
 impl MetalContext {
+    /// Keep the buffers actually bound by this context resident between turns.
+    /// The first call streams the cache into a driver set. Later calls only
+    /// renew it unless binding added buffers since the previous request.
+    pub fn refresh_residency(&mut self) -> Result<usize, super::MetalError> {
+        let count = self.nocopy.len() + self.resident.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        if let Some(set) = &self.residency
+            && set.allocationCount() == count
+        {
+            set.requestResidency();
+            return Ok(count);
+        }
+        let (device, queue) = {
+            let _active = self.activate();
+            super::warm_resident_buffers::ensure_context_queue()?;
+            super::device_buffers_arena_plan::device_and_queue()?
+        };
+        let buffers = self.nocopy.values().chain(self.resident.values())
+            .map(|(_, _, buffer)| buffer);
+        let Some(set) = super::warm_resident_buffers::attached_residency_set(
+            &device, &queue, buffers,
+        )? else {
+            return Ok(0);
+        };
+        if let Some(previous) = self.residency.replace(set) {
+            queue.removeResidencySet(&previous);
+        }
+        Ok(count)
+    }
+
     /// a context that owns the queue its model submits to and the residency
     /// set that keeps the model's wired weight pages resident. `None` for
     /// either means the thread's own queue, or no residency set, applies.

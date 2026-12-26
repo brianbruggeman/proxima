@@ -26,6 +26,17 @@ pub(super) fn should_warm(serving_config: &ServingConfig<'_>, routed_experts: bo
 }
 
 impl LoadedModel<'_> {
+    /// Ask the device to keep already registered weights resident during an
+    /// idle interval. Skip a busy model or a backend without residency sets.
+    /// Returns the number of buffers covered without reading new weight data.
+    pub fn try_refresh_residency(&self) -> Result<usize, InteropError> {
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        if let Some(mut serving) = self.serving.try_lock() {
+            return serving.metal_mut().refresh_residency().map_err(InteropError::from);
+        }
+        Ok(0)
+    }
+
     /// Declares this model's device buffers to the driver now instead of in
     /// the first command buffer that references them, when
     /// [`ServingConfig::warm_model_buffers_at_load`] asks for it. Returns how

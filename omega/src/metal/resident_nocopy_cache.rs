@@ -519,8 +519,8 @@ pub(super) fn upload_strided_runs(
 /// skipped.
 pub fn release_resident_names<'name>(names: impl IntoIterator<Item = &'name str>) {
     for name in names {
-        NOCOPY_BUFFERS.with(|cache| cache.borrow_mut().remove(name));
-        RESIDENT_BUFFERS.with(|cache| cache.borrow_mut().remove(name));
+        // Retire the driver's reference along with the named cache entry.
+        release_weight(name);
     }
 }
 
@@ -2001,5 +2001,13 @@ mod pinned_width_tests {
             "an indirect launch past the pipeline limit must be refused"
         );
         Ok(())
+    }
+}
+
+fn release_weight(name: &str) {
+    let mapped = NOCOPY_BUFFERS.with(|cache| cache.borrow_mut().remove(name));
+    let copied = RESIDENT_BUFFERS.with(|cache| cache.borrow_mut().remove(name));
+    if mapped.is_some() || copied.is_some() {
+        super::warm_resident_buffers::release_warm_residency();
     }
 }
