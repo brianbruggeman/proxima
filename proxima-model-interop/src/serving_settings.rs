@@ -219,6 +219,11 @@ pub struct ServingSettings {
     #[setting(default = false)]
     #[builder(default = false)]
     pub flash_attention: bool,
+    /// Retain all causal keys beyond a learned selection budget. This can
+    /// change model outputs. The default preserves checkpoint semantics.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    pub full_causal_attention: bool,
     /// `ServingConfig::batch_size`: `-b`.
     #[setting(default = 2048)]
     #[builder(default = DEFAULT_BATCH_SIZE)]
@@ -566,6 +571,13 @@ impl ServingSettings {
             kv_cache_key_quant: self.kv_cache_key_quant,
             kv_cache_value_quant: self.kv_cache_value_quant,
             flash_attention: self.flash_attention,
+            attention: if self.full_causal_attention {
+                crate::AttentionConfig {
+                    read: crate::ReadSpec::FullCausal,
+                }
+            } else {
+                crate::AttentionConfig::default()
+            },
             batch_size: self.batch_size,
             ubatch_size: self.ubatch_size,
             gpu_layers: self.gpu_layers,
@@ -819,6 +831,20 @@ mod tests {
             .projection_lane_bytes(3)
             .build();
         assert_eq!(unsupported.as_serving_config(&[]).projection_tuning, Default::default());
+    }
+
+    #[test]
+    fn full_causal_attention_is_explicit_and_keeps_the_requested_length() {
+        let settings = temp_env::with_vars(
+            [
+                ("PROXIMA_SERVING_FULL_CAUSAL_ATTENTION", Some("true")),
+                ("PROXIMA_SERVING_CONTEXT_LENGTH", Some("8192")),
+            ],
+            || ServingSettings::from_env().expect("full causal settings"),
+        );
+        let config = settings.as_serving_config(&[]);
+        assert_eq!(config.attention.read, crate::ReadSpec::FullCausal);
+        assert_eq!(config.context_length, ContextLength::Within(8192));
     }
 
     #[test]

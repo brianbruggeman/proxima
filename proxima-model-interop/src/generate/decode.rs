@@ -2428,7 +2428,8 @@ impl<'file> LoadedModel<'file> {
     /// serves at the smaller of the RoPE limit and the bound; an explicit
     /// length past it is refused ([`crate::serving::admit_selection_bound`]):
     /// past the bound the indexer is no longer exactly causal, and proxima has
-    /// no selection stage yet.
+    /// no selection stage yet. Explicit full causal reads instead retain all
+    /// keys, subject to the same trained position and memory limits.
     ///
     /// # Errors
     ///
@@ -2449,6 +2450,7 @@ impl<'file> LoadedModel<'file> {
             .recurrent_routed_interval_hparams
             .as_ref()
             .and_then(|hparams| hparams.selection_bound);
+        let bound = serving_config.attention.selection_limit(bound);
         let context_length =
             clamp_native_to_selection_bound(serving_config.context_length, context_length, bound);
         admit_selection_bound(context_length, bound)?;

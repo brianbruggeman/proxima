@@ -735,6 +735,18 @@ pub struct AttentionConfig {
     pub read: ReadSpec,
 }
 
+impl AttentionConfig {
+    /// The checkpoint selection budget constrains exact dense execution.
+    /// Full causal attention explicitly opts into a different read rule.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn selection_limit(self, bound: Option<usize>) -> Option<usize> {
+        match self.read {
+            ReadSpec::FullCausal => None,
+            ReadSpec::Dense | ReadSpec::Operand => bound,
+        }
+    }
+}
+
 /// The prefill settings of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PrefillConfig<'model> {
@@ -2857,6 +2869,23 @@ mod tests {
             .into_iter()
             .map(|length| admit_selection_bound(length, Some(bound as usize)))
             .collect()
+    }
+
+    #[test]
+    fn only_explicit_full_causal_reads_relax_selection() {
+        let bound = Some(SELECTION_BOUND as usize);
+        for read in [ReadSpec::Dense, ReadSpec::Operand] {
+            assert_eq!(AttentionConfig { read }.selection_limit(bound), bound);
+        }
+        let full = AttentionConfig {
+            read: ReadSpec::FullCausal,
+        };
+        let limit = full.selection_limit(bound);
+        assert_eq!(
+            clamp_native_to_selection_bound(ContextLength::Native, 8192, limit),
+            8192
+        );
+        assert!(admit_selection_bound(5754, limit).is_ok());
     }
 
     /// At the bound the indexer's selection is exactly causal, so the length is

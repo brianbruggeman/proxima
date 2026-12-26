@@ -6,6 +6,9 @@ pub enum ReadSpec {
     /// Every cached row is read, today's behaviour.
     #[default]
     Dense,
+    /// Keep every causal key even when a checkpoint would select a subset.
+    /// Beyond the selection budget this changes attention and its memory cost.
+    FullCausal,
     /// Each attention layer declares a per-row skip operand that is filled
     /// every decode step from the read rule the loaded model carries, so the
     /// rule decides which cached rows a step reads; until the decode step
