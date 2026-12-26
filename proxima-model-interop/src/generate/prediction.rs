@@ -669,39 +669,18 @@ fn replay_completion(same_cache: bool, restore_turn: bool) {
         config.speculative = crate::SpeculativeConfig::none();
     }
     let mappings;
-    let table_leaf = std::env::var("PROXIMA_TABLE_GRAPH_LEAF").ok();
     let mut model = if let Some(directory) = std::env::var_os("PROXIMA_MLX_DIRECTORY") {
-        mappings = std::fs::read_dir(directory).expect("checkpoint directory")
-            .map(|entry| entry.expect("directory entry").path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
-            .map(|path| crate::CheckpointMapping::open_file(&path).expect("map shard"))
-            .collect::<Vec<_>>();
-        let mut shards = mappings.iter().map(|file| {
-            let bytes = file.bytes();
-            let manifest = proxima_safetensors::parse_complete(bytes).expect("manifest");
-            const PREFIX: usize = proxima_safetensors::HEADER_LEN_BYTES;
-            let start = PREFIX as u64 + u64::from_le_bytes(bytes[..PREFIX].try_into().expect("length prefix"));
-            (manifest, bytes, start)
-        }).collect::<Vec<_>>();
-        let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocabulary");
+        let table = std::env::var("PROXIMA_TABLE_GRAPH_LEAF").ok().map(|leaf| crate::DirectoryTable {
+            leaf, source: std::env::var("PROXIMA_TABLE_SOURCE").expect("table source"),
+        });
+        mappings = crate::MappedDirectory::open(directory.as_ref(), table).expect("checkpoint directory");
         let aliases: Vec<crate::profiles::TensorAlias> = std::env::var_os("PROXIMA_DIRECTORY_ALIASES").map(|path| {
             serde_json::from_slice(&std::fs::read(path).expect("binding file")).expect("binding profile")
         }).unwrap_or_default();
         let layout = std::env::var_os("PROXIMA_DIRECTORY_LAYOUT").map(|path| {
             serde_json::from_slice(&std::fs::read(path).expect("layout file")).expect("directory layout")
         }).unwrap_or_else(|| DirectoryLayout::from(aliases));
-        let table = table_leaf.as_deref().map(|leaf| {
-            let module = std::env::var("PROXIMA_TABLE_SOURCE").expect("table source");
-            let tensor = header.tensors.iter().find(|t| t.name == leaf).expect("table leaf");
-            let [width, height] = tensor.dims.as_slice() else { panic!("expected matrix") };
-            let table = proxima_primitives::driver::block_on(crate::AffineRows::bind(
-                &shards, module.as_bytes(), (*height).try_into().unwrap(), (*width).try_into().unwrap(),
-            )).expect("table bind");
-            (leaf, table)
-        });
-        LoadedModel::load_from_hf_directory_with_mappings(
-            &header, &source, (&mut shards, &mappings), vocab, &config, layout, table,
-        ).expect("directory load")
+        mappings.load(&header, &source, &config, layout).expect("directory load")
     } else {
         LoadedModel::load_with_serving(&header, &source, &config).expect("load")
     };

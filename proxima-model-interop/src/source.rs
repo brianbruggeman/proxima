@@ -1,4 +1,6 @@
 //! Owned checkpoint mappings for configured local storage paths.
+mod directory;
+pub use directory::{DirectoryTable, MappedDirectory};
 
 use std::fs::File;
 use std::path::Path;

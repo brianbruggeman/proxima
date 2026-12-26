@@ -291,7 +291,7 @@ pub use short_conv::{
     short_conv_forward_values,
 };
 #[cfg(all(feature = "std", feature = "proxima-storage"))]
-pub use source::{CheckpointMapping, CheckpointSourceError};
+pub use source::{CheckpointMapping, CheckpointSourceError, DirectoryTable, MappedDirectory};
 #[cfg(feature = "std")]
 pub use speculative_settings::{SpeculativeSettings, SpeculativeTypeName, SpeculativeTypeNameSet};
 pub use task::{ModelTask, TaskProfile, classify_task};
