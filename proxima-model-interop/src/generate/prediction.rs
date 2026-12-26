@@ -307,29 +307,20 @@ pub(super) async fn byte_continuation(
     suffix: &[u32],
     width: usize,
 ) -> Result<Option<u32>, InteropError> {
-    use proxima_tokenizer::draft::byte_window::{ByteWindow, IndexedWindow};
+    use proxima_tokenizer::draft::byte_window::{ByteWindow, ResolveWindow};
     // Bound the search per proposal and keep the query entirely on the stack.
     const MAX_DRAFT_BYTES: usize = 128;
     if width == 0 {
         return Ok(None);
     }
     let mut scratch = [0; MAX_DRAFT_BYTES];
-    let bytes = scratch
-        .get_mut(..width)
-        .ok_or_else(|| invalid("byte suffix exceeds configured capacity"))?;
-    let lookup = IndexedWindow(ByteWindow { vocab, history, suffix });
-    let failure = |_| invalid("invalid byte continuation input");
-    let candidate = lookup.call((index, bytes)).await.map_err(failure)?;
-    // A longer suffix can disambiguate repeated delimiters. Only retry
-    // when both lookups share the same full-word postings. Shorter keys
-    // would rebuild the entire index on every miss.
-    if candidate.is_some() || width < size_of::<u64>() {
-        return Ok(candidate);
+    if width > scratch.len() {
+        return Err(invalid("byte suffix exceeds configured capacity"));
     }
-    let Some(longer) = scratch.get_mut(..width * 2) else {
-        return Ok(None);
-    };
-    lookup.call((index, longer)).await.map_err(failure)
+    ResolveWindow(ByteWindow { vocab, history, suffix })
+        .call((index, &mut scratch, width))
+        .await
+        .map_err(|_| invalid("invalid byte continuation input"))
 }
 
 pub(super) struct Proposal<'a, 'm, 'file> {

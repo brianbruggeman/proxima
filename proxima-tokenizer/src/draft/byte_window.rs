@@ -40,7 +40,21 @@ impl<'a, const WINDOWS: usize> Pipe for ByteWindow<'a, WINDOWS> {
     type Err = WindowError;
 
     fn call(&self, query: Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
-        ready(self.search(query, None))
+        ready(self.search(query, None).map(Match::unique))
+    }
+}
+
+enum Match {
+    Candidate(Option<u32>),
+    Ambiguous,
+}
+
+impl Match {
+    fn unique(self) -> Option<u32> {
+        match self {
+            Self::Candidate(id) => id,
+            Self::Ambiguous => None,
+        }
     }
 }
 
@@ -49,7 +63,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
         &self,
         query: &mut [u8],
         index: Option<&mut ByteIndex<WINDOWS>>,
-    ) -> Result<Option<u32>, WindowError> {
+    ) -> Result<Match, WindowError> {
         if query.is_empty() || WINDOWS == 0 {
             return Err(WindowError::Shape);
         }
@@ -61,11 +75,11 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
         let mut history = self.history;
         while need != 0 {
             let Some((&id, prior)) = history.split_last() else {
-                return Ok(None);
+                return Ok(Match::Candidate(None));
             };
             let bytes = self.vocab.token_bytes(id).ok_or(WindowError::History)?;
             if bytes.is_empty() {
-                return Ok(None);
+                return Ok(Match::Candidate(None));
             }
             prepend(&mut need, query, bytes);
             history = prior;
@@ -93,7 +107,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
             };
             let bytes = self.vocab.token_bytes(id).ok_or(WindowError::History)?;
             if bytes.is_empty() {
-                return Ok(None);
+                return Ok(Match::Candidate(None));
             }
             // The piece preceding a candidate becomes the next candidate.
             // Charge its bytes only after testing the boundary on its right.
@@ -110,7 +124,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
                     };
                     if rest.is_empty() {
                         if proposal.is_some_and(|old| old != next) {
-                            return Ok(None);
+                            return Ok(Match::Ambiguous);
                         }
                         proposal = Some(next);
                         break;
@@ -120,7 +134,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
                     };
                     piece = self.vocab.token_bytes(prev).ok_or(WindowError::History)?;
                     if piece.is_empty() {
-                        return Ok(None);
+                        return Ok(Match::Candidate(None));
                     }
                     unmatched = rest;
                     earlier = tail;
@@ -139,7 +153,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
                 cursor -= 1;
             }
         }
-        Ok(proposal)
+        Ok(Match::Candidate(proposal))
     }
 }
 
@@ -270,7 +284,31 @@ impl<'a, const WINDOWS: usize> Pipe for IndexedWindow<'a, WINDOWS> {
     type Err = WindowError;
 
     fn call(&self, (index, query): Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
-        ready(self.0.search(query, Some(index)))
+        ready(self.0.search(query, Some(index)).map(Match::unique))
+    }
+}
+
+/// Resolve a suffix, extending it only when distinct continuations compete.
+/// Both widths must share the same postings to avoid rebuilding the index.
+/// Scratch beyond the chosen width stays untouched on misses and unique hits.
+pub struct ResolveWindow<'a, const WINDOWS: usize>(pub ByteWindow<'a, WINDOWS>);
+
+impl<'a, const WINDOWS: usize> Pipe for ResolveWindow<'a, WINDOWS> {
+    type In = (&'a mut ByteIndex<WINDOWS>, &'a mut [u8], usize);
+    type Out = Option<u32>;
+    type Err = WindowError;
+
+    async fn call(&self, (index, scratch, width): Self::In) -> Result<Self::Out, Self::Err> {
+        let query = scratch.get_mut(..width).ok_or(WindowError::Shape)?;
+        // Every longer match must also match the original suffix.
+        match self.0.search(query, Some(index))? {
+            Match::Candidate(id) => Ok(id),
+            Match::Ambiguous if width >= size_of::<u64>() && width <= scratch.len() / 2 => self
+                .0
+                .search(&mut scratch[..width * 2], Some(index))
+                .map(Match::unique),
+            Match::Ambiguous => Ok(None),
+        }
     }
 }
 

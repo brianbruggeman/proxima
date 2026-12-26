@@ -288,7 +288,7 @@ fn byte_window_streams_without_allocations() {
     use proxima_primitives::{block_on, pipe::Pipe};
     use proxima_tokenizer::{
         Vocab,
-        draft::byte_window::{ByteIndex, ByteWindow, IndexedWindow, WindowError},
+        draft::byte_window::{ByteIndex, ByteWindow, IndexedWindow, ResolveWindow, WindowError},
     };
     let vocab = Vocab::new(
         [
@@ -350,6 +350,39 @@ fn byte_window_streams_without_allocations() {
             .call((index, buf)),
         )
     };
+    // A miss cannot become a hit by adding context. The second half of
+    // scratch acts as a witness that the longer query was not constructed.
+    let mut scratch_miss = [u8::MAX; 16];
+    let miss = ResolveWindow(ByteWindow::<64> {
+        vocab: &vocab,
+        history: &[9, 9],
+        suffix: &[8],
+    });
+    let mut postings = ByteIndex::default();
+    let before = allocations();
+    assert_eq!(
+        block_on(miss.call((&mut postings, &mut scratch_miss, 8))),
+        Ok(None)
+    );
+    assert_eq!(scratch_miss[8..], [u8::MAX; 8]);
+    // "function" has competing successors. Its preceding context makes
+    // the first occurrence unique. Tentative bytes stay out of the index.
+    let history = [9, 8, 1, 8, 2, 9];
+    let ambiguous = ResolveWindow(ByteWindow::<64> {
+        vocab: &vocab,
+        history: &history,
+        suffix: &[8],
+    });
+    let mut postings = ByteIndex::default();
+    assert_eq!(
+        block_on(ambiguous.call((&mut postings, &mut scratch_miss[..8], 8))),
+        Ok(None)
+    );
+    assert_eq!(
+        block_on(ambiguous.call((&mut postings, &mut scratch_miss, 8))),
+        Ok(Some(1))
+    );
+    assert_eq!(allocations(), before);
     // Cold builds and appends must agree with the exact scan even when
     // a single token spans the window or a match crosses the left edge.
     let mixed = [8, 1, 0, 9, 2, 8, 1, 0, 9, 2, 8, 1, 0, 9, 2, 8, 1, 0, 9, 2];
@@ -366,6 +399,30 @@ fn byte_window_streams_without_allocations() {
                         find(history, suffix, &mut buf[..width])
                     );
                 }
+            }
+        }
+    }
+    assert_eq!(allocations(), before);
+    // Compare against the previous two independent scans on every prefix.
+    for width in 1..=16 {
+        let mut postings = ByteIndex::default();
+        for end in 0..=mixed.len() {
+            for suffix in [&[][..], &[8], &[9, 2]] {
+                let history = &mixed[..end];
+                let mut buf = [0; 32];
+                let mut expected = find(history, suffix, &mut buf[..width]);
+                if expected == Ok(None) && width >= size_of::<u64>() {
+                    expected = find(history, suffix, &mut buf[..width * 2]);
+                }
+                let resolve = ResolveWindow(ByteWindow::<8> {
+                    vocab: &vocab,
+                    history,
+                    suffix,
+                });
+                assert_eq!(
+                    block_on(resolve.call((&mut postings, &mut buf, width))),
+                    expected
+                );
             }
         }
     }
