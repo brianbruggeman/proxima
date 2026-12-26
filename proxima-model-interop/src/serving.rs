@@ -374,8 +374,7 @@ impl Default for NgramModParams {
 pub struct SpeculativeConfig<'model> {
     /// llama.cpp's `types` (`common/common.h:373`) -- the enabled-speculator set.
     pub speculative_types: SpeculativeTypeSet,
-    /// llama.cpp's `common_params_speculative_draft::n_max` (`common/common.h:328`):
-    /// maximum tokens to draft.
+    /// Maximum draft length (llama.cpp `common_params_speculative_draft::n_max`, `common/common.h:328`).
     pub n_max: i32,
     /// Feed the first prediction back through the head for one more slot.
     pub mtp_pair: bool,
@@ -388,11 +387,9 @@ pub struct SpeculativeConfig<'model> {
     pub mtp_prefill_rows: usize,
     /// Cache bounded proposal state at the latest automatic chat checkpoint.
     pub mtp_checkpoint: bool,
-    /// llama.cpp's `common_params_speculative_draft::n_min` (`common/common.h:329`):
-    /// minimum draft tokens to keep.
+    /// Minimum draft length to keep (llama.cpp `common_params_speculative_draft::n_min`, `common/common.h:329`).
     pub n_min: i32,
-    /// llama.cpp's `common_params_speculative_draft::p_min` (`common/common.h:332`):
-    /// minimum greedy-acceptance probability.
+    /// Greedy acceptance floor (llama.cpp `common_params_speculative_draft::p_min`, `common/common.h:332`).
     pub p_min: f32,
     /// Checkpoint path for `draft-simple`'s independent GGUF model.
     pub draft_model_path: Option<&'model str>,

@@ -3640,11 +3640,13 @@ impl<'file> LoadedModel<'file> {
         let unsupported_placement = false;
         // The target retains the full prefix. Only the proposal head starts
         // a fresh KV segment at the first newly evaluated residual.
-        // A checkpoint with live cache roots needs neither a proposal nor a
-        // sampled token. Keep cacheless execution on the ordinary FSM path.
-        let checkpoint_only = matches!(replay, Some(prediction::Replay::Checkpoint))
-            && !self.layer_roots.is_empty();
-        let mut prediction = if !checkpoint_only
+        // Both checkpoint forms stop at the cache boundary. Preparing the
+        // shifted proposal rows needs target residuals, but no vocabulary
+        // projection or sampled token. Cacheless graphs still run the FSM.
+        let checkpoint_only = !self.layer_roots.is_empty()
+            && matches!(replay, Some(prediction::Replay::Checkpoint | prediction::Replay::Prepare(_)));
+        let needs_prediction = !checkpoint_only || matches!(replay, Some(prediction::Replay::Prepare(_)));
+        let mut prediction = if needs_prediction
             && prediction::requested(serving_config)
             && prompt_token_count != 0
         {
