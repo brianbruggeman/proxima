@@ -291,9 +291,20 @@ fn byte_window_streams_without_allocations() {
         draft::byte_window::{ByteIndex, ByteWindow, IndexedWindow, WindowError},
     };
     let vocab = Vocab::new(
-        ["ab", "c", "!", "a", "bc", "?", "<0xF0>", "<0x90>"]
-            .map(String::from)
-            .into(),
+        [
+            "ab",
+            "c",
+            "!",
+            "a",
+            "bc",
+            "?",
+            "<0xF0>",
+            "<0x90>",
+            "function",
+            "implementation",
+        ]
+        .map(String::from)
+        .into(),
         &[],
         None,
         None,
@@ -339,6 +350,26 @@ fn byte_window_streams_without_allocations() {
             .call((index, buf)),
         )
     };
+    // Cold builds and appends must agree with the exact scan even when
+    // a single token spans the window or a match crosses the left edge.
+    let mixed = [8, 1, 0, 9, 2, 8, 1, 0, 9, 2, 8, 1, 0, 9, 2, 8, 1, 0, 9, 2];
+    let before = allocations();
+    for width in 1..=16 {
+        for start in 8..=mixed.len() {
+            let mut cold = ByteIndex::default();
+            for end in start..=mixed.len() {
+                for suffix in [&[][..], &[8], &[9, 2]] {
+                    let history = &mixed[..end];
+                    let mut buf = [0; 16];
+                    assert_eq!(
+                        indexed(&mut cold, history, suffix, &mut buf[..width]),
+                        find(history, suffix, &mut buf[..width])
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(allocations(), before);
     // Query tentative branches at every token, including after ring wraps,
     // a rollback, and a jump over a full window. Compare all candidates.
     for width in 1..=12 {

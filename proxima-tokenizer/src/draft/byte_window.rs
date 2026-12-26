@@ -191,6 +191,26 @@ impl<const WINDOWS: usize> ByteIndex<WINDOWS> {
             .saturating_sub(WINDOWS)
             .saturating_sub(width - 1);
         if self.width != width || self.end > history.len() || self.end < floor {
+            // On a cold index, skip postings that would be evicted before
+            // the first lookup. Keep enough preceding bytes to hash even
+            // the oldest eligible boundary across split tokens.
+            let mut floor = floor;
+            if history.len() >= WINDOWS {
+                let mut need = WINDOWS + width - 1;
+                for (offset, &id) in history[floor..].iter().enumerate().rev() {
+                    let Some(piece) = vocab.token_bytes(id) else {
+                        return false;
+                    };
+                    if piece.is_empty() {
+                        return false;
+                    }
+                    if piece.len() >= need {
+                        floor += offset;
+                        break;
+                    }
+                    need -= piece.len();
+                }
+            }
             self.heads.fill(0);
             self.start = floor;
             self.end = floor;
@@ -233,6 +253,9 @@ impl<const WINDOWS: usize> ByteIndex<WINDOWS> {
 
 fn roll(word: u64, piece: &[u8]) -> u64 {
     let tail = &piece[piece.len().saturating_sub(size_of::<u64>())..];
+    if let Ok(bytes) = tail.try_into() {
+        return u64::from_be_bytes(bytes);
+    }
     tail.iter()
         .fold(word, |old, &byte| (old << u8::BITS) | u64::from(byte))
 }
