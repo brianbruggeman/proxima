@@ -95,6 +95,37 @@ where
                 self.indices = Some((window.indices, rows));
             }
             let (_, rows) = self.indices.as_ref().ok_or_else(changed)?;
+            // Queue only the selected ranges before the first transfer. Random
+            // expert selection otherwise defeats the mapping's read-ahead.
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: sysconf takes a valid constant and no pointers.
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                if let Ok(page) = usize::try_from(page)
+                    && page.is_power_of_two()
+                    && window.stride >= page
+                {
+                    for &value in rows {
+                        let Some(offset) = window.offset(value as usize) else {
+                            continue;
+                        };
+                        let ptr = bytes[offset..].as_ptr();
+                        let start = offset.saturating_sub(ptr.addr() % page);
+                        let span = &bytes[start..offset + window.stride];
+                        // SAFETY: the mapping is live for the call and WILLNEED
+                        // is advisory only. An unaligned first row can be skipped.
+                        if span.as_ptr().addr().is_multiple_of(page) {
+                            unsafe {
+                                libc::madvise(
+                                    span.as_ptr().cast_mut().cast(),
+                                    span.len(),
+                                    libc::MADV_WILLNEED,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if !arena.buffers.contains_key(&node) {
                 let buffer = match self.free.pop() {
                     Some(b) if R::len(&b) >= bytes.len() => b,
