@@ -231,7 +231,7 @@ fn an_indexer_top_k_and_one_pool_ratio_bound_selection() {
     let hparams = routed_hparams(&parsed);
     let descriptor = routed_descriptor(&parsed);
 
-    assert_eq!(hparams.selection_bound, Some(11), "top_k 8 + kpool 4 - 1");
+    assert_eq!(hparams.selection_bound(), Some(11), "top_k 8 + kpool 4 - 1");
     assert_eq!(
         descriptor.selection_bound,
         Some(11),
@@ -263,7 +263,7 @@ fn an_indexer_top_k_without_a_pool_ratio_is_refused() {
 fn no_indexer_keys_reads_no_selection_bound() {
     let parsed = routed_recurrent_header_with_indexer(None, &[]);
 
-    assert_eq!(routed_hparams(&parsed).selection_bound, None);
+    assert_eq!(routed_hparams(&parsed).selection_bound(), None);
 }
 
 /// The recurrence header with each GDN layer's projection tensors: fused for
@@ -693,7 +693,7 @@ fn a_hyper_connection_header_bind_census_is_measured() {
     let profile = family_profile("qwen35moe").expect("the family row exists");
     let hparams = super::hparams_with_profile(&parsed, profile).expect("the routed header reads");
     assert_eq!(
-        hparams.selection_bound,
+        hparams.selection_bound(),
         Some(2051),
         "top_k 2048 + kpool 4 - 1"
     );
@@ -758,4 +758,87 @@ fn partial_pool_budgets_cannot_extend_the_dense_attention_limit() {
         let error = routed_hparams_err(&header);
         assert!(error.to_string().contains("key pool width"), "{error}");
     }
+}
+
+#[test]
+#[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
+fn indexed_window_claims_all_trunk_projections_and_stages_only_attention_layers() {
+    use crate::bind::find_tensor;
+    use proxima_numeric::NumericFormat;
+    use proxima_tensor::{Extent, Op};
+    let parsed = parsed_gguf_header(&hyper_connection_gguf_path());
+    let h = super::from_metadata(&parsed).expect("read checkpoint geometry");
+    let pool = h.indexer.expect("indexed checkpoint").pool;
+    let past = pool.dense_limit();
+    let mut layers = h.layer_kinds.iter().enumerate()
+        .filter_map(|(i, kind)| (*kind == super::LayerKind::Attention).then_some(i as u32));
+    let count = layers.clone().count();
+    let dtype = NumericFormat::host_element().to_dtype().expect("host input");
+    let index_dtype = proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype();
+    let forward = h.indexed_window::<2>(past, dtype, index_dtype, |layer, updates| {
+        assert_eq!(layers.next(), Some(layer));
+        assert_eq!(updates.origin(), (past, pool.width()));
+        let (keys, tail) = updates.accepted(1).expect("accepted first proposal");
+        assert!(keys.eq([updates.roots()[0]]));
+        assert_eq!(tail, None);
+    }).expect("lower across the first sparse position");
+    assert_eq!(layers.next(), None);
+    let mut bound = 0;
+    for op in &forward.program {
+        if let Op::Input { name: Some(name), shape, .. } = op
+            && name.contains(".indexer.")
+        {
+            let tensor = find_tensor(&parsed, name).expect("checkpoint index input");
+            let elements = shape.iter().map(|axis| match axis {
+                Extent::Static(n) => u64::from(*n),
+                _ => panic!("index weight must have a static shape"),
+            }).product::<u64>();
+            assert_eq!(elements, tensor.dims.iter().product::<u64>(), "{name}");
+            bound += 1;
+        }
+    }
+    assert_eq!(bound, count * 4);
+    let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(&h, Some(2)).unwrap();
+    let binding = binding_profile(&h.family).unwrap();
+    let census = bind_census(&parsed, &forward.program, &binding,
+        &step_input_names(&descriptor, &forward.program), descriptor.block_count, descriptor.selection_bound);
+    assert!(census.bounded_selection_tensors.is_empty(), "{:?}", census.bounded_selection_tensors);
+    assert!(census.unbound_leaves.is_empty(), "{:?}", census.unbound_leaves);
+    assert!(census.unclaimed_tensors.is_empty(), "{:?}", census.unclaimed_tensors);
+    let path = hyper_connection_gguf_path();
+    let mapped = crate::CheckpointMapping::open_file(std::path::Path::new(&path)).unwrap();
+    let weights = crate::bind_leaves::bind_program_leaves(
+        &parsed, mapped.bytes(), &forward.program, &binding, &[],
+    ).expect("bind the actual indexed graph through the standard checkpoint binder");
+    let names = weights.names();
+    assert_eq!(names.iter().filter(|name| name.contains(".indexer.")).count(), bound);
+    eprintln!("indexed trunk attention layers={count} bound weights={bound}");
+}
+
+#[test]
+fn indexed_window_needs_dimensions_and_stages_one_update_per_attention_layer() {
+    use proxima_numeric::NumericFormat;
+    let dtype = NumericFormat::host_element().to_dtype().unwrap();
+    let index_dtype = proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype();
+    let incomplete = routed_hparams(&routed_recurrent_header_with_indexer(Some(8), &[0, 4]));
+    assert!(incomplete.indexed_window::<1>(11, dtype, index_dtype, |_, _| panic!()).is_err());
+
+    let mut metadata = routed_recurrent_metadata();
+    metadata.extend([
+        ("qwen35moe.attention.indexer.top_k", Value::U32(8)),
+        ("qwen35moe.attention.compress_ratios", Value::U32(4)),
+        ("qwen35moe.attention.indexer.head_count", Value::U32(2)),
+        ("qwen35moe.attention.indexer.key_length", Value::U32(4)),
+    ]);
+    let parsed = parsed_routed_header(metadata, &projection_tensors(&[], &[0, 1, 2]),
+        &[("blk.3.attn_q.weight", &[8, 16])]);
+    let architecture = routed_hparams(&parsed);
+    let mut observed = None;
+    architecture.indexed_window::<6>(11, dtype, index_dtype, |layer, updates| {
+        assert!(observed.replace(layer).is_none());
+        let (keys, sum) = updates.accepted(5).unwrap();
+        assert!(keys.eq([updates.roots()[0], updates.roots()[4]]));
+        assert_eq!(sum, None);
+    }).expect("one attention layer, two pool boundaries");
+    assert_eq!(observed, Some(3));
 }

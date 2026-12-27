@@ -1607,6 +1607,69 @@ pub fn append_gated_attention_only_with_taps(
     v_cache: NodeId,
     fold: Option<&HadamardFold>,
 ) -> Result<(NodeId, DenseAttentionTaps), TensorError> {
+    append_with_history_policy(
+        program,
+        x,
+        inv_dim,
+        eps,
+        ones,
+        inv_sqrt_attn_head_dim,
+        inv_attn_head_dim,
+        cos_new,
+        sin_new,
+        group_ones,
+        is_future,
+        |_, _| Ok(history.into()),
+        group,
+        attention_sink,
+        rotary_dim,
+        attn_head_dim,
+        attn_norm_weight,
+        q_norm_weight,
+        k_norm_weight,
+        wq_gate,
+        wk,
+        wv,
+        wo,
+        k_first_cache,
+        k_second_cache,
+        k_pass_cache,
+        v_cache,
+        fold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_with_history_policy(
+    program: &mut Vec<Op>,
+    x: NodeId,
+    inv_dim: NodeId,
+    eps: NodeId,
+    ones: NodeId,
+    inv_sqrt_attn_head_dim: NodeId,
+    inv_attn_head_dim: NodeId,
+    cos_new: NodeId,
+    sin_new: NodeId,
+    group_ones: NodeId,
+    is_future: NodeId,
+    history: impl FnOnce(&mut Vec<Op>, NodeId) -> Result<AttentionHistory, TensorError>,
+    group: u32,
+    attention_sink: Option<NodeId>,
+    rotary_dim: u32,
+    attn_head_dim: u32,
+    attn_norm_weight: Option<NodeId>,
+    q_norm_weight: NodeId,
+    k_norm_weight: NodeId,
+    wq_gate: NodeId,
+    wk: NodeId,
+    wv: NodeId,
+    wo: NodeId,
+    k_first_cache: NodeId,
+    k_second_cache: NodeId,
+    k_pass_cache: NodeId,
+    v_cache: NodeId,
+    fold: Option<&HadamardFold>,
+) -> Result<(NodeId, DenseAttentionTaps), TensorError> {
     let pass_dim = attn_head_dim - rotary_dim;
 
     let normed = match attn_norm_weight {
@@ -1763,7 +1826,7 @@ pub fn append_gated_attention_only_with_taps(
         &[(q_pass, group_map_p.as_str()), (group_ones, "ug->sugp")],
     )?;
 
-    let history = history.into();
+    let history = history(program, normed)?;
     let cached_product = |program: &mut Vec<Op>, lhs, cache, axes: &[u16], maps: [&str; 2]| {
         match &history {
             AttentionHistory::Prefix(_) => elementwise_like(

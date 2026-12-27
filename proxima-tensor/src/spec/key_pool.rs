@@ -18,6 +18,12 @@ impl KeyPool {
         Some(Self { width, budget })
     }
 
+    /// Number of tokens represented by one complete key.
+    #[must_use]
+    pub const fn width(self) -> usize {
+        self.width
+    }
+
     /// Last visible length for which every causal key is selected.
     #[must_use]
     pub fn dense_limit(self) -> usize {
@@ -390,7 +396,13 @@ impl IndexProjection {
                     self
                 } else {
                     let start = positions[index + 1 - pool.width];
-                    Self { cosine: start.cosine, signed_sine: start.signed_sine, ..self }
+                    Self {
+                        // Query coefficients are repeated per head. The pooled
+                        // key has one head, even when its query has several.
+                        cosine: slice_rows(program, start.cosine, 0, 1)?,
+                        signed_sine: slice_rows(program, start.signed_sine, 0, 1)?,
+                        ..self
+                    }
                 };
                 *root = key.finish(program, mean)?;
                 previous = None;

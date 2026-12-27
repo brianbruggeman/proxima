@@ -1702,9 +1702,37 @@ pub(super) fn hybrid_routed_forward(
 /// It may emit index projections into this same program before attention.
 pub fn hybrid_with_history(
     descriptor: &ModelDescriptor,
-    history: impl FnMut(&mut Vec<Op>, u32, NodeId, NodeId) -> Result<AttentionHistory, TensorError>,
+    mut history: impl FnMut(&mut Vec<Op>, u32, NodeId, NodeId) -> Result<AttentionHistory, TensorError>,
 ) -> Result<ForwardProgram, TensorError> {
-    routed_program(descriptor, None, descriptor.vocab, history)
+    routed_program(descriptor, None, descriptor.vocab, |p, layer, input, _, length| history(p, layer, input, length))
+}
+
+/// Lower the trunk with learned key selection in the same attention graph.
+/// The index consumes the same normalized activations as the attention
+/// projections. Return the staged roots to the caller as each layer lowers.
+/// Discard all staged roots if building the enclosing program fails.
+pub fn hybrid_with_pooled_history<const ROWS: usize>(
+    descriptor: &ModelDescriptor,
+    pool: KeyPool,
+    past: usize,
+    mut bind: impl FnMut(&mut Vec<Op>, u32) -> Result<PooledIndex<ROWS>, TensorError>,
+    mut stage: impl FnMut(u32, IndexUpdates<ROWS>),
+) -> Result<ForwardProgram, TensorError> {
+    if ROWS == 0
+        || descriptor.prefill_width.map_or(1, |n| n as usize) != ROWS
+        || descriptor.selection_bound != Some(pool.dense_limit())
+    {
+        return Err(TensorError::UnsupportedInBuilder {
+            builder: "hybrid_with_pooled_history",
+            feature: "index and trunk must agree on segment width and selection limit",
+        });
+    }
+    routed_program(descriptor, None, descriptor.vocab, |p, layer, _, normed, length| {
+        let index = bind(p, layer)?;
+        let (history, updates) = index.lower(p, pool, past, length, normed)?;
+        stage(layer, updates);
+        Ok(history)
+    })
 }
 
 /// Lower one appended prediction block using the trunk's last attention
@@ -1740,7 +1768,7 @@ pub fn prediction_prefix_forward(
             builder: "prediction_forward",
             feature: "missing attention layer",
         })?;
-    routed_program(trunk, Some(schedule), rows, |_, _, _, length| Ok(length.into()))
+    routed_program(trunk, Some(schedule), rows, |_, _, _, _, length| Ok(length.into()))
 }
 
 fn prediction_entry(
@@ -1844,7 +1872,7 @@ fn routed_program(
     descriptor: &ModelDescriptor,
     prediction: Option<&LayerSchedule>,
     output_rows: u32,
-    mut history: impl FnMut(&mut Vec<Op>, u32, NodeId, NodeId) -> Result<AttentionHistory, TensorError>,
+    mut history: impl FnMut(&mut Vec<Op>, u32, NodeId, NodeId, NodeId) -> Result<AttentionHistory, TensorError>,
 ) -> Result<ForwardProgram, TensorError> {
     let layers = prediction.map_or(descriptor.layers.as_slice(), core::slice::from_ref);
     let stage = descriptor
@@ -2332,13 +2360,7 @@ fn routed_program(
                     &alloc::format!("kv_cache.{cache_layer}.v"),
                 );
 
-                // `_with_taps` -- byte-identical program to
-                // `append_gated_attention_only`
-                // (`dense_attention_only_and_with_taps_produce_the_same_program`
-                // proves it in proxima-tensor), so this is a diagnostic-only
-                // change, never a production behaviour change.
-                let range = history(&mut program, layer, mixer_input, cached_len)?;
-                let (residual1, dense_taps) = append_gated_attention_only_with_taps(
+                let (residual1, dense_taps) = gated_attention::append_with_history_policy(
                     &mut program,
                     mixer_input,
                     inv_dim,
@@ -2350,7 +2372,7 @@ fn routed_program(
                     sin_new,
                     group_ones,
                     is_future,
-                    range,
+                    |p, normed| history(p, layer, mixer_input, normed, cached_len),
                     group,
                     attention_sink,
                     rope_dims,

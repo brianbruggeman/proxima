@@ -77,7 +77,7 @@ fn synthetic_architecture(layer_count: u32) -> RecurrentRoutedIntervalHparams {
         expert_feed_forward: 4,
         expert_shared_feed_forward: 4,
         layer_kinds,
-        selection_bound: None,
+        indexer: None,
         fused_recurrent_projections: false,
         hyper_connection: None,
         ngram_stage: None,

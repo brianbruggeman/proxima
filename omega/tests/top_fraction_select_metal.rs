@@ -921,8 +921,13 @@ fn projected_span_rotates_each_pool_at_its_first_position() {
         cosine: leaf("cos", vec![one, d]),
         signed_sine: leaf("sin", vec![one, d]),
     };
-    let query = IndexProjection { weight: leaf("qw", vec![one, d, d]), ..key };
-    let flipped = IndexProjection { cosine: leaf("flip", vec![one, d]), ..query };
+    let query = IndexProjection {
+        weight: leaf("qw", vec![d, d, d]),
+        cosine: leaf("qc", vec![d, d]),
+        signed_sine: leaf("qs", vec![d, d]),
+        ..key
+    };
+    let flipped = IndexProjection { cosine: leaf("flip", vec![d, d]), ..query };
     let index = PooledIndex {
         completed: leaf("completed", vec![d, d]),
         partial: Some(leaf("partial", vec![one, d])),
@@ -940,13 +945,15 @@ fn projected_span_rotates_each_pool_at_its_first_position() {
     assert_eq!(tail, Some(updates.roots()[3]));
     let [a, _, b, _, c] = *updates.roots();
     let roots = [cached.rows, cached.padding.unwrap().0, exclude, a, b, c];
-    let inputs: [(&str, &[HostElement]); 11] = [
+    let inputs: [(&str, &[HostElement]); 13] = [
         ("completed", &[0.5, 0.5, 0., 1.]),
         ("partial", &[2., 0.]),
         ("hidden", &[2., 0., 0., 1., 0., 1., 1., 0., 1., 0.]),
-        ("flip", &[-1., -1.]),
+        ("flip", &[-1.; 4]),
+        ("qc", &[1.; 4]),
+        ("qs", &[0.; 4]),
         ("kw", &[1., 0., 0., 1.]),
-        ("qw", &[1., 0., 0., 1.]),
+        ("qw", &[1., 0., 0., 1., 0., 1., 1., 0.]),
         ("gamma", &[1., 1.]),
         ("epsilon", &[1.]),
         ("cos", &[1., 1.]),
@@ -959,7 +966,10 @@ fn projected_span_rotates_each_pool_at_its_first_position() {
     let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
     let gpu = omega::execute_plan_named(&plan, &named).unwrap();
     for id in roots {
-        assert!(cpu.get(id).unwrap().0.iter().zip(gpu.get(id).unwrap().0).all(|(a,b)| (a-b).abs() < 1e-5));
+        let reference = cpu.get(id).unwrap().0;
+        let actual = gpu.get(id).unwrap().0;
+        assert_eq!(reference.len(), actual.len());
+        assert!(reference.iter().zip(actual).all(|(a, b)| (a - b).abs() < 1e-5));
     }
     let [first, second, third] = [a, b, c].map(|id| gpu.get(id).unwrap().0);
     assert!(first[0] > 1. && first[1] == 0.);

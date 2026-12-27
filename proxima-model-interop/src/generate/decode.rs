@@ -2468,7 +2468,7 @@ impl<'file> LoadedModel<'file> {
         let bound = self
             .recurrent_routed_interval_hparams
             .as_ref()
-            .and_then(|hparams| hparams.selection_bound);
+            .and_then(|hparams| hparams.selection_bound());
         let bound = serving_config.attention.selection_limit(bound);
         let context_length =
             clamp_native_to_selection_bound(serving_config.context_length, context_length, bound);

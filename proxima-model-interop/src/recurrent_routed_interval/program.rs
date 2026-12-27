@@ -137,7 +137,7 @@ pub fn descriptor_from_architecture(
         hadamard_latent_embedding: false,
         expert_shared_feed_forward: architecture.expert_shared_feed_forward,
         prefill_width: width,
-        selection_bound: architecture.selection_bound,
+        selection_bound: architecture.selection_bound(),
         fused_recurrent_projections: architecture.fused_recurrent_projections,
         hyper_connection: architecture.hyper_connection,
         ngram_stage: architecture.ngram_stage.clone(),
@@ -192,4 +192,81 @@ pub fn recurrent_routed_interval_forward_program_at_width(
         moe_sites,
         layer_diagnostics,
     ))
+}
+
+impl RecurrentRoutedIntervalHparams {
+    /// Lower an indexed window against the checkpoint's ordinary weight
+    /// directory. The step supplies pooled history and rotary tables as KV
+    /// inputs. Only accepted rows of the staged roots may persist.
+    pub fn indexed_window<const ROWS: usize>(
+        &self,
+        past: usize,
+        dtype: proxima_numeric::DType,
+        index_dtype: proxima_numeric::DType,
+        stage: impl FnMut(u32, proxima_tensor::spec::IndexUpdates<ROWS>),
+    ) -> Result<ForwardProgram, InteropError> {
+        use proxima_tensor::spec::{IndexProjection, PooledIndex, count_constant, input_leaf, slice_rows};
+        use proxima_tensor::Extent::Static;
+
+        let index = self.indexer.ok_or(InteropError::InvalidRecurrentConfig {
+            reason: "indexed attention requires a checkpoint key pool",
+        })?;
+        let pool = index.pool;
+        let invalid = || InteropError::InvalidRecurrentConfig {
+            reason: "index projection or window exceeds the graph axis range",
+        };
+        let width = u32::try_from(ROWS).map_err(|_| invalid())?;
+        let complete = u32::try_from(past / pool.width()).map_err(|_| invalid())?;
+        let (Some(heads), Some(channels)) = (index.heads, index.channels) else {
+            return Err(InteropError::InvalidRecurrentConfig {
+                reason: "index projections require head count and key length",
+            });
+        };
+        if heads == 0 || channels == 0 || heads.checked_mul(width).is_none() {
+            return Err(invalid());
+        }
+        let descriptor = descriptor_from_architecture(self, Some(width))?;
+        let mut common = None;
+        let bind = |p: &mut Vec<Op>, layer| {
+            let d = Static(channels);
+            let one = Static(1);
+            let (dimension, epsilon, scale, partner, cosine, signed_sine, cos, sin) =
+                *common.get_or_insert_with(|| {
+                    let dimension = count_constant(p, channels);
+                    let mut leaf = |name, shape, format| input_leaf(p, format, shape, name);
+                    (
+                        dimension,
+                        leaf("kv_cache.index.epsilon", vec![], dtype),
+                        leaf("kv_cache.index.scale", vec![], dtype),
+                        leaf("kv_cache.index.partner", vec![d], index_dtype),
+                        leaf("kv_cache.index.key_cos", vec![one, d], dtype),
+                        leaf("kv_cache.index.key_sin", vec![one, d], dtype),
+                        leaf("kv_cache.index.query_cos", vec![Static(width * heads), d], dtype),
+                        leaf("kv_cache.index.query_sin", vec![Static(width * heads), d], dtype),
+                    )
+                });
+            let mut weight = |name, shape| input_leaf(p, dtype, shape, &format!("blk.{layer}.indexer.{name}.weight"));
+            let key = IndexProjection {
+                weight: weight("k_proj", vec![d, Static(self.embedding)]),
+                gamma: weight("k_norm", vec![d]),
+                dimension, epsilon, partner, cosine, signed_sine,
+            };
+            let query = IndexProjection {
+                weight: weight("q_proj", vec![Static(heads), d, Static(self.embedding)]),
+                gamma: weight("q_norm", vec![d]),
+                ..key
+            };
+            let mut queries = [query; ROWS];
+            for (row, projection) in queries.iter_mut().enumerate() {
+                let offset = row as u32 * heads;
+                projection.cosine = slice_rows(p, cos, offset, heads)?;
+                projection.signed_sine = slice_rows(p, sin, offset, heads)?;
+            }
+            let mut cache = |name, rows| input_leaf(p, dtype, vec![Static(rows), d], &format!("kv_cache.{layer}.index.{name}"));
+            let completed = cache("keys", complete);
+            let partial = (!past.is_multiple_of(pool.width())).then(|| cache("sum", 1));
+            Ok(PooledIndex { completed, partial, key, queries, scale })
+        };
+        Ok(proxima_tensor::spec::hybrid_with_pooled_history(&descriptor, pool, past, bind, stage)?)
+    }
 }

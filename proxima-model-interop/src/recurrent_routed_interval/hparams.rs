@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
-use proxima_tensor::spec::{FamilyProfile, HyperConnection, NgramStage};
+use proxima_tensor::spec::{FamilyProfile, HyperConnection, KeyPool, NgramStage};
 
 use crate::bind::{
     find_tensor, metadata_f32_optional, metadata_str, metadata_u32, metadata_u32_optional_or,
@@ -35,6 +35,25 @@ impl LayerKind {
         } else {
             Self::Gdn
         }
+    }
+}
+
+/// Geometry retained at detection. Older headers can state the dense
+/// limit without providing enough information to build projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexGeometry {
+    /// Token budget and number of rows per complete key.
+    pub pool: KeyPool,
+    /// Number of independent query heads.
+    pub heads: Option<u32>,
+    /// Channels in each query head and the shared key.
+    pub channels: Option<u32>,
+}
+
+impl RecurrentRoutedIntervalHparams {
+    /// Last visible length with no dropped cache rows.
+    pub fn selection_bound(&self) -> Option<usize> {
+        self.indexer.map(|index| index.pool.dense_limit())
     }
 }
 
@@ -72,12 +91,9 @@ pub struct RecurrentRoutedIntervalHparams {
     pub expert_feed_forward: u32,
     pub expert_shared_feed_forward: u32,
     pub layer_kinds: Vec<LayerKind>,
-    /// The longest sequence the checkpoint's key-selection stage leaves
-    /// exactly causal: `top_k + kpool - 1`, from
-    /// `{family}.attention.indexer.top_k` and the one shared nonzero
-    /// `{family}.attention.compress_ratios` value. `None` when the header
-    /// states no indexer top_k.
-    pub selection_bound: Option<usize>,
+    /// Retain both the selection budget and the pool width for lowering.
+    /// The dense attention limit alone cannot recover either value.
+    pub indexer: Option<IndexGeometry>,
     /// Whether every GDN layer stores its projections fused: one
     /// `attn_qkv_gate` (q/k/v then gate) and one `ssm_beta_alpha` (beta then
     /// alpha) instead of four separate leaves.
@@ -176,14 +192,11 @@ fn pool_ratio(
     Ok(first)
 }
 
-/// `attention.indexer.top_k + kpool - 1` when the header states a top_k: the
-/// longest sequence the pooled key-selection stage leaves exactly causal. A
-/// top_k with no nonzero pool ratio is refused rather than bounded by a
-/// guess.
-fn selection_bound(
+/// Read the checkpoint's complete-pool selection policy once.
+fn index_geometry(
     parsed: &ParsedGguf,
     prefix: &impl Fn(&str) -> String,
-) -> Result<Option<usize>, InteropError> {
+) -> Result<Option<IndexGeometry>, InteropError> {
     let top_key = prefix("attention.indexer.top_k");
     let Some(top_k) = parsed
         .metadata_value(&top_key)
@@ -202,7 +215,12 @@ fn selection_bound(
         .ok_or(InteropError::InvalidRecurrentConfig {
             reason: "key pool width must exceed one and divide a positive indexer budget",
         })?;
-    Ok(Some(pool.dense_limit()))
+    let dimension = |key| parsed.metadata_value(&prefix(key)).and_then(MetadataValue::as_u32);
+    Ok(Some(IndexGeometry {
+        pool,
+        heads: dimension("attention.indexer.head_count"),
+        channels: dimension("attention.indexer.key_length"),
+    }))
 }
 
 /// The recurrent projection form `layer` declares: `Some(true)` fused,
@@ -560,7 +578,7 @@ pub(crate) fn hparams_with_profile(
         parsed.metadata_value(&prefix("rope.mrope_interleaved")),
         Some(MetadataValue::Bool(true))
     );
-    let selection_bound = selection_bound(parsed, &prefix)?;
+    let indexer = index_geometry(parsed, &prefix)?;
     let recurrent_projections_fused = fused_recurrent_projections(parsed, &layer_kinds)?;
     let hyper_connection = hyper_connection(parsed, &prefix, embedding)?;
     let ngram_stage = ngram_stage(parsed, family, trunk_count, &layer_kinds)?;
@@ -608,7 +626,7 @@ pub(crate) fn hparams_with_profile(
             &prefix("expert_shared_feed_forward_length"),
         )?,
         layer_kinds,
-        selection_bound,
+        indexer,
         fused_recurrent_projections: recurrent_projections_fused,
         hyper_connection,
         ngram_stage,
