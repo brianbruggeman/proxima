@@ -35,6 +35,20 @@ fn affine_runs_match_integer_products_on_device() {
     }
 }
 
+#[cfg(feature = "metal-tiled-gemm")]
+#[test]
+fn staged_affine_runs_match_integer_products_on_device() {
+    temp_env::with_var("PROXIMA_TILED_GEMM_AFFINE", Some("1"), || {
+        affine_product::<512, 256>(64);
+        let wide = proxima_numeric::float_layout::HARDWARE.into_iter()
+            .find(|layout| usize::from(layout.width()) == size_of::<HostElement>() * u8::BITS as usize)
+            .unwrap();
+        temp_env::with_var("PROXIMA_GROUPED_GEMM_DEQUANT_OUT", Some(wide.name().unwrap()), || {
+            affine_product::<512, 256>(64);
+        });
+    });
+}
+
 fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
     use proxima_numeric::block_layout::BlockLayout;
     const GROUP: usize = 128;
@@ -52,42 +66,46 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         proxima_tensor::correct_packed_matmul_layouts(&mut bound).unwrap();
         let reduce = bound.iter().find(|op| op.node == sum).unwrap();
         let kernel = omega::emit(reduce, NumericPolicy::llama_relaxed()).unwrap();
-        let run = match bits {
-            4 => "uint bits = uint(*(device const ushort *)codes)",
-            6 => "packed_ushort2 *)(codes - odd)",
-            8 => "uint bits = *(device const uint *)codes",
-            _ => unreachable!(),
-        };
-        let paired = bits == 6 && matches!(tokens, 2 | 3) && K == 1536;
-        let wide = match bits {
-            6 if paired => "packed_ushort3 *)codes",
-            6 => "packed_uint3 *)codes",
-            8 if tokens > 1 => "packed_uchar4 *)codes",
-            8 => "packed_uint4 *)codes",
-            _ => run,
-        };
-        assert!(kernel.source.contains(run) || kernel.source.contains(wide), "{bits}-bit run missing");
-        if !kernel.source.contains("packed_uchar4 *)codes") {
-            assert_eq!(kernel.source.contains("as_type<uchar4>(bits)"), bits == u8::BITS as u8);
-            assert_eq!(kernel.source.contains("uint4(bits) >>"), bits != u8::BITS as u8);
+        if K == 512 {
+            assert!(kernel.source.contains("omega_affine_decode"), "{bits}-bit tile missing");
+        } else {
+            let run = match bits {
+                4 => "uint bits = uint(*(device const ushort *)codes)",
+                6 => "packed_ushort2 *)(codes - odd)",
+                8 => "uint bits = *(device const uint *)codes",
+                _ => unreachable!(),
+            };
+            let paired = bits == 6 && matches!(tokens, 2 | 3) && K == 1536;
+            let wide = match bits {
+                6 if paired => "packed_ushort3 *)codes",
+                6 => "packed_uint3 *)codes",
+                8 if tokens > 1 => "packed_uchar4 *)codes",
+                8 => "packed_uint4 *)codes",
+                _ => run,
+            };
+            assert!(kernel.source.contains(run) || kernel.source.contains(wide), "{bits}-bit run missing");
+            if !kernel.source.contains("packed_uchar4 *)codes") {
+                assert_eq!(kernel.source.contains("as_type<uchar4>(bits)"), bits == u8::BITS as u8);
+                assert_eq!(kernel.source.contains("uint4(bits) >>"), bits != u8::BITS as u8);
+            }
+            assert_eq!(
+                kernel.source.contains("dot(hi[s], high)"),
+                paired || (tokens > 1 && bits == 8),
+                "paired byte sweep for {bits}-bit K={K}, tokens={tokens}",
+            );
+            assert_eq!(
+                kernel.source.contains("dot(activation[s], values)"),
+                tokens > 1 && bits != 8 && !paired,
+                "single-run activation reuse for {bits}-bit K={K}, tokens={tokens}",
+            );
+            if K == 4096 {
+                assert!(kernel.source.contains("long(sgitg)") || kernel.source.contains("wave = sgitg +"),
+                    "unsplit {bits}-bit, {tokens} rows");
+            }
+            assert_eq!(kernel.source.contains("sumf[s][q] += dot"), tokens > 1);
+            let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
+            assert!(!strict.source.contains(run) && !strict.source.contains(wide), "strict fold reordered");
         }
-        assert_eq!(
-            kernel.source.contains("dot(hi[s], high)"),
-            paired || (tokens > 1 && bits == 8),
-            "paired byte sweep for {bits}-bit K={K}, tokens={tokens}",
-        );
-        assert_eq!(
-            kernel.source.contains("dot(activation[s], values)"),
-            tokens > 1 && bits != 8 && !paired,
-            "single-run activation reuse for {bits}-bit K={K}, tokens={tokens}",
-        );
-        if K == 4096 {
-            assert!(kernel.source.contains("long(sgitg)") || kernel.source.contains("wave = sgitg +"),
-                "unsplit {bits}-bit, {tokens} rows");
-        }
-        assert_eq!(kernel.source.contains("sumf[s][q] += dot"), tokens > 1);
-        let strict = omega::emit(reduce, NumericPolicy::bit_exact()).unwrap();
-        assert!(!strict.source.contains(run) && !strict.source.contains(wide), "strict fold reordered");
         let mut packed = Vec::new();
         let mut expected = vec![HostElement::default(); ROWS * tokens];
         for row in 0..ROWS {

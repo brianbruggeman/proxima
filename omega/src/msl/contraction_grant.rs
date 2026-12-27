@@ -6,7 +6,7 @@ use proxima_tensor::{ContractionLimits, Executes, Form, TiledContractionFacts};
 use super::executes::KNOB_SWITCHED_LAYOUTS;
 use super::expert_grouped_gemm::GROUPED_MAX_TOKEN_AXES;
 use super::{
-    EmitKnobs, tiled_decode, tiled_gemm_block_k_chunk_aligned, tiled_gemm_codec_chunk_width,
+    EmitKnobs, static_tiled_decode, tiled_gemm_block_k_chunk_aligned, tiled_gemm_codec_chunk_width,
 };
 
 /// The formats `[tiled_gemm] early_formats` names, a comma separated list of format names. A name
@@ -27,7 +27,7 @@ const fn staged_entry(index: usize) -> Option<(NumericFormat, u32)> {
         crate::sized::TILED_GEMM_BLOCK_K,
         tiled_gemm_codec_chunk_width(format),
     );
-    match tiled_decode(format) {
+    match static_tiled_decode(format) {
         Some(decode) if aligned => Some((format, decode.block_elements as u32)),
         _ => None,
     }
@@ -88,6 +88,9 @@ fn tiled_facts(knobs: &EmitKnobs) -> TiledContractionFacts {
         max_grouped_token_axes: u32::try_from(GROUPED_MAX_TOKEN_AXES).ok(),
         block_k: Some(crate::sized::TILED_GEMM_BLOCK_K),
         dense_admitted: knobs.tiled_gemm_dense,
+        affine_runs: knobs.tiled_gemm_affine && tiled_gemm_block_k_chunk_aligned(
+            crate::sized::TILED_GEMM_BLOCK_K, super::STAGED_K_STEP_ELEMENTS,
+        ),
         tile_feature_extent: DENSE_TILE.then_some(crate::sized::TILED_GEMM_BLOCK_M),
         tile_token_extent: DENSE_TILE.then_some(crate::sized::TILED_GEMM_BLOCK_N),
         dense_min_threadgroups: DENSE_TILE.then_some(crate::sized::DENSE_TILED_MIN_THREADGROUPS),

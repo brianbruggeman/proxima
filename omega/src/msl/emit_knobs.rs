@@ -109,6 +109,9 @@ pub struct EmitKnobs {
         setting(default = true, resolve_with = "parse_on_unless_zero")
     )]
     pub tiled_gemm_dense: bool,
+    /// Stage runtime group-affine weights in the tiled matrix kernel.
+    #[cfg_attr(feature = "std", setting(default = false, resolve_with = "parse_off_unless_one"))]
+    pub tiled_gemm_affine: bool,
     /// Load the interior activation tile one `float4` per thread.
     #[cfg_attr(
         feature = "std",
@@ -268,6 +271,7 @@ impl Default for EmitKnobs {
             tiled_gemm_disable: Vec::new(),
             tiled_gemm_q4_0: true,
             tiled_gemm_dense: true,
+            tiled_gemm_affine: false,
             tiled_gemm_wide_act_load: true,
             tiled_gemm_slim_tgmem: true,
             tiled_gemm_staging: None,
@@ -667,6 +671,11 @@ impl EmitKnobs {
                 "PROXIMA_TILED_GEMM_Q4_0",
                 parse_on_unless_zero,
                 base.tiled_gemm_q4_0,
+            ),
+            tiled_gemm_affine: read_env(
+                "PROXIMA_TILED_GEMM_AFFINE",
+                parse_off_unless_one,
+                base.tiled_gemm_affine,
             ),
             tiled_gemm_dense: read_env(
                 "PROXIMA_TILED_GEMM_DENSE",

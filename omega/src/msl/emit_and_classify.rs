@@ -1874,9 +1874,7 @@ pub(super) fn metal_specialization(
             Codec::Scalar(layout) => Some(layout),
             _ => None,
         });
-    // a contraction `lower` routed to the tiled or grouped form stages its weight at the lowered
-    // stage (a routed one takes the knob overrides, its dequant_out override beating the lowered
-    // stage; any other the lowered stage alone, as an unrouted op's formats never read the knobs).
+    // Resolve the same weight stage for the decoder, tile storage and identity.
     // Any other op stages nothing, so its formats sit at the device operand and its identity never
     // names a stage.
     let lowered_stage = match resolved.contraction_weight_stage {
@@ -1890,7 +1888,7 @@ pub(super) fn metal_specialization(
         _ => false,
     };
     let formats_stage = if staged_form {
-        lowered_stage
+        weight_stage_layout(resolved, knobs).ok()
     } else {
         mma_operand_layout.or(lowered_stage)
     };
@@ -1899,10 +1897,6 @@ pub(super) fn metal_specialization(
             .and_then(|(_, input)| {
                 let token = device_scalar_token(DType::Layout(input.source()))?;
                 let stored = layout_render::hardware_scalar_layout(token)?;
-                let stage = knobs
-                    .grouped_gemm_dequant_out
-                    .filter(|_| staged_form)
-                    .unwrap_or(stage);
                 Some(knobs.grouped_gemm_formats_for(input.with_storage_layout(stored), stage))
             })
             .unwrap_or_else(|| GroupedGemmFormats::staged_at(stage))

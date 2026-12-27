@@ -1632,6 +1632,8 @@ pub(crate) enum DecodeSource {
     /// `dequantize_f16`, "not dequantizing -- we are simply fitting the template"); the 32-element,
     /// 64-byte block of `Float16` only gives the stager's block cursor a unit to advance by.
     Scalar(FloatLayout),
+    /// Canonical numeric descriptor, with group extent held by TiledDecode.
+    Affine { bits: u8, scale: FloatLayout },
 }
 
 impl TiledDecode {
@@ -1673,6 +1675,25 @@ impl TiledDecode {
                     scaled_float_render::level_half16_decode_msl(self.function, element, codec);
                 source.push_str(&self.word_variant_msl().unwrap_or_default());
                 staged_output(Cow::Owned(source), &target)
+            }
+            DecodeSource::Affine { bits, scale } => {
+                let Ok(layout) = proxima_numeric::block_layout::BlockLayout::group_affine(
+                    bits, self.block_elements as u16, scale,
+                ) else { return Cow::Borrowed("") };
+                let Some(stage) = hardware_stage_type(&target) else { return Cow::Borrowed("") };
+                let scalar = stage.scalar;
+                let accessor = super::layout_render::block_unpack_msl(&layout, "omega_tile");
+                let function = self.function;
+                Cow::Owned(format!(r#"
+{accessor}
+static inline void {function}(device const uchar *block, uint slot, thread {scalar} *out) {{
+    #pragma unroll
+    for (uint i = 0; i < {DECODE_RUN_ELEMENTS}u; i += 4u) {{
+        auto values = omega_tile_run(block, slot + i);
+        for (uint j = 0; j < 4u; ++j) out[i+j] = {scalar}(values[j]);
+    }}
+}}
+"#))
             }
             DecodeSource::Scalar(layout) => {
                 Cow::Owned(scalar_decode_msl(self.function, &layout, &target))
@@ -1792,7 +1813,20 @@ pub(crate) const WORD_ALIGNED_FLAG: &str = "weight_words_aligned";
 /// `None` for a codec that has none and so keeps the row-blocked or generic
 /// per-element path. Exhaustive on purpose: a new [`Codec`] must be given a
 /// description or an explicit `None` here.
-pub(crate) const fn tiled_decode(codec: Codec) -> Option<TiledDecode> {
+pub(crate) fn tiled_decode(codec: Codec) -> Option<TiledDecode> {
+    static_tiled_decode(codec).or_else(|| {
+        let layout = proxima_tensor::TiledContractionFacts::runtime_affine(codec)?;
+        Some(TiledDecode::with_source(
+            usize::from(layout.elements),
+            usize::from(layout.block_bytes),
+            "omega_affine_decode",
+            DecodeSource::Affine { bits: layout.element.low.bits, scale: layout.scale.layout },
+        ))
+    })
+}
+
+/// Built-in decoder entries used to construct the static grant table.
+pub(crate) const fn static_tiled_decode(codec: Codec) -> Option<TiledDecode> {
     match codec {
         Codec::Q4_0 => Some(TiledDecode::new(
             Q4_0_BLOCK_ELEMENTS,
@@ -1915,7 +1949,7 @@ pub(crate) const fn tiled_decode(codec: Codec) -> Option<TiledDecode> {
 /// read, so they cannot silently drift apart.
 #[cfg(feature = "metal-tiled-gemm")]
 pub(crate) const fn tiled_gemm_codec_chunk_width(codec: Codec) -> u64 {
-    match tiled_decode(codec) {
+    match static_tiled_decode(codec) {
         Some(decode) if decode.block_elements < STAGED_K_STEP_ELEMENTS => decode.block_elements,
         Some(_) => STAGED_K_STEP_ELEMENTS,
         None => 0,

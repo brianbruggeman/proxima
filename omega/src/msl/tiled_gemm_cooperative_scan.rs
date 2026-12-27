@@ -374,7 +374,7 @@ pub(super) fn push_tiled_gemm_body(
     // whole multiple of it and `num_chunks` below covers `block_k` exactly
     // with no ragged remainder.
     let block_elements = decode.block_elements;
-    let chunk_width = tiled_gemm_codec_chunk_width(codec).min(block_k);
+    let chunk_width = block_elements.min(STAGED_K_STEP_ELEMENTS).min(block_k);
     let num_chunks = block_k.div_ceil(chunk_width);
     // a no-op cast for the byte-bound codecs; it is what views the half-bound
     // Float16 buffer as the bytes every cursor below counts in

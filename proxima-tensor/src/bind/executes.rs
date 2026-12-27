@@ -270,6 +270,8 @@ pub struct TiledContractionFacts {
     pub block_k: Option<u64>,
     /// Whether a dense batched matmul with no packed weight may take the tile.
     pub dense_admitted: bool,
+    /// The target can stage runtime-described group-affine runs.
+    pub affine_runs: bool,
     /// Output features one tile covers, e.g. `64`; `None` when the device states no dense tile.
     pub tile_feature_extent: Option<u64>,
     /// Output tokens one tile covers, e.g. `32`; `None` when the device states no dense tile.
@@ -291,11 +293,20 @@ impl TiledContractionFacts {
         max_grouped_token_axes: None,
         block_k: None,
         dense_admitted: false,
+        affine_runs: false,
         tile_feature_extent: None,
         tile_token_extent: None,
         dense_min_threadgroups: None,
         excluded_layouts: &[],
     };
+
+    /// Canonical affine layouts outside the fixed codec table. Fixed formats
+    /// keep their explicit target grants, including any exclusions.
+    #[must_use]
+    pub fn runtime_affine(format: NumericFormat) -> Option<BlockLayout> {
+        let layout = proxima_numeric::run_plan::AffineRun::layout(format)?;
+        (!NumericFormat::ALL.contains(&format)).then_some(layout)
+    }
 
     /// The staged block extent of `format`, `None` when the device states none for it.
     #[must_use]
@@ -304,6 +315,13 @@ impl TiledContractionFacts {
             .iter()
             .find(|(row, _)| row == format)
             .map(|(_, extent)| *extent)
+            .or_else(|| {
+                if !self.affine_runs {
+                    return None;
+                }
+                let layout = Self::runtime_affine(*format)?;
+                Some(u32::from(layout.elements))
+            })
     }
 
     /// Whether the device keeps `layout` off the tile.
@@ -340,6 +358,7 @@ impl TiledContractionFacts {
                 (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
             },
+            affine_runs: self.affine_runs && other.affine_runs,
             dense_admitted: self.dense_admitted && other.dense_admitted,
             tile_feature_extent: match (self.tile_feature_extent, other.tile_feature_extent) {
                 (Some(left), Some(right)) if left == right => Some(left),
