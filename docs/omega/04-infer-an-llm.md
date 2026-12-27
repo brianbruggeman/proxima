@@ -32,10 +32,10 @@ The four generation entry points are all in `proxima-model-interop/src/generate/
 
 | entry point | line | shape |
 |---|---|---|
-| `generate_with_serving_config` | `:1837` | prompt text in, `(ids, text, stopped_by_eos)` out |
-| `generate_from_prefix` | `:2093` | continue from a token prefix |
-| `generate_from_ids` | `:2149` | exact ids in, no tokenizer round trip |
-| `generate_streaming` | `:2754` | yields tokens as they are produced |
+| `generate_with_serving_config` | `:1855` | prompt text in, `(ids, text, stopped_by_eos)` out |
+| `generate_from_prefix` | `:2111` | continue from a token prefix |
+| `generate_from_ids` | `:2167` | exact ids in, no tokenizer round trip |
+| `generate_streaming` | `:2772` | yields tokens as they are produced |
 
 `generate_from_ids` is the one a parity harness uses: it removes the tokenizer from the comparison and leaves only the graph.
 

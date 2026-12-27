@@ -62,23 +62,28 @@ use proxima_core::ProximaError;
 
 pub(super) type VerificationGraph = (ForwardProgram, u64);
 
-/// Keep the learned verifier, its shorter tail and the byte-copy verifier
-/// with the model. Only the learned shape is built eagerly. All three are
-/// immutable and contain no prompt state. Other widths stay request-local.
+/// Keep the learned verifier, its shorter tail and both byte-copy shapes
+/// with the model. Only the learned shape is built eagerly. The immutable
+/// graphs contain no prompt state. Other widths stay request-local.
 pub(super) struct PreparedVerification {
     width: usize,
     graph: VerificationGraph,
     tail: proxima_primitives::sync::OnceCell<VerificationGraph>,
     copy: proxima_primitives::sync::OnceCell<VerificationGraph>,
+    configured_width: usize,
+    configured: proxima_primitives::sync::OnceCell<VerificationGraph>,
 }
 
 impl PreparedVerification {
     pub(super) fn compile(
         descriptor: &ModelDescriptor,
         width: usize,
+        configured_width: usize,
     ) -> Result<Self, InteropError> {
         Ok(Self {
             width,
+            configured_width,
+            configured: Default::default(),
             graph: Self::build(descriptor, width)?,
             tail: Default::default(),
             copy: Default::default(),
@@ -125,6 +130,8 @@ impl<'a> Pipe for VerifyWidth<'a> {
                 Some(&prepared.tail)
             } else if self.width == prediction::COPY_ROWS + 1 {
                 Some(&prepared.copy)
+            } else if self.width == prepared.configured_width {
+                Some(&prepared.configured)
             } else {
                 None
             };
@@ -155,10 +162,12 @@ fn prepared_verification_reuses_full_and_lazy_tail_across_requests() {
     let parsed = proxima_gguf::pipe::parse_complete(&bytes).expect("valid recurrent checkpoint");
     let mut descriptor = header_descriptor(&parsed, KvLayout::Full).expect("recurrent descriptor");
     descriptor.speculative_verify = true;
+    let configured_width = 2 * prediction::COPY_ROWS + 1;
     let prepared =
-        PreparedVerification::compile(&descriptor, 3).expect("prepared full verification");
+        PreparedVerification::compile(&descriptor, 3, configured_width).expect("prepared full verification");
     let mut previous = None;
     let mut previous_copy = None;
+    let mut previous_configured = None;
     for _ in 0..2 {
         let mut graphs = BTreeMap::new();
         let lookup = |width| VerifyWidth {
@@ -179,8 +188,17 @@ fn prepared_verification_reuses_full_and_lazy_tail_across_requests() {
         let copy = block_on(lookup(prediction::COPY_ROWS + 1).call(&mut graphs))
             .expect("wide copy lookup");
         assert_ne!(copy.1, prepared.graph.1);
+        let copy_hash = copy.1;
         let address = core::ptr::from_ref(copy);
         if let Some(first) = previous_copy.replace(address) {
+            assert_eq!(first, address);
+        }
+        assert!(graphs.is_empty());
+        let configured = block_on(lookup(configured_width).call(&mut graphs))
+            .expect("configured copy lookup");
+        assert_ne!(configured.1, copy_hash);
+        let address = core::ptr::from_ref(configured);
+        if let Some(first) = previous_configured.replace(address) {
             assert_eq!(first, address);
         }
         assert!(graphs.is_empty());

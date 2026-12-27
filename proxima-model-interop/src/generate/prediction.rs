@@ -91,7 +91,9 @@ impl<'file> Head<'file> {
         // One sampled token and one learned proposal, plus an optional
         // continuation. The same graph verifies learned and byte proposals.
         let proposals = 1 + usize::from(paired(&config.speculative));
-        let verification = PreparedVerification::compile(trunk, 1 + proposals)?;
+        let verification = PreparedVerification::compile(
+            trunk, 1 + proposals, 1 + proposal_limit(&config.speculative),
+        )?;
         Ok(Self {
             verification,
             residual_input: find_input_node(&graph.program, RESIDUAL_INPUT)?,
