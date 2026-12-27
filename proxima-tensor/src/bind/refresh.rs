@@ -174,9 +174,11 @@ fn recover_window(
     consumer: NodeId,
     node: NodeId,
     map: &IndexMap,
+    retained: &BoundOp,
     window: &mut BTreeMap<NodeId, HeldElementwise>,
 ) {
-    if !is_identity_projection(map) {
+    // A materialized leaf is also a traversal boundary on refresh.
+    if !is_identity_projection(map) || retained.operands().iter().any(|leaf| leaf.0 == node) {
         return;
     }
     if !retires
@@ -197,13 +199,14 @@ fn recover_window(
     window.insert(
         node,
         HeldElementwise {
+            depth: 0, // Recovery only replays the original composition.
             dtype: *dtype,
             body: *body,
             operands: operands.clone(),
         },
     );
     for (sub_node, sub_map) in operands {
-        recover_window(program, retires, node, *sub_node, sub_map, window);
+        recover_window(program, retires, node, *sub_node, sub_map, retained, window);
     }
 }
 
@@ -405,6 +408,7 @@ fn refresh_elementwise(
             bound_op.node,
             *operand_node,
             operand_map,
+            bound_op,
             &mut window,
         );
     }
@@ -474,6 +478,7 @@ fn refresh_reduce(
         bound_op.node,
         reduce.operand,
         &reduce.in_map,
+        bound_op,
         &mut window,
     );
     let held = RefCell::new(window);

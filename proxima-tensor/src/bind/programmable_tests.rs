@@ -441,3 +441,32 @@ fn programmable_binding_oracle_self_control() {
 fn programmable_binding_oracle_corrupt_control() {
     assert_eq!(mismatches(&[12.0, 16.0], &[13.0, 16.0]), [0]);
 }
+
+#[test]
+fn deep_single_consumer_chain_keeps_composition_bounded() {
+    let mut program = Vec::new();
+    let source = input(&mut program, "source", &[2]);
+    let dtype = program[source.0 as usize].dtype();
+    let mut result = source;
+    for _ in 0..512 {
+        result = append(&mut program, Op::Elementwise {
+            dtype,
+            body: ScalarOp::Negate,
+            operands: vec![
+                (result, IndexMap::Affine(map::projection(1, &[0]))),
+            ],
+            name: None,
+        });
+    }
+    let shapes = shape::infer(&program, &[]).unwrap_or_else(|err| panic!("{err}"));
+    let bound = bind_with_fusion(&program, &shapes, &[result], true, NumericPolicy::bit_exact())
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(bound.last().map(|op| op.node), Some(result));
+    let mut total = 0;
+    for op in bound.iter().filter(|op| op.node != source) {
+        let count = op.element_body().steps.len();
+        assert!(count <= super::builder_compose_window::MAX_COMPOSITION_DEPTH);
+        total += count;
+    }
+    assert_eq!(total, 512);
+}

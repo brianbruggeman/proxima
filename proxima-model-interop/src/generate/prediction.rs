@@ -340,7 +340,7 @@ fn wide_copy_checks_the_last_slot_and_respects_the_budget() {
 }
 
 /// The wide verifier amortizes one target pass over a copied run. Keep a
-/// single wide shape so unrelated lengths do not each compile a graph.
+/// common fallback shape alongside the configured full span.
 pub(super) const COPY_ROWS: usize = 8;
 
 pub(super) fn proposal_limit(settings: &crate::SpeculativeConfig<'_>) -> usize {
@@ -350,9 +350,69 @@ pub(super) fn proposal_limit(settings: &crate::SpeculativeConfig<'_>) -> usize {
     if settings.n_max as usize >= COPY_ROWS
         && (1..=MAX_DRAFT_BYTES / COPY_ROWS).contains(&settings.mtp_byte_suffix)
     {
-        COPY_ROWS
+        (settings.n_max as usize).min(DRAFT_WINDOWS / settings.mtp_byte_suffix)
     } else {
         2
+    }
+}
+
+/// Only attempt the configured shape when the entire continuation fits.
+/// Short matches and tails reuse the existing small graphs.
+pub(super) async fn long_copy(
+    index: &mut DraftIndex,
+    vocab: &Vocab,
+    history: &[u32],
+    width: usize,
+    count: usize,
+    draft: &mut Vec<u32>,
+) -> Result<bool, InteropError> {
+    use proxima_tokenizer::draft::byte_window::{BorrowSpan, ByteWindow};
+    if history.len() <= count {
+        return Ok(false);
+    }
+    // Match the same suffix as the common copy graph. Scaling the query
+    // with the output count could evict its own match from the index.
+    let mut scratch = [0; MAX_DRAFT_BYTES];
+    let query = scratch.get_mut(..width.saturating_mul(COPY_ROWS))
+        .ok_or_else(|| invalid("invalid long copy suffix"))?;
+    let lookup = BorrowSpan(ByteWindow { vocab, history, suffix: &[] });
+    let Some(ids) = lookup.call((index, query, width, count)).await
+        .map_err(|_| invalid("invalid long copy input"))? else {
+        return Ok(false);
+    };
+    draft.extend_from_slice(ids);
+    Ok(true)
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn configured_spans_require_a_complete_unambiguous_continuation() {
+    let vocab = Vocab::new(vec!["abcdefgh".into(), "i".into(), "j".into()], &[], None, None, None)
+        .expect("fixture vocabulary");
+    for count in [128, 512] {
+        let settings = crate::SpeculativeConfig {
+            mtp_pair: true, mtp_byte_suffix: 8, n_max: count as i32,
+            ..crate::SpeculativeConfig::none()
+        };
+        assert_eq!(proposal_limit(&settings), count);
+        let mut index = DraftIndex::default();
+        let mut ids = vec![0; COPY_ROWS];
+        ids.extend(core::iter::repeat_n(1, count));
+        ids.extend(core::iter::repeat_n(0, COPY_ROWS));
+        let mut draft = Vec::new();
+        let mut propose = |history: &[u32], out: &mut Vec<u32>| {
+            proxima_primitives::driver::block_on(long_copy(
+                &mut index, &vocab, history, settings.mtp_byte_suffix, count, out,
+            )).expect("valid span")
+        };
+        assert!(propose(&ids, &mut draft));
+        assert_eq!(draft, vec![1; count]);
+        draft.clear();
+        ids.extend(core::iter::repeat_n(1, count - 1));
+        ids.push(2);
+        ids.extend(core::iter::repeat_n(0, COPY_ROWS));
+        assert!(!propose(&ids, &mut draft));
+        assert!(draft.is_empty());
     }
 }
 

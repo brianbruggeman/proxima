@@ -40,32 +40,33 @@ impl<'a, const WINDOWS: usize> Pipe for ByteWindow<'a, WINDOWS> {
     type Err = WindowError;
 
     fn call(&self, query: Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
-        ready(self.search::<1>(query, None, query.len()).map(Match::unique))
+        ready(self.search(1, query, None, query.len()).map(Match::unique))
     }
 }
 
-enum Match<const N: usize> {
-    Candidate(Option<[u32; N]>),
+enum Match<'a> {
+    Candidate(Option<&'a [u32]>),
     Ambiguous,
 }
 
-impl Match<1> {
+impl Match<'_> {
     fn unique(self) -> Option<u32> {
         match self {
-            Self::Candidate(id) => id.map(|[token]| token),
+            Self::Candidate(id) => id.and_then(|ids| ids.first().copied()),
             Self::Ambiguous => None,
         }
     }
 }
 
-impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
-    fn search<const N: usize>(
+impl<'a, const WINDOWS: usize> ByteWindow<'a, WINDOWS> {
+    fn search(
         &self,
+        count: usize,
         query: &mut [u8],
         index: Option<&mut ByteIndex<WINDOWS>>,
         posting_width: usize,
-    ) -> Result<Match<N>, WindowError> {
-        if N == 0 || query.is_empty() || WINDOWS == 0 {
+    ) -> Result<Match<'a>, WindowError> {
+        if count == 0 || posting_width == 0 || posting_width > query.len() || WINDOWS == 0 {
             return Err(WindowError::Shape);
         }
         let mut need = query.len();
@@ -112,7 +113,7 @@ impl<const WINDOWS: usize> ByteWindow<'_, WINDOWS> {
             }
             // The piece preceding a candidate becomes the next candidate.
             // Charge its bytes only after testing the boundary on its right.
-            if let Some(&next) = self.history[cursor..].first_chunk::<N>()
+            if let Some(next) = self.history[cursor..].get(..count)
                 && bytes.last() == query.last()
             {
                 let mut unmatched = &*query;
@@ -287,7 +288,7 @@ impl<'a, const WINDOWS: usize> Pipe for IndexedWindow<'a, WINDOWS> {
     fn call(&self, (index, query): Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
         ready(
             self.0
-                .search::<1>(query, Some(index), query.len())
+                .search(1, query, Some(index), query.len())
                 .map(Match::unique),
         )
     }
@@ -307,11 +308,11 @@ impl<'a, const WINDOWS: usize> Pipe for ResolveWindow<'a, WINDOWS> {
     async fn call(&self, (index, scratch, width): Self::In) -> Result<Self::Out, Self::Err> {
         let query = scratch.get_mut(..width).ok_or(WindowError::Shape)?;
         // Every longer match must also match the original suffix.
-        match self.0.search::<1>(query, Some(index), width)? {
-            Match::Candidate(id) => Ok(id.map(|[token]| token)),
+        match self.0.search(1, query, Some(index), width)? {
+            Match::Candidate(id) => Ok(id.and_then(|ids| ids.first().copied())),
             Match::Ambiguous if width <= scratch.len() / 2 => self
                 .0
-                .search::<1>(&mut scratch[..width * 2], Some(index), width)
+                .search(1, &mut scratch[..width * 2], Some(index), width)
                 .map(Match::unique),
             Match::Ambiguous => Ok(None),
         }
@@ -330,7 +331,24 @@ impl<'a, const WINDOWS: usize, const N: usize> Pipe for CopySpan<'a, WINDOWS, N>
     async fn call(&self, (index, scratch, width): Self::In) -> Result<Self::Out, Self::Err> {
         let len = width.checked_mul(N).ok_or(WindowError::Shape)?;
         let query = scratch.get_mut(..len).ok_or(WindowError::Shape)?;
-        match self.0.search::<N>(query, Some(index), width)? {
+        match self.0.search(N, query, Some(index), width)? {
+            Match::Candidate(span) => Ok(span.and_then(|ids| ids.first_chunk::<N>()).copied()),
+            Match::Ambiguous => Ok(None),
+        }
+    }
+}
+
+/// Look up a complete runtime-sized continuation, borrowing the token history.
+/// Scratch holds the full suffix. The posting index uses just its final window.
+pub struct BorrowSpan<'a, const WINDOWS: usize>(pub ByteWindow<'a, WINDOWS>);
+
+impl<'a, const WINDOWS: usize> Pipe for BorrowSpan<'a, WINDOWS> {
+    type In = (&'a mut ByteIndex<WINDOWS>, &'a mut [u8], usize, usize);
+    type Out = Option<&'a [u32]>;
+    type Err = WindowError;
+
+    async fn call(&self, (index, scratch, width, count): Self::In) -> Result<Self::Out, Self::Err> {
+        match self.0.search(count, scratch, Some(index), width)? {
             Match::Candidate(span) => Ok(span),
             Match::Ambiguous => Ok(None),
         }

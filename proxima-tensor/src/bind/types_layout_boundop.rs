@@ -1880,6 +1880,8 @@ pub(super) fn rebase_layout(layout: &Layout, split_axis: u16, chunk_start: u64) 
 
 #[derive(Clone)]
 pub(super) struct HeldElementwise {
+    /// Longest pending operand path during streaming composition.
+    pub(super) depth: usize,
     pub(super) dtype: DType,
     pub(super) body: ScalarOp,
     pub(super) operands: Vec<(NodeId, IndexMap)>,

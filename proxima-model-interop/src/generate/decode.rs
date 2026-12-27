@@ -3980,8 +3980,16 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             let pair = prediction::paired(settings)
                                 && step_draft_limit.min(history_limit) > 1;
                             let available = step_draft_limit.min(history_limit);
-                            if available >= prediction::COPY_ROWS
-                                && prediction::proposal_limit(settings) == prediction::COPY_ROWS
+                            let span = prediction::proposal_limit(settings);
+                            if span > prediction::COPY_ROWS && available >= span
+                                && prediction::long_copy(
+                                    &mut session.index, &self.vocab, &token_history,
+                                    settings.mtp_byte_suffix, span, &mut speculative_draft,
+                                ).await?
+                            {
+                                byte_tail = span;
+                            } else if available >= prediction::COPY_ROWS
+                                && span >= prediction::COPY_ROWS
                                 && let Some(ids) = prediction::byte_span::<{ prediction::COPY_ROWS }>(
                                     &mut session.index, &self.vocab, &token_history,
                                     settings.mtp_byte_suffix,

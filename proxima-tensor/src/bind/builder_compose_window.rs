@@ -1,5 +1,9 @@
 use super::*;
 
+/// Stack budget for recursive preview and composition on worker threads.
+/// Independent of the number of input buffers a target can bind.
+pub(super) const MAX_COMPOSITION_DEPTH: usize = 32;
+
 /// The prefix state of op building: elementwise ops seen but not yet
 /// materialized.
 ///
@@ -298,9 +302,18 @@ impl BoundOpBuilder {
                     }
                     self.materialize_computed_indices(map, shapes, emitted)?;
                 }
+                // Exact preview recursively composes the whole pending tree
+                // before it can count bindings. Cut deep chains on arrival,
+                // including unary chains that never exceed the leaf budget.
+                let depth = {
+                    let held = self.held.borrow();
+                    1 + operands.iter().filter_map(|(id, _)| held.get(id).map(|entry| entry.depth))
+                        .max().unwrap_or_default()
+                };
                 self.held.borrow_mut().insert(
                     node,
                     HeldElementwise {
+                        depth,
                         dtype: *dtype,
                         body: *body,
                         operands: operands.clone(),
@@ -309,7 +322,9 @@ impl BoundOpBuilder {
                 let converts = operands
                     .iter()
                     .any(|(operand_node, _)| self.crosses_dtype(*operand_node, *dtype));
-                if !self.allow_fusion || (converts && !self.widens_f32(*dtype, *body, operands)) {
+                if !self.allow_fusion || depth >= MAX_COMPOSITION_DEPTH
+                    || (converts && !self.widens_f32(*dtype, *body, operands))
+                {
                     self.materialize_if_held(node, shapes, emitted)?;
                 }
             }
