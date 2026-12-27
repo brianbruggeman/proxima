@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use proxima_tokenizer::draft::{
     DEFAULT_N_DRAFT, NgramCacheState, NgramMap, NgramMapConfig, NgramMod, NgramModConfig,
     NgramSimpleConfig, ngram_cache_state_draft, ngram_map_accept, ngram_map_begin, ngram_map_draft,
-    ngram_mod_accept, ngram_mod_begin, ngram_mod_draft, ngram_simple_draft,
+    ngram_mod_accept, ngram_mod_begin, ngram_mod_draft, ngram_simple::ngram_simple_draft_bounded,
 };
 
 use crate::serving::{SpeculativeConfig, SpeculativeType};
@@ -72,9 +72,17 @@ impl Drafter {
 
     /// `history`/`sampled`/`out` follow every drafter in
     /// `proxima_tokenizer::draft`'s own caller-owned-buffer discipline.
-    pub(crate) fn draft(&mut self, history: &[u32], sampled: u32, out: &mut Vec<u32>) {
+    pub(crate) fn draft(
+        &mut self,
+        history: &[u32],
+        sampled: u32,
+        limit: usize,
+        out: &mut Vec<u32>,
+    ) {
         match self {
-            Self::NgramSimple(config) => ngram_simple_draft(config, history, sampled, out),
+            Self::NgramSimple(config) => {
+                ngram_simple_draft_bounded(config, history, sampled, limit, out)
+            }
             Self::NgramMapK(map) | Self::NgramMapK4v(map) => {
                 ngram_map_draft(map, history, sampled, out);
             }
@@ -210,7 +218,7 @@ impl DrafterSet {
             return;
         }
         for (index, drafter) in self.drafters.iter_mut().enumerate() {
-            drafter.draft(history, sampled, out);
+            drafter.draft(history, sampled, n_max, out);
             out.truncate(n_max);
             if !out.is_empty() {
                 self.active = Some(index);

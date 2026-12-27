@@ -269,6 +269,11 @@ pub struct SpeculativeSettings {
     #[setting(default = 3)]
     #[builder(default = 3)]
     pub n_max: i32,
+    /// History proposals verified per graph. Zero uses the tokenizer's default batch.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    #[serde(default)]
+    pub history_verify_batch: u16,
     /// Allow two verified proposals when the draft budget permits.
     #[setting(default = false)]
     #[builder(default = false)]
@@ -385,6 +390,7 @@ impl SpeculativeSettings {
         SpeculativeConfig {
             speculative_types,
             n_max: self.n_max,
+            history_verify_batch: self.history_verify_batch,
             mtp_pair: self.mtp_pair,
             mtp_vocab_rows: self.mtp_vocab_rows,
             mtp_byte_suffix: self.mtp_byte_suffix,
@@ -862,6 +868,14 @@ mod tests {
 
     /// `as_speculative_config` borrows this settings value's own storage --
     /// the ngram-cache path fields round-trip through the borrow.
+    #[test]
+    fn history_verify_batch_reaches_serving() {
+        temp_env::with_var("PROXIMA_SPECULATIVE_HISTORY_VERIFY_BATCH", Some("16"), || {
+            let settings = SpeculativeSettings::from_env().expect("valid batch");
+            assert_eq!(settings.as_speculative_config().history_verify_batch, 16);
+        });
+    }
+
     #[test]
     fn as_speculative_config_borrows_cache_paths() {
         let settings = SpeculativeSettings::builder()

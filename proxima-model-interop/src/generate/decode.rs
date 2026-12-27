@@ -3964,7 +3964,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         drafter_set.draft(
                             &token_history[..history_len],
                             sampled,
-                            step_draft_limit.min(history_limit),
+                            step_draft_limit.min(history_limit).min(
+                                super::kv_ring::history_verify_batch(&serving_config.speculative),
+                            ),
                             &mut speculative_draft,
                         );
                         if speculative_draft.is_empty()

@@ -130,6 +130,17 @@ pub fn ngram_simple_draft(
     sampled: u32,
     out: &mut Vec<u32>,
 ) {
+    ngram_simple_draft_bounded(config, history, sampled, usize::MAX, out);
+}
+
+/// Match the full configured span but copy only the prefix the verifier can consume.
+pub fn ngram_simple_draft_bounded(
+    config: &NgramSimpleConfig,
+    history: &[u32],
+    sampled: u32,
+    limit: usize,
+    out: &mut Vec<u32>,
+) {
     out.clear();
 
     let cur_len = history.len();
@@ -176,6 +187,7 @@ pub fn ngram_simple_draft(
         return;
     }
 
+    let copy_max = copy_max.min(limit);
     out.extend_from_slice(&history[match_pos + size_n..match_pos + size_n + copy_max]);
 }
 
@@ -297,6 +309,11 @@ mod tests {
         let mut drafted = Vec::new();
         ngram_simple_draft(&config, &history, sampled, &mut drafted);
         assert_eq!(drafted, vec![4u32, 5, 9]);
+        let mut prefix = Vec::with_capacity(2);
+        let capacity = prefix.capacity();
+        super::ngram_simple_draft_bounded(&config, &history, sampled, 2, &mut prefix);
+        assert_eq!(prefix, drafted[..2]);
+        assert_eq!(prefix.capacity(), capacity);
     }
 
     /// Sad path: `history` shorter than `size_n + size_m + 1` must draft

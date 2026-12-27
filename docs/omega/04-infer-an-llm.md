@@ -24,7 +24,7 @@ Each line carries the llama.cpp source it came from in a comment (`proxima-model
 
 **The serving config.** `ServingSettings` (`proxima-model-interop/src/serving_settings.rs:188`) is llama.cpp's flags as a config, in four groups: how much runs and where (`-c`, `-np`, `-ngl`, `--fit`), how the KV cache is stored (`--cache-type-k`/`-v`), how execution is shaped (`-fa`, `-b`, `-ub`), and how a token is sampled. It derives `Builder`, `Settings` and `Validate`, its env prefix is `PROXIMA_SERVING` (`:185`), and `as_serving_config` lowers it to the `Copy` shape the decode loop reads.
 
-The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:784`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
+The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:787`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
 
 ## 2. Load, then generate
 

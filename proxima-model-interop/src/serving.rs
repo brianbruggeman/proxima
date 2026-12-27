@@ -376,6 +376,8 @@ pub struct SpeculativeConfig<'model> {
     pub speculative_types: SpeculativeTypeSet,
     /// Maximum draft length (llama.cpp `common_params_speculative_draft::n_max`, `common/common.h:328`).
     pub n_max: i32,
+    /// History proposals per verification, excluding the sampled token. Zero selects automatic batching.
+    pub history_verify_batch: u16,
     /// Feed the first prediction back through the head for one more slot.
     pub mtp_pair: bool,
     /// Draft projection row budget. Zero keeps the full vocabulary.
@@ -412,6 +414,7 @@ impl SpeculativeConfig<'static> {
         Self {
             speculative_types: SpeculativeTypeSet::empty(),
             n_max: 3,
+            history_verify_batch: 0,
             mtp_pair: false,
             mtp_vocab_rows: 0,
             mtp_byte_suffix: 0,

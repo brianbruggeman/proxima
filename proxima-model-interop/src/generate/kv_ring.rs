@@ -319,14 +319,21 @@ pub(super) fn test_attention_cache(
     .expect("binary32 has a codec")
 }
 
+pub(super) fn history_verify_batch(config: &SpeculativeConfig<'_>) -> usize {
+    match config.history_verify_batch {
+        0 => usize::from(DEFAULT_N_DRAFT),
+        batch => usize::from(batch),
+    }
+}
+
 /// The most rows one speculative verify step can write past the last accepted
 /// position: the widest draft any enabled drafter emits, or `forced_draft_width`
 /// (`speculative_bench`'s verify-width sweep) when that is wider. `None` when
 /// nothing speculates. One reader, so the ring's slack, the memory budget and
 /// the decode loop's speculation gate cannot disagree.
 ///
-/// Each bound is the drafter's own copy cap: ngram-simple
-/// (`proxima-tokenizer/src/draft/ngram_simple.rs:174`), ngram-map-k and
+/// History drafts are also bounded by the verification batch. Source caps: ngram-simple
+/// (`proxima-tokenizer/src/draft/ngram_simple.rs:185`), ngram-map-k and
 /// ngram-map-k4v (`draft/ngram_map.rs:449`, `:527`) cap at `size_m`;
 /// ngram-mod loops `0..n_max` (`draft/ngram_mod.rs:283`); ngram-cache stops at
 /// `DEFAULT_N_DRAFT` (`draft/ngram_cache.rs:577`, passed at `generate/drafter.rs:83`);
@@ -336,6 +343,7 @@ pub(super) fn speculative_draft_limit(
     config: &SpeculativeConfig<'_>,
     forced_draft_width: Option<u16>,
 ) -> Option<usize> {
+    let history = |width: u16| Some(usize::from(width).min(history_verify_batch(config)));
     let enabled =
         config
             .speculative_types
@@ -345,11 +353,11 @@ pub(super) fn speculative_draft_limit(
                     Some(prediction::proposal_limit(config))
                 }
                 SpeculativeType::DraftSimple => Some(config.n_max.max(1) as usize),
-                SpeculativeType::NgramSimple => Some(usize::from(config.ngram_simple.size_m)),
-                SpeculativeType::NgramMapK => Some(usize::from(config.ngram_map_k.size_m)),
-                SpeculativeType::NgramMapK4v => Some(usize::from(config.ngram_map_k4v.size_m)),
-                SpeculativeType::NgramMod => Some(usize::from(config.ngram_mod.n_max)),
-                SpeculativeType::NgramCache => Some(usize::from(DEFAULT_N_DRAFT)),
+                SpeculativeType::NgramSimple => history(config.ngram_simple.size_m),
+                SpeculativeType::NgramMapK => history(config.ngram_map_k.size_m),
+                SpeculativeType::NgramMapK4v => history(config.ngram_map_k4v.size_m),
+                SpeculativeType::NgramMod => history(config.ngram_mod.n_max),
+                SpeculativeType::NgramCache => history(DEFAULT_N_DRAFT),
                 _ => None,
             });
     enabled.chain(forced_draft_width.map(usize::from)).max()
@@ -685,9 +693,8 @@ mod tests {
         assert_eq!(full, vec![positions_needed; 3]);
     }
 
-    /// The default config enables ngram-simple at `size_m = 48`; the ring
-    /// holds that many rows past the 512-row window on each of the 12 sliding
-    /// layers, 12 x 2048 B x 48 = 1,179,648 B over the slack-free budget.
+    /// Each verification row adds 2048 bytes on each of twelve sliding layers.
+    /// The full lookup span needs that slack only when verified all at once.
     #[test]
     fn memory_budget_gemma4_ring_draft_slack() {
         const CONTEXT: u32 = 131_072;
@@ -700,8 +707,27 @@ mod tests {
                 .kv_cache_bytes
         };
 
-        assert_eq!(budget_for(&SpeculativeConfig::default()), 1_624_375_296);
+        let mut config = SpeculativeConfig::default();
+        assert_eq!(budget_for(&config), 1_623_195_648 + 12 * 2048 * u64::from(DEFAULT_N_DRAFT));
+        config.history_verify_batch = config.ngram_simple.size_m;
+        assert_eq!(budget_for(&config), 1_624_375_296);
         assert_eq!(budget_for(&SpeculativeConfig::none()), 1_623_195_648);
+    }
+
+    #[test]
+    fn history_batch_bounds_verification_without_shortening_lookup() {
+        let mut config = SpeculativeConfig::ngram_simple();
+        for width in [128, 512] {
+            config.ngram_simple.size_m = width;
+            assert_eq!(
+                speculative_draft_limit(&config, None),
+                Some(usize::from(DEFAULT_N_DRAFT))
+            );
+            config.history_verify_batch = 16;
+            assert_eq!(speculative_draft_limit(&config, None), Some(16));
+            assert_eq!(config.ngram_simple.size_m, width);
+            config.history_verify_batch = 0;
+        }
     }
 
     #[test]
@@ -709,6 +735,7 @@ mod tests {
         let config = SpeculativeConfig {
             speculative_types: SpeculativeTypeSet::single(SpeculativeType::NgramSimple)
                 .insert(SpeculativeType::NgramMod),
+            history_verify_batch: 64,
             ngram_mod: NgramModParams {
                 n_match: 24,
                 n_max: 64,
