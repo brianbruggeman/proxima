@@ -6,7 +6,7 @@
 //!
 //! Reuses `bind.rs`'s own decode/transpose/state machinery rather than
 //! duplicating it: [`crate::bind::reinterpret_f32`], [`crate::bind::dequantize`],
-//! [`crate::bind::aligned_f32_view`], [`crate::bind::transpose_out_in_to_in_out`],
+//! [`crate::bind::aligned_host_view`], [`crate::bind::transpose_out_in_to_in_out`],
 //! and [`BoundWeights`] itself are all format-agnostic once handed raw bytes
 //! and a declared dtype -- the only genuinely new work here is (a) mapping
 //! HF's per-tensor names (`model.layers.0.self_attn.q_proj.weight`) to the
@@ -48,7 +48,7 @@ use proxima_tensor::spec::{LayerSchedule, ModelDescriptor, RopePairing};
 
 use crate::Codec;
 use crate::bind::{
-    BoundWeights, ModelHparams, aligned_f32_view, codec_from_ggml_type, dequantize,
+    BoundWeights, ModelHparams, aligned_host_view, codec_from_ggml_type, dequantize,
     precision_target_for, recode_decoded, reinterpret_f32, transpose_expert_stack,
     transpose_out_in_to_in_out,
 };
@@ -995,7 +995,7 @@ fn bind_safetensors_leaf<'file>(
         }
         weights.packed.push((leaf.into(), packed));
     } else if dtype.numeric_format().is_host_element() {
-        if let Some(view) = aligned_f32_view(bytes) {
+        if let Some(view) = aligned_host_view(bytes) {
             weights.resident_bytes += core::mem::size_of_val(view);
             weights
                 .packed
@@ -1048,7 +1048,7 @@ fn packed_block_over<'file>(
     bytes: &'file [u8],
 ) -> Result<QuantizedBlock<'file>, InteropError> {
     if dtype.numeric_format().is_host_element() {
-        aligned_f32_view(bytes)
+        aligned_host_view(bytes)
             .map(QuantizedBlock::Float32)
             .ok_or_else(|| InteropError::MisalignedFloat32Tensor {
                 tensor: tensor.into(),

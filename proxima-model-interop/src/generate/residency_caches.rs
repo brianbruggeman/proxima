@@ -2317,6 +2317,41 @@ pub(super) struct DenseAttentionPadScratch {
     pub(super) v: Vec<f32>,
 }
 
+#[cfg(target_endian = "little")]
+#[test]
+fn kv_pad_borrows_identity_planes_and_keeps_narrow_planes_encoded() {
+    let mut cache = DenseAttentionCache::test_new();
+    let shape = DenseAttentionPadShape {
+        bound_extent: 4,
+        even_odd_row: 1,
+        pass_row: 0,
+        v_row: 2,
+    };
+    cache.append(&[1.], &[2.], &[], &[3., 4.]).unwrap();
+    assert!(cache.prepare_host_planes(&shape).unwrap());
+    let [first, second, pass, value] = cache.host_planes(&shape).unwrap();
+    assert_eq!(first.as_ptr().cast::<u8>(), cache.k_first.as_bytes().as_ptr());
+    assert_eq!(value.as_ptr().cast::<u8>(), cache.v.as_bytes().as_ptr());
+    assert_eq!(cache.v.elements(), 2);
+    assert_eq!(first, &[1., 0., 0., 0.]);
+    assert_eq!(second, &[2., 0., 0., 0.]);
+    assert!(pass.is_empty());
+    assert_eq!(value, &[3., 4., 0., 0., 0., 0., 0., 0.]);
+    cache.append(&[5.], &[6.], &[], &[7., 8.]).unwrap();
+    assert_eq!(cache.host_planes(&shape).unwrap()[3][2..4], [7., 8.]);
+    cache.v.truncate(2).unwrap();
+    assert!(cache.host_planes(&shape).is_none());
+    assert!(cache.prepare_host_planes(&shape).unwrap());
+    assert_eq!(cache.host_planes(&shape).unwrap()[3][2..4], [0., 0.]);
+    cache.v = NumericFormat::ALL.iter()
+        .filter(|format| !format.is_host_element())
+        .find_map(|format| PackedRows::from_values(format, &[3., 4.]).ok())
+        .expect("a non-native encoding for the value plane");
+    assert!(!cache.prepare_host_planes(&shape).unwrap());
+    assert!(cache.host_planes(&shape).is_none());
+    assert_eq!(cache.v.initialized_bytes().len(), cache.v.as_bytes().len());
+}
+
 #[test]
 fn kv_pad_dense_reuses_only_committed_rows_and_checks_current_bound() {
     let mut cache = DenseAttentionCache::test_new();
@@ -2344,6 +2379,48 @@ fn kv_pad_dense_reuses_only_committed_rows_and_checks_current_bound() {
         scratch.fill(&cache, &shape, 0),
         Err(InteropError::CacheScratchShapeMismatch { expected: 1, found: 2, .. })
     ));
+}
+
+impl DenseAttentionCache {
+    /// Keep the initialized tail outside logical history. Only identity codecs
+    /// may share storage with a host input. Other formats use the existing decoder.
+    fn prepare_host_planes(&mut self, shape: &DenseAttentionPadShape) -> Result<bool, InteropError> {
+        let half = shape.even_odd_len();
+        let planes = [
+            (&mut self.k_first, half),
+            (&mut self.k_second, half),
+            (&mut self.k_pass, shape.pass_len()),
+            (&mut self.v, shape.v_len()),
+        ];
+        if !cfg!(target_endian = "little") || planes.iter().any(|(rows, len)| {
+            rows.elements() > *len || !rows.format().is_host_element()
+        }) {
+            return Ok(false);
+        }
+        for (rows, len) in planes {
+            rows.padded_bytes(len)?;
+        }
+        Ok(self.host_planes(shape).is_some())
+    }
+
+    fn host_planes(&self, shape: &DenseAttentionPadShape) -> Option<[&[HostElement]; 4]> {
+        fn view(rows: &PackedRows, len: usize) -> Option<&[HostElement]> {
+            if !cfg!(target_endian = "little") || !rows.format().is_host_element() || rows.elements() > len {
+                return None;
+            }
+            if len == 0 {
+                return Some(&[]);
+            }
+            crate::bind::aligned_host_view(rows.initialized_bytes())?.get(..len)
+        }
+
+        Some([
+            view(&self.k_first, shape.even_odd_len())?,
+            view(&self.k_second, shape.even_odd_len())?,
+            view(&self.k_pass, shape.pass_len())?,
+            view(&self.v, shape.v_len())?,
+        ])
+    }
 }
 
 impl DenseAttentionPadScratch {
@@ -3318,7 +3395,7 @@ pub(super) struct KvStep<'resident> {
 /// can fail with.
 pub(super) fn push_kv_named_blocks<'call>(
     cache_names: &'call [LayerCacheNames],
-    layer_caches: &'call [LayerCacheState],
+    layer_caches: &'call mut [LayerCacheState],
     layer_row_widths: &[LayerPadRowWidths],
     step: KvStep,
     kv_pad_scratch: &'call mut [KvPadScratch],
@@ -3331,7 +3408,7 @@ pub(super) fn push_kv_named_blocks<'call>(
         device_resident,
         device_codec,
     } = step;
-    for (layer, cache) in layer_caches.iter().enumerate() {
+    for (layer, cache) in layer_caches.iter_mut().enumerate() {
         match (cache, &layer_row_widths[layer]) {
             (
                 LayerCacheState::Attention(cache),
@@ -3372,7 +3449,12 @@ pub(super) fn push_kv_named_blocks<'call>(
                     dense_attention_pad_scratch[layer].decoded.fill(0);
                     continue;
                 }
-                dense_attention_pad_scratch[layer].fill(cache, &shape, layer)?;
+                let scratch = &mut dense_attention_pad_scratch[layer];
+                if cache.prepare_host_planes(&shape)? {
+                    scratch.decoded.fill(0);
+                } else {
+                    scratch.fill(cache, &shape, layer)?;
+                }
             }
             (LayerCacheState::ShortConv(_), LayerPadRowWidths::ShortConv { .. }) => {}
             (LayerCacheState::Ssm(_), LayerPadRowWidths::Ssm { .. }) => {}
@@ -3416,7 +3498,7 @@ pub(super) fn push_kv_named_blocks<'call>(
                     k_pass,
                     v,
                 },
-                LayerCacheState::DenseAttention(_),
+                LayerCacheState::DenseAttention(cache),
                 LayerPadRowWidths::DenseAttention {
                     even_odd_row,
                     pass_row,
@@ -3439,10 +3521,15 @@ pub(super) fn push_kv_named_blocks<'call>(
                     pass_row: *pass_row,
                     v_row: *v_row,
                 };
-                named_blocks.extend(
-                    dense_attention_pad_scratch[layer]
-                        .named_blocks(k_first, k_second, k_pass, v, &shape),
-                );
+                let scratch = &dense_attention_pad_scratch[layer];
+                if let Some(planes) = cache.host_planes(&shape) {
+                    let names = [k_first, k_second, k_pass, v];
+                    named_blocks.extend(names.into_iter().zip(planes).map(|(name, values)| {
+                        (name.as_str(), QuantizedBlock::from(values))
+                    }));
+                } else {
+                    named_blocks.extend(scratch.named_blocks(k_first, k_second, k_pass, v, &shape));
+                }
             }
             (
                 LayerCacheNames::Ssm {

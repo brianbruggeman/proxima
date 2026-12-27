@@ -143,7 +143,7 @@ pub fn gguf_tensor_as_f32(
 /// (minimum default 32) -- but that says nothing about whether `file_bytes`'s
 /// own base pointer is aligned. A `Vec<u8>` from `std::fs::read` carries no
 /// pointer-alignment guarantee beyond `align_of::<u8>() == 1`; an `mmap`
-/// (page-aligned by the kernel) does. `aligned_f32_view` checks the
+/// (page-aligned by the kernel) does. `aligned_host_view` checks the
 /// *actual* runtime pointer, not the assumption, and this function returns
 /// [`InteropError::MisalignedFloat32Tensor`] rather than reinterpreting
 /// unaligned bytes -- non-`F32` callers fall back to [`gguf_tensor_as_f32`]'s
@@ -169,7 +169,7 @@ pub fn gguf_tensor_as_packed_block<'a>(
     let range = parsed.tensor_data_range(tensor, file_bytes.len() as u64)?;
     let bytes = &file_bytes[range.start as usize..range.end as usize];
     match tensor.ggml_type {
-        GgmlType::F32 => aligned_f32_view(bytes)
+        GgmlType::F32 => aligned_host_view(bytes)
             .map(proxima_tensor::cpu::QuantizedBlock::Float32)
             .ok_or_else(|| InteropError::MisalignedFloat32Tensor {
                 tensor: tensor.name.clone(),
@@ -248,17 +248,17 @@ fn fused_operand_codec(ggml_type: GgmlType) -> Option<Codec> {
 /// checked, so the `f32` slice covers exactly `bytes`'s bytes with none
 /// left over.
 #[cfg(feature = "std")]
-pub(crate) fn aligned_f32_view(bytes: &[u8]) -> Option<&[f32]> {
-    let float_size = core::mem::size_of::<f32>();
+pub(crate) fn aligned_host_view(bytes: &[u8]) -> Option<&[proxima_numeric::decode::HostElement]> {
+    let float_size = core::mem::size_of::<proxima_numeric::decode::HostElement>();
     if !bytes.len().is_multiple_of(float_size) {
         return None;
     }
-    if !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>()) {
+    if !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<proxima_numeric::decode::HostElement>()) {
         return None;
     }
     // SAFETY: see this function's doc.
     Some(unsafe {
-        core::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), bytes.len() / float_size)
+        core::slice::from_raw_parts(bytes.as_ptr().cast::<proxima_numeric::decode::HostElement>(), bytes.len() / float_size)
     })
 }
 
@@ -2269,7 +2269,7 @@ fn restack_error_as_interop_error(
 /// checkpoint's own `Q4_K`/`Q6_K` `_exps` tensors and a synthetic `Q4_K`
 /// 2-expert stack respectively).
 ///
-/// `F32` alone still needs no [`Codec`] check: [`aligned_f32_view`]
+/// `F32` alone still needs no [`Codec`] check: [`aligned_host_view`]
 /// already fails loudly ([`InteropError::MisalignedFloat32Tensor`]) rather
 /// than silently falling back, and [`QuantizedBlock::Float32`] is the one
 /// variant [`proxima_tensor::cpu`]'s evaluator binds as a plain `&[f32]`

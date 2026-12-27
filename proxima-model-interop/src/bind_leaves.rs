@@ -45,7 +45,7 @@ use proxima_tensor::cpu::QuantizedBlock;
 use proxima_tensor::op::{Extent, Op, Reduce, ScalarOp};
 
 use crate::bind::{
-    BoundWeights, aligned_f32_view, as_block, bind_dense_as, bind_gathered_as,
+    BoundWeights, aligned_host_view, as_block, bind_dense_as, bind_gathered_as,
     bind_matmul_weight_as, bind_matmul_weight_paired, bind_matmul_weight_transposed_f32,
     bind_matmul_weight_triple, bind_moe_expert_weights, bind_moe_stacked_experts, bind_native_f32,
     codec_from_ggml_type, metadata_str, metadata_u32_optional_or, reinterpret_f32,
@@ -862,7 +862,7 @@ fn push_borrowed_part<'file>(
     state: &mut BoundWeights<'file>,
 ) -> Result<(), InteropError> {
     if tensor.ggml_type == GgmlType::F32 {
-        match aligned_f32_view(slice) {
+        match aligned_host_view(slice) {
             Some(view) => state
                 .packed
                 .push((leaf.into(), QuantizedBlock::Float32(view))),

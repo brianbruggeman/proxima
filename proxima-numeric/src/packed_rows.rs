@@ -183,6 +183,13 @@ impl PackedRows {
         &self.bytes[..self.bytes.len() - self.padding]
     }
 
+    /// Physical storage initialized by the codec, including the zero tail
+    /// reserved by [`Self::padded_bytes`]. Use [`Self::as_bytes`] for live history.
+    #[must_use]
+    pub fn initialized_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Bytes the allocation reserves.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {

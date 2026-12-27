@@ -1375,7 +1375,7 @@ impl<'file> LoadedModel<'file> {
         new_start: usize,
         new_count: usize,
         cache_names: &'call [LayerCacheNames],
-        layer_caches: &'call [LayerCacheState],
+        layer_caches: &'call mut [LayerCacheState],
         layer_row_widths: &[LayerPadRowWidths],
         kv_bound_extent: usize,
         kv_pad_scratch: &'call mut [KvPadScratch],
@@ -4681,6 +4681,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     let sliding_len_scalar = sliding_cached_len_scalar(&layer_caches, cached_len);
                     #[cfg(feature = "instrument")]
                     let push_named_blocks_started = read_ticks();
+                    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                    let sliding_bound = sliding_ring_geometry(&layer_caches)
+                        .map_or(0, |ring| ring.bound_extent(kv_bound_extent));
                     let symbols = self.push_step_named_blocks(
                         &inputs,
                         &cached_len_scalar,
@@ -4689,7 +4692,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         cached_len,
                         new_count,
                         cache_names,
-                        &layer_caches,
+                        &mut layer_caches,
                         layer_row_widths,
                         kv_bound_extent,
                         &mut kv_pad_scratch,
@@ -5236,8 +5239,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
 
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     if let Some(device) = device_kv.as_mut() {
-                        let sliding_bound = sliding_ring_geometry(&layer_caches)
-                            .map_or(0, |ring| ring.bound_extent(kv_bound_extent));
                         device.ready_step(cached_len, new_count, sliding_bound)?;
                     }
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -8228,7 +8229,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // ids.len()` -- this is always a one-shot forward from an empty
         // cache over the WHOLE prompt (this method's own doc).
         let (cache_names, layer_row_widths) = self.layer_cache_layout();
-        let layer_caches = self.fresh_layer_caches(
+        let mut layer_caches = self.fresh_layer_caches(
             &KvFormats::of(&serving_config),
             cache_names,
             layer_row_widths,
@@ -8288,7 +8289,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             0,
             ids.len(),
             cache_names,
-            &layer_caches,
+            &mut layer_caches,
             layer_row_widths,
             kv_bound_extent,
             &mut kv_pad_scratch,
