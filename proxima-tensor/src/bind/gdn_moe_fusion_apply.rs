@@ -184,6 +184,11 @@ pub fn bind_with_fusion_and_leaf_formats(
     #[cfg(feature = "gated-delta-net-fusion")]
     #[cfg(not(feature = "std"))]
     let gated_delta_net_fusion_disabled = false;
+    // Feature unification can enable a rewrite for a different target.
+    // Keep the primitive recurrence when this target lacks the fused form.
+    #[cfg(feature = "gated-delta-net-fusion")]
+    let gated_delta_net_fusion_disabled =
+        gated_delta_net_fusion_disabled || !executes.forms.contains(Form::GatedDeltaNet);
     #[cfg(feature = "std")]
     let env_disabled = env::var_os("PROXIMA_DISABLE_MOE_TOPK_FUSION").is_some();
     #[cfg(not(feature = "std"))]

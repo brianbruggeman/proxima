@@ -398,3 +398,73 @@ fn packed_q1_0_ssm_out_matches_its_float32_decode_on_cpu_and_cuda() {
         "packed ssm_out vs its float32 decode: cpu relative={cpu_error}, cuda relative={cuda_error}"
     );
 }
+
+/// A binary can include other targets' fusion support while serving CUDA.
+/// Exercise the normal compiler and source renderer without opening a device.
+#[cfg(feature = "gated-delta-net-fusion")]
+#[test]
+fn cuda_lowers_recurrence_with_shared_fusion_enabled() {
+    use omega::bind_plan::{BindConfig, bind_and_lower};
+    use omega::cuda::{emit_cuda_for_program, executes, target::Target};
+    use proxima_tensor::bind::LeafFormats;
+
+    let grant = executes(&Target::CUDA);
+    let policy = NumericPolicy::llama_relaxed()
+        .with_nan_assumptions(true)
+        .with_signed_zero(true);
+    for positions in [1, 5] {
+        let graph = fixture(positions);
+        let roots = [graph.mixer_out, graph.taps.state_out];
+        let shapes = infer(&graph.program, &graph.symbols).unwrap();
+        let packed = graph
+            .leaves
+            .iter()
+            .find(|(name, _)| name == "ssm_out")
+            .unwrap()
+            .1;
+        let layout = proxima_numeric::block_layout::BlockLayout::group_affine(
+            6,
+            128,
+            scale::prefix(size_of::<u16>()),
+        )
+        .unwrap();
+        let codec = Codec::Block(layout);
+        // Source emission reads format metadata only. No device or weight allocation.
+        let blocks: Vec<_> = proxima_tensor::bind::iter_block_node_ids(&graph.program)
+            .map(|id| {
+                if id == packed {
+                    QuantizedBlock::Packed { codec, bytes: &[] }
+                } else {
+                    QuantizedBlock::from([].as_slice())
+                }
+            })
+            .collect();
+        let formats = LeafFormats::from_blocks(&graph.program, &blocks);
+        let plan = bind_and_lower(
+            &graph.program,
+            &shapes,
+            &roots,
+            &BindConfig::new(policy, true, &formats),
+            &grant,
+        )
+        .unwrap();
+        assert!(
+            plan.resolved
+                .iter()
+                .any(|op| op.operand_formats().any(|f| f == Some(codec)))
+        );
+        for op in &plan.resolved {
+            let kernel = emit_cuda_for_program(&graph.program, op, plan.policy, &grant).unwrap();
+            assert!(!kernel.source.is_empty());
+        }
+        assert!(
+            roots
+                .iter()
+                .all(|root| plan.resolved.iter().any(|op| op.node == *root))
+        );
+    }
+}
+
+#[cfg(feature = "gated-delta-net-fusion")]
+#[path = "fixture_format/scale.rs"]
+mod scale;
