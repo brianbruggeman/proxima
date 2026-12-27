@@ -6,6 +6,7 @@ use super::*;
 pub struct KeyPool {
     width: usize,
     budget: usize,
+    recent: bool,
 }
 
 impl KeyPool {
@@ -15,7 +16,26 @@ impl KeyPool {
             return None;
         }
         budget.checked_add(width - 1)?;
-        Some(Self { width, budget })
+        Some(Self { width, budget, recent: false })
+    }
+
+    /// Reserve whole pools covering a short recent window within the
+    /// existing budget. Opt in only when changing the learned mask is allowed.
+    #[must_use]
+    pub const fn with_recent_window(mut self) -> Self {
+        self.recent = true;
+        self
+    }
+
+    // Use the logical end, never tile length or speculative acceptance.
+    // Odd lengths protect two positions. Each additional power of two
+    // dividing the length extends protection by one, up to six positions.
+    fn recent_pools(self, visible: usize) -> usize {
+        const MIN: usize = 2;
+        const MAX: usize = 6;
+        if !self.recent { return 0; }
+        let positions = (MIN + visible.trailing_zeros() as usize).min(MAX);
+        positions.saturating_sub(visible % self.width).div_ceil(self.width).min(self.keep(visible))
     }
 
     /// Number of tokens represented by one complete key.
@@ -89,7 +109,7 @@ pub fn pooled_key_mask(
     scale: NodeId,
     keep: NodeId,
 ) -> Result<NodeId, TensorError> {
-    pooled_mask_at(program, keys, queries, scale, keep, Extent::Symbolic(0))
+    pooled_mask_at(program, keys, queries, scale, keep, Extent::Symbolic(0), 0)
 }
 
 fn pooled_mask_at(
@@ -99,6 +119,7 @@ fn pooled_mask_at(
     scale: NodeId,
     keep: NodeId,
     extent: Extent,
+    recent: usize,
 ) -> Result<NodeId, TensorError> {
     let products = elementwise_like(
         program,
@@ -135,6 +156,19 @@ fn pooled_mask_at(
         "ph->ph",
         "p->ph",
     )?;
+    // Prioritize the newest complete pools before ranking. Union after
+    // top-k would overflow the fixed address table and drop tail entries.
+    let scores = if recent > 0 && let Extent::Static(count) = extent {
+        let axis = op::append(program, Op::Iota {
+            dtype: primitives::produced_dtype_or_binary32(program, scores), extent,
+        });
+        let boundary = scalar_constant_like(program, (count as usize - recent) as op::ConstantLiteral, scores)?;
+        let older = elementwise_like(program, scores, ScalarOp::Greater, &[(boundary, "->p"), (axis, "p->p")])?;
+        let priority = scalar_constant_like(program, op::ConstantLiteral::INFINITY, scores)?;
+        elementwise_like(program, scores, ScalarOp::Select, &[(older, "p->p"), (scores, "p->p"), (priority, "->p")])?
+    } else {
+        scores
+    };
     primitives::top_fraction_mask_at(program, scores, keep, None, extent)
 }
 
@@ -608,7 +642,7 @@ impl KeyPool {
             builder: "KeyPool::decode_history",
             feature: "pool count exceeds the address range",
         })?;
-        let mask = pooled_mask_at(program, keys, queries, scale, keep, Extent::Static(blocks))?;
+        let mask = pooled_mask_at(program, keys, queries, scale, keep, Extent::Static(blocks), self.recent_pools(visible))?;
         if !visible.is_multiple_of(self.width) {
             // A partial tail is always visible. Its final row is the query.
             return Ok(AttentionHistory::Selected {
@@ -702,7 +736,7 @@ impl KeyPool {
                 keep
             } else {
                 let blocks = u32::try_from(span / self.width).map_err(|_| invalid())?;
-                pooled_mask_at(p, if closed { keys } else { prior }, query, scale, keep, Extent::Static(blocks))?
+                pooled_mask_at(p, if closed { keys } else { prior }, query, scale, keep, Extent::Static(blocks), self.recent_pools(past + index + 1))?
             };
             let row = self.row_map(p, span, mask)?;
             *column = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, row, "st->st", "t->st")?;
@@ -873,7 +907,7 @@ impl KeyPool {
                     visible = if blocks == end / self.width { keys }
                         else { slice_rows(p, keys, 0, blocks as u32)? };
                 }
-                let mask = pooled_mask_at(p, visible, query, scale, keep, Extent::Static(blocks as u32))?;
+                let mask = pooled_mask_at(p, visible, query, scale, keep, Extent::Static(blocks as u32), self.recent_pools(length))?;
                 let last = scalar_constant_like(p, (blocks - 1) as op::ConstantLiteral, keys)?;
                 let probe = elementwise_like(p, group, ScalarOp::Minimum, &[(group, "s->s"), (last, "->s")])?;
                 let mut base = map::projection(1, &[0]);

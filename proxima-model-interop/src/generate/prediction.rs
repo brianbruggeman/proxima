@@ -333,7 +333,7 @@ fn wide_copy_checks_the_last_slot_and_respects_the_budget() {
     };
     assert_eq!(proposal_limit(&settings), COPY_ROWS);
     settings.n_max -= 1;
-    assert_eq!(proposal_limit(&settings), 2);
+    assert_eq!(proposal_limit(&settings), ADAPTIVE_MAX);
     settings.n_max = COPY_ROWS as i32;
     settings.mtp_byte_suffix = 0;
     assert_eq!(proposal_limit(&settings), 2);
@@ -345,16 +345,70 @@ fn wide_copy_checks_the_last_slot_and_respects_the_budget() {
 /// common fallback shape alongside the configured full span.
 pub(super) const COPY_ROWS: usize = 8;
 
+// Probe longer unambiguous byte continuations only after the verifier
+// accepted the previous span. Pair-only and long-copy settings stay fixed.
+pub(super) const ADAPTIVE_MAX: usize = 6;
+const PAIR: usize = 2;
+
+pub(super) struct CopyWindow {
+    width: usize,
+    limit: usize,
+}
+
+impl CopyWindow {
+    pub(super) fn new(settings: &crate::SpeculativeConfig<'_>) -> Self {
+        let limit = proposal_limit(settings);
+        Self { width: if limit >= COPY_ROWS { limit } else { limit.min(PAIR) }, limit }
+    }
+
+    pub(super) fn span(&self, available: usize) -> usize {
+        if self.limit >= COPY_ROWS { self.width } else { self.width.min(available) }
+    }
+
+    pub(super) fn observe(&mut self, proposed: usize, accepted: usize) {
+        if !(PAIR..=ADAPTIVE_MAX).contains(&self.limit) || proposed < PAIR {
+            return;
+        }
+        if accepted < proposed {
+            self.width = self.width.saturating_sub(1).max(PAIR);
+        } else if proposed == self.width {
+            self.width = (self.width + 1).min(self.limit);
+        }
+    }
+}
+
+#[test]
+fn adaptive_copy_requires_verified_progress_and_respects_remaining_space() {
+    let mut config = crate::SpeculativeConfig {
+        mtp_pair: true, mtp_byte_suffix: 1, n_max: ADAPTIVE_MAX as i32,
+        ..crate::SpeculativeConfig::none()
+    };
+    let mut window = CopyWindow::new(&config);
+    for width in PAIR..=ADAPTIVE_MAX {
+        assert_eq!(window.span(ADAPTIVE_MAX), width);
+        assert_eq!(window.span(1), 1);
+        window.observe(width, width);
+    }
+    for width in (PAIR..=ADAPTIVE_MAX).rev() {
+        assert_eq!(window.span(ADAPTIVE_MAX), width);
+        window.observe(width, width - 1);
+    }
+    assert_eq!(window.span(ADAPTIVE_MAX), PAIR);
+    config.mtp_byte_suffix = 0;
+    assert_eq!(proposal_limit(&config), PAIR);
+}
+
 pub(super) fn proposal_limit(settings: &crate::SpeculativeConfig<'_>) -> usize {
     if !paired(settings) {
         return 1;
     }
-    if settings.n_max as usize >= COPY_ROWS
-        && (1..=MAX_DRAFT_BYTES / COPY_ROWS).contains(&settings.mtp_byte_suffix)
-    {
+    if !(1..=MAX_DRAFT_BYTES / COPY_ROWS).contains(&settings.mtp_byte_suffix) {
+        return PAIR;
+    }
+    if settings.n_max as usize >= COPY_ROWS {
         (settings.n_max as usize).min(DRAFT_WINDOWS / settings.mtp_byte_suffix)
     } else {
-        2
+        (settings.n_max as usize).min(ADAPTIVE_MAX)
     }
 }
 

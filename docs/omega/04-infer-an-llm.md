@@ -66,7 +66,7 @@ The settings that change a decode, and the field each one is:
 - Whether attention is fused. `flash_attention` (`:221`), default `false`: the naive multiply-then-reduce graph, which is the shape every parity test can read.
 - Which keys remain visible. `full_causal_attention` (`:226`, environment variable `PROXIMA_SERVING_FULL_CAUSAL_ATTENTION`) defaults to false. Enabling it retains all causal keys beyond a learned selection budget. Answers may differ from the checkpoint’s sparse attention. The trained window and memory checks still apply. A larger window can reduce the memory available for prompt reuse.
 - Set `PROXIMA_SERVING_INDEXED_ATTENTION=true` to use the checkpoint’s learned key selector during prefill, decode and speculative verification. The `indexed_attention` setting (`:231`) defaults to false. Explicit full causal attention takes precedence. Selection still stores the underlying KV history.
-- How much is offloaded. `gpu_layers` (`:244`), `gpu_memory_fit` (`:248`) and `gpu_memory_limit_bytes` (`:250`).
+- How much is offloaded. `gpu_layers` (`:248`), `gpu_memory_fit` (`:252`) and `gpu_memory_limit_bytes` (`:254`).
 - How a prompt is chunked. `batch_size` (`:235`) and `ubatch_size` (`:239`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
 - How a token is picked. `temperature` (`:266`), `top_k` (`:270`), `top_p` (`:274`), `min_p` (`:278`), `repeat_last_n` (`:282`), `repeat_penalty` (`:286`), the two OpenAI-style penalties (`:290`, `:294`) and `seed` (`:298`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3241-3250`), so greedy is `temperature = 0.0`.
 
@@ -77,3 +77,9 @@ The settings that change a decode, and the field each one is:
 - No conversion command in the CLI. The library can write GGUF (`proxima_gguf::write_complete`, `proxima-gguf/src/writer.rs:65`) and convert safetensors into it (`safetensors_to_gguf`, `proxima-model-interop/src/transform.rs:109`). The CLI exposes `model export-mlx` only (`tools/proxima-cli/src/main.rs:157`), so producing a GGUF from an HF checkpoint means writing Rust against the library.
 
 Next: [05: speech, whisper](./05-speech-whisper.md) teaches the pieces that exist for speech and names the ones that do not.
+
+### Recent attention and draft windows
+
+For a checkpoint with a learned index, set `PROXIMA_SERVING_INDEXED_ATTENTION=true` and `PROXIMA_SERVING_INDEXED_RECENT_WINDOW=true`. Leave full causal mode off. This experimental rule changes which keys win and can change generated text. It reserves whole pools covering the last two positions, including the current position. Each factor of two in the visible length extends the requested window by one, up to six positions. The incomplete tail already counts. The learned index fills the remaining budget. Full causal mode takes precedence.
+
+For paired MTP with a byte suffix, `PROXIMA_SPECULATIVE_N_MAX=6` starts at two candidate tokens. Each fully accepted byte span at the current width earns one more position. A rejection shortens the next attempt by one. A missing longer match falls back to a pair or the learned head. All proposals still require target verification. Use two for fixed pairs. The existing long-copy path starts at eight.

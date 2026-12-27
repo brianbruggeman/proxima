@@ -1055,9 +1055,23 @@ fn wide_index_lowering_retains_every_accepted_boundary() {
 
 #[test]
 fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
+    check_tile::<32>(false);
+}
+
+#[test]
+fn recent_window_preserves_budget_and_causality_across_verification_widths() {
+    check_tile::<3>(true);
+    check_tile::<4>(true);
+    check_tile::<5>(true);
+    check_tile::<6>(true);
+    check_tile::<7>(true);
+    check_tile::<32>(true);
+}
+
+fn check_tile<const ROWS: usize>(recent: bool) {
     use proxima_tensor::spec::{AttentionHistory, KeyPool, count_constant};
-    const ROWS: usize = 32;
     let pool = KeyPool::new(8, 4).unwrap();
+    let pool = if recent { pool.with_recent_window() } else { pool };
     for past in pool.dense_limit()..=pool.dense_limit() + pool.width() {
         let mut p = Vec::new();
         let one = Extent::Static(1);
@@ -1069,11 +1083,15 @@ fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
         let len = count_constant(&mut p, past as u32);
         let queries = core::array::from_fn::<_, ROWS, _>(|i| if i % 2 == 0 { up } else { down });
         let history = pool.verify_history(&mut p, past, len, keys, queries, scale).unwrap();
-        assert_eq!(p.iter().filter(|op| matches!(op,
-            Op::Reduce(r) if r.keep == proxima_tensor::Keep::Scan
-        )).count(), 1);
-        let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } = history else { panic!() };
-        let roots = [cached.rows, cached.padding.unwrap().0, exclude];
+        if ROWS > pool.width() {
+            assert_eq!(p.iter().filter(|op| matches!(op,
+                Op::Reduce(r) if r.keep == proxima_tensor::Keep::Scan
+            )).count(), 1);
+        }
+        let AttentionHistory::Selected { cached, exclude_current } = history else { panic!() };
+        let mut roots = vec![cached.rows];
+        roots.extend(cached.padding.map(|p| p.0));
+        roots.extend(exclude_current);
         let inputs: [(&str, &[HostElement]); 4] = [
             ("keys", &[-3., -2., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10.][..count]),
             ("up", &[1.]), ("down", &[-1.]), ("scale", &[1.]),
@@ -1083,21 +1101,30 @@ fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
         let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
         let gpu = omega::execute_plan_named(&plan, &named).unwrap();
         for result in [&cpu, &gpu] {
-            let [rows, pads, excluded] = roots.map(|id| result.get(id).unwrap().0);
+            let rows = result.get(cached.rows).unwrap().0;
+            let pads = cached.padding.map(|p| result.get(p.0).unwrap().0);
+            let excluded = exclude_current.map(|id| result.get(id).unwrap().0);
             for i in 0..ROWS {
                 let length = past + i + 1;
                 let blocks = length / pool.width();
                 let cells: Vec<_> = pool.cells(length, |b| {
-                    if i % 2 == 1 { b < 2 } else if blocks == 3 { b == 0 || b == 2 } else { b >= blocks - 2 }
+                    let protected = if recent {
+                        let window = match length % 16 {
+                            0 => 6, 8 => 5, 4 | 12 => 4, 2 | 6 | 10 | 14 => 3, _ => 2,
+                        };
+                        blocks - (length - window) / pool.width()
+                    } else { 0 };
+                    if b >= blocks - protected { true }
+                    else if i % 2 == 1 { b < 2 - protected } else if blocks == 3 { b == 0 || b == 2 } else { b >= blocks - 2 }
                 }).collect();
                 let slots = pool.keep(past) * pool.width() + past % pool.width();
                 for j in 0..slots {
                     let expected = cells.get(j).copied().filter(|&x| x < past);
-                    assert_eq!(pads[i * slots + j] != 0., expected.is_none(), "past {past} row {i} slot {j}");
+                    assert_eq!(pads.is_some_and(|p| p[i * slots + j] != 0.), expected.is_none(), "past {past} row {i} slot {j}");
                     assert_eq!(rows[i * slots + j] as usize, expected.unwrap_or(past - 1));
                 }
                 for j in 0..ROWS {
-                    assert_eq!(excluded[i * ROWS + j] != 0., j <= i && !cells.contains(&(past + j)));
+                    assert_eq!(excluded.is_some_and(|e| e[i * ROWS + j] != 0.), j <= i && !cells.contains(&(past + j)));
                 }
             }
         }

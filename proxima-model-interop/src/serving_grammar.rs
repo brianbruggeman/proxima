@@ -11,6 +11,8 @@ pub enum ReadSpec {
     FullCausal,
     /// Use the checkpoint's learned key selection when present.
     Operand,
+    /// Protect a variable recent window inside the learned pool budget.
+    IndexedRecent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

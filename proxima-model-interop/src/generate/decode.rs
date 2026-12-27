@@ -2515,7 +2515,7 @@ impl<'file> LoadedModel<'file> {
         config: &ServingConfig,
     ) -> Option<&crate::recurrent_routed_interval::RecurrentRoutedIntervalHparams> {
         self.recurrent_routed_interval_hparams.as_ref().filter(|h| {
-            config.attention.read == crate::ReadSpec::Operand && h.indexer.is_some()
+            matches!(config.attention.read, crate::ReadSpec::Operand | crate::ReadSpec::IndexedRecent) && h.indexer.is_some()
         })
     }
 
@@ -3661,6 +3661,7 @@ impl<'file> LoadedModel<'file> {
         // the one-position split loop.
         use super::pooled_cache::IndexBatch;
         let indexed = self.indexed_architecture(serving_config);
+        let recent = serving_config.attention.read == crate::ReadSpec::IndexedRecent;
         let chunk_width = match serving_config.prefill_chunk_positions {
             0 => prompt_token_count.max(1),
             width => width,
@@ -3769,6 +3770,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // the reuse contract.
         let mut speculative_draft: Vec<u32> = Vec::new();
         let history_limit = super::kv_ring::history_limit(serving_config);
+        let mut copy_window = prediction::CopyWindow::new(&serving_config.speculative);
         let position_plan = PositionPlan::new(
             self.architecture.head_dim,
             self.architecture.rope_freq_base,
@@ -4021,8 +4023,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             let pair = prediction::paired(settings)
                                 && step_draft_limit.min(history_limit) > 1;
                             let available = step_draft_limit.min(history_limit);
-                            let span = prediction::proposal_limit(settings);
-                            if span > prediction::COPY_ROWS && available >= span
+                            let span = copy_window.span(available);
+                            if span > 2 && span != prediction::COPY_ROWS && available >= span
                                 && prediction::long_copy(
                                     &mut session.index, &self.vocab, &token_history,
                                     settings.mtp_byte_suffix, span, &mut speculative_draft,
@@ -4097,7 +4099,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 };
                 indexed_verify = indexed.filter(|_| speculative_step).map(|h| {
                     IndexBatch::compile(h, cached_len, verify_width, self.effective_rope_scaling(serving_config),
-                        rope_freq_factors(&self.weights), true)
+                        rope_freq_factors(&self.weights), true, recent)
                 }).transpose()?;
                 let verification = if !speculative_step || indexed_verify.is_some() {
                     None
@@ -4233,7 +4235,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         if !index_plan.as_mut().is_some_and(|(batch, _)| {
                             batch.advance_dense(h, cached_len, new_count, scaling, factors)
                         }) {
-                            let batch = IndexBatch::compile(h, cached_len, new_count, scaling, factors, false)?;
+                            let batch = IndexBatch::compile(h, cached_len, new_count, scaling, factors, false, recent)?;
                             let hash = program_hash(&batch.graph().program);
                             index_plan = Some((batch, hash));
                         }
@@ -6727,6 +6729,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             "speculative_verify"
                         );
                         speculative_stats.record_verify_step(verified_draft.len(), accepted);
+                        copy_window.observe(byte_tail, accepted.saturating_sub(verified_draft.len() - byte_tail));
                         if byte_tail != 0 {
                             let learned = verified_draft.len() - byte_tail;
                             speculative_stats.mtp_bytes.drafted += byte_tail as u64;

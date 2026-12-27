@@ -745,7 +745,7 @@ impl AttentionConfig {
     pub(crate) fn selection_limit(self, bound: Option<usize>) -> Option<usize> {
         match self.read {
             ReadSpec::FullCausal => None,
-            ReadSpec::Dense | ReadSpec::Operand => bound,
+            ReadSpec::Dense | ReadSpec::Operand | ReadSpec::IndexedRecent => bound,
         }
     }
 }

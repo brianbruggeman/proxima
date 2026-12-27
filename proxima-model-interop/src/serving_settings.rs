@@ -229,6 +229,10 @@ pub struct ServingSettings {
     #[setting(default = false)]
     #[builder(default = false)]
     pub indexed_attention: bool,
+    /// Reserve recent positions within indexed attention. Changes the mask.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    pub indexed_recent_window: bool,
     /// `ServingConfig::batch_size`: `-b`.
     #[setting(default = 2048)]
     #[builder(default = DEFAULT_BATCH_SIZE)]
@@ -586,6 +590,8 @@ impl ServingSettings {
                 crate::AttentionConfig {
                     read: crate::ReadSpec::FullCausal,
                 }
+            } else if self.indexed_attention && self.indexed_recent_window {
+                crate::AttentionConfig { read: crate::ReadSpec::IndexedRecent }
             } else if self.indexed_attention {
                 crate::AttentionConfig { read: crate::ReadSpec::Operand }
             } else {
@@ -857,8 +863,11 @@ mod tests {
             || ServingSettings::from_env().expect("indexed settings"),
         );
         assert_eq!(settings.as_serving_config(&[]).attention.read, crate::ReadSpec::Operand);
+        let recent = ServingSettings::builder().indexed_attention(true).indexed_recent_window(true).build();
+        assert_eq!(recent.as_serving_config(&[]).attention.read, crate::ReadSpec::IndexedRecent);
         let both = ServingSettings::builder()
             .indexed_attention(true)
+            .indexed_recent_window(true)
             .full_causal_attention(true)
             .build();
         assert_eq!(both.as_serving_config(&[]).attention.read, crate::ReadSpec::FullCausal);

@@ -203,7 +203,7 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
         scaling: RopeScaling,
         factors: Option<&[HostElement]>,
     ) -> Result<Self, InteropError> {
-        Self::build(h, past, scaling, factors, false)
+        Self::build(h, past, scaling, factors, false, false)
     }
 
     fn build(
@@ -212,6 +212,7 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
         scaling: RopeScaling,
         factors: Option<&[HostElement]>,
         verify: bool,
+        recent: bool,
     ) -> Result<Self, InteropError> {
         let index = h.indexer.ok_or_else(mismatch)?;
 
@@ -228,6 +229,7 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
         let forward = h.indexed_with_ports(
             past,
             verify,
+            recent,
             NumericFormat::host_element().to_dtype().ok_or_else(mismatch)?,
             proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype(),
             |layer, nodes| ports.push((layer as usize, nodes)),
@@ -502,7 +504,7 @@ macro_rules! batch_widths {
         }
 
         impl IndexBatch {
-            pub(super) const MAX_DRAFT: usize = 3;
+            pub(super) const MAX_DRAFT: usize = super::prediction::ADAPTIVE_MAX;
             pub(super) fn compile(
                 h: &RecurrentRoutedIntervalHparams,
                 past: usize,
@@ -510,9 +512,10 @@ macro_rules! batch_widths {
                 scaling: RopeScaling,
                 factors: Option<&[HostElement]>,
                 verify: bool,
+                recent: bool,
             ) -> Result<Self, InteropError> {
                 match rows {
-                    $($width => Ok(Self::$variant(IndexedWindow::build(h, past, scaling, factors, verify)?)),)+
+                    $($width => Ok(Self::$variant(IndexedWindow::build(h, past, scaling, factors, verify, recent)?)),)+
                     _ => Err(mismatch()),
                 }
             }
@@ -619,7 +622,7 @@ macro_rules! batch_widths {
     };
 }
 
-batch_widths!(Single = 1, Pair = 2, Triple = 3, Quad = 4, Eight = 8, Sixteen = 16, ThirtyTwo = 32);
+batch_widths!(Single = 1, Pair = 2, Triple = 3, Quad = 4, Five = 5, Six = 6, Seven = 7, Eight = 8, Sixteen = 16, ThirtyTwo = 32);
 
 #[cfg(test)]
 mod tests {

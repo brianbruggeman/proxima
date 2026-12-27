@@ -267,13 +267,14 @@ impl RecurrentRoutedIntervalHparams {
         index_dtype: proxima_numeric::DType,
         stage: impl FnMut(u32, proxima_tensor::spec::IndexUpdates<ROWS>),
     ) -> Result<ForwardProgram, InteropError> {
-        self.indexed_with_ports(past, false, dtype, index_dtype, |_, _| {}, stage)
+        self.indexed_with_ports(past, false, false, dtype, index_dtype, |_, _| {}, stage)
     }
 
     pub(crate) fn indexed_with_ports<const ROWS: usize>(
         &self,
         past: usize,
         verify: bool,
+        recent: bool,
         dtype: proxima_numeric::DType,
         index_dtype: proxima_numeric::DType,
         mut ports: impl FnMut(u32, IndexPorts),
@@ -285,7 +286,7 @@ impl RecurrentRoutedIntervalHparams {
         let index = self.indexer.ok_or(InteropError::InvalidRecurrentConfig {
             reason: "indexed attention requires a checkpoint key pool",
         })?;
-        let pool = index.pool;
+        let pool = if recent { index.pool.with_recent_window() } else { index.pool };
         let invalid = || InteropError::InvalidRecurrentConfig {
             reason: "index projection or window exceeds the graph axis range",
         };
