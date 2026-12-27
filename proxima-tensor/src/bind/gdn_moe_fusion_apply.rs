@@ -873,13 +873,7 @@ pub(super) fn gated_delta_net_candidates(
         );
         candidates.push((fused, found.absorbed));
     }
-    // Removing the masked stack drops zero products and sums. Preserve
-    // NaN propagation and signed zero unless the caller permits both.
-    if policy.nan_assumptions && policy.signed_zero {
-        super::sequence_scan::combine(program, shapes, effective_outputs, candidates)
-    } else {
-        candidates
-    }
+    super::sequence_scan::combine(program, shapes, effective_outputs, candidates, policy)
 }
 
 pub(super) fn moe_binary_elementwise(

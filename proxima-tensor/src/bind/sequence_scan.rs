@@ -58,6 +58,7 @@ fn scan(
     root: NodeId,
     steps: &BTreeMap<NodeId, &Candidate>,
     uses: &[usize],
+    allow_masked_sum: bool,
 ) -> Option<Candidate> {
     let &[width, _, _, _] = shapes.of(root) else {
         return None;
@@ -72,14 +73,38 @@ fn scan(
     let mut last = None;
     for p in (0..width).rev() {
         inner.insert(stack);
-        let placed = if p == 0 {
-            stack
-        } else {
-            let (prev, placed) = binary(program, stack, ScalarOp::Add, 0..4, 0..4)?;
-            stack = prev;
-            placed
+        let (delta, mask) = match &program[stack.0 as usize] {
+            Op::Elementwise { body: ScalarOp::Select, operands, .. } => {
+                let [(mask, m), (delta, d), (previous, prev)] = operands.as_slice() else {
+                    return None;
+                };
+                if !projection(m, 0, 1) || !projection(d, 1, 4) {
+                    return None;
+                }
+                // Row zero is overwritten unconditionally at its only live index.
+                if p > 0 {
+                    if !projection(prev, 0, 4) {
+                        return None;
+                    }
+                    stack = *previous;
+                }
+                (*delta, *mask)
+            }
+            // Legacy graphs sum masked products. Dropping zero products and
+            // additions requires both numeric permissions, even in mixed chains.
+            _ if allow_masked_sum => {
+                let placed = if p == 0 {
+                    stack
+                } else {
+                    let (prev, placed) = binary(program, stack, ScalarOp::Add, 0..4, 0..4)?;
+                    stack = prev;
+                    placed
+                };
+                inner.insert(placed);
+                binary(program, placed, ScalarOp::Multiply, 1..4, 0..1)?
+            }
+            _ => return None,
         };
-        let (delta, mask) = binary(program, placed, ScalarOp::Multiply, 1..4, 0..1)?;
         let (axis, index) = binary(program, mask, ScalarOp::Equal, 0..1, 0..0)?;
         if !matches!(program[axis.0 as usize], Op::Iota { .. })
             || shapes.of(axis) != [width]
@@ -129,7 +154,7 @@ fn scan(
             last = Some(step)
         }
         next_state = Some(s.0);
-        inner.extend([placed, mask, delta]);
+        inner.extend([mask, delta]);
         inner.extend(absorbed.iter().copied());
     }
     let step = last?;
@@ -206,6 +231,7 @@ pub(super) fn combine(
     shapes: &Shapes,
     outputs: &[NodeId],
     mut candidates: Vec<Candidate>,
+    policy: NumericPolicy,
 ) -> Vec<Candidate> {
     if candidates.len() < 2 {
         return candidates;
@@ -222,6 +248,7 @@ pub(super) fn combine(
     {
         uses[dep.0 as usize] += 1;
     }
+    let allow_masked_sum = policy.nan_assumptions && policy.signed_zero;
     let mut scans = Vec::new();
     let mut covered = BTreeSet::new();
     for (i, op) in program.iter().enumerate().rev() {
@@ -229,14 +256,14 @@ pub(super) fn combine(
         if !matches!(
             op,
             Op::Elementwise {
-                body: ScalarOp::Add,
+                body: ScalarOp::Select | ScalarOp::Add,
                 ..
             }
         ) || covered.contains(&root)
         {
             continue;
         }
-        if let Some(c) = scan(program, shapes, root, &steps, &uses) {
+        if let Some(c) = scan(program, shapes, root, &steps, &uses, allow_masked_sum) {
             covered.extend(c.1.iter().copied());
             scans.push(c);
         }

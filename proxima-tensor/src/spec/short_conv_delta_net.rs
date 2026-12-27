@@ -2429,12 +2429,11 @@ pub(super) fn delta_net_recurrence_step(
     })
 }
 
-/// Writes one position's `[j,u,g]` step output into its own row of the
-/// stacked `[s,j,u,g]` sequence, everywhere else zero -- [`stack_selected_routes`]'s
-/// own Iota-`Equal`-mask-then-`Add` technique, applied to this function's own
-/// `s`/`jug` axes instead of `stack_selected_routes`'s `s`/`k`.
+/// Insert one row without doing arithmetic on unrelated positions. In particular,
+/// a nonfinite step must not contaminate earlier rows through a zero product.
 pub(super) fn delta_net_place_position(
     program: &mut Vec<Op>,
+    previous: Option<NodeId>,
     delta_out_at_position: NodeId,
     position_axis: NodeId,
     position: u32,
@@ -2453,13 +2452,16 @@ pub(super) fn delta_net_place_position(
         ScalarOp::Equal,
         &[(position_axis, "s->s"), (position_value, "->s")],
     )?;
+    // At position zero the index literal doubles as the initial fill.
+    let fallback = previous.map_or((position_value, "->sjug"), |rows| (rows, "sjug->sjug"));
     elementwise(
         program,
         DType::FLOAT32,
-        ScalarOp::Multiply,
+        ScalarOp::Select,
         &[
-            (delta_out_at_position, "jug->sjug"),
             (position_mask, "s->sjug"),
+            (delta_out_at_position, "jug->sjug"),
+            fallback,
         ],
     )
 }
@@ -3012,7 +3014,7 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
             0,
         )?;
         let mut delta_out_stacked =
-            delta_net_place_position(program, last_step.delta_out, position_axis, 0)?;
+            delta_net_place_position(program, None, last_step.delta_out, position_axis, 0)?;
         let mut per_position_state_out = alloc::vec![last_step.state_out];
 
         for position in 1..width {
@@ -3028,13 +3030,12 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
                 inv_sqrt_key_dim,
                 position,
             )?;
-            let placed =
-                delta_net_place_position(program, step.delta_out, position_axis, position)?;
-            delta_out_stacked = elementwise(
+            delta_out_stacked = delta_net_place_position(
                 program,
-                DType::FLOAT32,
-                ScalarOp::Add,
-                &[(delta_out_stacked, "sjug->sjug"), (placed, "sjug->sjug")],
+                Some(delta_out_stacked),
+                step.delta_out,
+                position_axis,
+                position,
             )?;
             per_position_state_out.push(step.state_out);
             last_step = step;

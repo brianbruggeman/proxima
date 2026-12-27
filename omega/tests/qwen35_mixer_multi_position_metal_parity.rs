@@ -304,7 +304,7 @@ fn assert_production_parity(positions: u32, include_wide: bool) {
         &symbols,
         &quantized_named,
         &production,
-        scan_policy(),
+        NumericPolicy::bit_exact(),
     )
     .expect("metal plan builds for the production output set");
     let metal_production = omega::execute_plan_named(&production_plan, &quantized_named)
@@ -398,7 +398,7 @@ async fn sequence_scan_preserves_verifier_checkpoints() {
     let mut outputs = production_outputs(&fixture);
     for strict in [NumericPolicy::bit_exact(), scan_policy().with_nan_assumptions(false), scan_policy().with_signed_zero(false)] {
         let plan = bind(&fixture.program, &shapes, &outputs, strict).unwrap();
-        assert!(!plan.iter().any(|op| matches!(op.kind, BoundOpKind::GatedDeltaNet { n_tokens, .. } if n_tokens > 1)));
+        assert!(plan.iter().any(|op| matches!(op.kind, BoundOpKind::GatedDeltaNet { n_tokens, .. } if n_tokens == u64::from(rows))));
     }
     for expect_scan in [true, false] {
         let plan = bind(&fixture.program, &shapes, &outputs, scan_policy()).unwrap();
@@ -413,6 +413,25 @@ async fn sequence_scan_preserves_verifier_checkpoints() {
             assert_eq!(spans, [1; 4]);
         }
     }
+}
+
+#[cfg(feature = "gated-delta-net-fusion")]
+#[proxima::test]
+async fn reversed_row_selection_cannot_become_a_scan() {
+    use proxima_tensor::bind::{BoundOpKind, bind};
+    let mut fixture = build_fixture(4);
+    let outputs = production_outputs(&fixture);
+    let last = fixture.taps.delta_out;
+    let placement = fixture.program.iter_mut().find_map(|op| match op {
+        Op::Elementwise { body: proxima_tensor::ScalarOp::Select, operands, .. }
+            if operands[1].0 == last => Some(operands),
+        _ => None,
+    }).expect("last row placement");
+    placement.swap(1, 2);
+    let shapes = proxima_tensor::shape::infer(&fixture.program, &[4]).unwrap();
+    let plan = bind(&fixture.program, &shapes, &outputs, scan_policy()).unwrap();
+    assert!(!plan.iter().any(|op| matches!(op.kind,
+        BoundOpKind::GatedDeltaNet { n_tokens, .. } if n_tokens > 1)));
 }
 
 fn scan_policy() -> NumericPolicy {
