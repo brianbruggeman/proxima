@@ -306,9 +306,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_block = block;
         op.cooperative_dispatch = cooperative_dispatch(op, executes);
         op.packed_row_header_hoist = packed_row_header_hoist(op, executes);
-        op.packed_row_body = op
-            .packed_row_block
-            .as_ref()
+        op.packed_row_body = op.packed_row_block.as_ref()
             .map(|block| packed_row_body(op, block, executes));
         op.packed_row_simdgroup_rows = op.packed_row_rows.map(|rows| k_split_rows.unwrap_or(rows));
         if let Some(split) = multi_run_split(op, executes) {
@@ -324,6 +322,8 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             let rows = rows.min(AFFINE_PAIR_FEATURES);
             op.packed_row_rows = Some(rows);
             op.packed_row_simdgroup_rows = Some(rows);
+        } else if let Some(rows) = routed_prefill_rows(op, executes) {
+            (op.packed_row_rows, op.packed_row_simdgroup_rows) = (Some(rows), Some(rows));
         }
         op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
@@ -2210,6 +2210,27 @@ pub(crate) fn affine_row_sweep(
         return Some(plan);
     }
     sweep(basic)
+}
+
+/// A gathered projection with one activation per route can amortize its
+/// lookup and activation reads across a second group of adjacent features.
+/// Require enough independent routes to fill two waves and a whole number
+/// of widened groups. Keep dense tiles and split reductions unchanged.
+fn routed_prefill_rows(op: &BoundOp, executes: &Executes) -> Option<u32> {
+    let &[positions, ranks, features] = shared_route_axes(op)? else { return None };
+    let routes = op.extents[positions as usize].checked_mul(op.extents[ranks as usize])?;
+    let wave = executes.wave_width?;
+    let rows = op.packed_row_simdgroup_rows?.checked_mul(2)?;
+    if op.packed_row_k_split.is_some()
+        || routes <= u64::from(wave) * 2
+        || !op.extents[features as usize].is_multiple_of(u64::from(rows))
+        || op.packed_row_body != Some(proxima_tensor::PackedRowBody::Planes)
+    {
+        return None;
+    }
+    let run = proxima_numeric::run_plan::AffineRun::derive(op.packed_row_block.as_ref()?.codec, |_| true)?;
+    // Bound live feature accumulators to one wave of codes per lane.
+    (rows.checked_mul(run.shifts.len() as u32)? <= wave).then_some(rows)
 }
 
 /// Distribute the shared activation sum over adjacent affine features only

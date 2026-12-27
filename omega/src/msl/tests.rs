@@ -1023,3 +1023,26 @@ fn shared_route_sweeps_cover_the_rectangle_once() {
         assert!(seen.into_iter().all(core::convert::identity));
     }
 }
+
+#[test]
+fn wide_routed_prefill_needs_independent_routes_and_complete_features() {
+    use proxima_numeric::block_layout::BlockLayout;
+    let facts = executes().with_contraction(proxima_tensor::ContractionLimits::new(u64::MAX, u64::MAX));
+    let policy = NumericPolicy::llama_relaxed();
+    let codec = crate::lowering::Codec::Block(BlockLayout::group_affine(6, 128, affine_scale::prefix(size_of::<u16>())).unwrap());
+    for (positions, ranks, features, widened) in [
+        (22, 8, 2048, true), (8, 8, 2048, false), (22, 3, 2048, false), (22, 8, 510, false),
+    ] {
+        let op = stacked_gathered_matmul_op(positions, ranks, 256, features, 512, true);
+        let weight = op.operands()[0].0;
+        let mut packed = crate::fixture_format::reading_packed(op, weight, codec);
+        lower(core::slice::from_mut(&mut packed), policy, &facts);
+        let expected = facts.packed_rows.map(|n| if widened { n * 2 } else { n });
+        assert_eq!(packed.packed_row_simdgroup_rows, expected, "{positions}x{ranks}x{features}");
+        assert_eq!(packed.packed_row_rows, expected);
+        assert_eq!(crate::lowering::shared_route_axes(&packed).is_some(), ranks == 8 && features == 2048);
+    }
+}
+
+#[path = "../../tests/fixture_format/scale.rs"]
+mod affine_scale;

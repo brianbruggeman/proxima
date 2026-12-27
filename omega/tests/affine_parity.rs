@@ -89,19 +89,21 @@ fn append_product(
 #[test]
 fn routed_affine_sweep_preserves_all_six_bit_positions() {
     for columns in [256, 512] {
-        check_routed_sweep(columns, 6, false);
-        check_routed_sweep(columns, 8, false);
+        check_routed_sweep(columns, 6, 0);
+        check_routed_sweep(columns, 8, 0);
     }
 }
 
 #[test]
 fn first_and_last_repeated_routes_preserve_distinct_activations() {
     for bits in [6, 8] {
-        check_routed_sweep(512, bits, true);
+        check_routed_sweep(512, bits, 1);
+        check_routed_sweep(256, bits, 6);
     }
 }
 
-fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
+fn check_routed_sweep(columns: usize, bits: usize, repeats: usize) {
+    let stacked = repeats != 0;
     use proxima_numeric::{NumericFormat, block_layout::BlockLayout};
     let scale = scale::prefix(size_of::<u16>());
     let layout = BlockLayout::group_affine(bits as u8, 128, scale).unwrap();
@@ -125,7 +127,7 @@ fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
         }
     }
     let routes: Vec<i32> = if stacked {
-        vec![1, 2, 3, 4, 3, 1, 0, 2, 2, 4, 1, 5]
+        [1, 2, 3, 4, 3, 1, 0, 2, 2, 4, 1, 5].repeat(repeats)
     } else {
         (0..bits).map(|i| ((i * 5 + 1) % bits) as i32).collect()
     };
@@ -148,8 +150,9 @@ fn check_routed_sweep(columns: usize, bits: usize, stacked: bool) {
         let [_, Op::Input { shape: x, .. }, Op::Input { shape: ids, .. },
             Op::Elementwise { operands, .. }, Op::Reduce(reduce)] = ops.as_mut_slice()
         else { unreachable!() };
-        *ids = vec![Extent::Static(3), Extent::Static(4)];
-        *x = vec![Extent::Static(3), Extent::Static(4), Extent::Static(columns as u32)];
+        let positions = Extent::Static((routes.len() / 4) as u32);
+        *ids = vec![positions, Extent::Static(4)];
+        *x = vec![positions, Extent::Static(4), Extent::Static(columns as u32)];
         let IndexMap::Computed { index_map, base, .. } = &mut operands[0].1 else { unreachable!() };
         *index_map = map::projection(4, &[0, 1]);
         *base = map::projection(4, &[2, 3]);
