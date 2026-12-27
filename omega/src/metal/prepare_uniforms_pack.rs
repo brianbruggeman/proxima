@@ -1630,7 +1630,7 @@ pub(super) fn pack_cached_attention_merge_uniforms_with_schedule(
     bound: &BoundOp,
     numeric_policy: NumericPolicy,
     schedule: crate::msl::AttentionRowSchedule,
-) -> Result<Vec<u8>, EmitError> {
+) -> Result<[u8; size_of::<[i64; 2]>()], EmitError> {
     let BoundOpKind::CachedAttention { head_dim, .. } = &bound.kind else {
         return Err(EmitError::RenderKindMismatch {
             node: bound.node,
@@ -1648,9 +1648,10 @@ pub(super) fn pack_cached_attention_merge_uniforms_with_schedule(
         crate::msl::cached_attention_live_splits_with_schedule(bound, numeric_policy, schedule)
             .ok_or(EmitError::AttentionSplitsNotLowered { node: bound.node })?;
     let splits = i64::try_from(live_splits).unwrap_or(1);
-    let mut bytes = Vec::with_capacity(16);
-    push_i64(&mut bytes, total);
-    push_i64(&mut bytes, splits);
+    let mut bytes = [0; size_of::<[i64; 2]>()];
+    let (rows, partitions) = bytes.split_at_mut(size_of::<i64>());
+    rows.copy_from_slice(&total.to_ne_bytes());
+    partitions.copy_from_slice(&splits.to_ne_bytes());
     Ok(bytes)
 }
 

@@ -3992,6 +3992,7 @@ pub(super) fn encode_op(
     // byte-identical to this function's behavior before `resolved` existed.
     #[cfg(feature = "instrument")]
     let emit_started = read_ticks();
+    let owned_pipeline;
     let owned_bindings: Vec<Binding>;
     let owned_merge: Option<ResolvedMergeStep>;
     let owned_prepass: Option<ResolvedPrepass>;
@@ -3999,7 +4000,7 @@ pub(super) fn encode_op(
         resolved.filter(|_| expert_buffers.is_none())
     {
         (
-            step.pipeline.clone(),
+            &step.pipeline,
             step.bindings.as_slice(),
             step.grid,
             step.merge.as_ref(),
@@ -4061,7 +4062,7 @@ pub(super) fn encode_op(
                 kernel
             }
         };
-        let pipeline = pipeline_for_kernel(device, &kernel, &cache_key, math_mode)?;
+        owned_pipeline = pipeline_for_kernel(device, &kernel, &cache_key, math_mode)?;
         // the cache key omits the grid, so a hit's kernel carries the row count of the call that rendered it
         let expert_grid = crate::msl::expert_source_grid(
             bound,
@@ -4079,7 +4080,7 @@ pub(super) fn encode_op(
         }
         owned_prepass = None;
         (
-            pipeline,
+            &owned_pipeline,
             owned_bindings.as_slice(),
             expert_grid,
             None,
@@ -4116,7 +4117,7 @@ pub(super) fn encode_op(
         }
         #[cfg(feature = "instrument")]
         let pipeline_started = read_ticks();
-        let pipeline = pipeline_for(
+        owned_pipeline = pipeline_for(
             device,
             bound,
             &cache_key,
@@ -4161,7 +4162,7 @@ pub(super) fn encode_op(
             resolve_route_prepass(device, bound, numeric_policy, &cache_key, math_mode, knobs)?;
         owned_bindings = bindings;
         (
-            pipeline,
+            &owned_pipeline,
             owned_bindings.as_slice(),
             grid,
             owned_merge.as_ref(),
@@ -4230,12 +4231,15 @@ pub(super) fn encode_op(
         Some(buffer) => Some((buffer, 0)),
         None => scratch,
     };
-    let uniforms = match plan_uniform {
-        Some(buffer) => buffer.clone(),
-        None => upload_uniforms(
+    let owned_uniforms;
+    let uniforms = if let Some(buffer) = plan_uniform {
+        buffer
+    } else {
+        owned_uniforms = upload_uniforms(
             device,
             &pack_uniforms_with_schedule(bound, numeric_policy, knobs, attention_row_schedule)?,
-        )?,
+        )?;
+        &owned_uniforms
     };
     let gathers = gather_count(bound);
     let fault = (gathers > 0)
@@ -4256,14 +4260,14 @@ pub(super) fn encode_op(
     // calls themselves take.
     #[cfg(feature = "instrument")]
     let encode_dispatch_started = read_ticks();
-    encoder.setComputePipelineState(&pipeline);
+    encoder.setComputePipelineState(pipeline);
     if let Err(err) = bind_buffers(
         encoder,
         bindings,
         device_buffers,
         (&output, output_offset),
         scratch,
-        &uniforms,
+        uniforms,
         fault.as_ref(),
         expert_source_node,
         expert_buffers.map(|buffers| (&buffers.payloads, buffers.payload_offset)),
@@ -4454,7 +4458,7 @@ pub(super) fn encode_op(
                             output_pointer,
                             hazard.as_deref_mut(),
                         )?;
-                        encoder.setComputePipelineState(&pipeline);
+                        encoder.setComputePipelineState(pipeline);
                         Ok::<_, MetalError>((compaction, bound.node))
                     })?;
                     (compaction, owner, reused)
@@ -4468,7 +4472,7 @@ pub(super) fn encode_op(
                         output_pointer,
                         hazard.as_deref_mut(),
                     )?;
-                    encoder.setComputePipelineState(&pipeline);
+                    encoder.setComputePipelineState(pipeline);
                     (compaction, bound.node, false)
                 }
             };
@@ -4500,14 +4504,14 @@ pub(super) fn encode_op(
     #[cfg(feature = "instrument")]
     let capture_copy = capture_dispatch(
         bound,
-        &pipeline,
+        pipeline,
         grid,
         bindings,
         device_buffers,
         (&output, output_offset),
         scratch,
         capture_chunk_index,
-        &uniforms,
+        uniforms,
         prepass
             .zip(compaction.as_ref())
             .map(|(prepass, (buffer, shared_from))| (prepass, buffer, *shared_from)),
@@ -4519,9 +4523,9 @@ pub(super) fn encode_op(
             prepass.and_then(|resolved_prepass| resolved_prepass.indirect_offset),
         ) {
             (Some((buffer, _)), Some(offset)) => {
-                dispatch_indirect(encoder, &pipeline, grid, buffer, offset, bound.kind.name())?;
+                dispatch_indirect(encoder, pipeline, grid, buffer, offset, bound.kind.name())?;
             }
-            _ => dispatch(encoder, &pipeline, grid, bound.kind.name())?,
+            _ => dispatch(encoder, pipeline, grid, bound.kind.name())?,
         }
     }
     #[cfg(feature = "instrument")]

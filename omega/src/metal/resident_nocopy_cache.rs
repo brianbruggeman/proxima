@@ -1536,11 +1536,9 @@ pub(super) fn upload_uniforms(
 
     if let Some(existing) = UNIFORM_BUFFERS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let hit = cache.get(bytes).map(|(buffer, _)| buffer.clone());
-        if let Some(buffer) = &hit {
-            cache.insert(bytes.to_vec(), (buffer.clone(), next_tick));
-        }
-        hit
+        let (buffer, last_used) = cache.get_mut(bytes)?;
+        *last_used = next_tick;
+        Some(buffer.clone())
     }) {
         counter!(UNIFORM_BUFFER_REUSES, 1);
         return Ok(existing);
