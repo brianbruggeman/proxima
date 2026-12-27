@@ -15,7 +15,31 @@ pub struct PackedBytes(Storage);
 
 enum Storage {
     Owned { storage: Vec<u8>, start: usize },
-    Mapped(memmap2::Mmap),
+    Mapped(std::sync::Arc<memmap2::Mmap>),
+}
+
+// Concurrent bindings of the same immutable inode must expose the same
+// address to no-copy drivers. Only synchronize publication after validation.
+// The table holds no pages alive, and replacement creates a distinct inode.
+#[cfg(unix)]
+fn share_mapping(file: &File, key: u128, mapping: memmap2::Mmap) -> std::sync::Arc<memmap2::Mmap> {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, Weak};
+    type LiveMaps = BTreeMap<(u64, u64, u128), Weak<memmap2::Mmap>>;
+    static LIVE: Mutex<LiveMaps> = Mutex::new(BTreeMap::new());
+    let Ok(id) = FileIdentity::of(file) else { return Arc::new(mapping) };
+    let mut live = LIVE.lock().unwrap_or_else(|error| error.into_inner());
+    let identity = (id.device, id.inode, key);
+    if let Some(existing) = live.get(&identity).and_then(Weak::upgrade) {
+        return existing;
+    }
+    // Sweep at capacity growth boundaries, never on the decode path.
+    if live.len().is_power_of_two() {
+        live.retain(|_, weak| weak.strong_count() != 0);
+    }
+    let shared = Arc::new(mapping);
+    live.insert(identity, Arc::downgrade(&shared));
+    shared
 }
 
 impl From<Vec<u8>> for PackedBytes {
@@ -242,6 +266,10 @@ impl<'a> PackedStore<'a> {
             return None;
         }
         let _ = file.set_modified(SystemTime::now());
+        #[cfg(unix)]
+        let mapping = share_mapping(&file, key, mapping);
+        #[cfg(not(unix))]
+        let mapping = std::sync::Arc::new(mapping);
         Some(PackedBytes(Storage::Mapped(mapping)))
     }
 
@@ -304,6 +332,30 @@ impl Pipe for PackedStore<'_> {
 mod tests {
     use super::*;
     use proxima_primitives::driver::block_on;
+
+    #[cfg(unix)]
+    #[test]
+    fn live_packed_mappings_share_pages_until_atomic_replacement() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("entry");
+        let next = dir.path().join("next");
+        let key = 42;
+        let write = |path: &Path, data: &[u8]| {
+            fs::write(path, [data, &PackedStore::checksum(key, data)].concat())
+        };
+        write(&path, b"first")?;
+        let read = || PackedStore::read_path(path.clone(), key, 5).expect("valid entry");
+        let first = read();
+        let other = read();
+        assert_eq!(first.as_ptr(), other.as_ptr());
+        assert!(PackedStore::read_path(path.clone(), key + 1, 5).is_none());
+        write(&next, b"later")?;
+        fs::rename(next, &path)?;
+        let replaced = read();
+        assert_eq!(&*first, b"first");
+        assert_eq!(&*replaced, b"later");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
