@@ -1560,11 +1560,36 @@ fn write_contraction_tile(op: &mut BoundOp, policy: NumericPolicy, grant: &Execu
         .or_else(|| contraction_tile_for(op, policy, grant, ContractionForm::Grouped, stage));
 }
 
-/// Fold only live activation rows up to the target's limit. This counts
-/// accumulator rows, independently of the execution group's lane count.
+/// Keep the minimum number of weight reads, then minimize the accumulator
+/// width for that many groups. For nine rows at a limit of eight, two
+/// groups of five need only one padded slot. Each dot keeps its fold order.
 pub(crate) fn activation_rows_for(token_total: u64, limit: u32) -> u32 {
-    let rows = token_total.max(1).min(u64::from(limit));
-    u32::try_from(rows).unwrap_or(limit)
+    let rows = token_total.max(1);
+    if limit == 0 {
+        return 0;
+    }
+    if rows <= u64::from(limit) {
+        return u32::try_from(rows).unwrap_or(limit);
+    }
+    let groups = rows.div_ceil(u64::from(limit));
+    u32::try_from(rows.div_ceil(groups)).unwrap_or(limit)
+}
+
+#[test]
+fn packed_folds_minimize_padding_without_extra_weight_reads() {
+    assert_eq!(activation_rows_for(9, 8), 5);
+    assert_eq!(activation_rows_for(17, 8), 6);
+    assert_eq!(activation_rows_for(0, 8), 1);
+    assert_eq!(activation_rows_for(7, 0), 0);
+    for cap in 1..=32 {
+        for rows in (1..=1024_u64).chain([u64::MAX]) {
+            let width = u64::from(activation_rows_for(rows, cap));
+            let groups = rows.div_ceil(u64::from(cap));
+            assert!(width <= u64::from(cap));
+            assert_eq!(rows.div_ceil(width), groups);
+            assert!(width == 1 || rows.div_ceil(width - 1) > groups);
+        }
+    }
 }
 
 /// The rows per fold for every two-operand `Reduce` with exactly one packed operand. A backend's

@@ -5,7 +5,7 @@
 //! weight once per row -- see that function's own doc for the mechanism.
 //! This gate proves the fold is numerically transparent: for every codec
 //! [`packed_row_block`] admits (Q4_K/Q5_K/Q6_K) and `s` in
-//! `{1, 2, 4, 8, 9}` (9 crosses the default `group=8` tile boundary, forcing
+//! `{1, 2, 4, 8, 9, 17}` (9 crosses the default `group=8` tile boundary, forcing
 //! two token-groups per feature group), the emitted kernel's output matches
 //! an INDEPENDENT dequantize+dot reference -- not just CPU against Metal,
 //! the same discipline `attn_multi_axis_tiled_gemm_parity.rs` already
@@ -238,7 +238,14 @@ fn run_with_policy(codec: Codec, tokens: usize, policy: NumericPolicy) {
             assert_eq!(block.token_axes.is_empty(), (tokens as u64) < crossover && tokens > 1);
         }
     }
+    if !cfg!(feature = "metal-tiled-gemm") && tokens > 1 {
+        let limit = target.activation_rows_per_fold.expect("target fold width") as usize;
+        let groups = tokens.div_ceil(limit);
+        let width = tokens.div_ceil(groups);
+        assert_eq!(resolved.activation_rows_per_fold, Some(width as u32));
+    }
     let kernel = omega::emit(resolved, policy)
+
         .expect("the synthetic program emits");
     // `metal-tiled-gemm` (`crate::sized::TILED_GEMM_MIN_TOKENS`, default 8)
     // is checked FIRST in `push_cooperative_reduce_body`'s own arm order and
@@ -373,6 +380,10 @@ parity_case!(
     Codec::Q6K,
     9
 );
+
+parity_case!(q4k_three_balanced_groups, Codec::Q4K, 17);
+parity_case!(q5k_three_balanced_groups, Codec::Q5K, 17);
+parity_case!(q6k_three_balanced_groups, Codec::Q6K, 17);
 
 /// Determinism: 20 back-to-back runs of the same `(codec, s)` case must
 /// produce byte-identical output -- the fold introduces no new
