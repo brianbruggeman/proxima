@@ -9607,3 +9607,47 @@ fn streamed_materialization_keeps_split_children_before_their_readers() {
         assert_eq!(results[output.0 as usize].as_deref(), Some([count as proxima_numeric::decode::HostElement].as_slice()));
     }
 }
+
+#[test]
+fn reduce_fusion_honors_the_binding_budget() {
+    let dtype = proxima_numeric::NumericFormat::host_element().to_dtype().expect("host word");
+    for count in [3, METAL_MAX_BUFFER_BINDINGS] {
+        let mut program = Vec::new();
+        let mut inputs = Vec::new();
+        let mut root = None;
+        for _ in 0..count {
+            let leaf = append(&mut program, Op::Input {
+                dtype,
+                shape: alloc::vec![Extent::Static(1)],
+                name: None,
+            });
+            inputs.push((leaf, alloc::vec![1.0]));
+            let identity = || IndexMap::Affine(map::projection(1, &[0]));
+            root = Some(match root {
+                None => leaf,
+                Some(previous) => append(&mut program, Op::Elementwise {
+                    dtype,
+                    body: ScalarOp::Add,
+                    operands: alloc::vec![(leaf, identity()), (previous, identity())],
+                    name: None,
+                }),
+            });
+        }
+        let output = append(&mut program, Op::Reduce(Reduce {
+            dtype,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: root.expect("nonempty sum"),
+            in_map: IndexMap::Affine(map::projection(1, &[0])),
+            out_map: IndexMap::Affine(map::projection(1, &[])),
+            keep: Keep::Reduce,
+            name: None,
+        }));
+        let shapes = shape::infer(&program, &[]).expect("sum shapes");
+        let ops = bind_plain_with_fusion(&program, &shapes, &[output], NumericPolicy::bit_exact(), true)
+            .expect("binding must split oversized expressions");
+        assert_eq!(ops.len() > 1, count == METAL_MAX_BUFFER_BINDINGS);
+        let results = run_resolved(program.len(), &ops, inputs);
+        assert_eq!(results[output.0 as usize].as_deref(), Some([count as proxima_numeric::decode::HostElement].as_slice()));
+    }
+}

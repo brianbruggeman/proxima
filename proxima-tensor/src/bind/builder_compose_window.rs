@@ -447,6 +447,9 @@ impl BoundOpBuilder {
                         shapes,
                         emitted,
                     )?;
+                    // Folding consumes the pending tree directly, bypassing
+                    // materialize_if_held. Split oversized children first.
+                    self.fit_pending_operands(reduce.operand, shapes, emitted)?;
                     compose_fused_operands(
                         shapes,
                         &self.held,
@@ -546,7 +549,7 @@ impl BoundOpBuilder {
         Ok(())
     }
 
-    fn materialize_if_held(
+    fn fit_pending_operands(
         &self,
         node: NodeId,
         shapes: &Shapes,
@@ -591,6 +594,16 @@ impl BoundOpBuilder {
             self.materialize_if_held(candidate, shapes, emitted)?;
         }
 
+        Ok(())
+    }
+
+    fn materialize_if_held(
+        &self,
+        node: NodeId,
+        shapes: &Shapes,
+        emitted: &mut ReadyBatch,
+    ) -> Result<(), TensorError> {
+        self.fit_pending_operands(node, shapes, emitted)?;
         // see `finish`'s comment: the borrow must end before this `if let`
         // body runs, since `build_elementwise_op` borrows `self.held` too.
         let removed = self.held.borrow_mut().remove(&node);

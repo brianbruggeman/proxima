@@ -1056,7 +1056,7 @@ fn wide_index_lowering_retains_every_accepted_boundary() {
 #[test]
 fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
     use proxima_tensor::spec::{AttentionHistory, KeyPool, count_constant};
-    const ROWS: usize = 9;
+    const ROWS: usize = 32;
     let pool = KeyPool::new(8, 4).unwrap();
     for past in pool.dense_limit()..=pool.dense_limit() + pool.width() {
         let mut p = Vec::new();
@@ -1075,7 +1075,7 @@ fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
         let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } = history else { panic!() };
         let roots = [cached.rows, cached.padding.unwrap().0, exclude];
         let inputs: [(&str, &[HostElement]); 4] = [
-            ("keys", &[-3., -2., 1., 2., 3., 4.][..count]),
+            ("keys", &[-3., -2., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10.][..count]),
             ("up", &[1.]), ("down", &[-1.]), ("scale", &[1.]),
         ];
         let named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data)));
@@ -1101,5 +1101,28 @@ fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn indexed_prefill_tiles_fit_device_bindings() {
+    use proxima_tensor::spec::KeyPool;
+    const ROWS: usize = 32;
+    let pool = KeyPool::new(2048, 4).unwrap();
+    for prefix in [2048, 2080, 2051] {
+        let blocks = (prefix + ROWS) / pool.width();
+        let (program, symbols, roots, source) = support::partial_rotary_with_history::<64, 32>(
+            ROWS as u64, prefix as u64, prefix as u64, 2, |p, len| {
+                let one = Extent::Static(1);
+                let keys = input_leaf(p, SCORE_TYPE, vec![Extent::Static(blocks as u32), one], "index_keys");
+                let query = input_leaf(p, SCORE_TYPE, vec![one, one], "index_query");
+                let scale = input_leaf(p, SCORE_TYPE, vec![], "index_scale");
+                pool.verify_history(p, prefix, len, keys, [query; ROWS], scale).unwrap()
+            },
+        );
+        let named = support::as_named_blocks(&source);
+        let plan = omega::plan_named(&program, &symbols, &named, &roots, support::production_numeric_policy()).unwrap();
+        eprintln!("prefix {prefix}");
+        omega::execute_plan_named(&plan, &named).unwrap();
     }
 }
