@@ -4550,13 +4550,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &[new_count as u64, probe_extent, probe_extent],
                         || kv_padding_probe_roots(active_logits_root, active_layer_roots),
                     );
-                    // Repeated dense tiles share a single program. Binding a
+                    // Repeated tiles can share a single program. Binding a
                     // zero-length prefix on the first tile would change its
-                    // layout on the very next call. A single unroll or an
-                    // indexed window can bind the exact empty prefix.
+                    // layout on the very next call. Only an unroll with no
+                    // repeated width can bind the exact empty prefix.
                     let empty_unrolled = cached_len == 0 && new_count > 1
-                        && (indexed_graph.is_some()
-                            || (one_evaluation_prefill && !repeats_prefill_width(next_ids.len(), new_count)));
+                        && (indexed_graph.is_some() || one_evaluation_prefill)
+                        && !repeats_prefill_width(next_ids.len(), new_count);
                     let kv_bound_extent = cached_kv_extent(
                         !empty_unrolled && runtime.pads_cached_kv(active_program_hash, new_count),
                         cached_len,

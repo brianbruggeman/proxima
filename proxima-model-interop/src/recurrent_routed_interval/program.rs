@@ -313,21 +313,21 @@ impl RecurrentRoutedIntervalHparams {
                     let mut leaf = |name, shape, format| input_leaf(p, format, shape, name);
                     (
                         dimension,
-                        leaf("kv_cache.index.epsilon", vec![], dtype),
-                        leaf("kv_cache.index.scale", vec![], dtype),
+                        leaf("attention_index.epsilon", vec![], dtype),
+                        leaf("attention_index.scale", vec![], dtype),
                         if ROWS >= pool.width() - past % pool.width()
                             || selects
                         {
-                            Some(leaf("kv_cache.index.partner", vec![d], index_dtype))
+                            Some(leaf("attention_index.partner", vec![d], index_dtype))
                         } else {
                             // Only a partial sum is staged. No rotary gather
                             // reads an integer input on this segment.
                             None
                         },
-                        leaf("kv_cache.index.key_cos", vec![one, d], dtype),
-                        leaf("kv_cache.index.key_sin", vec![one, d], dtype),
-                        leaf("kv_cache.index.query_cos", vec![Static(width * heads), d], dtype),
-                        leaf("kv_cache.index.query_sin", vec![Static(width * heads), d], dtype),
+                        leaf("attention_index.key_cos", vec![one, d], dtype),
+                        leaf("attention_index.key_sin", vec![one, d], dtype),
+                        leaf("attention_index.query_cos", vec![Static(width * heads), d], dtype),
+                        leaf("attention_index.query_sin", vec![Static(width * heads), d], dtype),
                     )
                 });
             let [k, k_norm, q, q_norm] = self.index_leaves(p, layer, dtype, heads, channels);
@@ -341,7 +341,7 @@ impl RecurrentRoutedIntervalHparams {
                 projection.cosine = slice_rows(p, cos, offset, heads)?;
                 projection.signed_sine = slice_rows(p, sin, offset, heads)?;
             }
-            let mut cache = |name, rows| input_leaf(p, dtype, vec![Static(rows), d], &format!("kv_cache.{layer}.index.{name}"));
+            let mut cache = |name, rows| input_leaf(p, dtype, vec![Static(rows), d], &format!("attention_index.{layer}.{name}"));
             // In the dense region the trunk stages new keys but never
             // consumes completed history. Do not specialize its plan on
             // an unused input whose extent changes at every pool boundary.
