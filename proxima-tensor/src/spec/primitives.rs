@@ -1638,7 +1638,7 @@ pub fn top_fraction_mask(
 }
 
 // The score axis need not be the query axis, e.g. pooled cache selection.
-pub(super) fn top_fraction_mask_at(
+pub(crate) fn top_fraction_mask_at(
     program: &mut Vec<Op>,
     scores: NodeId,
     keep_count: NodeId,

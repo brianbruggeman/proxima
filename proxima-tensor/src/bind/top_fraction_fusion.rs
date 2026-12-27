@@ -21,7 +21,7 @@ fn rebuilt_expression(
     };
     let Op::Iota {
         dtype,
-        extent: crate::Extent::Symbolic(0),
+        extent,
     } = program.get(first)?
     else {
         return None;
@@ -39,41 +39,34 @@ fn rebuilt_expression(
     };
     let keep_count = select.first()?.0;
     let scores = compare.first()?.0;
-    let mut reference = alloc::vec![
-        Op::Constant {
-            dtype: DType::FLOAT32,
-            shape: Vec::new(),
-            value: 0.0,
-        };
-        first
-    ];
-    crate::spec::top_fraction_mask(&mut reference, scores, keep_count, keep_rows).ok()?;
-    (reference.get(first..)? == program.get(first..=root)?).then_some((first, scores, keep_count))
-}
-
-fn expression_leaks(
-    program: &[Op],
-    inside: core::ops::RangeInclusive<usize>,
-    absorbed: &BTreeSet<NodeId>,
-) -> bool {
-    program.iter().enumerate().any(|(position, operation)| {
-        !inside.contains(&position)
-            && operation
-                .dependencies()
-                .iter()
-                .any(|dependency| absorbed.contains(dependency))
-    })
-}
-
-fn operand_layout(resolved: &[BoundOp], wanted: NodeId) -> Option<Layout> {
-    resolved
-        .iter()
-        .flat_map(BoundOp::all_read_sources)
-        .find(|(node, _, _, _)| *node == wanted)
-        .filter(|(_, layout, lookup, _)| {
-            lookup.is_none() && layout.strides.iter().all(|stride| *stride >= 0)
-        })
-        .map(|(_, layout, _, _)| layout.clone())
+    if [Some(scores), Some(keep_count), keep_rows]
+        .into_iter().flatten().any(|id| id.0 as usize >= first)
+    {
+        return None;
+    }
+    // Compare a local expression. Padding a reference to the current graph
+    // offset makes each successive query cost more than the last.
+    let mut reference = Vec::new();
+    let mut translation = BTreeMap::new();
+    let mut input = |source| {
+        let local = NodeId(reference.len() as u32);
+        translation.insert(local, source);
+        reference.push(Op::Constant { dtype: *dtype, shape: Vec::new(), value: 0.0 });
+        local
+    };
+    let score = input(scores);
+    let count = input(keep_count);
+    let keep = keep_rows.map(input);
+    let offset = reference.len();
+    crate::spec::top_fraction_mask_at(&mut reference, score, count, keep, *extent).ok()?;
+    for (i, op) in reference[offset..].iter().enumerate() {
+        let actual = NodeId((first + i) as u32);
+        if crate::partition::remap(op, &translation, actual).ok()? != program[first + i] {
+            return None;
+        }
+        translation.insert(NodeId((offset + i) as u32), actual);
+    }
+    Some((first, scores, keep_count))
 }
 
 /// Every `spec::top_fraction_mask` expression in `program` whose score row count is at least
@@ -89,6 +82,8 @@ pub fn top_fraction_candidates(
     min_rows: u64,
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
     let mut candidates = Vec::new();
+    let mut last_reads = None;
+    let mut first_sources = None;
     for (root, operation) in program.iter().enumerate() {
         let union_keep = match operation {
             Op::Elementwise {
@@ -103,22 +98,57 @@ pub fn top_fraction_candidates(
             continue;
         };
         let rows = shapes.of(scores).first().copied().unwrap_or(0);
+        if shapes.of(scores).len() != 1 || rows < min_rows {
+            continue;
+        }
+        if shapes.of(NodeId(first as u32)) != [rows]
+        {
+            continue;
+        }
+        // SSA operands only point backwards. A later reader outside the
+        // expression, including a requested output, prevents absorption.
+        let reads = last_reads.get_or_insert_with(|| {
+            let mut last = alloc::vec![0; program.len()];
+            for (position, op) in program.iter().enumerate() {
+                for source in op.iter_dependencies() {
+                    last[source.0 as usize] = position;
+                }
+            }
+            for output in effective_outputs {
+                if let Some(position) = last.get_mut(output.0 as usize) {
+                    *position = program.len();
+                }
+            }
+            last
+        });
+        if reads[first..root].iter().any(|&reader| reader > root) {
+            continue;
+        }
         let absorbed: BTreeSet<NodeId> = (first..root)
             .map(|position| NodeId(position as u32))
             .collect();
-        let inside = first..=root;
+        // Resolve the first read once for the entire graph, even when a
+        // multi-row verifier ranks a different mask for every query.
+        let layouts = first_sources.get_or_insert_with(|| {
+            let mut sources = alloc::vec![None; program.len()];
+            for source in resolved.iter().flat_map(BoundOp::all_read_sources) {
+                if let Some(slot) = sources.get_mut(source.0.0 as usize) {
+                    slot.get_or_insert(source);
+                }
+            }
+            sources
+        });
         let sources = [Some(scores), Some(keep_count), union_keep];
         let operands = sources
             .into_iter()
             .flatten()
-            .map(|node| operand_layout(resolved, node).map(|layout| (node, layout, None, None)))
+            .map(|node| {
+                let (_, layout, lookup, _) = layouts[node.0 as usize]?;
+                (lookup.is_none() && layout.strides.iter().all(|stride| *stride >= 0))
+                    .then(|| (node, layout.clone(), None, None))
+            })
             .collect::<Option<Vec<_>>>();
-        let Some(operands) = operands.filter(|_| {
-            shapes.of(scores).len() == 1
-                && rows >= min_rows
-                && !expression_leaks(program, inside, &absorbed)
-                && !absorbed.iter().any(|node| effective_outputs.contains(node))
-        }) else {
+        let Some(operands) = operands else {
             continue;
         };
         let kind = BoundOpKind::TopFractionSelect {
@@ -139,6 +169,7 @@ pub fn top_fraction_candidates(
 
 fn apply_top_fraction_fusion(
     built: Vec<BoundOp>,
+    rebind: impl FnOnce(&[NodeId]) -> Result<Vec<BoundOp>, TensorError>,
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
@@ -158,18 +189,18 @@ fn apply_top_fraction_fusion(
         planning_outputs.push(root);
     }
     for (fused, _) in &initial {
+        if !planning_outputs.contains(&fused.node) {
+            planning_outputs.push(fused.node);
+        }
         for (source, _, _, _) in fused.operands() {
             if !planning_outputs.contains(source) {
                 planning_outputs.push(*source);
             }
         }
     }
-    let rebuilt = bind_plain(
-        program,
-        shapes,
-        &planning_outputs,
-        NumericPolicy::bit_exact(),
-    )?;
+    // Keep the same target capabilities, numeric policy and leaf formats.
+    // A plain graph rebind disables unrelated attention and expert fusions.
+    let rebuilt = rebind(&planning_outputs)?;
     let candidates = top_fraction_candidates(program, shapes, &rebuilt, outputs, min_rows);
     if candidates.is_empty() {
         return Ok(built);
@@ -228,7 +259,7 @@ pub fn bind_with_top_fraction_and_leaf_formats(
     leaf_formats: &LeafFormats,
     executes: &Executes,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    let built = bind_with_fusion_and_leaf_formats(
+    let bind = |outputs: &[NodeId]| bind_with_fusion_and_leaf_formats(
         program,
         shapes,
         outputs,
@@ -236,9 +267,10 @@ pub fn bind_with_top_fraction_and_leaf_formats(
         numeric_policy,
         leaf_formats,
         executes,
-    )?;
+    );
+    let built = bind(outputs)?;
     Ok(stamp_formats(
-        apply_top_fraction_fusion(built, program, shapes, outputs, min_rows)?,
+        apply_top_fraction_fusion(built, bind, program, shapes, outputs, min_rows)?,
         leaf_formats,
     ))
 }

@@ -174,7 +174,7 @@ vulkan = ["gpu", "omega/wgpu-backend"]
 # Backend-neutral GPU serving surface: the omega::backend entry points (Engine::Gpu,
 # plan/execute, residency, expert sources) that every GPU driver sits behind. `metal`,
 # `cuda` and `vulkan` each add their own omega driver on top.
-gpu = ["dep:omega", "dep:libc", "std", "dep:proxima-telemetry", "proxima-telemetry/std", "proxima-telemetry/emit"]
+gpu = ["dep:omega", "omega/top-fraction-fusion", "dep:libc", "std", "dep:proxima-telemetry", "proxima-telemetry/std", "proxima-telemetry/emit"]
 # CUDA serving uses the same backend-agnostic model path as Vulkan, but
 # selects omega's cudarc/NVRTC driver when no wgpu driver is requested.
 # kv-capacity-bucket and cached-attention-streaming join

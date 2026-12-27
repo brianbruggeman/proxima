@@ -126,6 +126,39 @@ fn ranked_reference_set(rows: usize) -> Vec<usize> {
 }
 
 #[test]
+fn fixed_selection_uses_radix_and_preserves_ties() {
+    use proxima_tensor::spec::{AttentionHistory, KeyPool, count_constant};
+    let pool = KeyPool::new(2048, 4).unwrap();
+    let rows = 517;
+    let visible = rows * pool.width() + 1;
+    let mut program = Vec::new();
+    let keys = input_leaf(&mut program, SCORE_TYPE, vec![Extent::Static(rows as u32), Extent::Static(1)], "keys");
+    let queries = input_leaf(&mut program, SCORE_TYPE, vec![Extent::Static(1), Extent::Static(1)], "queries");
+    let scale = input_leaf(&mut program, SCORE_TYPE, vec![], "scale");
+    let cached_len = count_constant(&mut program, (visible - 1) as u32);
+    let AttentionHistory::Selected { cached, .. } =
+        pool.decode_history(&mut program, visible, cached_len, keys, queries, scale).unwrap()
+        else { panic!("expected pooled selection") };
+    let scores = tiled_scores(rows);
+    let named = [
+        ("keys", QuantizedBlock::Float32(&scores)),
+        ("queries", QuantizedBlock::Float32(&[1.])),
+        ("scale", QuantizedBlock::Float32(&[1.])),
+    ];
+    // Only request the addresses. The mask is internal in a real decode.
+    let plan = omega::plan_named(&program, &[], &named, &[cached.rows], NumericPolicy::default()).unwrap();
+    let evaluated = omega::execute_plan_named(&plan, &named).unwrap();
+    let (addresses, _) = evaluated.get(cached.rows).unwrap();
+    let mut order: Vec<_> = (0..rows).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    order.truncate(pool.keep(visible));
+    order.sort_unstable();
+    let expected = order.into_iter().flat_map(|i| i * pool.width()..(i + 1) * pool.width());
+    assert!(addresses.iter().copied().eq(expected.map(|i| i as HostElement)));
+    assert!(omega::pipeline_cache_keys().iter().any(|key| key.contains("top_fraction_select_r517_k0")));
+}
+
+#[test]
 fn selection_kernel_matches_hand_derived_set_at_threshold() {
     let rows = 256;
     let metal = run_metal(rows, quarter_of_rows(rows), None);

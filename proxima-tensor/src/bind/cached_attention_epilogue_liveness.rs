@@ -1100,11 +1100,8 @@ pub(super) fn compose_reduce_epilogue(
 /// caller's packed-leaf set (ROW 431's materialization depends on it). This
 /// wrapper keeps the plain call sites and their tests reading the same name.
 //
-// live only where something asks for the plain chain: the top-fraction
-// fusion pass's own rebind, and the tests that compare a fused graph against
-// it. `bind_cached_attention_fusion` reaches `bind_plain_with_fusion_packed`
-// directly, so a default build has no caller.
-#[cfg(any(test, feature = "top-fraction-fusion"))]
+// Only reference tests request the plain chain.
+#[cfg(test)]
 pub(super) fn bind_plain(
     program: &[Op],
     shapes: &Shapes,
