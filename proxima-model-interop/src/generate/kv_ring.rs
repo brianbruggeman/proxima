@@ -319,6 +319,13 @@ pub(super) fn test_attention_cache(
     .expect("binary32 has a codec")
 }
 
+pub(super) fn history_limit(serving: &ServingConfig) -> usize {
+    crate::kv_cache_format::history_draft_limit(
+        &serving.kv_cache_key_quant,
+        &serving.kv_cache_value_quant,
+    )
+}
+
 pub(super) fn history_verify_batch(config: &SpeculativeConfig<'_>) -> usize {
     match config.history_verify_batch {
         0 => usize::from(DEFAULT_N_DRAFT),
@@ -340,17 +347,26 @@ pub(super) fn history_verify_batch(config: &SpeculativeConfig<'_>) -> usize {
 /// draft-simple checks `n_max` after pushing its first candidate, so its bound
 /// is at least one even when the configured maximum is nonpositive.
 pub(super) fn speculative_draft_limit(
-    config: &SpeculativeConfig<'_>,
+    serving: &ServingConfig,
     forced_draft_width: Option<u16>,
 ) -> Option<usize> {
-    let history = |width: u16| Some(usize::from(width).min(history_verify_batch(config)));
+    draft_bound(&serving.speculative, forced_draft_width, history_limit(serving))
+}
+
+fn draft_bound(
+    config: &SpeculativeConfig<'_>,
+    forced_draft_width: Option<u16>,
+    codec_limit: usize,
+) -> Option<usize> {
+    let batch = history_verify_batch(config).min(codec_limit);
+    let history = |width: u16| Some(usize::from(width).min(batch));
     let enabled =
         config
             .speculative_types
             .iter_priority_order()
             .filter_map(|drafter| match drafter {
                 SpeculativeType::DraftMtp => {
-                    Some(prediction::proposal_limit(config))
+                    Some(prediction::proposal_limit(config).min(codec_limit))
                 }
                 SpeculativeType::DraftSimple => Some(config.n_max.max(1) as usize),
                 SpeculativeType::NgramSimple => history(config.ngram_simple.size_m),
@@ -370,7 +386,7 @@ pub(super) fn ring_slack_rows(
     serving_config: &ServingConfig,
     forced_draft_width: Option<u16>,
 ) -> usize {
-    speculative_draft_limit(&serving_config.speculative, forced_draft_width)
+    speculative_draft_limit(serving_config, forced_draft_width)
         .unwrap_or(0)
         .max(serving_config.prompt_cache.rewind_slack_rows())
 }
@@ -702,7 +718,7 @@ mod tests {
         let layers = crate::lowering::kv_layers(&parsed)
             .expect("the e2b header carries every key kv_layers reads");
         let budget_for = |config: &SpeculativeConfig<'_>| {
-            let slack = speculative_draft_limit(config, None).map_or(0, |limit| limit as u32);
+            let slack = draft_bound(config, None, usize::MAX).map_or(0, |limit| limit as u32);
             MemoryBudget::derive(WeightClassBytes::default(), &layers, CONTEXT, slack, 0)
                 .kv_cache_bytes
         };
@@ -715,16 +731,38 @@ mod tests {
     }
 
     #[test]
+    fn history_batch_reserves_only_reachable_codec_rows() {
+        use crate::hf_bind::affine_gate::tests::{UNIT_SCALE, scale_dtype};
+        let mut serving = ServingConfig {
+            speculative: SpeculativeConfig::ngram_simple(),
+            prompt_cache: PromptCacheConfig::off(),
+            kv_cache_key_quant: proxima_numeric::NumericFormat::host_element(),
+            kv_cache_value_quant: proxima_numeric::NumericFormat::host_element(),
+            ..ServingConfig::default()
+        };
+        serving.speculative.ngram_simple.size_m = 512;
+        serving.speculative.history_verify_batch = 128;
+        assert_eq!(ring_slack_rows(&serving, None), 128);
+        serving.kv_cache_value_quant = scale_dtype(UNIT_SCALE).numeric_format();
+        let limit = history_limit(&serving);
+        assert!(limit < 128);
+        assert_eq!(ring_slack_rows(&serving, None), limit);
+        assert_eq!(speculative_draft_limit(&serving, None), Some(limit));
+        assert_eq!(ring_slack_rows(&serving, Some(512)), 512);
+        assert_eq!(serving.speculative.ngram_simple.size_m, 512);
+    }
+
+    #[test]
     fn history_batch_bounds_verification_without_shortening_lookup() {
         let mut config = SpeculativeConfig::ngram_simple();
         for width in [128, 512] {
             config.ngram_simple.size_m = width;
             assert_eq!(
-                speculative_draft_limit(&config, None),
+                draft_bound(&config, None, usize::MAX),
                 Some(usize::from(DEFAULT_N_DRAFT))
             );
             config.history_verify_batch = 16;
-            assert_eq!(speculative_draft_limit(&config, None), Some(16));
+            assert_eq!(draft_bound(&config, None, usize::MAX), Some(16));
             assert_eq!(config.ngram_simple.size_m, width);
             config.history_verify_batch = 0;
         }
@@ -748,9 +786,9 @@ mod tests {
             ..SpeculativeConfig::none()
         };
 
-        assert_eq!(speculative_draft_limit(&config, None), Some(64));
-        assert_eq!(speculative_draft_limit(&cache_only, None), Some(8));
-        assert_eq!(speculative_draft_limit(&cache_only, Some(100)), Some(100));
+        assert_eq!(draft_bound(&config, None, usize::MAX), Some(64));
+        assert_eq!(draft_bound(&cache_only, None, usize::MAX), Some(8));
+        assert_eq!(draft_bound(&cache_only, Some(100), usize::MAX), Some(100));
     }
 
     #[test]
@@ -766,7 +804,7 @@ mod tests {
             ..ServingConfig::default()
         };
         let slack = ring_slack_rows(&serving, None);
-        assert_eq!(speculative_draft_limit(&serving.speculative, None), Some(3));
+        assert_eq!(draft_bound(&serving.speculative, None, usize::MAX), Some(3));
         assert_eq!(slack, 3);
         let mut cache = ring_cache(slack, 0, 20);
         append_positions(&mut cache, 0..8);
@@ -787,15 +825,15 @@ mod tests {
             ..SpeculativeConfig::none()
         };
 
-        assert_eq!(speculative_draft_limit(&speculative, None), Some(1));
+        assert_eq!(draft_bound(&speculative, None, usize::MAX), Some(1));
     }
 
     #[test]
     fn draft_limit_is_none_when_nothing_speculates() {
         let off = SpeculativeConfig::none();
 
-        assert_eq!(speculative_draft_limit(&off, None), None);
-        assert_eq!(speculative_draft_limit(&off, Some(6)), Some(6));
+        assert_eq!(draft_bound(&off, None, usize::MAX), None);
+        assert_eq!(draft_bound(&off, Some(6), usize::MAX), Some(6));
     }
 
     /// A scratch buffer sized for fewer rows than the live window is a typed

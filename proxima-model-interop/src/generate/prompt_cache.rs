@@ -2234,7 +2234,7 @@ impl<'file> LoadedModel<'file> {
             0,
             ring_slack_rows(serving_config, forced_draft_width),
         )?;
-        let draft_limit = speculative_draft_limit(&serving_config.speculative, forced_draft_width).unwrap_or(0);
+        let draft_limit = speculative_draft_limit(serving_config, forced_draft_width).unwrap_or(0);
         let ask = ResidentAsk { keep, prompt_tokens: ids.len(), max_tokens, draft_limit };
         let admitted = self.admit_resident(&slot.device, ask, serving_config, runtime, &hollow);
         if let Err(refusal) = admitted {

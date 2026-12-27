@@ -2564,7 +2564,7 @@ impl<'file> LoadedModel<'file> {
             ..self.checkpoint_weight_bytes
         };
         let requested_context_length = self.serving_context_length(serving_config)?;
-        let draft_slack = speculative_draft_limit(&serving_config.speculative, None)
+        let draft_slack = speculative_draft_limit(serving_config, None)
             .map_or(0, |limit| limit as u32)
             .max(serving_config.prompt_cache.rewind_slack_rows() as u32);
         let arena_allowance_bytes = crate::memory_fit::prefill_arena_allowance_bytes(
@@ -3343,7 +3343,7 @@ impl<'file> LoadedModel<'file> {
         }
         let positions_needed = seed_cached_len + ids.len() + max_tokens;
         let draft_limit =
-            speculative_draft_limit(&serving_config.speculative, forced_draft_width).unwrap_or(0);
+            speculative_draft_limit(serving_config, forced_draft_width).unwrap_or(0);
         let ring_slack = ring_slack_rows(serving_config, forced_draft_width);
         // a step starts with fewer than max_tokens emitted, so its merged length
         // is at most positions_needed - 1 + draft_limit; one more row of slack
@@ -3733,10 +3733,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // allocation across the whole decode, per each drafter's own doc on
         // the reuse contract.
         let mut speculative_draft: Vec<u32> = Vec::new();
-        let history_limit = kv_cache_format::history_draft_limit(
-            &serving_config.kv_cache_key_quant,
-            &serving_config.kv_cache_value_quant,
-        );
+        let history_limit = super::kv_ring::history_limit(serving_config);
         let position_plan = PositionPlan::new(
             self.architecture.head_dim,
             self.architecture.rope_freq_base,
