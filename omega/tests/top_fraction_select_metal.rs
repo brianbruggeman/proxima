@@ -141,9 +141,9 @@ fn fixed_selection_uses_radix_and_preserves_ties() {
         else { panic!("expected pooled selection") };
     let scores = tiled_scores(rows);
     let named = [
-        ("keys", QuantizedBlock::Float32(&scores)),
-        ("queries", QuantizedBlock::Float32(&[1.])),
-        ("scale", QuantizedBlock::Float32(&[1.])),
+        ("keys", QuantizedBlock::from(scores.as_slice())),
+        ("queries", QuantizedBlock::from(&[1.][..])),
+        ("scale", QuantizedBlock::from(&[1.][..])),
     ];
     // Only request the addresses. The mask is internal in a real decode.
     let plan = omega::plan_named(&program, &[], &named, &[cached.rows], NumericPolicy::default()).unwrap();
