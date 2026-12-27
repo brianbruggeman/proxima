@@ -4337,8 +4337,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         }
                         None => (active_program, active_program_hash, &[]),
                     };
-                    // Position-specific graphs can reuse an allocation with different node IDs.
-                    let source_identity = source_hash;
                     let active_layer_roots: &[LayerCacheRoots] = active_layer_roots;
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let (active_program, active_program_hash, active_layer_roots): (
@@ -4467,26 +4465,19 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             "kv_carry_step_decision: logged when the per-step answer changes, not every token"
                         );
                     }
-                    let verify_hash = self.speculative_verify_program.as_ref()
-                        .map(|_| self.speculative_verify_program_hash);
-                    let cut_hash = self.prefill_row_cut_program.as_ref()
-                        .map(|_| self.prefill_row_cut_program_hash);
-                    let crosses_verify = kv_carry_program != source_identity
-                        && (index_batch.is_some()
-                            || verify_hash == Some(source_identity)
-                            || verify_hash == Some(kv_carry_program)
-                            || cut_hash == Some(source_identity)
-                            || cut_hash == Some(kv_carry_program));
+                    // A width change can renumber either end of any cache edge.
+                    // Validate the effective graph, including rewritten roots.
+                    let changed = kv_carry_program != active_program_hash;
                     let step_leaves = (carry_kv_this_step
-                        && (kv_carried.is_empty() || crosses_verify))
+                        && (kv_carried.is_empty()
+                            || (changed && !kv_bindings_match(
+                                &kv_carried, active_program, cache_names, active_layer_roots,
+                            ))))
                         .then(|| kv_carry_leaves(active_program, cache_names, active_layer_roots));
-                    let leaves_follow_program = !crosses_verify
-                        || step_leaves
-                            .as_deref()
-                            .is_some_and(|leaves| kv_leaves_share_inputs(&kv_carried, leaves));
                     if !kv_carried.is_empty()
-                        && (!carry_kv_this_step
-                            || (kv_carry_program != source_identity && !leaves_follow_program))
+                        && (!carry_kv_this_step || step_leaves.as_deref().is_some_and(
+                            |next| !kv_leaves_share_inputs(&kv_carried, next),
+                        ))
                     {
                         flush_carried_kv(runtime, &mut layer_caches, &kv_carried)?;
                         kv_carried.clear();
@@ -4494,9 +4485,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         kv_carry_program = 0;
                         kv_live = false;
                     }
-                    if let Some(leaves) = step_leaves
-                        .filter(|_| kv_carried.is_empty() || kv_carry_program != source_identity)
-                    {
+                    if let Some(leaves) = step_leaves {
                         kv_carried = leaves;
                         for leaf in &kv_carried {
                             kv_carried_layers[leaf.layer] = true;
@@ -4512,8 +4501,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 .collect(),
                             cached_len as u64,
                         );
-                        kv_carry_program = source_identity;
+                        kv_carry_program = active_program_hash;
                     } else if carry_kv_this_step {
+                        kv_carry_program = active_program_hash;
                         runtime.set_kv_cached_rows(cached_len as u64);
                     }
                     let prep_carry_done = std::time::Instant::now();
@@ -4838,7 +4828,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(feature = "instrument")]
                     let greedy_build_started = read_ticks();
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                    let on_prefill_cut = cut_hash == Some(source_identity);
+                    let on_prefill_cut = self.prefill_row_cut_program.is_some()
+                        && self.prefill_row_cut_program_hash == source_hash;
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let greedy_rows = if speculative_step { new_count } else { 1 };
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -5239,7 +5230,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         let inputs = program_input_nodes(active_program);
                         for (node, names) in ssm_state_input_nodes.iter_mut().zip(cache_names) {
                             if let LayerCacheNames::Ssm { state, .. } = names {
-                                *node = inputs.get(state.as_str()).copied();
+                                *node = inputs.get(state.as_bytes()).copied();
                             }
                         }
                         bound_program = Some(active_program_hash);
@@ -5338,7 +5329,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     if let Some(device) = device_kv.as_ref() {
                         let leaves = if speculative_step {
                             &mut device_kv_leaves_verify
-                        } else if cut_hash == Some(source_identity) {
+                        } else if on_prefill_cut {
                             &mut device_kv_leaves_prefill
                         } else {
                             &mut device_kv_leaves_decode
@@ -8701,14 +8692,14 @@ fn is_delta_input(name: &[u8]) -> bool {
         .is_some_and(|index| !index.is_empty() && index.iter().all(u8::is_ascii_digit))
 }
 
-fn program_input_nodes(program: &[Op]) -> BTreeMap<&str, NodeId> {
+fn program_input_nodes(program: &[Op]) -> BTreeMap<&[u8], NodeId> {
     program
         .iter()
         .enumerate()
         .filter_map(|(index, operation)| match operation {
             Op::Input {
                 name: Some(name), ..
-            } => Some((name.as_str(), NodeId(index as u32))),
+            } => Some((name.as_bytes(), NodeId(index as u32))),
             _ => None,
         })
         .collect()
@@ -8726,42 +8717,63 @@ fn ssm_carry_layers(
         .enumerate()
         .filter_map(|(layer, (roots, names))| match (roots, names) {
             (LayerCacheRoots::Ssm { state_out, .. }, LayerCacheNames::Ssm { state, .. }) => inputs
-                .get(state.as_str())
+                .get(state.as_bytes())
                 .map(|input| (layer, *input, *state_out)),
             _ => None,
         })
         .collect()
 }
 
-fn kv_leaves<'names>(
-    names: &'names LayerCacheNames,
-    roots: &LayerCacheRoots,
-) -> Vec<(&'names str, NodeId)> {
-    match (names, roots) {
-        (
-            LayerCacheNames::Attention { k_even, k_odd, v },
-            LayerCacheRoots::Attention((even, odd, value)),
-        ) => vec![
-            (k_even.as_str(), *even),
-            (k_odd.as_str(), *odd),
-            (v.as_str(), *value),
-        ],
-        (
-            LayerCacheNames::DenseAttention {
-                k_first,
-                k_second,
-                k_pass,
-                v,
-            },
-            LayerCacheRoots::DenseAttention((first, second, pass, value)),
-        ) => vec![
-            (k_first.as_str(), *first),
-            (k_second.as_str(), *second),
-            (k_pass.as_str(), *pass),
-            (v.as_str(), *value),
-        ],
-        _ => Vec::new(),
-    }
+/// At most three key planes and one value plane. Keep the layer and
+/// field indices even when another layer has no KV inputs.
+fn kv_bindings<'a>(
+    names: &'a [LayerCacheNames],
+    roots: &'a [LayerCacheRoots],
+) -> impl Iterator<Item = (usize, usize, &'a [u8], NodeId)> {
+    const MAX_PLANES: usize = 4;
+    names.iter().zip(roots).enumerate().flat_map(|(layer, pair)| {
+        let mut planes = arrayvec::ArrayVec::<(&[u8], NodeId), MAX_PLANES>::new();
+        match pair {
+            (
+                LayerCacheNames::Attention { k_even, k_odd, v },
+                LayerCacheRoots::Attention((even, odd, value)),
+            ) => {
+                planes.push((k_even.as_bytes(), *even));
+                planes.push((k_odd.as_bytes(), *odd));
+                planes.push((v.as_bytes(), *value));
+            }
+            (
+                LayerCacheNames::DenseAttention { k_first, k_second, k_pass, v },
+                LayerCacheRoots::DenseAttention((first, second, pass, value)),
+            ) => {
+                planes.push((k_first.as_bytes(), *first));
+                planes.push((k_second.as_bytes(), *second));
+                planes.push((k_pass.as_bytes(), *pass));
+                planes.push((v.as_bytes(), *value));
+            }
+            _ => {}
+        }
+        planes.into_iter().enumerate().map(move |(field, (name, output))| {
+            (layer, field, name, output)
+        })
+    })
+}
+
+/// Reuse compatible bindings without indexing the whole graph or allocating.
+fn kv_bindings_match(
+    carried: &[KvCarryLeaf],
+    program: &[Op],
+    names: &[LayerCacheNames],
+    roots: &[LayerCacheRoots],
+) -> bool {
+    let mut prior = carried.iter();
+    kv_bindings(names, roots).all(|(layer, field, name, output)| {
+        prior.next().is_some_and(|leaf| {
+            (leaf.layer, leaf.field, leaf.output) == (layer, field, output)
+                && matches!(program.get(leaf.input.0 as usize),
+                    Some(Op::Input { name: Some(input), .. }) if input.as_bytes() == name)
+        })
+    }) && prior.next().is_none()
 }
 
 /// The output set a padding probe binds against: the logits root and every layer's
@@ -8794,27 +8806,37 @@ fn kv_carry_leaves(
     layer_roots: &[LayerCacheRoots],
 ) -> Vec<KvCarryLeaf> {
     let inputs = program_input_nodes(program);
-    layer_roots
-        .iter()
-        .zip(cache_names)
-        .enumerate()
-        .flat_map(|(layer, (roots, names))| {
-            kv_leaves(names, roots)
-                .into_iter()
-                .enumerate()
-                .filter_map(|(field, (name, output))| {
-                    inputs.get(name).map(|input| KvCarryLeaf {
-                        input: *input,
-                        output,
-                        layer,
-                        field,
-                    })
-                })
-                .collect::<Vec<_>>()
+    kv_bindings(cache_names, layer_roots)
+        .filter_map(|(layer, field, name, output)| {
+            inputs.get(name).map(|&input| KvCarryLeaf { input, output, layer, field })
         })
         .collect()
 }
 
+#[test]
+fn kv_transition_distinguishes_reuse_rebind_and_drain() -> Result<(), &'static str> {
+    let dtype = NumericFormat::host_element().to_dtype().ok_or("missing host dtype")?;
+    let names = [LayerCacheNames::DenseAttention {
+        k_first: "a".into(), k_second: "b".into(), k_pass: "c".into(), v: "v".into(),
+    }];
+    let roots = |v| [LayerCacheRoots::DenseAttention((NodeId(4), NodeId(5), NodeId(6), NodeId(v)))];
+    let mut program = ["a", "b", "c", "v"].map(|name| Op::Input {
+        dtype,
+        shape: Default::default(),
+        name: Some(name.into()),
+    });
+    let prior = kv_carry_leaves(&program, &names, &roots(7));
+    assert_eq!(prior.len(), 4);
+    assert!(kv_bindings_match(&prior, &program, &names, &roots(7)));
+    assert!(!kv_bindings_match(&prior, &program, &names, &roots(8)));
+    assert!(kv_leaves_share_inputs(&prior, &kv_carry_leaves(&program, &names, &roots(8))));
+    assert!(!kv_bindings_match(&prior, &program[..3], &names, &roots(7)));
+    assert!(!kv_bindings_match(&prior, &program, &names, &[]));
+    program.swap(2, 3);
+    assert!(!kv_bindings_match(&prior, &program, &names, &roots(7)));
+    assert!(!kv_leaves_share_inputs(&prior, &kv_carry_leaves(&program, &names, &roots(7))));
+    Ok(())
+}
 
 fn kv_leaves_share_inputs(carried: &[KvCarryLeaf], next: &[KvCarryLeaf]) -> bool {
     carried.len() == next.len()
