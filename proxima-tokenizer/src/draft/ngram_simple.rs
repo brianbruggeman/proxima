@@ -148,7 +148,7 @@ pub fn ngram_simple_draft_bounded(
     let size_m = usize::from(config.size_m);
 
     // llama.cpp: `if (cur_len <= n_draft_min + n_draft_max + 1) return {};`
-    if cur_len <= size_n + size_m + 1 {
+    if limit == 0 || size_m < size_n || cur_len <= size_n + size_m + 1 {
         return;
     }
 
@@ -170,8 +170,9 @@ pub fn ngram_simple_draft_bounded(
     // `transformers`' prompt-lookup decoding).
     let scan_start = cur_len - size_n - 1;
     let match_pos = (1..=scan_start).rev().find(|&start| {
-        history[start..start + prefix_len] == *pattern_prefix
-            && history[start + prefix_len] == sampled
+        // Reject a different final token before comparing the borrowed prefix.
+        history[start + prefix_len] == sampled
+            && history[start..start + prefix_len] == *pattern_prefix
     });
 
     let Some(match_pos) = match_pos else {
@@ -286,6 +287,22 @@ mod tests {
             fixture.cases.len() >= 200,
             "fixture must carry at least 200 cases per SPEC.md"
         );
+    }
+
+    #[test]
+    fn bounded_search_skips_false_anchors_and_preserves_the_latest_match() {
+        let config = NgramSimpleConfig {
+            size_n: 3,
+            size_m: 4,
+        };
+        let history = [0, 1, 2, 3, 4, 5, 6, 1, 2, 3, 7, 8, 9, 0, 2, 3, 1, 2];
+        let mut draft = vec![99; 4];
+        let storage = draft.as_ptr();
+        for limit in 0..=5 {
+            super::ngram_simple_draft_bounded(&config, &history, 3, limit, &mut draft);
+            assert_eq!(draft, [7, 8, 9, 0][..limit.min(4)]);
+            assert_eq!(draft.as_ptr(), storage);
+        }
     }
 
     /// Happy path, hand-computed: `history` repeats `[1, 2, 3, 4, 5, 6]`
