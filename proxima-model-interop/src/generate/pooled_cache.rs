@@ -356,6 +356,46 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "needs PROXIMA_INDEXED_DIRECTORY_BINDING and PROXIMA_HYPER_CONNECTION_GGUF"]
+    fn indexed_window_uses_the_weights_loaded_from_the_directory() {
+        use crate::test_support::{hyper_connection_gguf_path, parsed_gguf_header};
+        use crate::{CheckpointMapping, DirectoryLayout, DirectoryTable, MappedDirectory, ServingConfig};
+        use std::{fs::File, path::PathBuf};
+        #[derive(serde::Deserialize)]
+        struct Source {
+            directory: PathBuf,
+            layout: PathBuf,
+            table: Option<DirectoryTable>,
+        }
+        let path = PathBuf::from(std::env::var_os("PROXIMA_INDEXED_DIRECTORY_BINDING").unwrap());
+        let source: Source = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        let layout: DirectoryLayout = serde_json::from_reader(
+            File::open(path.parent().unwrap().join(source.layout)).unwrap(),
+        ).unwrap();
+        let header = parsed_gguf_header(&hyper_connection_gguf_path());
+        let mapped = CheckpointMapping::open_file(std::path::Path::new(&hyper_connection_gguf_path())).unwrap();
+        let directory = MappedDirectory::open(&source.directory, source.table).unwrap();
+        let loaded = directory.load(&header, mapped.bytes(), &ServingConfig::default(), layout).unwrap();
+        let h = loaded.recurrent_routed_interval_hparams.as_ref().unwrap();
+        let past = h.indexer.unwrap().pool.dense_limit();
+        let window = IndexedWindow::<2>::compile(h, past, crate::RopeScaling::None, None).unwrap();
+        let names = loaded.weights.names();
+        let mut matched = 0;
+        for op in &window.forward().program {
+            if let Op::Input { name: Some(name), .. } = op
+                && name.contains(".indexer.")
+            {
+                assert!(names.contains(name.as_str()), "missing {name}");
+                matched += 1;
+            }
+        }
+        assert!(matched > 0);
+        assert_eq!(matched, window.updates().count() * 4);
+        assert_eq!(names.iter().filter(|name| name.contains(".indexer.")).count(), matched);
+        eprintln!("indexed projection leaves available from the mapped directory: {matched}");
+    }
+
+    #[test]
     #[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
     fn pooled_prefix_binds_only_committed_index_history() {
         use crate::{IndexedWindow, RopeScaling, recurrent_routed_interval::from_metadata};

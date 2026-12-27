@@ -204,6 +204,58 @@ pub(crate) struct IndexPorts {
 }
 
 impl RecurrentRoutedIntervalHparams {
+    // Index leaves have identical names, shapes and order at every query
+    // width. Declare them once for both the source binder and graph builder.
+    fn index_leaves(
+        &self,
+        program: &mut Vec<Op>,
+        layer: u32,
+        dtype: proxima_numeric::DType,
+        heads: u32,
+        channels: u32,
+    ) -> [proxima_tensor::NodeId; 4] {
+        use proxima_tensor::Extent::Static;
+        let mut leaf = |role, shape| proxima_tensor::append(program, Op::Input {
+            name: Some(format!("blk.{layer}.indexer.{role}.weight")),
+            dtype,
+            shape,
+        });
+        let d = Static(channels);
+        let input = Static(self.embedding);
+        [
+            leaf("k_proj", vec![d, input]),
+            leaf("k_norm", vec![d]),
+            leaf("q_proj", vec![Static(heads), d, input]),
+            leaf("q_norm", vec![d]),
+        ]
+    }
+
+    /// Extend the load-time leaf inventory only when the source exposes
+    /// index weights. Once any is present the regular binder checks all of
+    /// them, including later layers. Legacy dense-only sources stay usable.
+    pub(crate) fn append_index_weights(
+        &self,
+        program: &mut Vec<Op>,
+        mut stores: impl FnMut(&str) -> bool,
+    ) -> Result<(), InteropError> {
+        let Some(index) = self.indexer else { return Ok(()) };
+        let (Some(heads), Some(channels)) = (index.heads, index.channels) else { return Ok(()) };
+        let dtype = proxima_numeric::NumericFormat::host_element().to_dtype()
+            .ok_or(InteropError::InvalidRecurrentConfig { reason: "index weight type unavailable" })?;
+        let start = program.len();
+        for (layer, kind) in self.layer_kinds.iter().enumerate() {
+            if *kind == HeaderLayerKind::Attention {
+                self.index_leaves(program, layer as u32, dtype, heads, channels);
+            }
+        }
+        if !program[start..].iter().any(|op| {
+            matches!(op, Op::Input { name: Some(name), .. } if stores(name))
+        }) {
+            program.truncate(start);
+        }
+        Ok(())
+    }
+
     /// Lower an indexed window against the checkpoint's ordinary weight
     /// directory. The step supplies pooled history and rotary tables as KV
     /// inputs. Only accepted rows of the staged roots may persist.
@@ -265,17 +317,11 @@ impl RecurrentRoutedIntervalHparams {
                         leaf("kv_cache.index.query_sin", vec![Static(width * heads), d], dtype),
                     )
                 });
-            let mut weight = |name, shape| input_leaf(p, dtype, shape, &format!("blk.{layer}.indexer.{name}.weight"));
+            let [k, k_norm, q, q_norm] = self.index_leaves(p, layer, dtype, heads, channels);
             let key = IndexProjection {
-                weight: weight("k_proj", vec![d, Static(self.embedding)]),
-                gamma: weight("k_norm", vec![d]),
-                dimension, epsilon, partner, cosine, signed_sine,
+                weight: k, gamma: k_norm, dimension, epsilon, partner, cosine, signed_sine,
             };
-            let query = IndexProjection {
-                weight: weight("q_proj", vec![Static(heads), d, Static(self.embedding)]),
-                gamma: weight("q_norm", vec![d]),
-                ..key
-            };
+            let query = IndexProjection { weight: q, gamma: q_norm, ..key };
             let mut queries = [query; ROWS];
             for (row, projection) in queries.iter_mut().enumerate() {
                 let offset = row as u32 * heads;

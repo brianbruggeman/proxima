@@ -468,6 +468,13 @@ fn bind_descriptor<'file>(
 ) -> Result<BoundProgram<'file>, InteropError> {
     let mut forward = build_forward_with_row_cut(descriptor, row_cut)?;
     let binding = binding_profile(&architecture.family)?;
+    let graph_end = forward.program.len();
+    if descriptor.selection_bound.is_some() {
+        crate::recurrent_routed_interval::from_metadata(parsed)?
+            .append_index_weights(&mut forward.program, |name| {
+                parsed.tensors.iter().any(|tensor| tensor.name == name)
+            })?;
+    }
     let weights = bind_program_leaves(
         parsed,
         file_bytes,
@@ -476,6 +483,7 @@ fn bind_descriptor<'file>(
         weight_precision,
     )?;
     refuse_incomplete_bind(parsed, &forward.program, &binding, descriptor)?;
+    forward.program.truncate(graph_end);
     crate::bind::retarget_recoded_leaves(&mut forward.program, &weights);
     Ok(bound_program(weights, architecture, forward, descriptor))
 }
@@ -671,9 +679,17 @@ pub(crate) fn bind_hf_configured<'file>(
     } else {
         None
     };
+    let graph_end = forward.program.len();
+    if descriptor.selection_bound.is_some() {
+        crate::recurrent_routed_interval::from_metadata(header_source)?
+            .append_index_weights(&mut forward.program, |name| {
+                shards.iter().any(|shard| crate::hf_bind::shards::stores(&shard.0, binding, name))
+            })?;
+    }
     let mut weights = bind_configured_shards(
         shards, &forward.program, binding, precision, None, mappings, advise,
     )?;
+    forward.program.truncate(graph_end);
     if let Some((leaf, _)) = table
         && weights.precision.iter().any(|rule| rule.matches(leaf))
     {

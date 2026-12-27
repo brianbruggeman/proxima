@@ -812,6 +812,15 @@ fn indexed_window_claims_all_trunk_projections_and_stages_only_attention_layers(
     ).expect("bind the actual indexed graph through the standard checkpoint binder");
     let names = weights.names();
     assert_eq!(names.iter().filter(|name| name.contains(".indexer.")).count(), bound);
+    drop(weights);
+    let loaded = crate::lowering::bind_checkpoint_with_kv_layout_and_precision(
+        &parsed, mapped.bytes(), crate::lowering::KvLayout::SlidingRing, &[],
+    ).expect("load trunk and all index leaves in a single checkpoint bind");
+    let inventory = loaded.weights.names();
+    assert_eq!(inventory.iter().filter(|name| name.contains(".indexer.")).count(), bound);
+    assert!(loaded.program.iter().all(|op| !matches!(op,
+        Op::Input { name: Some(name), .. } if name.contains(".indexer.")
+    )));
     eprintln!("indexed trunk attention layers={count} bound weights={bound}");
 }
 
@@ -833,6 +842,14 @@ fn indexed_window_needs_dimensions_and_stages_one_update_per_attention_layer() {
     let parsed = parsed_routed_header(metadata, &projection_tensors(&[], &[0, 1, 2]),
         &[("blk.3.attn_q.weight", &[8, 16])]);
     let architecture = routed_hparams(&parsed);
+    let mut leaves = Vec::new();
+    let mut probes = 0;
+    incomplete.append_index_weights(&mut leaves, |_| panic!()).unwrap();
+    architecture.append_index_weights(&mut leaves, |_| { probes += 1; false }).unwrap();
+    assert_eq!(probes, 4);
+    assert!(leaves.is_empty());
+    architecture.append_index_weights(&mut leaves, |name| name == "blk.3.indexer.q_norm.weight").unwrap();
+    assert_eq!(leaves.len(), 4, "one matching source must require every projection");
     let mut observed = None;
     architecture.indexed_window::<6>(11, dtype, index_dtype, |layer, updates| {
         assert!(observed.replace(layer).is_none());
