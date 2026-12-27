@@ -245,7 +245,6 @@ fn run_with_policy(codec: Codec, tokens: usize, policy: NumericPolicy) {
         assert_eq!(resolved.activation_rows_per_fold, Some(width as u32));
     }
     let kernel = omega::emit(resolved, policy)
-
         .expect("the synthetic program emits");
     // `metal-tiled-gemm` (`crate::sized::TILED_GEMM_MIN_TOKENS`, default 8)
     // is checked FIRST in `push_cooperative_reduce_body`'s own arm order and
@@ -295,10 +294,10 @@ fn run_with_policy(codec: Codec, tokens: usize, policy: NumericPolicy) {
 }
 
 macro_rules! parity_case {
-    ($name:ident, $codec:expr, $tokens:expr) => {
+    ($name:ident, $codec:expr, $($tokens:expr),+) => {
         #[test]
         fn $name() {
-            run_case($codec, $tokens);
+            $(run_case($codec, $tokens);)+
         }
     };
 }
@@ -324,9 +323,9 @@ parity_case!(
     8
 );
 parity_case!(
-    q4k_nine_activation_rows_crosses_the_tile_boundary_and_matches_reference,
+    q4k_two_and_three_activation_groups_match_reference,
     Codec::Q4K,
-    9
+    9, 17
 );
 
 parity_case!(
@@ -350,9 +349,9 @@ parity_case!(
     8
 );
 parity_case!(
-    q5k_nine_activation_rows_crosses_the_tile_boundary_and_matches_reference,
+    q5k_two_and_three_activation_groups_match_reference,
     Codec::Q5K,
-    9
+    9, 17
 );
 
 parity_case!(
@@ -376,14 +375,10 @@ parity_case!(
     8
 );
 parity_case!(
-    q6k_nine_activation_rows_crosses_the_tile_boundary_and_matches_reference,
+    q6k_two_and_three_activation_groups_match_reference,
     Codec::Q6K,
-    9
+    9, 17
 );
-
-parity_case!(q4k_three_balanced_groups, Codec::Q4K, 17);
-parity_case!(q5k_three_balanced_groups, Codec::Q5K, 17);
-parity_case!(q6k_three_balanced_groups, Codec::Q6K, 17);
 
 /// Determinism: 20 back-to-back runs of the same `(codec, s)` case must
 /// produce byte-identical output -- the fold introduces no new
