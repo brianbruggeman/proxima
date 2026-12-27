@@ -333,6 +333,7 @@ mod resident_slot;
 mod resident_weights_tests;
 mod ring_checkpoint;
 mod pooled_cache;
+pub use pooled_cache::IndexedWindow;
 #[cfg(all(test, feature = "cuda"))]
 mod row_refit_oracle_tests;
 #[cfg(all(test, feature = "cuda"))]

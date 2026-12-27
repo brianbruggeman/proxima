@@ -163,3 +163,266 @@ impl PrefixState {
         Ok(())
     }
 }
+
+use super::{PositionPlan, RopeScaling, host_from_u32};
+use crate::recurrent_routed_interval::{IndexPorts, RecurrentRoutedIntervalHparams};
+use proxima_tensor::{Op, QuantizedBlock, spec::ForwardProgram};
+
+/// A position-specialized graph with immutable rotary operands and live
+/// prefix bindings. No prompt data is retained by the compiled window.
+pub struct IndexedWindow<const ROWS: usize> {
+    forward: ForwardProgram,
+    ports: Vec<(usize, IndexPorts)>,
+    updates: Vec<(usize, IndexUpdates<ROWS>)>,
+    past: usize,
+    channels: usize,
+    width: usize,
+    epsilon: [HostElement; 1],
+    scale: [HostElement; 1],
+    partner: Vec<i32>,
+    cosine: Vec<HostElement>,
+    signed_sine: Vec<HostElement>,
+}
+
+impl<const ROWS: usize> IndexedWindow<ROWS> {
+    /// Compile once for a prefix length. Use the same scaling and optional
+    /// per-pair divisors as the trunk. Only the leading rotary channels mix.
+    pub fn compile(
+        h: &RecurrentRoutedIntervalHparams,
+        past: usize,
+        scaling: RopeScaling,
+        factors: Option<&[HostElement]>,
+    ) -> Result<Self, InteropError> {
+        let index = h.indexer.ok_or_else(mismatch)?;
+        let heads = index.heads.ok_or_else(mismatch)? as usize;
+        let dim = index.channels.ok_or_else(mismatch)?;
+        let channels = dim as usize;
+        let rotary = h.rope_dims as usize;
+        let width = index.pool.width();
+        if rotary > channels || !rotary.is_multiple_of(2) || channels > i32::MAX as usize {
+            return Err(mismatch());
+        }
+        let mut ports = Vec::new();
+        let mut updates = Vec::new();
+        let forward = h.indexed_with_ports(
+            past,
+            NumericFormat::host_element().to_dtype().ok_or_else(mismatch)?,
+            proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype(),
+            |layer, nodes| ports.push((layer as usize, nodes)),
+            |layer, roots| updates.push((layer as usize, roots)),
+        )?;
+        if ports.is_empty() || ports.len() != updates.len() {
+            return Err(mismatch());
+        }
+        let plan = PositionPlan::new(h.rope_dims, h.rope_freq_base, h.rms_epsilon, scaling);
+        let half = rotary / 2;
+        let mut partner = Vec::with_capacity(channels);
+        partner.extend((0..channels).map(|i| {
+            let other = if i < half { i + half } else if i < rotary { i - half } else { i };
+            other as i32
+        }));
+        let size = ROWS.checked_mul(heads).and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(channels)).ok_or_else(mismatch)?;
+        let mut cosine = alloc::vec![1.; size];
+        let mut signed_sine = alloc::vec![0.; size];
+        // Row zero belongs to the open key pool. Rotate later keys at their
+        // first query position, as recorded by the common projection graph.
+        let mut rotate = |offset: usize, position: usize| {
+            plan.rotary_row(position, factors, |pair, c, s| {
+                let a = offset + pair;
+                let b = a + half;
+                cosine[a] = c;
+                cosine[b] = c;
+                signed_sine[a] = -s;
+                signed_sine[b] = s;
+            });
+        };
+        rotate(0, past - past % width);
+        for row in 0..ROWS {
+            rotate((1 + row * heads) * channels, past + row);
+        }
+        for table in [&mut cosine, &mut signed_sine] {
+            for row in table[channels..].chunks_exact_mut(heads * channels) {
+                let (first, remaining) = row.split_at_mut(channels);
+                for head in remaining.chunks_exact_mut(channels) {
+                    head.copy_from_slice(first);
+                }
+            }
+        }
+        Ok(Self {
+            forward, ports, updates, past, width, channels, partner, cosine, signed_sine,
+            epsilon: [h.rms_epsilon],
+            scale: [host_from_u32(dim).sqrt().recip()],
+        })
+    }
+
+    /// Graph for the ordinary weight binder and execution backend.
+    pub fn forward(&self) -> &ForwardProgram {
+        &self.forward
+    }
+
+    /// Candidate outputs in trunk order. Commit only rows accepted by the target.
+    pub fn updates(&self) -> impl Iterator<Item = (usize, &IndexUpdates<ROWS>)> {
+        self.updates.iter().map(|(layer, updates)| (*layer, updates))
+    }
+
+    /// Append borrowed operands to the normal step buffer. A stale or missing
+    /// layer leaves the caller's other bindings untouched.
+    pub fn inputs<'a: 'buf, 'buf>(&'a self, prefix: &'a PrefixState) -> impl Pipe<
+        In = &'buf mut Vec<(&'a str, QuantizedBlock<'a>)>, Out = (), Err = InteropError,
+    > + 'buf {
+        IndexFeed { window: self, prefix, buffer: core::marker::PhantomData }
+    }
+
+    fn name(&self, id: NodeId) -> Result<&str, InteropError> {
+        match self.forward.program.get(id.0 as usize) {
+            Some(Op::Input { name: Some(name), .. }) => Ok(name),
+            _ => Err(mismatch()),
+        }
+    }
+}
+
+struct IndexFeed<'a, 'buf, const ROWS: usize> {
+    window: &'a IndexedWindow<ROWS>,
+    prefix: &'a PrefixState,
+    buffer: core::marker::PhantomData<&'buf ()>,
+}
+
+impl<'a: 'buf, 'buf, const ROWS: usize> Pipe for IndexFeed<'a, 'buf, ROWS> {
+    type In = &'buf mut Vec<(&'a str, QuantizedBlock<'a>)>;
+    type Out = ();
+    type Err = InteropError;
+
+    async fn call(&self, out: Self::In) -> Result<(), Self::Err> {
+        let mark = out.len();
+        let result = self.append(out);
+        if result.is_err() {
+            out.truncate(mark);
+        }
+        result
+    }
+}
+
+impl<'a, const ROWS: usize> IndexFeed<'a, '_, ROWS> {
+    fn append(&self, out: &mut Vec<(&'a str, QuantizedBlock<'a>)>) -> Result<(), InteropError> {
+        let w = self.window;
+        if self.prefix.len() != w.past {
+            return Err(mismatch());
+        }
+        let (key_cos, query_cos) = w.cosine.split_at(w.channels);
+        let (key_sin, query_sin) = w.signed_sine.split_at(w.channels);
+        let blocks = [
+            QuantizedBlock::from(w.epsilon.as_slice()),
+            QuantizedBlock::from(w.scale.as_slice()),
+            QuantizedBlock::Int32(&w.partner),
+            QuantizedBlock::from(key_cos),
+            QuantizedBlock::from(key_sin),
+            QuantizedBlock::from(query_cos),
+            QuantizedBlock::from(query_sin),
+        ];
+        for (node, block) in w.ports[0].1.common.into_iter().zip(blocks) {
+            out.push((w.name(node)?, block));
+        }
+        for &(layer, ports) in &w.ports {
+            if w.past == 0 {
+                out.push((w.name(ports.keys)?, QuantizedBlock::from([].as_slice())));
+                continue;
+            }
+            let Some(LayerCacheState::DenseAttention(cache)) = self.prefix.layer_caches.get(layer) else {
+                return Err(mismatch());
+            };
+            let index = cache.index.as_ref().ok_or_else(mismatch)?;
+            if index.position != w.past || index.width != w.width || index.channels != w.channels
+                || index.keys.elements() != (w.past / w.width) * w.channels
+                || index.sum.len() != ports.sum.map_or(0, |_| w.channels)
+            {
+                return Err(mismatch());
+            }
+            let keys = QuantizedBlock::Packed {
+                codec: *index.keys.format(),
+                bytes: index.keys.as_bytes(),
+            }.host_view();
+            out.push((w.name(ports.keys)?, keys));
+            if let Some(node) = ports.sum {
+                out.push((w.name(node)?, QuantizedBlock::from(index.sum.as_slice())));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs PROXIMA_HYPER_CONNECTION_GGUF"]
+    fn pooled_prefix_binds_only_committed_index_history() {
+        use crate::{IndexedWindow, RopeScaling, recurrent_routed_interval::from_metadata};
+        use crate::test_support::{hyper_connection_gguf_path, parsed_gguf_header};
+        use proxima_primitives::{driver::block_on, pipe::Pipe};
+        use alloc::vec;
+        let header = parsed_gguf_header(&hyper_connection_gguf_path());
+        let h = from_metadata(&header).unwrap();
+        let geometry = h.indexer.unwrap();
+        let channels = geometry.channels.unwrap() as usize;
+        let heads = geometry.heads.unwrap() as usize;
+        assert_eq!(geometry.pool.width(), 4);
+        let mut branch = PrefixState {
+            ids: vec![1, 2, 3],
+            cached_len: 3,
+            layer_caches: (0..h.layer_kinds.len())
+                .map(|_| LayerCacheState::DenseAttention(super::super::DenseAttentionCache::test_new())).collect(),
+        };
+        let format = proxima_numeric::float_layout::NAMED_LAYOUTS.into_iter()
+            .map(|(layout, _)| NumericFormat::Scalar(layout))
+            .find(|codec| codec.is_float() && codec.bits() == u8::BITS as usize)
+            .expect("one-byte floating key format");
+        let initial = IndexedWindow::<3>::compile(&h, 0, RopeScaling::None, None).unwrap();
+        let open = IndexedWindow::<2>::compile(&h, 3, RopeScaling::None, None).unwrap();
+        let count = open.updates().count();
+        let row = vec![1.; channels];
+        for (i, (layer, updates)) in initial.updates().enumerate() {
+            if i + 1 == count {
+                let mut out = vec![("existing", QuantizedBlock::from(row.as_slice()))];
+                assert!(block_on(open.inputs(&branch).call(&mut out)).is_err());
+                assert_eq!(out.len(), 1);
+            }
+            block_on(branch.commit_pooled_history(layer, updates, 3, &format, |node| {
+                (node == updates.roots()[2]).then_some(row.as_slice())
+            })).unwrap();
+        }
+        {
+            let mut out = Vec::new();
+            block_on(open.inputs(&branch).call(&mut out)).unwrap();
+            assert_eq!(out.len(), 7 + 2 * count);
+            let (key_sin, query_sin) = open.signed_sine.split_at(channels);
+            assert_eq!(out[4].1.element_count().unwrap(), key_sin.len());
+            assert_eq!(out[6].1.element_count().unwrap(), query_sin.len());
+            assert!(key_sin.iter().all(|&v| v == 0.));
+            assert_eq!(query_sin.len(), 2 * heads * channels);
+            assert_eq!(&query_sin[..channels], &query_sin[channels..2 * channels]);
+            assert_eq!(query_sin[0], -HostElement::from(3_u8).sin());
+            assert_eq!(query_sin[heads * channels], -HostElement::from(4_u8).sin());
+            assert!(query_sin[h.rope_dims as usize..channels].iter().all(|&v| v == 0.));
+        }
+        branch.ids.push(4);
+        branch.cached_len = 4;
+        for (layer, updates) in open.updates() {
+            block_on(branch.commit_pooled_history(layer, updates, 1, &format, |node| {
+                (node == updates.roots()[0]).then_some(row.as_slice())
+            })).unwrap();
+        }
+        let closed = IndexedWindow::<1>::compile(&h, 4, RopeScaling::None, None).unwrap();
+        let mut out = Vec::new();
+        assert!(block_on(open.inputs(&branch).call(&mut out)).is_err());
+        block_on(closed.inputs(&branch).call(&mut out)).unwrap();
+        assert_eq!(out.len(), 7 + count);
+        for ((layer, _), (_, block)) in closed.updates().zip(&out[7..]) {
+            let (keys, sum) = branch.pooled_history(layer).unwrap();
+            assert!(sum.is_empty());
+            assert_eq!(block.packed_bytes().unwrap().as_ptr(), keys.as_bytes().as_ptr());
+            assert_eq!(keys.as_bytes().len(), channels);
+        }
+    }
+}

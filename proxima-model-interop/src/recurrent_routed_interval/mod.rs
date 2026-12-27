@@ -5,6 +5,7 @@ mod header;
 pub mod hparams;
 pub mod layer_boundary;
 mod program;
+pub(crate) use program::IndexPorts;
 
 pub(crate) use header::header;
 pub use hparams::{LayerKind, RecurrentRoutedIntervalHparams, from_metadata};

@@ -194,6 +194,15 @@ pub fn recurrent_routed_interval_forward_program_at_width(
     ))
 }
 
+/// Runtime operands recorded as node IDs during lowering, so binding a
+/// different prefix at the same position requires no input-name search.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexPorts {
+    pub common: [proxima_tensor::NodeId; 7],
+    pub keys: proxima_tensor::NodeId,
+    pub sum: Option<proxima_tensor::NodeId>,
+}
+
 impl RecurrentRoutedIntervalHparams {
     /// Lower an indexed window against the checkpoint's ordinary weight
     /// directory. The step supplies pooled history and rotary tables as KV
@@ -203,6 +212,17 @@ impl RecurrentRoutedIntervalHparams {
         past: usize,
         dtype: proxima_numeric::DType,
         index_dtype: proxima_numeric::DType,
+        stage: impl FnMut(u32, proxima_tensor::spec::IndexUpdates<ROWS>),
+    ) -> Result<ForwardProgram, InteropError> {
+        self.indexed_with_ports(past, dtype, index_dtype, |_, _| {}, stage)
+    }
+
+    pub(crate) fn indexed_with_ports<const ROWS: usize>(
+        &self,
+        past: usize,
+        dtype: proxima_numeric::DType,
+        index_dtype: proxima_numeric::DType,
+        mut ports: impl FnMut(u32, IndexPorts),
         stage: impl FnMut(u32, proxima_tensor::spec::IndexUpdates<ROWS>),
     ) -> Result<ForwardProgram, InteropError> {
         use proxima_tensor::spec::{IndexProjection, PooledIndex, count_constant, input_leaf, slice_rows};
@@ -265,6 +285,11 @@ impl RecurrentRoutedIntervalHparams {
             let mut cache = |name, rows| input_leaf(p, dtype, vec![Static(rows), d], &format!("kv_cache.{layer}.index.{name}"));
             let completed = cache("keys", complete);
             let partial = (!past.is_multiple_of(pool.width())).then(|| cache("sum", 1));
+            ports(layer, IndexPorts {
+                common: [epsilon, scale, partner, cosine, signed_sine, cos, sin],
+                keys: completed,
+                sum: partial,
+            });
             Ok(PooledIndex { completed, partial, key, queries, scale })
         };
         Ok(proxima_tensor::spec::hybrid_with_pooled_history(&descriptor, pool, past, bind, stage)?)

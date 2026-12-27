@@ -3730,21 +3730,34 @@ impl PositionBatch<'_> {
         cos.reserve(rows * self.plan.pairs);
         sin.reserve(rows * self.plan.pairs);
         for offset in 0..rows {
-            let position = (self.start + offset) as HostElement;
-            let mut iterated_theta = position;
-            for pair in 0..self.plan.pairs {
-                let mut theta = match &self.plan.inv_frequencies {
-                    Some(frequencies) => position * frequencies[pair],
-                    None => iterated_theta,
-                };
-                if let Some(factor) = self.factors.and_then(|freqs| freqs.get(pair)) {
-                    theta /= factor;
-                }
-                let (c, s) = rope_cos_sin(theta, self.plan.attention_factor);
+            self.plan.rotary_row(self.start + offset, self.factors, |_, c, s| {
                 cos.push(c);
                 sin.push(s);
-                iterated_theta *= self.plan.theta_scale;
+            });
+        }
+    }
+}
+
+impl PositionPlan {
+    pub(super) fn rotary_row(
+        &self,
+        position: usize,
+        factors: Option<&[HostElement]>,
+        mut write: impl FnMut(usize, HostElement, HostElement),
+    ) {
+        let position = position as HostElement;
+        let mut iterated_theta = position;
+        for pair in 0..self.pairs {
+            let mut theta = match &self.inv_frequencies {
+                Some(frequencies) => position * frequencies[pair],
+                None => iterated_theta,
+            };
+            if let Some(factor) = factors.and_then(|freqs| freqs.get(pair)) {
+                theta /= factor;
             }
+            let (c, s) = rope_cos_sin(theta, self.attention_factor);
+            write(pair, c, s);
+            iterated_theta *= self.theta_scale;
         }
     }
 }
