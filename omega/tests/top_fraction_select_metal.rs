@@ -1052,3 +1052,54 @@ fn wide_index_lowering_retains_every_accepted_boundary() {
     check::<128>();
     check::<512>();
 }
+
+#[test]
+fn sparse_tile_shares_one_scan_with_independent_causal_winners() {
+    use proxima_tensor::spec::{AttentionHistory, KeyPool, count_constant};
+    const ROWS: usize = 9;
+    let pool = KeyPool::new(8, 4).unwrap();
+    for past in pool.dense_limit()..=pool.dense_limit() + pool.width() {
+        let mut p = Vec::new();
+        let one = Extent::Static(1);
+        let count = (past + ROWS) / pool.width();
+        let keys = input_leaf(&mut p, SCORE_TYPE, vec![Extent::Static(count as u32), one], "keys");
+        let up = input_leaf(&mut p, SCORE_TYPE, vec![one, one], "up");
+        let down = input_leaf(&mut p, SCORE_TYPE, vec![one, one], "down");
+        let scale = input_leaf(&mut p, SCORE_TYPE, vec![], "scale");
+        let len = count_constant(&mut p, past as u32);
+        let queries = core::array::from_fn::<_, ROWS, _>(|i| if i % 2 == 0 { up } else { down });
+        let history = pool.verify_history(&mut p, past, len, keys, queries, scale).unwrap();
+        assert_eq!(p.iter().filter(|op| matches!(op,
+            Op::Reduce(r) if r.keep == proxima_tensor::Keep::Scan
+        )).count(), 1);
+        let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } = history else { panic!() };
+        let roots = [cached.rows, cached.padding.unwrap().0, exclude];
+        let inputs: [(&str, &[HostElement]); 4] = [
+            ("keys", &[-3., -2., 1., 2., 3., 4.][..count]),
+            ("up", &[1.]), ("down", &[-1.]), ("scale", &[1.]),
+        ];
+        let named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data)));
+        let cpu = proxima_tensor::cpu::evaluate_named_operands(&p, &[], &named, &roots).unwrap();
+        let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
+        let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+        for result in [&cpu, &gpu] {
+            let [rows, pads, excluded] = roots.map(|id| result.get(id).unwrap().0);
+            for i in 0..ROWS {
+                let length = past + i + 1;
+                let blocks = length / pool.width();
+                let cells: Vec<_> = pool.cells(length, |b| {
+                    if i % 2 == 1 { b < 2 } else if blocks == 3 { b == 0 || b == 2 } else { b >= blocks - 2 }
+                }).collect();
+                let slots = pool.keep(past) * pool.width() + past % pool.width();
+                for j in 0..slots {
+                    let expected = cells.get(j).copied().filter(|&x| x < past);
+                    assert_eq!(pads[i * slots + j] != 0., expected.is_none(), "past {past} row {i} slot {j}");
+                    assert_eq!(rows[i * slots + j] as usize, expected.unwrap_or(past - 1));
+                }
+                for j in 0..ROWS {
+                    assert_eq!(excluded[i * ROWS + j] != 0., j <= i && !cells.contains(&(past + j)));
+                }
+            }
+        }
+    }
+}

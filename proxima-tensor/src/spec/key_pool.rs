@@ -426,6 +426,18 @@ impl KeyPool {
         visible: usize,
         mask: NodeId,
     ) -> Result<NodeId, TensorError> {
+        self.expand_mask(p, visible, mask, None)
+    }
+
+    // A tile supplies one mask per query and its own offset for the
+    // incomplete pool. Search all rows at the same lifting depth together.
+    fn expand_mask(
+        self,
+        p: &mut Vec<Op>,
+        visible: usize,
+        mask: NodeId,
+        tile: Option<(u32, NodeId)>,
+    ) -> Result<NodeId, TensorError> {
         let invalid = || TensorError::UnsupportedInBuilder {
             builder: "KeyPool::row_map",
             feature: "device map requires a nonempty exact index range and power-of-two blocks",
@@ -452,22 +464,22 @@ impl KeyPool {
                 extent: Extent::Static(slots),
             },
         );
-        let singleton = op::append(
-            p,
-            Op::Iota {
-                dtype: f,
-                extent: Extent::Static(1),
-            },
-        );
+        let singleton = op::append(p, Op::Iota {
+            dtype: f, extent: Extent::Static(tile.map_or(1, |(rows, _)| rows)),
+        });
+        let singleton = if tile.is_some() {
+            let zero = scalar_constant_like(p, 0., mask)?;
+            elementwise(p, f, ScalarOp::Multiply, &[(singleton, "s->s"), (zero, "->s")])?
+        } else {
+            singleton
+        };
         let slot = elementwise(
-            p,
-            f,
-            ScalarOp::Add,
-            &[(singleton, "s->st"), (axis, "t->st")],
+            p, f, ScalarOp::Add, &[(singleton, "s->st"), (axis, "t->st")],
         )?;
         if winners == blocks {
             return Ok(slot);
         }
+        let scan_map = if tile.is_some() { map::projection(2, &[0, 1]) } else { map::projection(1, &[0]) };
         let prefix = op::append(
             p,
             Op::Reduce(Reduce {
@@ -475,8 +487,8 @@ impl KeyPool {
                 body: ScalarOp::Add,
                 init: ReduceInit::Zero,
                 operand: mask,
-                in_map: IndexMap::Affine(map::projection(1, &[0])),
-                out_map: IndexMap::Affine(map::projection(1, &[0])),
+                in_map: IndexMap::Affine(scan_map.clone()),
+                out_map: IndexMap::Affine(scan_map),
                 keep: Keep::Scan,
                 name: None,
             }),
@@ -509,9 +521,10 @@ impl KeyPool {
                 probe,
                 (blocks - 1) as op::ConstantLiteral,
             )?;
-            let mut base = map::projection(2, &[1]);
-            base.axes[0] = AxisIndex::default();
-            let count = gather_computed(p, prefix, probe, map::projection(2, &[0, 1]), base, 0, f);
+            let axis = usize::from(tile.is_some());
+            let mut base = if tile.is_some() { map::projection(2, &[0, 1]) } else { map::projection(2, &[1]) };
+            base.axes[axis] = AxisIndex::default();
+            let count = gather_computed(p, prefix, probe, map::projection(2, &[0, 1]), base, axis as u16, f);
             let advance = elementwise(
                 p,
                 f,
@@ -545,12 +558,11 @@ impl KeyPool {
         if slots == retained {
             return Ok(selected);
         }
-        let tail = scalar(
-            p,
-            ScalarOp::Add,
-            slot,
-            ((blocks - winners) * block) as op::ConstantLiteral,
-        )?;
+        let tail = if let Some((_, offset)) = tile {
+            elementwise(p, f, ScalarOp::Add, &[(slot, "st->st"), (offset, "s->st")])?
+        } else {
+            scalar(p, ScalarOp::Add, slot, ((blocks - winners) * block) as op::ConstantLiteral)?
+        };
         let partial = scalar(
             p,
             ScalarOp::Greater,
@@ -841,6 +853,13 @@ impl KeyPool {
         let zero = scalar_constant_like(p, 0., keys)?;
         let clear = elementwise_like(p, token, ScalarOp::Multiply, &[(token, "s->s"), (zero, "->s")])?;
         let keep = scalar_constant_like(p, self.keep(end) as op::ConstantLiteral, keys)?;
+        // Above the dense limit every query retains the same number of
+        // pools. Extend shorter masks only after ranking their visible keys.
+        // Repeating the last bit cannot move any of the first keep winners.
+        let shared = past >= self.dense_limit();
+        let pool_axis = shared.then(|| op::append(p, Op::Iota {
+            dtype, extent: Extent::Static((end / self.width) as u32),
+        }));
         let mut columns = queries;
         let mut exclusions = [clear; ROWS];
         let mut visible = keys;
@@ -864,6 +883,13 @@ impl KeyPool {
                 let limit = scalar_constant_like(p, blocks as op::ConstantLiteral, keys)?;
                 let closed = elementwise_like(p, group, ScalarOp::Greater, &[(limit, "->s"), (group, "s->s")])?;
                 exclusions[i] = elementwise_like(p, lost, ScalarOp::Multiply, &[(lost, "s->s"), (closed, "s->s")])?;
+                if let Some(axis) = pool_axis {
+                    let index = elementwise_like(p, axis, ScalarOp::Minimum, &[(axis, "t->t"), (last, "->t")])?;
+                    let mut base = map::projection(1, &[0]);
+                    base.axes[0] = AxisIndex::default();
+                    columns[i] = gather_computed(p, mask, index, map::projection(1, &[0]), base, 0, dtype);
+                    continue;
+                }
                 // After the prefix pool closes, all trailing slots are
                 // speculative. Preserve the original slot count for stacking.
                 let span = blocks * self.width + past % self.width;
@@ -878,7 +904,20 @@ impl KeyPool {
             };
             columns[i] = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, row, "st->st", "t->st")?;
         }
-        let addresses = stack_rows(p, &columns)?;
+        let addresses = if shared {
+            let masks = stack_rows(p, &columns)?;
+            // A partial prefix remains readable until its pool closes.
+            let one = scalar_constant_like(p, 1., keys)?;
+            let length = elementwise_like(p, token, ScalarOp::Add, &[(absolute, "s->s"), (one, "->s")])?;
+            let scaled = elementwise_like(p, token, ScalarOp::Multiply, &[(length, "s->s"), (inverse, "->s")])?;
+            let closed = elementwise_like(p, token, ScalarOp::Floor, &[(scaled, "s->s")])?;
+            let skipped = elementwise_like(p, token, ScalarOp::Subtract, &[(closed, "s->s"), (keep, "->s")])?;
+            let width = scalar_constant_like(p, self.width as op::ConstantLiteral, keys)?;
+            let offset = elementwise_like(p, token, ScalarOp::Multiply, &[(skipped, "s->s"), (width, "->s")])?;
+            self.expand_mask(p, end / self.width * self.width + past % self.width, masks, Some((ROWS as u32, offset)))?
+        } else {
+            stack_rows(p, &columns)?
+        };
         let last = scalar_constant_like(p, (past - 1) as op::ConstantLiteral, addresses)?;
         let operands = [(addresses, "st->st"), (last, "->st")];
         let padding = elementwise_like(p, addresses, ScalarOp::Greater, &operands)?;
