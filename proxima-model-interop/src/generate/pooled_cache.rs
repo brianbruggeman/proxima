@@ -766,6 +766,17 @@ mod tests {
             .expect("one-byte floating key format");
         let initial = IndexedWindow::<3>::compile(&h, 0, RopeScaling::None, None).unwrap();
         let open = IndexedWindow::<2>::compile(&h, 3, RopeScaling::None, None).unwrap();
+        // Index projections are step inputs, but never token-addressed KV
+        // rows. A non-attention read of a KV row rules out capacity padding.
+        fn check_ports<const N: usize>(h: &crate::recurrent_routed_interval::RecurrentRoutedIntervalHparams, window: &IndexedWindow<N>, inputs: &[(&str, QuantizedBlock<'_>)]) {
+            let descriptor = crate::recurrent_routed_interval::descriptor_from_architecture(h, Some(N as u32)).unwrap();
+            let runtime = crate::lowering::step_input_names(&descriptor, &window.forward().program);
+            assert!(runtime.iter().any(|name| name.starts_with("kv_cache.")));
+            for (name, _) in inputs {
+                assert!(!name.starts_with("kv_cache."), "{name}");
+                assert!(runtime.iter().any(|input| input == name), "{name}");
+            }
+        }
         let count = open.updates().count();
         let row = vec![1.; channels];
         for (i, (layer, updates)) in initial.updates().enumerate() {
@@ -782,6 +793,7 @@ mod tests {
             let mut out = Vec::new();
             block_on(open.inputs(&branch).call(&mut out)).unwrap();
             assert_eq!(out.len(), 7 + count);
+            check_ports(&h, &open, &out);
             let (key_sin, query_sin) = open.signed_sine.split_at(channels);
             assert_eq!(out[3].1.element_count().unwrap(), key_sin.len());
             assert_eq!(out[5].1.element_count().unwrap(), query_sin.len());
@@ -840,6 +852,7 @@ mod tests {
         let selecting = IndexedWindow::<4>::compile(&sparse, 4, RopeScaling::None, None).unwrap();
         let mut out = Vec::new();
         block_on(selecting.inputs(&branch).call(&mut out)).unwrap();
+        check_ports(&sparse, &selecting, &out);
         let operands = selecting.ports[0].1.common.len() + 1;
         assert_eq!(out.len(), operands + count);
         for ((layer, _), (_, block)) in selecting.updates().zip(&out[operands..]) {
