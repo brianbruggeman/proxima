@@ -437,7 +437,10 @@ mod tests {
         let checkpoint = unsafe { core::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), fixture.len()) };
         let parsed = parse_complete(checkpoint).expect("the dense fixture parses");
         let model = LoadedModel::load(&parsed, checkpoint).expect("the dense fixture loads");
-        let config = gpu_config();
+        // A single split writes directly to the output. Exercise the shared
+        // scratch lease explicitly, independent of the serving bucket default.
+        let mut config = gpu_config();
+        config.kv_bucket_tokens = omega::sized::ATTENTION_ROWS_KEYS_PER_SPLIT as usize * 2;
         decode_counts(&model, &config);
 
         let (plans, arena, attention) = {
