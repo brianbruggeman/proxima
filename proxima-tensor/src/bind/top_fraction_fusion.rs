@@ -81,9 +81,32 @@ pub fn top_fraction_candidates(
     effective_outputs: &[NodeId],
     min_rows: u64,
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
+    let patterns = patterns(program, shapes, effective_outputs, min_rows);
+    resolve(program.len(), resolved, patterns)
+        .into_iter()
+        .map(|(fused, first)| {
+            let absorbed = (first..fused.node.0).map(NodeId).collect();
+            (fused, absorbed)
+        })
+        .collect()
+}
+
+struct Pattern {
+    first: u32,
+    root: NodeId,
+    rows: u64,
+    sources: [Option<NodeId>; 3],
+}
+
+fn patterns(
+    program: &[Op],
+    shapes: &Shapes,
+    effective_outputs: &[NodeId],
+    min_rows: u64,
+) -> Vec<Pattern> {
     let mut candidates = Vec::new();
     let mut last_reads = None;
-    let mut first_sources = None;
+    let mut live = None;
     for (root, operation) in program.iter().enumerate() {
         let union_keep = match operation {
             Op::Elementwise {
@@ -102,6 +125,7 @@ pub fn top_fraction_candidates(
             continue;
         }
         if shapes.of(NodeId(first as u32)) != [rows]
+            || !live.get_or_insert_with(|| crate::live::reachable_mask(program, effective_outputs))[root]
         {
             continue;
         }
@@ -110,8 +134,10 @@ pub fn top_fraction_candidates(
         let reads = last_reads.get_or_insert_with(|| {
             let mut last = alloc::vec![0; program.len()];
             for (position, op) in program.iter().enumerate() {
-                for source in op.iter_dependencies() {
-                    last[source.0 as usize] = position;
+                for source in crate::live::uses(op) {
+                    if let Some(last_read) = last.get_mut(source.0 as usize) {
+                        *last_read = position;
+                    }
                 }
             }
             for output in effective_outputs {
@@ -124,13 +150,31 @@ pub fn top_fraction_candidates(
         if reads[first..root].iter().any(|&reader| reader > root) {
             continue;
         }
-        let absorbed: BTreeSet<NodeId> = (first..root)
-            .map(|position| NodeId(position as u32))
-            .collect();
+        if union_keep.is_some() && candidates.last().is_some_and(|prior: &Pattern| prior.first == first as u32) {
+            candidates.pop();
+        }
+        candidates.push(Pattern {
+            first: first as u32,
+            root: NodeId(root as u32),
+            rows,
+            sources: [Some(scores), Some(keep_count), union_keep],
+        });
+    }
+    candidates
+}
+
+fn resolve(
+    nodes: usize,
+    resolved: &[BoundOp],
+    patterns: Vec<Pattern>,
+) -> Vec<(BoundOp, u32)> {
+    let mut candidates = Vec::with_capacity(patterns.len());
+    let mut first_sources = None;
+    for Pattern { first, root, rows, sources } in patterns {
         // Resolve the first read once for the entire graph, even when a
         // multi-row verifier ranks a different mask for every query.
         let layouts = first_sources.get_or_insert_with(|| {
-            let mut sources = alloc::vec![None; program.len()];
+            let mut sources = alloc::vec![None; nodes];
             for source in resolved.iter().flat_map(BoundOp::all_read_sources) {
                 if let Some(slot) = sources.get_mut(source.0.0 as usize) {
                     slot.get_or_insert(source);
@@ -138,7 +182,7 @@ pub fn top_fraction_candidates(
             }
             sources
         });
-        let sources = [Some(scores), Some(keep_count), union_keep];
+
         let operands = sources
             .into_iter()
             .flatten()
@@ -154,74 +198,12 @@ pub fn top_fraction_candidates(
         let kind = BoundOpKind::TopFractionSelect {
             operands,
             rows,
-            has_keep_rows: union_keep.is_some(),
+            has_keep_rows: sources[2].is_some(),
         };
-        let fused = BoundOp::new(NodeId(root as u32), DType::FLOAT32, alloc::vec![rows], kind);
-        candidates.push((fused, absorbed));
+        let fused = BoundOp::new(root, DType::FLOAT32, alloc::vec![rows], kind);
+        candidates.push((fused, first));
     }
-    let covered: BTreeSet<NodeId> = candidates
-        .iter()
-        .flat_map(|(_, absorbed)| absorbed.iter().copied())
-        .collect();
-    candidates.retain(|(fused, _)| !covered.contains(&fused.node));
     candidates
-}
-
-fn apply_top_fraction_fusion(
-    built: Vec<BoundOp>,
-    rebind: impl FnOnce(&[NodeId]) -> Result<Vec<BoundOp>, TensorError>,
-    program: &[Op],
-    shapes: &Shapes,
-    outputs: &[NodeId],
-    min_rows: u64,
-) -> Result<Vec<BoundOp>, TensorError> {
-    let initial = top_fraction_candidates(program, shapes, &built, outputs, min_rows);
-    if initial.is_empty() {
-        return Ok(built);
-    }
-    let mut planning_outputs = outputs.to_vec();
-    if planning_outputs.is_empty() {
-        let root = program
-            .len()
-            .checked_sub(1)
-            .map(|position| NodeId(position as u32))
-            .ok_or(TensorError::Empty)?;
-        planning_outputs.push(root);
-    }
-    for (fused, _) in &initial {
-        if !planning_outputs.contains(&fused.node) {
-            planning_outputs.push(fused.node);
-        }
-        for (source, _, _, _) in fused.operands() {
-            if !planning_outputs.contains(source) {
-                planning_outputs.push(*source);
-            }
-        }
-    }
-    // Keep the same target capabilities, numeric policy and leaf formats.
-    // A plain graph rebind disables unrelated attention and expert fusions.
-    let rebuilt = rebind(&planning_outputs)?;
-    let candidates = top_fraction_candidates(program, shapes, &rebuilt, outputs, min_rows);
-    if candidates.is_empty() {
-        return Ok(built);
-    }
-    let fused_by_node = candidates
-        .iter()
-        .map(|(fused, _)| (fused.node, fused))
-        .collect::<BTreeMap<_, _>>();
-    let absorbed = candidates
-        .iter()
-        .flat_map(|(_, absorbed)| absorbed.iter().copied())
-        .collect::<BTreeSet<_>>();
-    let mut rewritten = Vec::with_capacity(rebuilt.len());
-    for bound in rebuilt {
-        if let Some(fused) = fused_by_node.get(&bound.node) {
-            rewritten.push((*fused).clone());
-        } else if !absorbed.contains(&bound.node) {
-            rewritten.push(bound);
-        }
-    }
-    Ok(rewritten)
 }
 
 /// [`bind_with_fusion`], then collapses every `spec::top_fraction_mask` expression whose score
@@ -268,9 +250,41 @@ pub fn bind_with_top_fraction_and_leaf_formats(
         leaf_formats,
         executes,
     );
-    let built = bind(outputs)?;
-    Ok(stamp_formats(
-        apply_top_fraction_fusion(built, bind, program, shapes, outputs, min_rows)?,
-        leaf_formats,
-    ))
+    // Pin selector inputs and results before the normal bind. Building the
+    // complete graph twice is particularly expensive for multi-query masks.
+    let implicit;
+    let effective = if outputs.is_empty() && !program.is_empty() {
+        implicit = [NodeId((program.len() - 1) as u32)];
+        &implicit[..]
+    } else {
+        outputs
+    };
+    let patterns = patterns(program, shapes, effective, min_rows);
+    if patterns.is_empty() {
+        return bind(outputs);
+    }
+    let mut pinned = effective.to_vec();
+    for pattern in &patterns {
+        pinned.push(pattern.root);
+        pinned.extend(pattern.sources.into_iter().flatten());
+    }
+    pinned.sort_unstable();
+    pinned.dedup();
+    let mut built = bind(&pinned)?;
+    let candidates = resolve(program.len(), &built, patterns);
+    // Bound operations can be rescheduled by earlier passes. Index the
+    // replacement by node, never by the position in the bound stream.
+    let mut replacements = BTreeMap::new();
+    let mut absorbed = alloc::vec![false; program.len()];
+    for (fused, first) in candidates {
+        absorbed[first as usize..fused.node.0 as usize].fill(true);
+        replacements.insert(fused.node, fused);
+    }
+    built.retain_mut(|op| {
+        if let Some(fused) = replacements.remove(&op.node) {
+            *op = fused;
+        }
+        !absorbed.get(op.node.0 as usize).copied().unwrap_or(false)
+    });
+    Ok(stamp_formats(built, leaf_formats))
 }
