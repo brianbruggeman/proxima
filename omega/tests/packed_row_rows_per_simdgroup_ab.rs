@@ -68,6 +68,7 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         let kernel = omega::emit(reduce, NumericPolicy::llama_relaxed()).unwrap();
         if K == 512 {
             assert!(kernel.source.contains("omega_affine_decode"), "{bits}-bit tile missing");
+            assert!(kernel.source.contains("tile_codes["), "{bits}-bit word plan missing");
         } else {
             let run = match bits {
                 4 => "uint bits = uint(*(device const ushort *)codes)",

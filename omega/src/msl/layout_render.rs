@@ -1240,6 +1240,36 @@ fn element_msl(layout: &BlockLayout, codes: Codes<'_>, name: &str) -> String {
     )
 }
 
+/// Decode one complete tile lane from the numeric plane. Unlike the scalar
+/// accessor, the word plan can share straddling fields across the whole run.
+/// The caller supplies block-local, run-aligned slots. A mapped block's base
+/// need not be word aligned, so retain the checked byte load in that case.
+pub(super) fn affine_tile_msl(
+    layout: &BlockLayout,
+    function: &str,
+    scalar: &str,
+    run: u64,
+) -> Option<String> {
+    let minimum = layout.min.as_ref()?;
+    let plane = &layout.element.low;
+    if BlockLayout::group_affine(plane.bits, layout.elements, layout.scale.layout).ok()? != *layout {
+        return None;
+    }
+    let plan = run_words(plane, layout, run)?;
+    let mut source = layout_load_msl(layout.scale.layout, "omega_tile_scale");
+    source.push_str(&layout_load_msl(minimum.layout, "omega_tile_min"));
+    source.push_str(&format!(
+        "static inline void {function}(device const uchar *block, uint slot, thread {scalar} *out) {{\n"
+    ));
+    source.push_str(&field_expression(&layout.scale, "scale", "omega_tile_scale"));
+    source.push_str(&field_expression(minimum, "bias", "omega_tile_min"));
+    source.push_str(&run_words_msl(plane, &plan, layout, run, "slot", "tile", false));
+    source.push_str(&format!(
+        "    #pragma unroll\n    for (uint i = 0; i < {run}u; ++i) out[i] = {scalar}(tile_codes[i] * scale + bias);\n}}\n"
+    ));
+    Some(source)
+}
+
 /// Renders `static inline float4 name_run(device const uchar *block, uint index)`: elements
 /// `index..index + 4` of one block, with the block scale (and min) decoded once for the run
 /// instead of once per element. `index` is a multiple of four, which `block_k_refusal` guarantees

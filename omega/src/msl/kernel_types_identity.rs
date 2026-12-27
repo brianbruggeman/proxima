@@ -1682,6 +1682,11 @@ impl TiledDecode {
                 ) else { return Cow::Borrowed("") };
                 let Some(stage) = hardware_stage_type(&target) else { return Cow::Borrowed("") };
                 let scalar = stage.scalar;
+                if let Some(source) = super::layout_render::affine_tile_msl(
+                    &layout, self.function, scalar, DECODE_RUN_ELEMENTS,
+                ) {
+                    return Cow::Owned(source);
+                }
                 let accessor = super::layout_render::block_unpack_msl(&layout, "omega_tile");
                 let function = self.function;
                 Cow::Owned(format!(r#"
