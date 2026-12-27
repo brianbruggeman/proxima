@@ -200,7 +200,7 @@ pub fn recurrent_routed_interval_forward_program_at_width(
 pub(crate) struct IndexPorts {
     pub common: [proxima_tensor::NodeId; 6],
     pub partner: Option<proxima_tensor::NodeId>,
-    pub keys: proxima_tensor::NodeId,
+    pub keys: Option<proxima_tensor::NodeId>,
     pub sum: Option<proxima_tensor::NodeId>,
 }
 
@@ -290,6 +290,7 @@ impl RecurrentRoutedIntervalHparams {
             reason: "index projection or window exceeds the graph axis range",
         };
         let width = u32::try_from(ROWS).map_err(|_| invalid())?;
+        let selects = past.checked_add(ROWS).ok_or_else(invalid)? > pool.dense_limit();
         let complete = u32::try_from(past / pool.width()).map_err(|_| invalid())?;
         let (Some(heads), Some(channels)) = (index.heads, index.channels) else {
             return Err(InteropError::InvalidRecurrentConfig {
@@ -314,7 +315,7 @@ impl RecurrentRoutedIntervalHparams {
                         leaf("kv_cache.index.epsilon", vec![], dtype),
                         leaf("kv_cache.index.scale", vec![], dtype),
                         if ROWS >= pool.width() - past % pool.width()
-                            || past.saturating_add(ROWS) > pool.dense_limit()
+                            || selects
                         {
                             Some(leaf("kv_cache.index.partner", vec![d], index_dtype))
                         } else {
@@ -340,15 +341,20 @@ impl RecurrentRoutedIntervalHparams {
                 projection.signed_sine = slice_rows(p, sin, offset, heads)?;
             }
             let mut cache = |name, rows| input_leaf(p, dtype, vec![Static(rows), d], &format!("kv_cache.{layer}.index.{name}"));
-            let completed = cache("keys", complete);
+            // In the dense region the trunk stages new keys but never
+            // consumes completed history. Do not specialize its plan on
+            // an unused input whose extent changes at every pool boundary.
+            let keys = selects.then(|| cache("keys", complete));
             let partial = (!past.is_multiple_of(pool.width())).then(|| cache("sum", 1));
             ports(layer, IndexPorts {
                 common: [epsilon, scale, cosine, signed_sine, cos, sin],
                 partner,
-                keys: completed,
+                keys,
                 sum: partial,
             });
-            Ok(PooledIndex { completed, partial, key, queries, scale })
+            // The dense branch of hybrid_with_pooled_history only reads
+            // key, partial and rotary positions. No key stack is required.
+            Ok(PooledIndex { completed: keys.unwrap_or(k), partial, key, queries, scale })
         };
         Ok(proxima_tensor::spec::hybrid_with_pooled_history(&descriptor, pool, past, bind, stage)?)
     }

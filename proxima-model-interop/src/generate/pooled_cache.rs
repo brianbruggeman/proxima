@@ -448,7 +448,7 @@ impl<'a, const ROWS: usize> IndexFeed<'a, '_, ROWS> {
         }
         for &(layer, ports) in &w.ports {
             if w.past == 0 {
-                out.push((w.name(ports.keys)?, QuantizedBlock::from([].as_slice())));
+                if ports.keys.is_some() { return Err(mismatch()); }
                 continue;
             }
             let Some(LayerCacheState::DenseAttention(cache)) = self.layers.get(layer) else {
@@ -461,11 +461,13 @@ impl<'a, const ROWS: usize> IndexFeed<'a, '_, ROWS> {
             {
                 return Err(mismatch());
             }
-            let keys = QuantizedBlock::Packed {
-                codec: *index.keys.format(),
-                bytes: index.keys.as_bytes(),
-            }.host_view();
-            out.push((w.name(ports.keys)?, keys));
+            if let Some(node) = ports.keys {
+                let keys = QuantizedBlock::Packed {
+                    codec: *index.keys.format(),
+                    bytes: index.keys.as_bytes(),
+                }.host_view();
+                out.push((w.name(node)?, keys));
+            }
             if let Some(node) = ports.sum {
                 out.push((w.name(node)?, QuantizedBlock::from(index.sum.as_slice())));
             }
@@ -728,7 +730,7 @@ mod tests {
         {
             let mut out = Vec::new();
             block_on(open.inputs(&branch).call(&mut out)).unwrap();
-            assert_eq!(out.len(), 7 + 2 * count);
+            assert_eq!(out.len(), 7 + count);
             let (key_sin, query_sin) = open.signed_sine.split_at(channels);
             assert_eq!(out[3].1.element_count().unwrap(), key_sin.len());
             assert_eq!(out[5].1.element_count().unwrap(), query_sin.len());
@@ -765,8 +767,19 @@ mod tests {
         block_on(closed.inputs(&branch).call(&mut out)).unwrap();
         let operands = closed.ports[0].1.common.len();
         assert!(closed.ports[0].1.partner.is_none());
+        assert_eq!(out.len(), operands);
+        let first = IndexedWindow::<1>::compile(&h, 0, RopeScaling::None, None).unwrap();
+        assert_eq!(first.forward.program, closed.forward.program);
+        assert_ne!(first.signed_sine, closed.signed_sine);
+
+        let mut sparse = h;
+        sparse.indexer.as_mut().unwrap().pool = proxima_tensor::spec::KeyPool::new(4, 4).unwrap();
+        let selecting = IndexedWindow::<4>::compile(&sparse, 4, RopeScaling::None, None).unwrap();
+        let mut out = Vec::new();
+        block_on(selecting.inputs(&branch).call(&mut out)).unwrap();
+        let operands = selecting.ports[0].1.common.len() + 1;
         assert_eq!(out.len(), operands + count);
-        for ((layer, _), (_, block)) in closed.updates().zip(&out[operands..]) {
+        for ((layer, _), (_, block)) in selecting.updates().zip(&out[operands..]) {
             let (keys, sum) = branch.pooled_history(layer).unwrap();
             assert!(sum.is_empty());
             assert_eq!(block.packed_bytes().unwrap().as_ptr(), keys.as_bytes().as_ptr());
