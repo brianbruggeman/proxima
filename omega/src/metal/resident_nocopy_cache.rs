@@ -169,6 +169,37 @@ pub fn mapping_buffer_allocated_bytes() -> (u64, u64) {
 /// the direct witness that a serving loop stops re-wiring its weights.
 pub static NOCOPY_BUFFER_REUSES: Counter = Counter::new("omega.metal.upload_block.nocopy_reuse");
 
+// Keep mutable plan state and name checks local to each context. Only
+// immutable, resident no-copy weights can share a device allocation.
+fn resident_weight_view(
+    device: &ProtocolObject<dyn MTLDevice>,
+    pointer: *const c_void,
+    byte_length: usize,
+) -> Result<MetalBuffer, MetalError> {
+    use objc2::rc::Weak;
+    struct View(Weak<ProtocolObject<dyn MTLBuffer>>);
+    // SAFETY: Only zeroing Objective-C weak references to read-only Metal
+    // weights cross threads. The runtime atomically upgrades a live object
+    // or returns nil. Each caller independently owns the same immutable
+    // backing span for its entire use. No mutable plan or Rc crosses threads.
+    unsafe impl Send for View {}
+    type Views = BTreeMap<(usize, usize, usize), View>;
+    static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(BTreeMap::new());
+    let key = (core::ptr::from_ref(device).cast::<()>() as usize, pointer as usize, byte_length);
+    let mut views = VIEWS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = views.get(&key).and_then(|view| view.0.load()) {
+        counter!(NOCOPY_BUFFER_REUSES, 1);
+        return Ok(existing);
+    }
+    if views.len().is_power_of_two() {
+        views.retain(|_, view| view.0.load().is_some());
+    }
+    let buffer = create_no_copy_buffer(device, pointer, byte_length)?;
+    views.insert(key, View(Weak::from_retained(&buffer)));
+    Ok(buffer)
+}
+
+
 /// The zero-copy path: shares `pointer`'s memory directly with the GPU
 /// instead of duplicating it. Sound only because every caller of
 /// [`upload_block`] binds the returned buffer to a `device const float*`
@@ -201,7 +232,7 @@ pub(super) fn upload_block_no_copy(
         counter!(NOCOPY_BUFFER_REUSES, 1);
         return Ok(existing);
     }
-    let buffer = create_no_copy_buffer(device, pointer, byte_length)?;
+    let buffer = resident_weight_view(device, pointer, byte_length)?;
     #[cfg(feature = "instrument")]
     record_device_buffer("weight_nocopy", "resident", name, byte_length, true);
     NOCOPY_BUFFERS.with(|cache| {
@@ -819,6 +850,22 @@ pub(super) mod nocopy_buffer_cache_tests {
         device_and_queue, nocopy_cache_len, page_size, reset_nocopy_cache_for_test,
         upload_block_no_copy, upload_block_no_copy_uncached,
     };
+
+    #[test]
+    fn concurrent_resident_views_share_only_the_same_live_span() {
+        let Ok((device, _queue)) = device_and_queue() else { return };
+        let page = page_size();
+        let bytes = AlignedBuffer::new(2 * page / size_of::<f32>(), page).unwrap();
+        let view = super::resident_weight_view(&device, bytes.as_ptr().cast(), page).unwrap();
+        let other = std::thread::scope(|scope| scope.spawn(|| {
+            let (device, _queue) = device_and_queue().unwrap();
+            let peer = super::resident_weight_view(&device, bytes.as_ptr().cast(), page).unwrap();
+            core::ptr::from_ref(&*peer).cast::<()>() as usize
+        }).join().unwrap());
+        assert_eq!(other, core::ptr::from_ref(&*view).cast::<()>() as usize);
+        let wider = super::resident_weight_view(&device, bytes.as_ptr().cast(), 2 * page).unwrap();
+        assert!(!core::ptr::eq(&*view, &*wider));
+    }
 
     #[test]
     fn the_same_nocopy_name_still_hits_the_cache() {
