@@ -32,10 +32,10 @@ The four generation entry points are all in `proxima-model-interop/src/generate/
 
 | entry point | line | shape |
 |---|---|---|
-| `generate_with_serving_config` | `:1855` | prompt text in, `(ids, text, stopped_by_eos)` out |
-| `generate_from_prefix` | `:2111` | continue from a token prefix |
-| `generate_from_ids` | `:2167` | exact ids in, no tokenizer round trip |
-| `generate_streaming` | `:2772` | yields tokens as they are produced |
+| `generate_with_serving_config` | `:1857` | prompt text in, `(ids, text, stopped_by_eos)` out |
+| `generate_from_prefix` | `:2113` | continue from a token prefix |
+| `generate_from_ids` | `:2169` | exact ids in, no tokenizer round trip |
+| `generate_streaming` | `:2784` | yields tokens as they are produced |
 
 `generate_from_ids` is the one a parity harness uses: it removes the tokenizer from the comparison and leaves only the graph.
 
@@ -65,9 +65,10 @@ The settings that change a decode, and the field each one is:
 - How the KV cache is stored. `kv_cache_key_quant` and `kv_cache_value_quant` (`:212`, `:217`), defaulting to `f16` when the `gpu` feature is on and `f32` without it. The pair is admitted by `kv_cache_format::admit_pair`, so a mismatched pair is a config error.
 - Whether attention is fused. `flash_attention` (`:221`), default `false`: the naive multiply-then-reduce graph, which is the shape every parity test can read.
 - Which keys remain visible. `full_causal_attention` (`:226`, environment variable `PROXIMA_SERVING_FULL_CAUSAL_ATTENTION`) defaults to false. Enabling it retains all causal keys beyond a learned selection budget. Answers may differ from the checkpoint’s sparse attention. The trained window and memory checks still apply. A larger window can reduce the memory available for prompt reuse.
-- How much is offloaded. `gpu_layers` (`:239`), `gpu_memory_fit` (`:243`) and `gpu_memory_limit_bytes` (`:245`).
-- How a prompt is chunked. `batch_size` (`:230`) and `ubatch_size` (`:234`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
-- How a token is picked. `temperature` (`:261`), `top_k` (`:265`), `top_p` (`:269`), `min_p` (`:273`), `repeat_last_n` (`:277`), `repeat_penalty` (`:281`), the two OpenAI-style penalties (`:285`, `:289`) and `seed` (`:293`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3169-3178`), so greedy is `temperature = 0.0`.
+- Set `PROXIMA_SERVING_INDEXED_ATTENTION=true` to use the checkpoint’s learned key selector during prefill, decode and speculative verification. The `indexed_attention` setting (`:231`) defaults to false. Explicit full causal attention takes precedence. Selection still stores the underlying KV history.
+- How much is offloaded. `gpu_layers` (`:244`), `gpu_memory_fit` (`:248`) and `gpu_memory_limit_bytes` (`:250`).
+- How a prompt is chunked. `batch_size` (`:235`) and `ubatch_size` (`:239`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
+- How a token is picked. `temperature` (`:266`), `top_k` (`:270`), `top_p` (`:274`), `min_p` (`:278`), `repeat_last_n` (`:282`), `repeat_penalty` (`:286`), the two OpenAI-style penalties (`:290`, `:294`) and `seed` (`:298`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3228-3237`), so greedy is `temperature = 0.0`.
 
 ## 4. What omega does not do yet
 
