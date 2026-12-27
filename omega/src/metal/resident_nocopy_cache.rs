@@ -851,11 +851,15 @@ pub(super) mod nocopy_buffer_cache_tests {
         upload_block_no_copy, upload_block_no_copy_uncached,
     };
 
+    fn two_pages(page: usize) -> AlignedBuffer {
+        AlignedBuffer::new(2 * page / size_of::<f32>(), page).expect("page-aligned test buffer")
+    }
+
     #[test]
     fn concurrent_resident_views_share_only_the_same_live_span() {
         let Ok((device, _queue)) = device_and_queue() else { return };
         let page = page_size();
-        let bytes = AlignedBuffer::new(2 * page / size_of::<f32>(), page).unwrap();
+        let bytes = two_pages(page);
         let view = super::resident_weight_view(&device, bytes.as_ptr().cast(), page).unwrap();
         let other = std::thread::scope(|scope| scope.spawn(|| {
             let (device, _queue) = device_and_queue().unwrap();
@@ -946,8 +950,7 @@ pub(super) mod nocopy_buffer_cache_tests {
         reset_nocopy_cache_for_test();
 
         let page = page_size();
-        let buffer = AlignedBuffer::new(2 * page / size_of::<f32>(), page)
-            .expect("page-aligned test buffer");
+        let buffer = two_pages(page);
         let pointer = buffer.as_ptr().cast();
         let full_length = buffer.len() * size_of::<f32>();
         upload_block_no_copy(&device, "nocopy_weight_grown", pointer, full_length)
