@@ -3961,7 +3961,17 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             let settings = &serving_config.speculative;
                             let pair = prediction::paired(settings)
                                 && step_draft_limit.min(history_limit) > 1;
-                            if pair && let Some(ids) = prediction::byte_pair(
+                            let available = step_draft_limit.min(history_limit);
+                            if available >= prediction::COPY_ROWS
+                                && prediction::proposal_limit(settings) == prediction::COPY_ROWS
+                                && let Some(ids) = prediction::byte_span::<{ prediction::COPY_ROWS }>(
+                                    &mut session.index, &self.vocab, &token_history,
+                                    settings.mtp_byte_suffix,
+                                ).await?
+                            {
+                                byte_tail = ids.len();
+                                speculative_draft.extend_from_slice(&ids);
+                            } else if pair && let Some(ids) = prediction::byte_span::<2>(
                                 &mut session.index, &self.vocab, &token_history,
                                 settings.mtp_byte_suffix,
                             ).await? {

@@ -304,22 +304,73 @@ fn residual_moves_only_complete_exclusive_outputs() {
 
 const MAX_DRAFT_BYTES: usize = 128;
 
-/// Only bypass the learned pair when a twice-as-long suffix agrees on
-/// both slots. The target verifies this pair like any other proposal.
-pub(super) async fn byte_pair(
+#[test]
+#[allow(clippy::expect_used)]
+fn wide_copy_checks_the_last_slot_and_respects_the_budget() {
+    let vocab = Vocab::new(
+        vec!["abcdefgh".into(), "i".into(), "j".into()],
+        &[], None, None, None,
+    ).expect("fixture vocabulary");
+    let mut history = vec![0];
+    history.extend([1; COPY_ROWS]);
+    history.push(0);
+    let mut index = DraftIndex::default();
+    let lookup = |index: &mut DraftIndex, ids: &[u32]| {
+        proxima_primitives::driver::block_on(byte_span::<COPY_ROWS>(index, &vocab, ids, 1))
+            .expect("valid lookup")
+    };
+    assert_eq!(lookup(&mut index, &history), Some([1; COPY_ROWS]));
+    history.extend([1; COPY_ROWS - 1]);
+    history.extend([2, 0]);
+    assert_eq!(lookup(&mut index, &history), None);
+    let mut settings = crate::SpeculativeConfig {
+        mtp_pair: true,
+        mtp_byte_suffix: 1,
+        n_max: COPY_ROWS as i32,
+        ..crate::SpeculativeConfig::none()
+    };
+    assert_eq!(proposal_limit(&settings), COPY_ROWS);
+    settings.n_max -= 1;
+    assert_eq!(proposal_limit(&settings), 2);
+    settings.n_max = COPY_ROWS as i32;
+    settings.mtp_byte_suffix = 0;
+    assert_eq!(proposal_limit(&settings), 2);
+    settings.mtp_pair = false;
+    assert_eq!(proposal_limit(&settings), 1);
+}
+
+/// The wide verifier amortizes one target pass over a copied run. Keep a
+/// single wide shape so unrelated lengths do not each compile a graph.
+pub(super) const COPY_ROWS: usize = 8;
+
+pub(super) fn proposal_limit(settings: &crate::SpeculativeConfig<'_>) -> usize {
+    if !paired(settings) {
+        return 1;
+    }
+    if settings.n_max as usize >= COPY_ROWS
+        && (1..=MAX_DRAFT_BYTES / COPY_ROWS).contains(&settings.mtp_byte_suffix)
+    {
+        COPY_ROWS
+    } else {
+        2
+    }
+}
+
+/// Require agreement on the entire span before skipping the learned head.
+pub(super) async fn byte_span<const N: usize>(
     index: &mut DraftIndex,
     vocab: &Vocab,
     history: &[u32],
     width: usize,
-) -> Result<Option<[u32; 2]>, InteropError> {
+) -> Result<Option<[u32; N]>, InteropError> {
     use proxima_tokenizer::draft::byte_window::{ByteWindow, CopySpan};
-    if width == 0 || width > MAX_DRAFT_BYTES / 2 {
+    if N == 0 || width == 0 || width > MAX_DRAFT_BYTES / N {
         return Ok(None);
     }
     CopySpan(ByteWindow { vocab, history, suffix: &[] })
         .call((index, &mut [0; MAX_DRAFT_BYTES], width))
         .await
-        .map_err(|_| invalid("invalid byte pair input"))
+        .map_err(|_| invalid("invalid byte span input"))
 }
 
 #[test]
@@ -330,7 +381,7 @@ fn copy_pair_requires_a_complete_unambiguous_continuation() {
         &[], None, None, None,
     ).expect("fixture vocabulary");
     let search = |ids: &[u32], width| {
-        proxima_primitives::driver::block_on(byte_pair(
+        proxima_primitives::driver::block_on(byte_span::<2>(
             &mut DraftIndex::default(), &vocab, ids, width,
         )).expect("valid history")
     };
