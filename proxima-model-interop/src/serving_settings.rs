@@ -224,6 +224,11 @@ pub struct ServingSettings {
     #[setting(default = false)]
     #[builder(default = false)]
     pub full_causal_attention: bool,
+    /// Execute learned key selection when the checkpoint declares an index.
+    /// Explicit full causal attention takes precedence.
+    #[setting(default = false)]
+    #[builder(default = false)]
+    pub indexed_attention: bool,
     /// `ServingConfig::batch_size`: `-b`.
     #[setting(default = 2048)]
     #[builder(default = DEFAULT_BATCH_SIZE)]
@@ -581,6 +586,8 @@ impl ServingSettings {
                 crate::AttentionConfig {
                     read: crate::ReadSpec::FullCausal,
                 }
+            } else if self.indexed_attention {
+                crate::AttentionConfig { read: crate::ReadSpec::Operand }
             } else {
                 crate::AttentionConfig::default()
             },
@@ -838,6 +845,23 @@ mod tests {
             .projection_lane_bytes(3)
             .build();
         assert_eq!(unsupported.as_serving_config(&[]).projection_tuning, Default::default());
+    }
+
+    #[test]
+    fn indexed_attention_reaches_the_shared_read_rule() {
+        let settings = temp_env::with_vars(
+            [
+                ("PROXIMA_SERVING_INDEXED_ATTENTION", Some("true")),
+                ("PROXIMA_SERVING_FULL_CAUSAL_ATTENTION", Some("false")),
+            ],
+            || ServingSettings::from_env().expect("indexed settings"),
+        );
+        assert_eq!(settings.as_serving_config(&[]).attention.read, crate::ReadSpec::Operand);
+        let both = ServingSettings::builder()
+            .indexed_attention(true)
+            .full_causal_attention(true)
+            .build();
+        assert_eq!(both.as_serving_config(&[]).attention.read, crate::ReadSpec::FullCausal);
     }
 
     #[test]

@@ -44,7 +44,7 @@ use crate::serving::{GdnPrefillBackend, ServingConfig};
 
 /// Resident plans can bind runtime formats without checkpoint wire tags.
 /// An absent codec denotes a plain cache.
-pub(super) type KvBinding = (Option<proxima_numeric::FormatId>, Option<proxima_numeric::FormatId>);
+pub(super) type KvBinding = (u64, Option<proxima_numeric::FormatId>, Option<proxima_numeric::FormatId>);
 
 /// Plans built from scratch by the placed path; a test reads the delta with
 /// `PLAN_BUILDS.scoped`. Beside [`PLAN_REFITS`], `builds` is what a request
@@ -112,12 +112,13 @@ pub(super) type DecodePlanKey<Roots = Vec<NodeId>> = (usize, usize, Roots, bool,
 /// A codec outside the wire set has no tag, so no key can name its plan.
 #[cfg(any(test, feature = "instrument"))]
 pub(super) fn decode_plan_key(
+    graph: u64,
     symbols: &[u64],
     outputs: &[NodeId],
     epilogue_sources: bool,
     codecs: (Option<crate::bind::Codec>, Option<crate::bind::Codec>),
 ) -> Result<DecodePlanKey, crate::error::InteropError> {
-    probe(symbols, outputs, epilogue_sources, codecs).map(own_key)
+    probe(graph, symbols, outputs, epilogue_sources, codecs).map(own_key)
 }
 
 pub(super) fn own_key(
@@ -138,6 +139,7 @@ pub(super) fn recent_plan<'a, Entry>(
 }
 
 pub(super) fn probe<'a>(
+    graph: u64,
     symbols: &[u64],
     outputs: &'a [NodeId],
     epilogue_sources: bool,
@@ -159,7 +161,7 @@ pub(super) fn probe<'a>(
         symbols[1] as usize,
         outputs,
         epilogue_sources,
-        (id(codecs.0)?, id(codecs.1)?),
+        (graph, id(codecs.0)?, id(codecs.1)?),
     ))
 }
 
@@ -210,6 +212,7 @@ impl ResidentPlans {
 /// when every field is equal; any difference drops the entry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PlanIdentity {
+    attention: crate::AttentionConfig,
     /// Bind-time rewrites and kernel reductions, fixed for a plan's life.
     numeric_policy: NumericPolicy,
     /// Kernel math mode applied to the compiled plan.
@@ -348,11 +351,11 @@ impl PlanIdentity {
             // in the plan key
             speculative: _,
             prompt_cache: _,
-            // a skipped read has no lowering yet, so every resident plan is a dense plan
-            attention: _,
+            attention,
             prefill: _,
         } = *config;
         Self {
+            attention,
             numeric_policy,
             math_mode,
             dispatch_type,
@@ -736,7 +739,7 @@ mod tests {
     use super::*;
 
     fn key(new_count: usize, kv_bound: usize) -> DecodePlanKey {
-        (new_count, kv_bound, Vec::new(), false, (None, None))
+        (new_count, kv_bound, Vec::new(), false, (0, None, None))
     }
 
     fn bytes(entry: &usize) -> usize {
@@ -746,7 +749,7 @@ mod tests {
     fn key_with_codecs(
         codecs: (Option<crate::bind::Codec>, Option<crate::bind::Codec>),
     ) -> DecodePlanKey {
-        decode_plan_key(&[1, 512], &[NodeId(125), NodeId(128)], false, codecs)
+        decode_plan_key(0, &[1, 512], &[NodeId(125), NodeId(128)], false, codecs)
             .expect("named codecs have numeric IDs")
     }
 
@@ -902,10 +905,14 @@ mod tests {
     fn borrowed_lookup_requires_the_entire_key_and_a_live_entry() {
         let roots = [NodeId(2), NodeId(3)];
         for rows in [1, 8] {
-            let wanted = probe(&[rows, 512], &roots, false, (None, None)).unwrap();
+            let wanted = probe(0, &[rows, 512], &roots, false, (None, None)).unwrap();
             let mut plans = plans_of(&[(own_key(wanted), 42)]);
             let order = [own_key(wanted)];
             assert_eq!(recent_plan(&mut plans, &order, wanted).copied(), Some(42));
+            let mut changed = wanted;
+            changed.4.0 += 1;
+            assert!(recent_plan(&mut plans, &order, changed).is_none());
+            assert!(!admits_near_plan(&order[0], &own_key(changed)));
             let reversed = [roots[1], roots[0]];
             let mut changed = wanted;
             changed.2 = &reversed;
@@ -1114,6 +1121,14 @@ mod tests {
     }
 
     #[test]
+    fn identity_separates_attention_read_rules() {
+        let mut config = ServingConfig::default();
+        let dense = PlanIdentity::of(&config);
+        config.attention.read = crate::ReadSpec::Operand;
+        assert_ne!(dense, PlanIdentity::of(&config));
+    }
+
+    #[test]
     fn identity_separates_projection_schedules() {
         let mut config = ServingConfig::default();
         let plain = PlanIdentity::of(&config);
@@ -1154,7 +1169,7 @@ mod near_plan_tests {
     const LOGITS: u32 = 570;
 
     fn key(new_count: usize, outputs: &[u32]) -> DecodePlanKey {
-        (new_count, 512, outputs.iter().copied().map(NodeId).collect(), false, (None, None))
+        (new_count, 512, outputs.iter().copied().map(NodeId).collect(), false, (0, None, None))
     }
 
     #[test]
@@ -1181,7 +1196,7 @@ mod near_plan_tests {
     fn near_plan_refuses_a_different_kv_binding() {
         let mut other = key(512, &[LOGITS]);
         let id = NumericFormat::every().next().unwrap().id().unwrap();
-        other.4 = (Some(id), Some(id));
+        other.4 = (0, Some(id), Some(id));
         assert!(!admits_near_plan(&other, &key(487, &[LOGITS])));
     }
 }

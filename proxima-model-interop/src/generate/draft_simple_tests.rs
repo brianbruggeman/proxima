@@ -357,6 +357,7 @@ async fn draft_simple_placed_models_keep_separate_resident_weights(#[case] gemma
 #[case::cpu_binds_the_live_rows_only(false, 3, 4, 0, 3)]
 #[case::cpu_ignores_the_capacity(false, 3, 4, 256, 3)]
 #[case::cpu_prefill_binds_an_empty_cached_range(false, 0, 3, 0, 0)]
+#[case::decode_keeps_a_stable_bucket(true, 0, 1, 256, 256)]
 #[case::gpu_rounds_up_to_the_bucket(true, 3, 4, 0, 32)]
 #[case::gpu_without_bucketing_binds_merged_len(true, 3, 4, 0, 7)]
 #[case::gpu_binds_the_capacity_at_every_length(true, 3, 4, 256, 256)]

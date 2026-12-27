@@ -198,7 +198,8 @@ pub fn recurrent_routed_interval_forward_program_at_width(
 /// different prefix at the same position requires no input-name search.
 #[derive(Clone, Copy)]
 pub(crate) struct IndexPorts {
-    pub common: [proxima_tensor::NodeId; 7],
+    pub common: [proxima_tensor::NodeId; 6],
+    pub partner: Option<proxima_tensor::NodeId>,
     pub keys: proxima_tensor::NodeId,
     pub sum: Option<proxima_tensor::NodeId>,
 }
@@ -266,12 +267,13 @@ impl RecurrentRoutedIntervalHparams {
         index_dtype: proxima_numeric::DType,
         stage: impl FnMut(u32, proxima_tensor::spec::IndexUpdates<ROWS>),
     ) -> Result<ForwardProgram, InteropError> {
-        self.indexed_with_ports(past, dtype, index_dtype, |_, _| {}, stage)
+        self.indexed_with_ports(past, false, dtype, index_dtype, |_, _| {}, stage)
     }
 
     pub(crate) fn indexed_with_ports<const ROWS: usize>(
         &self,
         past: usize,
+        verify: bool,
         dtype: proxima_numeric::DType,
         index_dtype: proxima_numeric::DType,
         mut ports: impl FnMut(u32, IndexPorts),
@@ -297,7 +299,8 @@ impl RecurrentRoutedIntervalHparams {
         if heads == 0 || channels == 0 || heads.checked_mul(width).is_none() {
             return Err(invalid());
         }
-        let descriptor = descriptor_from_architecture(self, Some(width))?;
+        let mut descriptor = descriptor_from_architecture(self, (ROWS > 1).then_some(width))?;
+        descriptor.last_row_only = !verify;
         let mut common = None;
         let bind = |p: &mut Vec<Op>, layer| {
             let d = Static(channels);
@@ -310,7 +313,15 @@ impl RecurrentRoutedIntervalHparams {
                         dimension,
                         leaf("kv_cache.index.epsilon", vec![], dtype),
                         leaf("kv_cache.index.scale", vec![], dtype),
-                        leaf("kv_cache.index.partner", vec![d], index_dtype),
+                        if ROWS >= pool.width() - past % pool.width()
+                            || past.saturating_add(ROWS) > pool.dense_limit()
+                        {
+                            Some(leaf("kv_cache.index.partner", vec![d], index_dtype))
+                        } else {
+                            // Only a partial sum is staged. No rotary gather
+                            // reads an integer input on this segment.
+                            None
+                        },
                         leaf("kv_cache.index.key_cos", vec![one, d], dtype),
                         leaf("kv_cache.index.key_sin", vec![one, d], dtype),
                         leaf("kv_cache.index.query_cos", vec![Static(width * heads), d], dtype),
@@ -319,7 +330,7 @@ impl RecurrentRoutedIntervalHparams {
                 });
             let [k, k_norm, q, q_norm] = self.index_leaves(p, layer, dtype, heads, channels);
             let key = IndexProjection {
-                weight: k, gamma: k_norm, dimension, epsilon, partner, cosine, signed_sine,
+                weight: k, gamma: k_norm, dimension, epsilon, partner: partner.unwrap_or(dimension), cosine, signed_sine,
             };
             let query = IndexProjection { weight: q, gamma: q_norm, ..key };
             let mut queries = [query; ROWS];
@@ -332,7 +343,8 @@ impl RecurrentRoutedIntervalHparams {
             let completed = cache("keys", complete);
             let partial = (!past.is_multiple_of(pool.width())).then(|| cache("sum", 1));
             ports(layer, IndexPorts {
-                common: [epsilon, scale, partner, cosine, signed_sine, cos, sin],
+                common: [epsilon, scale, cosine, signed_sine, cos, sin],
+                partner,
                 keys: completed,
                 sum: partial,
             });

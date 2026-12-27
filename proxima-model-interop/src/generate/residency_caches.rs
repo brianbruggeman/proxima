@@ -3400,6 +3400,7 @@ pub(super) fn push_kv_named_blocks<'call>(
     step: KvStep,
     kv_pad_scratch: &'call mut [KvPadScratch],
     dense_attention_pad_scratch: &'call mut [DenseAttentionPadScratch],
+    index: Option<&'call super::pooled_cache::IndexBatch>,
     named_blocks: &mut Vec<(&'call str, QuantizedBlock<'call>)>,
 ) -> Result<(), InteropError> {
     let KvStep {
@@ -3463,6 +3464,9 @@ pub(super) fn push_kv_named_blocks<'call>(
                 "layer_row_widths built from the same cache_names as layer_caches, in lockstep"
             ),
         }
+    }
+    if let Some(batch) = index {
+        batch.feed(layer_caches, cached_len, named_blocks)?;
     }
     for (layer, names) in cache_names.iter().enumerate() {
         match (names, &layer_caches[layer], &layer_row_widths[layer]) {
@@ -6092,6 +6096,7 @@ impl BackendRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn evaluate_with_placements(
         &mut self,
+        graph: u64,
         program: &[Op],
         symbols: &[u64],
         named: &[(&str, QuantizedBlock<'_>)],
@@ -6110,6 +6115,7 @@ impl BackendRuntime {
             output_placements,
         )?;
         let probe = resident_plans::probe(
+            graph,
             symbols,
             outputs,
             self.numeric_policy.epilogue_sources,
@@ -6450,6 +6456,7 @@ impl BackendRuntime {
             output_placements,
         )?;
         let shape = resident_plans::decode_plan_key(
+            super::program_hash(program),
             symbols,
             outputs,
             self.numeric_policy.epilogue_sources,
@@ -6544,6 +6551,7 @@ impl BackendRuntime {
             output_placements,
         )?;
         let shape = resident_plans::decode_plan_key(
+            super::program_hash(program),
             symbols,
             outputs,
             self.numeric_policy.epilogue_sources,

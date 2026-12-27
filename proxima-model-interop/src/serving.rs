@@ -1692,7 +1692,7 @@ pub(crate) fn clamp_native_to_selection_bound(
 /// Refuses a `context_length` past the checkpoint's key-selection bound
 /// (`RecurrentRoutedIntervalHparams::selection_bound`, `top_k + kpool - 1`):
 /// past it the pooled top-k indexer drops cells plain causal attention keeps,
-/// and proxima has no selection stage to reproduce that, so serving longer
+/// so serving longer with the dense read rule
 /// would silently diverge from the checkpoint's own attention. At or within
 /// the bound the indexer's selection is exactly causal and the load runs the
 /// ordinary dense path.
@@ -1720,8 +1720,8 @@ pub(crate) fn admit_selection_bound(
     }
     Err(InteropError::UnsupportedServingConfig(format!(
         "context length {context_length} exceeds the checkpoint's key-selection bound {bound} \
-         (top_k + kpool - 1): past it the pooled top-k indexer is not exactly causal and proxima \
-         has no selection stage yet"
+         (top_k + kpool - 1): past it the pooled top-k indexer is not exactly causal. \
+         Enable indexed attention to execute the checkpoint selection rule"
     )))
 }
 

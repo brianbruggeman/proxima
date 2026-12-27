@@ -1407,6 +1407,7 @@ impl<'file> LoadedModel<'file> {
         device_codec: (Option<Codec>, Option<Codec>),
         named_blocks: &mut Vec<(&'call str, QuantizedBlock<'call>)>,
         single_position_step: bool,
+        index: Option<&'call super::pooled_cache::IndexBatch>,
     ) -> Result<crate::lowering::StepSymbols, InteropError> {
         named_blocks.push((
             "ids",
@@ -1515,6 +1516,7 @@ impl<'file> LoadedModel<'file> {
             },
             kv_pad_scratch,
             dense_attention_pad_scratch,
+            index,
             named_blocks,
         )?;
         Ok(symbols)
@@ -2460,13 +2462,10 @@ impl<'file> LoadedModel<'file> {
     ///
     /// A header with a pooled top-k indexer states
     /// [`crate::recurrent_routed_interval::hparams::RecurrentRoutedIntervalHparams::selection_bound`].
-    /// An unset ([`ContextLength::Native`]) request is clamped to it
-    /// ([`crate::serving::clamp_native_to_selection_bound`]), so the default
-    /// serves at the smaller of the RoPE limit and the bound; an explicit
-    /// length past it is refused ([`crate::serving::admit_selection_bound`]):
-    /// past the bound the indexer is no longer exactly causal, and proxima has
-    /// no selection stage yet. Explicit full causal reads instead retain all
-    /// keys, subject to the same trained position and memory limits.
+    /// Dense reads clamp native context to this bound and reject explicit
+    /// lengths beyond it. Operand reads execute the checkpoint's key selector.
+    /// Explicit full causal reads retain all keys. Both remain subject to the
+    /// same trained position and memory limits.
     ///
     /// # Errors
     ///
@@ -2487,11 +2486,24 @@ impl<'file> LoadedModel<'file> {
             .recurrent_routed_interval_hparams
             .as_ref()
             .and_then(|hparams| hparams.selection_bound());
-        let bound = serving_config.attention.selection_limit(bound);
+        let bound = if self.indexed_architecture(serving_config).is_some() {
+            None
+        } else {
+            serving_config.attention.selection_limit(bound)
+        };
         let context_length =
             clamp_native_to_selection_bound(serving_config.context_length, context_length, bound);
         admit_selection_bound(context_length, bound)?;
         Ok(context_length)
+    }
+
+    fn indexed_architecture(
+        &self,
+        config: &ServingConfig,
+    ) -> Option<&crate::recurrent_routed_interval::RecurrentRoutedIntervalHparams> {
+        self.recurrent_routed_interval_hparams.as_ref().filter(|h| {
+            config.attention.read == crate::ReadSpec::Operand && h.indexer.is_some()
+        })
     }
 
     /// Writes [`Self::serving_context_length`] and
@@ -3644,13 +3656,15 @@ impl<'file> LoadedModel<'file> {
         // for-byte the prior behavior. `cached_len` (below) already carries
         // KV state across these chunks the same way it carries it across
         // the one-position split loop.
+        use super::pooled_cache::IndexBatch;
+        let indexed = self.indexed_architecture(serving_config);
         let chunk_width = match serving_config.prefill_chunk_positions {
             0 => prompt_token_count.max(1),
             width => width,
         };
         let mut one_evaluation_prefill_programs =
             arrayvec::ArrayVec::<Cow<'_, ChunkWidthProgram>, PREFILL_WIDTHS>::new();
-        if self.single_position_step
+        if indexed.is_none() && self.single_position_step
             && prompt_token_count > 1
             && one_evaluation_prefill_requested
             && let Some(hparams) = self.recurrent_routed_interval_hparams.as_ref()
@@ -3761,7 +3775,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         let mut inputs = PositionInputs::default();
         let mut recurrent_verify_programs = BTreeMap::new();
 
-        let mut validated_programs: BTreeSet<usize> = BTreeSet::new();
+        let mut validated_programs: BTreeSet<u64> = BTreeSet::new();
         // the two-layer cache checksum walks whole caches every step; only an enabled debug level pays for it
         #[cfg(feature = "instrument")]
         let cache_checksum_diag = event_enabled(module_path!(), Level::DEBUG);
@@ -3862,7 +3876,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
         host_timing_mark("decode_loop_start");
         let mut step = 0usize;
         let mut carried_layers: Vec<(usize, NodeId)> = Vec::new();
-        let mut carried_program = 0usize;
+        let mut carried_program = 0u64;
         let kv_carry_eligible = kv_cache_format::carry_admitted(
             &serving_config.kv_cache_key_quant,
             &serving_config.kv_cache_value_quant,
@@ -3885,11 +3899,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
         );
         let mut kv_carried: Vec<KvCarryLeaf> = Vec::new();
         let mut kv_carried_layers: Vec<bool> = vec![false; layer_caches.len()];
-        let mut kv_carry_program = 0usize;
+        let mut kv_carry_program = 0u64;
         let mut kv_carry_step_reported: Option<bool> = None;
         let mut kv_live = false;
         'decode: while step < max_tokens {
             let mut pending_verify = None;
+            let indexed_verify;
             settled_tokens.clear();
             'evaluate: {
                 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
@@ -3970,6 +3985,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         max_tokens,
                         step,
                     );
+                    let step_draft_limit = if indexed.is_some() {
+                        step_draft_limit.min(IndexBatch::MAX_DRAFT)
+                    } else {
+                        step_draft_limit
+                    };
                     if let Some(forced_width) = forced_draft_width {
                         speculative_draft.clear();
                         speculative_draft
@@ -4072,7 +4092,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 } else {
                     0
                 };
-                let verification = if !speculative_step {
+                indexed_verify = indexed.filter(|_| speculative_step).map(|h| {
+                    IndexBatch::compile(h, cached_len, verify_width, self.effective_rope_scaling(serving_config),
+                        rope_freq_factors(&self.weights), true)
+                }).transpose()?;
+                let verification = if !speculative_step || indexed_verify.is_some() {
                     None
                 } else if let Some(descriptor) = self.recurrent_speculative_verify.as_ref() {
                     let lookup = VerifyWidth {
@@ -4085,7 +4109,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     None
                 };
                 let (recurrent_verify, recurrent_verify_hash) =
-                    verification.map_or((None, 0), |(forward, hash)| (Some(forward), *hash));
+                    if let Some(batch) = &indexed_verify {
+                        let graph = batch.graph();
+                        (Some(graph), program_hash(&graph.program))
+                    } else {
+                        verification.map_or((None, 0), |(forward, hash)| (Some(forward), *hash))
+                    };
                 if speculative_step {
                     state = state.enter_verify(core::mem::take(&mut speculative_draft))?;
                 }
@@ -4152,7 +4181,14 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         "ubatch_below_tiled_threshold: every prefill chunk lowers to the matvec path"
                     );
                 }
-                let batch_count = if one_evaluation_prefill {
+                let indexed_chunk = if one_evaluation_prefill_requested { chunk_width } else { 1 };
+                let mut tiles = IndexBatch::tiles(
+                    next_ids.len(), indexed_chunk, cached_len,
+                    indexed.and_then(|h| h.selection_bound()).unwrap_or_default(),
+                );
+                let batch_count = if indexed.is_some() && !speculative_step {
+                    tiles.clone().count()
+                } else if one_evaluation_prefill {
                     next_ids.len().div_ceil(chunk_width)
                 } else if chunked_prefill {
                     ubatch_chunks
@@ -4171,6 +4207,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 for batch_index in 0..batch_count {
                     let ids_for_step: &[u32] = if speculative_step {
                         decoding_from.as_slice()
+                    } else if indexed.is_some() {
+                        &next_ids[tiles.next().expect("counted index tile")]
                     } else if one_evaluation_prefill {
                         let offset = batch_index * chunk_width;
                         &next_ids[offset..offset.saturating_add(chunk_width).min(next_ids.len())]
@@ -4185,6 +4223,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         next_ids
                     };
                     let new_count = ids_for_step.len() + verified_draft.len();
+                    let indexed_step = indexed.filter(|_| !speculative_step).map(|h| {
+                        IndexBatch::compile(h, cached_len, new_count, self.effective_rope_scaling(serving_config),
+                            rope_freq_factors(&self.weights), false)
+                    }).transpose()?;
+                    let index_batch = indexed_step.as_ref().or(indexed_verify.as_ref());
+                    let indexed_graph = indexed_step.as_ref().map(IndexBatch::graph);
                     // A SHARED borrow of the precomputed alt program(s)
                     // (`one_evaluation_prefill_programs`, built once before
                     // this closure, one per distinct chunk width -- never
@@ -4206,7 +4250,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         active_layer_roots,
                         active_single_position_step,
                         active_program_hash,
-                    ) = if let Some(forward) = recurrent_verify {
+                    ) = if let Some(graph) = indexed_graph {
+                        (&graph.program, &graph.layer_roots, false, program_hash(&graph.program))
+                    } else if let Some(forward) = recurrent_verify {
                         (
                             &forward.program,
                             &forward.layer_roots,
@@ -4276,8 +4322,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         }
                         None => (active_program, active_program_hash, &[]),
                     };
-                    // identity of the program the step belongs to, taken before the cache-row cast rewrite below swaps the pointer
-                    let program_address = active_program.as_ptr() as usize;
+                    // Position-specific graphs can reuse an allocation with different node IDs.
+                    let source_identity = source_hash;
                     let active_layer_roots: &[LayerCacheRoots] = active_layer_roots;
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let (active_program, active_program_hash, active_layer_roots): (
@@ -4298,7 +4344,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         (active_program, active_program_hash, active_layer_roots)
                     };
                     #[allow(clippy::expect_used)]
-                    let active_logits_root = if let Some(forward) = recurrent_verify {
+                    let active_logits_root = if let Some(forward) = indexed_graph.or(recurrent_verify) {
                         forward.logits
                     } else if speculative_step {
                         self.speculative_verify_program
@@ -4360,6 +4406,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol)
                             && !monolithic_high_mmap_requested
                             && !one_evaluation_prefill
+                            && (indexed_step.is_none() || new_count == 1)
                             && recurrent_verify.is_none();
                     let carry_state_this_step = carries_on_device_this_step(
                         evaluator.carries_recurrent_state() && new_count == 1 && !speculative_step,
@@ -4371,7 +4418,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         carried_layers.clear();
                         carried_program = 0;
                     }
-                    if carry_state_this_step && carried_program != active_program.as_ptr() as usize
+                    if carry_state_this_step && carried_program != active_program_hash
                     {
                         flush_carried_state(runtime, &mut layer_caches, &carried_layers)?;
                         let layers =
@@ -4386,7 +4433,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             .iter()
                             .map(|(layer, _, output)| (*layer, *output))
                             .collect();
-                        carried_program = active_program.as_ptr() as usize;
+                        carried_program = active_program_hash;
                     }
                     let carry_kv_this_step = carries_on_device_this_step(
                         kv_carry_eligible,
@@ -4405,19 +4452,16 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             "kv_carry_step_decision: logged when the per-step answer changes, not every token"
                         );
                     }
-                    let verify_address = self
-                        .speculative_verify_program
-                        .as_ref()
-                        .map(|(program, ..)| program.as_ptr() as usize);
-                    let prefill_cut_address = self
-                        .prefill_row_cut_program
-                        .as_ref()
-                        .map(|(program, ..)| program.as_ptr() as usize);
-                    let crosses_verify = kv_carry_program != program_address
-                        && (verify_address == Some(program_address)
-                            || verify_address == Some(kv_carry_program)
-                            || prefill_cut_address == Some(program_address)
-                            || prefill_cut_address == Some(kv_carry_program));
+                    let verify_hash = self.speculative_verify_program.as_ref()
+                        .map(|_| self.speculative_verify_program_hash);
+                    let cut_hash = self.prefill_row_cut_program.as_ref()
+                        .map(|_| self.prefill_row_cut_program_hash);
+                    let crosses_verify = kv_carry_program != source_identity
+                        && (index_batch.is_some()
+                            || verify_hash == Some(source_identity)
+                            || verify_hash == Some(kv_carry_program)
+                            || cut_hash == Some(source_identity)
+                            || cut_hash == Some(kv_carry_program));
                     let step_leaves = (carry_kv_this_step
                         && (kv_carried.is_empty() || crosses_verify))
                         .then(|| kv_carry_leaves(active_program, cache_names, active_layer_roots));
@@ -4427,7 +4471,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             .is_some_and(|leaves| kv_leaves_share_inputs(&kv_carried, leaves));
                     if !kv_carried.is_empty()
                         && (!carry_kv_this_step
-                            || (kv_carry_program != program_address && !leaves_follow_program))
+                            || (kv_carry_program != source_identity && !leaves_follow_program))
                     {
                         flush_carried_kv(runtime, &mut layer_caches, &kv_carried)?;
                         kv_carried.clear();
@@ -4436,7 +4480,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         kv_live = false;
                     }
                     if let Some(leaves) = step_leaves
-                        .filter(|_| kv_carried.is_empty() || kv_carry_program != program_address)
+                        .filter(|_| kv_carried.is_empty() || kv_carry_program != source_identity)
                     {
                         kv_carried = leaves;
                         for leaf in &kv_carried {
@@ -4453,7 +4497,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 .collect(),
                             cached_len as u64,
                         );
-                        kv_carry_program = program_address;
+                        kv_carry_program = source_identity;
                     } else if carry_kv_this_step {
                         runtime.set_kv_cached_rows(cached_len as u64);
                     }
@@ -4491,8 +4535,14 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &[new_count as u64, probe_extent, probe_extent],
                         || kv_padding_probe_roots(active_logits_root, active_layer_roots),
                     );
+                    // Static recurrent prefill unrolls positions in the graph.
+                    // Its first batch has no prior keys. A bucket there can
+                    // change the recurrent state across graph transitions.
+                    // Dynamic graphs retain their established padding contract.
+                    let empty_unrolled = cached_len == 0 && new_count > 1
+                        && (one_evaluation_prefill || indexed_graph.is_some());
                     let kv_bound_extent = cached_kv_extent(
-                        runtime.pads_cached_kv(active_program_hash, new_count),
+                        !empty_unrolled && runtime.pads_cached_kv(active_program_hash, new_count),
                         cached_len,
                         new_count,
                         serving_config.kv_bucket_tokens,
@@ -4729,6 +4779,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         device_cache_codec,
                         &mut named_blocks,
                         active_single_position_step,
+                        index_batch,
                     )?;
                     #[cfg(feature = "instrument")]
                     debug!(
@@ -4771,7 +4822,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     #[cfg(feature = "instrument")]
                     let greedy_build_started = read_ticks();
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                    let on_prefill_cut = prefill_cut_address == Some(program_address);
+                    let on_prefill_cut = cut_hash == Some(source_identity);
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                     let greedy_rows = if speculative_step { new_count } else { 1 };
                     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -4939,7 +4990,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     // IDs are local to a graph. In particular a partial prefill tail
                     // cannot reuse node IDs resolved on the full-width program.
                     let diagnostics = || {
-                        if let Some(graph) = recurrent_verify {
+                        if let Some(graph) = indexed_graph.or(recurrent_verify) {
                             Some(graph.layer_diagnostics.as_slice())
                         } else if one_evaluation_prefill {
                             one_evaluation_prefill_programs
@@ -5051,6 +5102,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             LayerCacheRoots::SharedFromLayer(_) => {}
                         }
                     }
+                    if let Some(batch) = index_batch {
+                        batch.roots(&mut roots, speculative_step);
+                    }
                     if dense_digest {
                         for (layer, diagnostic) in self.moe_layer_diagnostics.iter().enumerate() {
                             if let Some(taps) = diagnostic.dense_attention_taps {
@@ -5151,7 +5205,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
 
                     // a program's input names and the step's named blocks are the same set
                     // every step, so one check per program per call proves them all
-                    if validated_programs.insert(active_program.as_ptr() as usize)
+                    if validated_programs.insert(active_program_hash)
                         && let Some(name) = missing_program_input(active_program, &named_blocks)
                             .filter(|name| {
                                 !(moe_pre_gather_enabled(
@@ -5268,7 +5322,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     if let Some(device) = device_kv.as_ref() {
                         let leaves = if speculative_step {
                             &mut device_kv_leaves_verify
-                        } else if prefill_cut_address == Some(program_address) {
+                        } else if cut_hash == Some(source_identity) {
                             &mut device_kv_leaves_prefill
                         } else {
                             &mut device_kv_leaves_decode
@@ -5739,6 +5793,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             match timed_evaluated {
                                 Some(evaluated) => Some(evaluated),
                                 None => Some(runtime.evaluate_with_placements(
+                                    active_program_hash,
                                     active_program,
                                     &symbols,
                                     &named_blocks,
@@ -6500,6 +6555,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         {
                             // Even-width chunks still produce one new recurrent state.
                             second_is_input = !second_is_input;
+                        }
+                        if let Some(batch) = &indexed_step {
+                            batch.settle(&mut layer_caches, new_count, &evaluated)?;
                         }
                         cached_len += new_count;
                         seal_attention_layers(
@@ -7264,6 +7322,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 };
                 #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
                 let commit = |_: usize, _: usize| Some(false);
+                if let Some(batch) = &indexed_verify {
+                    batch.settle(&mut layer_caches, settled_tokens.len() - undelivered, &eval)?;
+                }
                 CommitVerified {
                     backend: core::marker::PhantomData,
                     roots,
@@ -7580,6 +7641,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
 
         let resident_names: BTreeSet<&str> = self.resident_names();
 
+        let single_range_hash = program_hash(&single_range.program);
         let mut cached_len = 0usize;
         let mut next_ids = ids;
         let vocab_size = self.architecture.vocab as usize;
@@ -7817,6 +7879,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         evaluated
                     }
                     _ => runtime.evaluate_with_placements(
+                        single_range_hash,
                         &single_range.program,
                         &symbols,
                         &named_blocks,
@@ -7831,6 +7894,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 };
                 #[cfg(not(all(feature = "instrument", feature = "metal", target_os = "macos")))]
                 let evaluated = runtime.evaluate_with_placements(
+                    single_range_hash,
                     &single_range.program,
                     &symbols,
                     &named_blocks,
@@ -8326,6 +8390,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
             (None, None),
             &mut named_blocks,
             self.single_position_step,
+            None,
         )?;
 
         let resident_names: BTreeSet<&str> = self.resident_names();

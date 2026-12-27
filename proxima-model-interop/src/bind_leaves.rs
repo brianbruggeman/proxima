@@ -301,9 +301,8 @@ pub(crate) struct BindCensus {
     /// `blk.{layer}.indexer.*` tensors of trunk attention layers, claimed as
     /// unread under the descriptor's key-selection bound
     /// ([`proxima_tensor::spec::ModelDescriptor::selection_bound`]): the
-    /// pooled indexer is part of the checkpoint's own attention, read only by
-    /// a selection stage proxima does not run yet, so it is neither bound nor
-    /// dropped. Empty unless the descriptor states a bound.
+    /// dense graph does not reference these leaves directly. The loader
+    /// binds available projections separately for indexed windows.
     pub bounded_selection_tensors: Vec<String>,
 }
 

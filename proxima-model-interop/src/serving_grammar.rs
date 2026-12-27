@@ -9,10 +9,7 @@ pub enum ReadSpec {
     /// Keep every causal key even when a checkpoint would select a subset.
     /// Beyond the selection budget this changes attention and its memory cost.
     FullCausal,
-    /// Each attention layer declares a per-row skip operand that is filled
-    /// every decode step from the read rule the loaded model carries, so the
-    /// rule decides which cached rows a step reads; until the decode step
-    /// binds that rule, a request that sets it reads every row.
+    /// Use the checkpoint's learned key selection when present.
     Operand,
 }
 

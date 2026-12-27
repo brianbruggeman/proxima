@@ -1727,6 +1727,24 @@ pub fn hybrid_with_pooled_history<const ROWS: usize>(
             feature: "index and trunk must agree on segment width and selection limit",
         });
     }
+    if past.checked_add(ROWS).is_some_and(|end| end <= pool.dense_limit()) {
+        // Selection is the identity. Keep the ordinary trunk intact so its
+        // attention patterns and output nodes survive unchanged. Only key
+        // updates depend on the normalized mixer inputs in this region.
+        let mut inputs = Vec::new();
+        let mut forward = routed_program(descriptor, None, descriptor.vocab, |_, layer, _, normed, length| {
+            inputs.push((layer, normed));
+            Ok(length.into())
+        })?;
+        for (layer, normed) in inputs {
+            let index = bind(&mut forward.program, layer)?;
+            let updates = index.key.stage_span(
+                &mut forward.program, pool, past, normed, index.partial, &index.queries,
+            )?;
+            stage(layer, updates);
+        }
+        return Ok(forward);
+    }
     routed_program(descriptor, None, descriptor.vocab, |p, layer, _, normed, length| {
         let index = bind(p, layer)?;
         let (history, updates) = index.lower(p, pool, past, length, normed)?;
