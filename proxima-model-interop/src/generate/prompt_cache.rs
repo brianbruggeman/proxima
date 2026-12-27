@@ -1954,6 +1954,16 @@ impl<'file> LoadedModel<'file> {
         speculative_stats: Option<&mut SpeculativeDecodeStats>,
         forced_draft_width: Option<u16>,
     ) -> Result<(Vec<u32>, String, bool, PrefixState), InteropError> {
+        // Size from the original input before lookup shortens it to a suffix.
+        // The resolved width already participates in both cache identities.
+        let scheduled;
+        let width = serving_config.prefill.chunk_positions(ids.len(), serving_config.prefill_chunk_positions);
+        let serving_config = if width == serving_config.prefill_chunk_positions {
+            serving_config
+        } else {
+            scheduled = ServingConfig { prefill_chunk_positions: width, ..*serving_config };
+            &scheduled
+        };
         self.admit_recurrent(serving_config)?;
         let pending = self.prewarm_gate.enter_request();
         // the gate serializes requests on this model; the context puts its buffers, mapping and resident plans on this thread for the request

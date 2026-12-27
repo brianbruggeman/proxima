@@ -753,10 +753,10 @@ impl AttentionConfig {
 /// The prefill settings of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PrefillConfig<'model> {
-    /// Ordered stages that build the starting cache of a request; empty is
-    /// today's behaviour: prefix reuse, plus shifted-chunk reuse when the
-    /// prompt cache's `cache_reuse_min` and `ring_rewind_slack` are above 0.
+    /// Empty uses prefix reuse and any configured shifted reuse.
     pub assemble: &'model [AssembleStep],
+    /// (Minimum input positions, chunk positions), last wins ties. Zero widths are ignored.
+    pub chunk_schedule: &'model [(usize, usize)],
 }
 
 /// One field per llama-server flag the repo owner's invocation sets,
@@ -1723,6 +1723,18 @@ pub(crate) fn admit_selection_bound(
          (top_k + kpool - 1): past it the pooled top-k indexer is not exactly causal and proxima \
          has no selection stage yet"
     )))
+}
+
+impl PrefillConfig<'_> {
+    /// Select a ceiling before turn alignment and prefix cache lookup.
+    /// Use the entire incoming request so hits and misses select the same grid.
+    #[must_use]
+    pub fn chunk_positions(&self, input: usize, fallback: usize) -> usize {
+        self.chunk_schedule.iter().copied()
+            .filter(|&(minimum, width)| input >= minimum && width != 0)
+            .max_by_key(|&(minimum, _)| minimum)
+            .map_or(fallback, |(_, width)| width)
+    }
 }
 
 #[cfg(test)]

@@ -397,6 +397,12 @@ pub struct ServingSettings {
     #[setting(default = 0)]
     #[builder(default = 0)]
     pub prefill_chunk_positions: usize,
+    /// Optional [minimum input positions, chunk positions] pairs. The largest
+    /// matching minimum wins, with the last entry winning ties. Zero widths
+    /// are ignored. An empty schedule preserves the configured fixed width.
+    #[setting(resolve_with = "from_json", default_str = "[]")]
+    #[builder(default)]
+    pub prefill_chunk_schedule: Vec<(usize, usize)>,
     /// `ServingConfig::prefill`'s `assemble`: ordered stages that build a request's starting cache; empty keeps prefix reuse, plus shifted-chunk reuse when the prompt cache allows it.
     #[setting(resolve_with = "from_json", default_str = "[]")]
     #[builder(default)]
@@ -640,6 +646,7 @@ impl ServingSettings {
             prefill_chunk_positions: self.prefill_chunk_positions,
             prefill: PrefillConfig {
                 assemble: &self.prefill_assemble,
+                chunk_schedule: &self.prefill_chunk_schedule,
             },
             cached_attention_fusion: self.cached_attention_fusion,
             gated_delta_net_fusion: self.gated_delta_net_fusion,
@@ -883,6 +890,7 @@ mod tests {
             prefill_chunk_positions: 256,
             prefill: PrefillConfig {
                 assemble: &assemble,
+                chunk_schedule: &[],
             },
             ..ServingConfig::default()
         };
@@ -900,6 +908,22 @@ mod tests {
             lowered.prefill.assemble,
             [AssembleStep::Prefix, AssembleStep::Shift]
         );
+    }
+
+    #[test]
+    fn prefill_chunk_schedule_is_borrowed_and_selects_by_request_size() {
+        let settings = conflaguration::from_toml_str::<ServingSettings>(
+            "prefill_chunk_schedule = [[4096, 54], [512, 12], [512, 22], [700, 0]]",
+        ).unwrap();
+        let config = settings.as_serving_config(&[]);
+        let plan = config.prefill;
+        assert_eq!(plan.chunk_schedule.as_ptr(), settings.prefill_chunk_schedule.as_ptr());
+        assert_eq!(plan.chunk_positions(511, 8), 8);
+        assert_eq!(plan.chunk_positions(512, 8), 22);
+        assert_eq!(plan.chunk_positions(4095, 8), 22);
+        assert_eq!(plan.chunk_positions(4096, 8), 54);
+        assert_eq!(plan.chunk_positions(usize::MAX, 8), 54);
+        assert_eq!(PrefillConfig::default().chunk_positions(usize::MAX, 0), 0);
     }
 
     #[test]

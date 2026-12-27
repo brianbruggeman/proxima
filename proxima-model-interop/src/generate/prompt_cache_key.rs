@@ -371,7 +371,7 @@ mod tests {
     fn cache_key_ignores_the_assemble_list() {
         let steps = [AssembleStep::Prefix, AssembleStep::Shift];
         let config = ServingConfig {
-            prefill: PrefillConfig { assemble: &steps },
+            prefill: PrefillConfig { assemble: &steps, ..PrefillConfig::default() },
             ..ServingConfig::default()
         };
 
