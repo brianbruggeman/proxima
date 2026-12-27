@@ -1110,20 +1110,21 @@ fn push_grouped_multiply_accumulate(
         "                    {} mb[2];\n",
         mma_b_matrix_type
     ));
+    // The threadgroup barriers in push_grouped_tile bracket all shared tile
+    // writes. Inside this uniform loop the tiles are read-only and the
+    // multiply consumes both register fragments directly. Leave those loads
+    // free to overlap across K blocks.
     let unroll = "_Pragma(\"clang loop unroll(full)\")";
     source.push_str(&format!(
         "                    {unroll} for (short ik = 0; ik < {}; ++ik) {{\n",
         GROUPED_TILE_DEPTH / 8
     ));
-    source.push_str("                        simdgroup_barrier(mem_flags::mem_none);\n");
     source.push_str(&format!(
         "                        {unroll} for (short i = 0; i < 4; ++i) {{ simdgroup_load(ma[i], lsma + 64 * i, 8, ulong2(0), false); }}\n"
     ));
-    source.push_str("                        simdgroup_barrier(mem_flags::mem_none);\n");
     source.push_str(&format!(
         "                        {unroll} for (short i = 0; i < 2; ++i) {{ simdgroup_load(mb[i], lsmb + 64 * i, 8, ulong2(0), false); }}\n"
     ));
-    source.push_str("                        simdgroup_barrier(mem_flags::mem_none);\n");
     source.push_str(&format!(
         "                        {unroll} for (short i = 0; i < 8; ++i) {{ simdgroup_multiply_accumulate(acc[i], mb[i / 4], ma[i % 4], acc[i]); }}\n"
     ));
