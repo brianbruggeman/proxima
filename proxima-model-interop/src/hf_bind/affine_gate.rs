@@ -365,7 +365,15 @@ impl<'m, 'f, 's> ReadGate<'m, 'f, 's> {
             Role::Gathered if !folded && part.is_none() && axes.len() == 3 =>
                 axes.split_last() == Some((&columns, outer))
                     || (outer == [axes[0], axes[2]] && columns == axes[1]),
-            Role::Native | Role::Pointwise | Role::Gathered if part.is_some() => axes == logical,
+            // A row-group slice can retain its group axis. Only split at
+            // the declared boundaries so codes, scales and biases keep
+            // exactly the same row order as the flat projection.
+            Role::Native | Role::Pointwise if part.is_some() => {
+                axes == logical || part.is_some_and(|slice| {
+                    axes == [u64::from(slice.count), rows / u64::from(slice.of), columns]
+                })
+            }
+            Role::Gathered if part.is_some() => axes == logical,
             _ => axes.split_last() == Some((&columns, outer)),
         };
         if columns == 0
@@ -922,6 +930,23 @@ pub(crate) mod tests {
         assert_eq!(left.len(), right.len() * heads as usize);
         assert_eq!(&whole[..left.len()], &left[..]);
         assert_eq!(&whole[left.len()..], &right[..]);
+
+        // The same packed rows must bind directly to the query projection's
+        // [head, channel, input] view without transposing any plane.
+        let grouped = |count, channels| Op::Input {
+            dtype: Codec::host_element().to_dtype().unwrap(),
+            name: Some("left.weight".into()),
+            shape: [count, channels, columns].map(Extent::Static).into(),
+        };
+        let heads_view = bind_safetensors_shards(shards, &[grouped(heads, width)], &profile).unwrap();
+        let [(_, split, layout)] = heads_view.packed_owned() else {
+            panic!("expected one grouped projection")
+        };
+        assert_eq!(layout, codec);
+        assert_eq!(split, left);
+        if heads != width {
+            assert!(bind_safetensors_shards(shards, &[grouped(width, heads)], &profile).is_err());
+        }
     }
 
     #[test]
@@ -967,7 +992,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(checked > 0);
-        eprintln!("checked {checked} complete mapped projections");
+        eprintln!("checked {checked} complete mapped projections and their grouped views");
     }
 
     #[test]
