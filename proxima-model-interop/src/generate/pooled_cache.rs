@@ -44,7 +44,17 @@ impl IndexCache {
         })
     }
 
-    fn append<'a>(
+    fn new(format: &NumericFormat, channels: usize, width: usize) -> Result<Self, InteropError> {
+        Ok(Self {
+            keys: PackedRows::new(format)?,
+            sum: Vec::with_capacity(channels),
+            channels,
+            width,
+            position: 0,
+        })
+    }
+
+    fn stage<'a>(
         &mut self,
         position: usize,
         keys: impl Iterator<Item = Result<&'a [HostElement], InteropError>>,
@@ -70,12 +80,15 @@ impl IndexCache {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+
+    fn finish(&mut self, position: usize, sum: Option<&[HostElement]>) {
         self.sum.clear();
         if let Some(sum) = sum {
             self.sum.extend_from_slice(sum);
         }
         self.position = position;
-        Ok(())
     }
 }
 
@@ -148,17 +161,14 @@ impl PrefixState {
         let sum = tail.map(&mut row).transpose()?;
         let keys = key.into_iter().map(Ok).chain(accepted.map(row));
         if let Some(index) = &mut cache.index {
-            return index.append(self.cached_len, keys, sum);
+            index.stage(self.cached_len, keys, sum)?;
+            index.finish(self.cached_len, sum);
+            return Ok(());
         }
         let channels = key.or(sum).filter(|r| !r.is_empty()).ok_or_else(mismatch)?.len();
-        let mut index = IndexCache {
-            keys: PackedRows::new(format)?,
-            sum: Vec::with_capacity(channels),
-            channels,
-            width,
-            position: 0,
-        };
-        index.append(self.cached_len, keys, sum)?;
+        let mut index = IndexCache::new(format, channels, width)?;
+        index.stage(self.cached_len, keys, sum)?;
+        index.finish(self.cached_len, sum);
         cache.index = Some(Box::new(index));
         Ok(())
     }
@@ -266,6 +276,25 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
         self.updates.iter().map(|(layer, updates)| (*layer, updates))
     }
 
+    /// Request only completed keys and the final open sum for known input.
+    /// Speculative verification needs every possible stopping point instead.
+    pub fn prefill_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.updates().flat_map(|(_, updates)| {
+            let (keys, sum) = updates.accepted(ROWS).expect("full window is in bounds");
+            keys.chain(sum)
+        })
+    }
+
+    /// Commit outputs from any evaluator after the ordinary prefix settles.
+    /// A missing or invalid row leaves all pooled histories at the old position.
+    pub fn settlement<'a: 'buf, 'buf>(
+        &'a self,
+        evaluated: &'a proxima_tensor::cpu::Evaluated,
+        format: &'a NumericFormat,
+    ) -> impl Pipe<In = &'buf mut PrefixState, Out = (), Err = InteropError> + 'buf {
+        IndexSettlement { window: self, evaluated, format, prefix: core::marker::PhantomData }
+    }
+
     /// Append borrowed operands to the normal step buffer. A stale or missing
     /// layer leaves the caller's other bindings untouched.
     pub fn inputs<'a: 'buf, 'buf>(&'a self, prefix: &'a PrefixState) -> impl Pipe<
@@ -279,6 +308,79 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
             Some(Op::Input { name: Some(name), .. }) => Ok(name),
             _ => Err(mismatch()),
         }
+    }
+}
+
+struct IndexSettlement<'a, 'buf, const ROWS: usize> {
+    window: &'a IndexedWindow<ROWS>,
+    evaluated: &'a proxima_tensor::cpu::Evaluated,
+    format: &'a NumericFormat,
+    prefix: core::marker::PhantomData<&'buf ()>,
+}
+
+impl<'buf, const ROWS: usize> Pipe for IndexSettlement<'_, 'buf, ROWS> {
+    type In = &'buf mut PrefixState;
+    type Out = ();
+    type Err = InteropError;
+
+    async fn call(&self, prefix: Self::In) -> Result<(), Self::Err> {
+        let window = self.window;
+        let position = prefix.cached_len;
+        let delivered = position.checked_sub(window.past).filter(|&n| n <= ROWS).ok_or_else(mismatch)?;
+        if delivered == 0 {
+            return Ok(());
+        }
+        let read = |node| {
+            let (row, _) = self.evaluated.get(node).ok_or(InteropError::MissingEvaluatedNode { node })?;
+            if row.len() != window.channels {
+                return Err(mismatch());
+            }
+            Ok(row)
+        };
+        // Keep open sums untouched until the last fallible packed write succeeds.
+        let mut staged = 0;
+        let result = window.updates().try_for_each(|(layer, updates)| {
+            let Some(LayerCacheState::DenseAttention(cache)) = prefix.layer_caches.get_mut(layer) else {
+                return Err(mismatch());
+            };
+            let (keys, tail) = updates.accepted(delivered)?;
+            let sum = tail.map(read).transpose()?;
+            if let Some(index) = &mut cache.index {
+                if index.position != window.past || index.width != window.width
+                    || index.channels != window.channels || index.keys.format() != self.format
+                {
+                    return Err(mismatch());
+                }
+                index.stage(position, keys.map(read), sum)?;
+            } else {
+                if window.past != 0 {
+                    return Err(mismatch());
+                }
+                let mut index = IndexCache::new(self.format, window.channels, window.width)?;
+                index.stage(position, keys.map(read), sum)?;
+                cache.index = Some(Box::new(index));
+            }
+            staged += 1;
+            Ok(())
+        });
+        for (layer, updates) in window.updates().take(staged) {
+            let LayerCacheState::DenseAttention(cache) = &mut prefix.layer_caches[layer] else {
+                return Err(mismatch());
+            };
+            if result.is_err() && window.past == 0 {
+                cache.index = None;
+                continue;
+            }
+            let index = cache.index.as_mut().ok_or_else(mismatch)?;
+            if result.is_err() {
+                index.keys.truncate(window.past / window.width * window.channels)?;
+            } else {
+                // The evaluator is immutable and this tail was checked above.
+                let (_, tail) = updates.accepted(delivered)?;
+                index.finish(position, tail.map(read).transpose()?);
+            }
+        }
+        result
     }
 }
 
@@ -448,11 +550,24 @@ mod tests {
         }
         branch.ids.push(4);
         branch.cached_len = 4;
-        for (layer, updates) in open.updates() {
-            block_on(branch.commit_pooled_history(layer, updates, 1, &format, |node| {
-                (node == updates.roots()[0]).then_some(row.as_slice())
-            })).unwrap();
+        use proxima_tensor::cpu::Evaluated;
+        assert_eq!(initial.prefill_roots().count(), count);
+        let outputs = |layers| {
+            let rows = open.updates().take(layers)
+                .map(|(_, u)| (u.roots()[0], vec![channels as u64], row.clone())).collect();
+            Evaluated::from_parts(open.prefill_roots().next().unwrap(), rows, None)
+        };
+        assert!(block_on(open.settlement(&outputs(count - 1), &format).call(&mut branch)).is_err());
+        branch.cached_len = 3;
+        for (layer, _) in open.updates() {
+            let (keys, sum) = branch.pooled_history(layer).unwrap();
+            assert_eq!(keys.elements(), 0);
+            assert_eq!(sum, row);
         }
+        branch.cached_len = 4;
+        let accepted = outputs(count);
+        block_on(open.settlement(&accepted, &format).call(&mut branch)).unwrap();
+        assert!(block_on(open.settlement(&accepted, &format).call(&mut branch)).is_err());
         let closed = IndexedWindow::<1>::compile(&h, 4, RopeScaling::None, None).unwrap();
         let mut out = Vec::new();
         assert!(block_on(open.inputs(&branch).call(&mut out)).is_err());
