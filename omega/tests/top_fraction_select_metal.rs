@@ -822,3 +822,46 @@ fn four_row_verifier_matches_compacted_attention_at_the_first_sparse_token() {
         }
     }
 }
+
+#[test]
+fn pooled_offsets_expand_in_cache_order_for_every_tail() {
+    use proxima_tensor::spec::KeyPool;
+
+    const BLOCKS: usize = 7;
+    const KEEP: usize = 3;
+    for width in [2, 4, 8] {
+        let pool = KeyPool::new(KEEP * width, width).unwrap();
+        for tail in 0..width {
+            let visible = BLOCKS * width + tail;
+            let mut program = Vec::new();
+            let mask = input_leaf(
+                &mut program,
+                SCORE_TYPE,
+                vec![Extent::Static(BLOCKS as u32)],
+                "winners",
+            );
+            let rows = pool.row_map(&mut program, visible, mask).unwrap();
+            assert!(program.iter().any(|op| matches!(
+                op, Op::Iota { extent: Extent::Static(n), .. } if *n as usize == KEEP
+            )));
+            for bits in (0u32..1 << BLOCKS).filter(|bits| bits.count_ones() as usize == KEEP) {
+                let selected = |i: usize| bits & (1 << i) != 0;
+                let flags: [HostElement; BLOCKS] =
+                    core::array::from_fn(|i| if selected(i) { 1. } else { 0. });
+                let named = [("winners", QuantizedBlock::from(flags.as_slice()))];
+                let cpu = proxima_tensor::cpu::evaluate_named_operands(
+                    &program, &[], &named, &[rows],
+                ).unwrap();
+                let plan = omega::plan_named(
+                    &program, &[], &named, &[rows], NumericPolicy::default(),
+                ).unwrap();
+                let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+                for result in [&cpu, &gpu] {
+                    assert!(result.get(rows).unwrap().0.iter().copied()
+                        .eq(pool.cells(visible, selected).map(|i| i as HostElement)),
+                        "width {width} tail {tail} mask {bits:b}");
+                }
+            }
+        }
+    }
+}

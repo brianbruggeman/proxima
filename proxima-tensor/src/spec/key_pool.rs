@@ -419,16 +419,18 @@ impl KeyPool {
             let c = scalar_constant(p, value);
             elementwise(p, f, body, &[(x, "st->st"), (c, "->st")])
         };
-        let divided = scalar(
-            p,
-            ScalarOp::Multiply,
-            slot,
-            1. / block as op::ConstantLiteral,
+        // All cells in one retained pool have the same displacement.
+        // Search the prefix once per pool, then broadcast the displacement
+        // to its cells. The incomplete tail never participates in ranking.
+        let ranks = op::append(p, Op::Iota {
+            dtype: f,
+            extent: Extent::Static(winners),
+        });
+        let rank = elementwise(
+            p, f, ScalarOp::Add, &[(singleton, "s->st"), (ranks, "t->st")],
         )?;
-        let rank = elementwise(p, f, ScalarOp::Floor, &[(divided, "st->st")])?;
         let wanted = scalar(p, ScalarOp::Add, rank, 1.)?;
-        let wanted = scalar(p, ScalarOp::Minimum, wanted, winners as op::ConstantLiteral)?;
-        let mut first = scalar(p, ScalarOp::Multiply, slot, 0.)?;
+        let mut first = scalar(p, ScalarOp::Multiply, rank, 0.)?;
         // Binary lifting finds the number of leading blocks whose
         // inclusive count is smaller than the requested one-based rank.
         // Clamping probes to the final (winning) count prevents overshoot.
@@ -461,6 +463,18 @@ impl KeyPool {
             &[(first, "st->st"), (rank, "st->st")],
         )?;
         let shift = scalar(p, ScalarOp::Multiply, skipped, block as op::ConstantLiteral)?;
+        let divided = scalar(p, ScalarOp::Multiply, slot, 1. / block as op::ConstantLiteral)?;
+        let pool = elementwise(p, f, ScalarOp::Floor, &[(divided, "st->st")])?;
+        // The select below can evaluate both arms. Keep its gather in
+        // bounds even for slots whose final address comes from the tail.
+        let pool = if slots == retained {
+            pool
+        } else {
+            scalar(p, ScalarOp::Minimum, pool, (winners - 1) as op::ConstantLiteral)?
+        };
+        let mut base = map::projection(2, &[0, 1]);
+        base.axes[1] = AxisIndex::default();
+        let shift = gather_computed(p, shift, pool, map::projection(2, &[0, 1]), base, 1, f);
         let selected = elementwise(p, f, ScalarOp::Add, &[(slot, "st->st"), (shift, "st->st")])?;
         if slots == retained {
             return Ok(selected);
