@@ -211,6 +211,19 @@ fn prepared_verification_reuses_full_and_lazy_tail_across_requests() {
 // Uniform chunks need at most one additional program for the short tail.
 const PREFILL_WIDTHS: usize = 2;
 
+fn repeats_prefill_width(total: usize, width: usize) -> bool {
+    width > 0 && total.saturating_sub(width) >= width
+}
+
+#[test]
+fn prefill_layout_reuses_only_complete_tiles() {
+    assert!(!repeats_prefill_width(0, 0));
+    assert!(!repeats_prefill_width(7, 4));
+    assert!(repeats_prefill_width(8, 4));
+    assert!(repeats_prefill_width(9, 4));
+    assert!(!repeats_prefill_width(usize::MAX, usize::MAX));
+}
+
 fn prefill_chunk_widths(len: usize, width: usize) -> impl Iterator<Item = usize> {
     let full = width.min(len);
     let tail = len % full.max(1);
@@ -4545,12 +4558,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         &[new_count as u64, probe_extent, probe_extent],
                         || kv_padding_probe_roots(active_logits_root, active_layer_roots),
                     );
-                    // Static recurrent prefill unrolls positions in the graph.
-                    // Its first batch has no prior keys. A bucket there can
-                    // change the recurrent state across graph transitions.
-                    // Dynamic graphs retain their established padding contract.
+                    // Repeated dense tiles share a single program. Binding a
+                    // zero-length prefix on the first tile would change its
+                    // layout on the very next call. A single unroll or an
+                    // indexed window can bind the exact empty prefix.
                     let empty_unrolled = cached_len == 0 && new_count > 1
-                        && (one_evaluation_prefill || indexed_graph.is_some());
+                        && (indexed_graph.is_some()
+                            || (one_evaluation_prefill && !repeats_prefill_width(next_ids.len(), new_count)));
                     let kv_bound_extent = cached_kv_extent(
                         !empty_unrolled && runtime.pads_cached_kv(active_program_hash, new_count),
                         cached_len,
