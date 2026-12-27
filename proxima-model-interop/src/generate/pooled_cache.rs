@@ -245,8 +245,30 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
         }));
         let size = ROWS.checked_mul(heads).and_then(|n| n.checked_add(1))
             .and_then(|n| n.checked_mul(channels)).ok_or_else(mismatch)?;
-        let mut cosine = alloc::vec![1.; size];
-        let mut signed_sine = alloc::vec![0.; size];
+        let cosine = alloc::vec![1.; size];
+        let signed_sine = alloc::vec![0.; size];
+        let mut window = Self {
+            forward, ports, updates, past, width, channels, partner, cosine, signed_sine,
+            epsilon: [h.rms_epsilon],
+            scale: [host_from_u32(dim).sqrt().recip()],
+        };
+        window.rotate_at(past, &plan, factors, heads, half);
+        Ok(window)
+    }
+
+    fn rotate_at(
+        &mut self,
+        past: usize,
+        plan: &PositionPlan,
+        factors: Option<&[HostElement]>,
+        heads: usize,
+        half: usize,
+    ) {
+        self.past = past;
+        let width = self.width;
+        let channels = self.channels;
+        let cosine = &mut self.cosine;
+        let signed_sine = &mut self.signed_sine;
         // Row zero belongs to the open key pool. Rotate later keys at their
         // first query position, as recorded by the common projection graph.
         let mut rotate = |offset: usize, position: usize| {
@@ -263,7 +285,7 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
         for row in 0..ROWS {
             rotate((1 + row * heads) * channels, past + row);
         }
-        for table in [&mut cosine, &mut signed_sine] {
+        for table in [cosine, signed_sine] {
             for row in table[channels..].chunks_exact_mut(heads * channels) {
                 let (first, remaining) = row.split_at_mut(channels);
                 for head in remaining.chunks_exact_mut(channels) {
@@ -271,11 +293,6 @@ impl<const ROWS: usize> IndexedWindow<ROWS> {
                 }
             }
         }
-        Ok(Self {
-            forward, ports, updates, past, width, channels, partner, cosine, signed_sine,
-            epsilon: [h.rms_epsilon],
-            scale: [host_from_u32(dim).sqrt().recip()],
-        })
     }
 
     /// Graph for the ordinary weight binder and execution backend.
@@ -498,6 +515,37 @@ macro_rules! batch_widths {
                     $($width => Ok(Self::$variant(IndexedWindow::build(h, past, scaling, factors, verify)?)),)+
                     _ => Err(mismatch()),
                 }
+            }
+
+            // Only called inside one prompt with the same descriptor and scaling.
+            // Dense update roots depend on the phase within a pool. Sparse
+            // selection embeds the absolute key count and must be recompiled.
+            pub(super) fn advance_dense(
+                &mut self,
+                h: &RecurrentRoutedIntervalHparams,
+                past: usize,
+                rows: usize,
+                scaling: RopeScaling,
+                factors: Option<&[HostElement]>,
+            ) -> bool {
+                let Some(index) = h.indexer else { return false };
+                let Some(heads) = index.heads else { return false };
+                let limit = index.pool.dense_limit();
+                if past.checked_add(rows).is_none_or(|end| end > limit) {
+                    return false;
+                }
+                match self {
+                    $(Self::$variant(w) => {
+                        if rows != $width || w.past + rows > limit
+                            || past % w.width != w.past % w.width
+                        {
+                            return false;
+                        }
+                        let plan = PositionPlan::new(h.rope_dims, h.rope_freq_base, h.rms_epsilon, scaling);
+                        w.rotate_at(past, &plan, factors, heads as usize, h.rope_dims as usize / 2);
+                    }),+
+                }
+                true
             }
 
             pub(super) fn tile(available: usize) -> usize {
@@ -771,6 +819,18 @@ mod tests {
         let first = IndexedWindow::<1>::compile(&h, 0, RopeScaling::None, None).unwrap();
         assert_eq!(first.forward.program, closed.forward.program);
         assert_ne!(first.signed_sine, closed.signed_sine);
+
+        let mut batch = IndexBatch::Single(first);
+        let storage = batch.graph().program.as_ptr();
+        assert!(!batch.advance_dense(&h, 3, 1, RopeScaling::None, None));
+        assert!(!batch.advance_dense(&h, 4, 2, RopeScaling::None, None));
+        assert!(!batch.advance_dense(&h, h.selection_bound().unwrap(), 1, RopeScaling::None, None));
+        assert!(batch.advance_dense(&h, 4, 1, RopeScaling::None, None));
+        assert_eq!(storage, batch.graph().program.as_ptr());
+        let IndexBatch::Single(reused) = batch else { unreachable!() };
+        assert_eq!(reused.cosine, closed.cosine);
+        assert_eq!(reused.signed_sine, closed.signed_sine);
+        assert_eq!(reused.past, closed.past);
 
         let mut sparse = h;
         sparse.indexer.as_mut().unwrap().pool = proxima_tensor::spec::KeyPool::new(4, 4).unwrap();

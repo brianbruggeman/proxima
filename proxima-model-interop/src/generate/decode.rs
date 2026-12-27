@@ -4204,6 +4204,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 let last_batch_index = batch_count - 1;
 
                 let mut token_id: u32 = 0;
+                let mut index_plan: Option<(IndexBatch, u64)> = None;
                 for batch_index in 0..batch_count {
                     let ids_for_step: &[u32] = if speculative_step {
                         decoding_from.as_slice()
@@ -4223,12 +4224,20 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         next_ids
                     };
                     let new_count = ids_for_step.len() + verified_draft.len();
-                    let indexed_step = indexed.filter(|_| !speculative_step).map(|h| {
-                        IndexBatch::compile(h, cached_len, new_count, self.effective_rope_scaling(serving_config),
-                            rope_freq_factors(&self.weights), false)
-                    }).transpose()?;
-                    let index_batch = indexed_step.as_ref().or(indexed_verify.as_ref());
-                    let indexed_graph = indexed_step.as_ref().map(IndexBatch::graph);
+                    if let Some(h) = indexed.filter(|_| !speculative_step) {
+                        let scaling = self.effective_rope_scaling(serving_config);
+                        let factors = rope_freq_factors(&self.weights);
+                        if !index_plan.as_mut().is_some_and(|(batch, _)| {
+                            batch.advance_dense(h, cached_len, new_count, scaling, factors)
+                        }) {
+                            let batch = IndexBatch::compile(h, cached_len, new_count, scaling, factors, false)?;
+                            let hash = program_hash(&batch.graph().program);
+                            index_plan = Some((batch, hash));
+                        }
+                    }
+                    let indexed_step = index_plan.as_ref().map(|(batch, _)| batch);
+                    let index_batch = indexed_step.or(indexed_verify.as_ref());
+                    let indexed_graph = indexed_step.map(IndexBatch::graph);
                     // A SHARED borrow of the precomputed alt program(s)
                     // (`one_evaluation_prefill_programs`, built once before
                     // this closure, one per distinct chunk width -- never
@@ -4250,8 +4259,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         active_layer_roots,
                         active_single_position_step,
                         active_program_hash,
-                    ) = if let Some(graph) = indexed_graph {
-                        (&graph.program, &graph.layer_roots, false, program_hash(&graph.program))
+                    ) = if let Some((batch, hash)) = &index_plan {
+                        let graph = batch.graph();
+                        (&graph.program, &graph.layer_roots, false, *hash)
                     } else if let Some(forward) = recurrent_verify {
                         (
                             &forward.program,
@@ -6556,7 +6566,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             // Even-width chunks still produce one new recurrent state.
                             second_is_input = !second_is_input;
                         }
-                        if let Some(batch) = &indexed_step {
+                        if let Some(batch) = indexed_step {
                             batch.settle(&mut layer_caches, new_count, &evaluated)?;
                         }
                         cached_len += new_count;
