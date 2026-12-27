@@ -44,23 +44,31 @@ impl IndexCache {
         })
     }
 
-    fn append(
+    fn append<'a>(
         &mut self,
         position: usize,
-        key: Option<&[HostElement]>,
+        keys: impl Iterator<Item = Result<&'a [HostElement], InteropError>>,
         sum: Option<&[HostElement]>,
     ) -> Result<(), InteropError> {
-        let closed = position / self.width != self.position / self.width;
         if position <= self.position
-            || position - self.position > self.width
-            || key.is_some() != closed
             || sum.is_some() == position.is_multiple_of(self.width)
-            || key.into_iter().chain(sum).any(|row| row.len() != self.channels)
+            || sum.is_some_and(|row| row.len() != self.channels)
         {
             return Err(mismatch());
         }
-        if let Some(key) = key {
-            self.keys.extend(key)?;
+        let mark = self.keys.elements();
+        for key in keys {
+            let write = key.and_then(|row| {
+                if row.len() != self.channels {
+                    return Err(mismatch());
+                }
+                self.keys.extend(row)?;
+                Ok(())
+            });
+            if let Err(error) = write {
+                self.keys.truncate(mark)?;
+                return Err(error);
+            }
         }
         self.sum.clear();
         if let Some(sum) = sum {
@@ -131,12 +139,16 @@ impl PrefixState {
         {
             return Err(mismatch());
         }
-        let Some(commit) = updates.call(delivered).await? else { return Ok(()) };
+        if delivered == 0 {
+            return Ok(());
+        }
         let mut row = |node| read(node).ok_or(InteropError::MissingEvaluatedNode { node });
-        let key = commit.key.map(&mut row).transpose()?;
-        let sum = commit.sum.map(row).transpose()?;
+        let (mut accepted, tail) = updates.stream().call(delivered).await?;
+        let key = accepted.next().map(&mut row).transpose()?;
+        let sum = tail.map(&mut row).transpose()?;
+        let keys = key.into_iter().map(Ok).chain(accepted.map(row));
         if let Some(index) = &mut cache.index {
-            return index.append(self.cached_len, key, sum);
+            return index.append(self.cached_len, keys, sum);
         }
         let channels = key.or(sum).filter(|r| !r.is_empty()).ok_or_else(mismatch)?.len();
         let mut index = IndexCache {
@@ -146,7 +158,7 @@ impl PrefixState {
             width,
             position: 0,
         };
-        index.append(self.cached_len, key, sum)?;
+        index.append(self.cached_len, keys, sum)?;
         cache.index = Some(Box::new(index));
         Ok(())
     }

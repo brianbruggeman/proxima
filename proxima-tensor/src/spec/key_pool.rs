@@ -232,8 +232,7 @@ impl IndexProjection {
     }
 }
 
-/// Candidate roots for one verification segment. A segment spans at most
-/// one pool boundary, so only one row can be a normalized key. All other
+/// Every boundary root is a normalized key. All other
 /// roots are inclusive sums of the open pool, never averages of averages.
 pub struct IndexUpdates<const ROWS: usize> {
     roots: [NodeId; ROWS],
@@ -251,7 +250,43 @@ pub struct IndexCommit {
     pub sum: Option<NodeId>,
 }
 
+type AcceptedKeys<'a> = core::iter::Copied<core::iter::StepBy<core::iter::Skip<core::slice::Iter<'a, NodeId>>>>;
+
+struct IndexStream<'a, const ROWS: usize>(&'a IndexUpdates<ROWS>);
+
+impl<'a, const ROWS: usize> proxima_primitives::pipe::Pipe for IndexStream<'a, ROWS> {
+    type In = usize;
+    type Out = (AcceptedKeys<'a>, Option<NodeId>);
+    type Err = TensorError;
+
+    async fn call(&self, delivered: usize) -> Result<Self::Out, Self::Err> {
+        self.0.accepted(delivered)
+    }
+}
+
 impl<const ROWS: usize> IndexUpdates<ROWS> {
+    /// Stream all accepted boundary roots without allocating a commit list.
+    pub fn stream(&self) -> impl proxima_primitives::pipe::Pipe<
+        In = usize, Out = (impl Iterator<Item = NodeId> + '_, Option<NodeId>), Err = TensorError,
+    > + '_ {
+        IndexStream(self)
+    }
+
+    /// Borrow all accepted keys in order and the last partial sum, if any.
+    /// No root in the rejected suffix can be returned.
+    pub fn accepted(
+        &self,
+        delivered: usize,
+    ) -> Result<(AcceptedKeys<'_>, Option<NodeId>), TensorError> {
+        let accepted = self.roots.get(..delivered).ok_or(TensorError::UnsupportedInBuilder {
+            builder: "IndexUpdates",
+            feature: "delivered rows exceed the staged segment",
+        })?;
+        let keys = accepted.iter().skip(self.boundary - 1).step_by(self.width).copied();
+        let sum = accepted.last().copied().filter(|_| !(self.past + delivered).is_multiple_of(self.width));
+        Ok((keys, sum))
+    }
+
     /// Prefix position and pooling width used to lower this segment.
     #[must_use]
     pub const fn origin(&self) -> (usize, usize) {
@@ -272,16 +307,15 @@ impl<const ROWS: usize> proxima_primitives::pipe::Pipe for IndexUpdates<ROWS> {
 
     /// Zero delivered rows leave both the partial sum and key cache intact.
     async fn call(&self, delivered: usize) -> Result<Self::Out, Self::Err> {
-        if delivered > ROWS {
+        let (mut keys, sum) = self.accepted(delivered)?;
+        let key = keys.next();
+        if keys.next().is_some() {
             return Err(TensorError::UnsupportedInBuilder {
                 builder: "IndexUpdates",
-                feature: "delivered rows exceed the staged segment",
+                feature: "use accepted for multiple completed pools",
             });
         }
-        Ok((delivered != 0).then(|| IndexCommit {
-            key: (delivered >= self.boundary).then(|| self.roots[self.boundary - 1]),
-            sum: (delivered != self.boundary).then(|| self.roots[delivered - 1]),
-        }))
+        Ok((delivered != 0).then_some(IndexCommit { key, sum }))
     }
 }
 
@@ -295,11 +329,25 @@ impl IndexProjection {
         pool: KeyPool,
         past: usize,
         hidden: NodeId,
+        previous: Option<NodeId>,
+    ) -> Result<IndexUpdates<ROWS>, TensorError> {
+        self.stage_span(program, pool, past, hidden, previous, &[])
+    }
+
+    /// Subsequent pools take rotation from their first token, using the
+    /// same rotary basis as the index queries. Keep key weights and norm.
+    pub fn stage_span<const ROWS: usize>(
+        self,
+        program: &mut Vec<Op>,
+        pool: KeyPool,
+        past: usize,
+        hidden: NodeId,
         mut previous: Option<NodeId>,
+        positions: &[IndexProjection],
     ) -> Result<IndexUpdates<ROWS>, TensorError> {
         let offset = past % pool.width;
         if ROWS == 0
-            || ROWS > pool.width
+            || (ROWS > pool.width && positions.len() != ROWS)
             || ROWS > u32::MAX as usize
             || past.checked_add(ROWS).is_none()
             || previous.is_some() != (offset != 0)
@@ -336,9 +384,15 @@ impl IndexProjection {
                 )?,
                 None => row,
             };
-            if index + 1 == boundary {
+            if (offset + index + 1).is_multiple_of(pool.width) {
                 let mean = pool.scale_sum(program, sum)?;
-                *root = self.finish(program, mean)?;
+                let key = if index + 1 == boundary {
+                    self
+                } else {
+                    let start = positions[index + 1 - pool.width];
+                    Self { cosine: start.cosine, signed_sine: start.signed_sine, ..self }
+                };
+                *root = key.finish(program, mean)?;
                 previous = None;
             } else {
                 *root = sum;
@@ -574,7 +628,7 @@ impl KeyPool {
     /// The speculative keys remain candidates until the IndexUpdates pipe commits a prefix.
     ///
     /// # Errors
-    /// Refuses empty segments, more than one pool width, or inexact addresses.
+    /// Refuses empty segments, missing sparse prefixes, or inexact addresses.
     pub fn verify_history<const ROWS: usize>(
         self,
         p: &mut Vec<Op>,
@@ -586,14 +640,20 @@ impl KeyPool {
     ) -> Result<AttentionHistory, TensorError> {
         let invalid = || TensorError::UnsupportedInBuilder {
             builder: "KeyPool::verify_history",
-            feature: "expected a nonempty segment no wider than one pool",
+            feature: "expected a nonempty addressable segment with sparse prefix",
         };
         let end = past.checked_add(ROWS).ok_or_else(invalid)?;
-        if ROWS == 0 || ROWS > self.width || end > 1 << op::ConstantLiteral::MANTISSA_DIGITS {
+        if ROWS == 0 || end > 1 << op::ConstantLiteral::MANTISSA_DIGITS {
             return Err(invalid());
         }
         if end <= self.dense_limit() {
             return Ok(cached_len.into());
+        }
+        if past == 0 {
+            return Err(invalid());
+        }
+        if ROWS > self.width {
+            return self.wide_history(p, past, keys, queries, scale);
         }
         if ROWS == 1 {
             return self.decode_history(p, end, cached_len, keys, queries[0], scale);
@@ -693,27 +753,42 @@ impl<const ROWS: usize> PooledIndex<ROWS> {
         cached_len: NodeId,
         hidden: NodeId,
     ) -> Result<(AttentionHistory, IndexUpdates<ROWS>), TensorError> {
-        let updates = self.key.stage::<ROWS>(p, pool, past, hidden, self.partial)?;
+        let updates = self.key.stage_span::<ROWS>(p, pool, past, hidden, self.partial, &self.queries)?;
         if past + ROWS <= pool.dense_limit() {
             return Ok((cached_len.into(), updates));
         }
         let keys = if updates.boundary <= ROWS {
             let count = past / pool.width;
-            let extent = u32::try_from(count + 1).map_err(|_| TensorError::UnsupportedInBuilder {
-                builder: "PooledIndex::lower",
-                feature: "index cache exceeds the address range",
-            })?;
-            let axis = op::append(p, Op::Iota {
-                dtype: primitives::produced_dtype_or_binary32(p, self.completed),
-                extent: Extent::Static(extent),
-            });
-            let limit = scalar_constant_like(p, count as op::ConstantLiteral, axis)?;
-            let last = scalar_constant_like(p, (count - 1) as op::ConstantLiteral, axis)?;
-            let zero = scalar_constant_like(p, 0., axis)?;
-            let prior = elementwise_like(p, axis, ScalarOp::Minimum, &[(axis, "t->t"), (last, "->t")])?;
-            let fresh = elementwise_like(p, axis, ScalarOp::Multiply, &[(axis, "t->t"), (zero, "->t")])?;
-            let cached = elementwise_like(p, axis, ScalarOp::Greater, &[(limit, "->t"), (axis, "t->t")])?;
-            concat_rows(p, self.completed, updates.roots[updates.boundary - 1], prior, fresh, cached, "d")?
+            let added = (past + ROWS) / pool.width - count;
+            let staged = if added == 1 {
+                updates.roots[updates.boundary - 1]
+            } else {
+                let mut columns = [hidden; ROWS];
+                for (column, &root) in columns.iter_mut().zip(updates.roots.iter().skip(updates.boundary - 1).step_by(pool.width)) {
+                    *column = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, root, "sd->sd", "d->sd")?;
+                }
+                stack_rows(p, &columns[..added])?
+            };
+            if count == 0 {
+                staged
+            } else {
+                let extent = u32::try_from(count + added).map_err(|_| TensorError::UnsupportedInBuilder {
+                    builder: "PooledIndex::lower",
+                    feature: "index cache exceeds the address range",
+                })?;
+                let axis = op::append(p, Op::Iota {
+                    dtype: primitives::produced_dtype_or_binary32(p, self.completed),
+                    extent: Extent::Static(extent),
+                });
+                let limit = scalar_constant_like(p, count as op::ConstantLiteral, axis)?;
+                let last = scalar_constant_like(p, (count - 1) as op::ConstantLiteral, axis)?;
+                let zero = scalar_constant_like(p, 0., axis)?;
+                let prior = elementwise_like(p, axis, ScalarOp::Minimum, &[(axis, "t->t"), (last, "->t")])?;
+                let relative = elementwise_like(p, axis, ScalarOp::Subtract, &[(axis, "t->t"), (limit, "->t")])?;
+                let fresh = elementwise_like(p, axis, ScalarOp::Maximum, &[(relative, "t->t"), (zero, "->t")])?;
+                let cached = elementwise_like(p, axis, ScalarOp::Greater, &[(limit, "->t"), (axis, "t->t")])?;
+                concat_rows(p, self.completed, staged, prior, fresh, cached, "d")?
+            }
         } else {
             self.completed
         };
@@ -724,5 +799,82 @@ impl<const ROWS: usize> PooledIndex<ROWS> {
             queries[i] = projection.query(p, vector)?;
         }
         Ok((pool.verify_history(p, past, cached_len, keys, queries, self.scale)?, updates))
+    }
+}
+
+fn stack_rows(p: &mut Vec<Op>, columns: &[NodeId]) -> Result<NodeId, TensorError> {
+    let stacked = gqa_layer_routed::stack_selected_routes(p, columns)?;
+    elementwise_like(p, stacked, ScalarOp::Identity, &[(stacked, "ts->st")])
+}
+
+impl KeyPool {
+    // Rank only complete pools visible at each query. Cached slots and
+    // current rows use the same mask, even when several new pools win.
+    fn wide_history<const ROWS: usize>(
+        self,
+        p: &mut Vec<Op>,
+        past: usize,
+        keys: NodeId,
+        queries: [NodeId; ROWS],
+        scale: NodeId,
+    ) -> Result<AttentionHistory, TensorError> {
+        let end = past + ROWS;
+        let dtype = primitives::produced_dtype_or_binary32(p, keys);
+        let token = op::append(p, Op::Iota { dtype, extent: Extent::Static(ROWS as u32) });
+        let start = scalar_constant_like(p, past as op::ConstantLiteral, keys)?;
+        let absolute = elementwise_like(p, token, ScalarOp::Add, &[(token, "s->s"), (start, "->s")])?;
+        let inverse = scalar_constant_like(p, 1. / self.width as op::ConstantLiteral, keys)?;
+        let scaled = elementwise_like(p, token, ScalarOp::Multiply, &[(absolute, "s->s"), (inverse, "->s")])?;
+        let group = elementwise_like(p, token, ScalarOp::Floor, &[(scaled, "s->s")])?;
+        let zero = scalar_constant_like(p, 0., keys)?;
+        let clear = elementwise_like(p, token, ScalarOp::Multiply, &[(token, "s->s"), (zero, "->s")])?;
+        let keep = scalar_constant_like(p, self.keep(end) as op::ConstantLiteral, keys)?;
+        let mut columns = queries;
+        let mut exclusions = [clear; ROWS];
+        let mut visible = keys;
+        for (i, query) in queries.into_iter().enumerate() {
+            let length = past + i + 1;
+            let blocks = length / self.width;
+            let row = if length <= self.dense_limit() {
+                self.row_map(p, past, keep)?
+            } else {
+                if i == 0 || length.is_multiple_of(self.width) {
+                    visible = if blocks == end / self.width { keys }
+                        else { slice_rows(p, keys, 0, blocks as u32)? };
+                }
+                let mask = pooled_mask_at(p, visible, query, scale, keep, Extent::Static(blocks as u32))?;
+                let last = scalar_constant_like(p, (blocks - 1) as op::ConstantLiteral, keys)?;
+                let probe = elementwise_like(p, group, ScalarOp::Minimum, &[(group, "s->s"), (last, "->s")])?;
+                let mut base = map::projection(1, &[0]);
+                base.axes[0] = AxisIndex::default();
+                let selected = gather_computed(p, mask, probe, map::projection(1, &[0]), base, 0, dtype);
+                let lost = elementwise_like(p, selected, ScalarOp::Equal, &[(selected, "s->s"), (zero, "->s")])?;
+                let limit = scalar_constant_like(p, blocks as op::ConstantLiteral, keys)?;
+                let closed = elementwise_like(p, group, ScalarOp::Greater, &[(limit, "->s"), (group, "s->s")])?;
+                exclusions[i] = elementwise_like(p, lost, ScalarOp::Multiply, &[(lost, "s->s"), (closed, "s->s")])?;
+                // After the prefix pool closes, all trailing slots are
+                // speculative. Preserve the original slot count for stacking.
+                let span = blocks * self.width + past % self.width;
+                let addresses = self.row_map(p, span, mask)?;
+                if past < self.budget {
+                    let transposed = elementwise_like(p, addresses, ScalarOp::Identity, &[(addresses, "st->ts")])?;
+                    let prefix = slice_rows(p, transposed, 0, past as u32)?;
+                    elementwise_like(p, prefix, ScalarOp::Identity, &[(prefix, "ts->st")])?
+                } else {
+                    addresses
+                }
+            };
+            columns[i] = reduce_like(p, ScalarOp::Add, ReduceInit::Zero, row, "st->st", "t->st")?;
+        }
+        let addresses = stack_rows(p, &columns)?;
+        let last = scalar_constant_like(p, (past - 1) as op::ConstantLiteral, addresses)?;
+        let operands = [(addresses, "st->st"), (last, "->st")];
+        let padding = elementwise_like(p, addresses, ScalarOp::Greater, &operands)?;
+        let rows = elementwise_like(p, addresses, ScalarOp::Minimum, &operands)?;
+        let excluded = scalar_constant_like(p, op::ConstantLiteral::NEG_INFINITY, padding)?;
+        Ok(AttentionHistory::Selected {
+            cached: AttentionSelection { rows, padding: Some((padding, excluded)) },
+            exclude_current: Some(stack_rows(p, &exclusions)?),
+        })
     }
 }

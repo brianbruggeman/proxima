@@ -551,6 +551,7 @@ mod tests {
             signed_sine: leaf("sin", vec![row, d]),
         };
         let first = key.stage::<4>(&mut graph, pool, 0, hidden, None).unwrap();
+        let next_sum = Some(sum);
         let next = key.stage::<4>(&mut graph, pool, 2, hidden, Some(sum)).unwrap();
         let format = KvFormats::binary32().key;
         let mut branch = PrefixState {
@@ -586,6 +587,34 @@ mod tests {
         let (rows, sum) = branch.pooled_history(0).unwrap();
         assert_eq!(rows.elements(), 0);
         assert_eq!(sum, initial);
+
+        // Two closed pools, one open row and one rejected proposal.
+        let span = input_leaf(&mut graph, dtype, vec![Extent::Static(8), d], "span");
+        let updates = key.stage_span::<8>(&mut graph, pool, 2, span, next_sum, &[key; 8]).unwrap();
+        let LayerCacheState::DenseAttention(cache) = &mut branch.layer_caches[0] else { unreachable!() };
+        for _ in 2..9 {
+            cache.append(&[0.; 2], &[0.; 2], &[0.], &[0.; 3]).unwrap();
+        }
+        branch.ids.extend_from_slice(&[3, 4, 5, 6, 7, 8, 9]);
+        branch.cached_len = 9;
+        let roots = updates.roots();
+        let later = [9., 10.];
+        for fail in [true, false] {
+            let result = block_on(branch.commit_pooled_history(0, &updates, 7, &format, |node| {
+                if node == roots[1] { Some(&closed) }
+                else if node == roots[5] { (!fail).then_some(later.as_slice()) }
+                else if node == roots[6] { Some(&partial) }
+                else { panic!("read an uncommitted root") }
+            }));
+            assert_eq!(result.is_err(), fail);
+        }
+        let (rows, tail) = branch.pooled_history(0).unwrap();
+        assert_eq!(wide(rows), [4., 6., 9., 10.]);
+        assert_eq!(tail, partial);
+        branch.restore_checkpoint(&saved, &recurrent_dense_widths()[1..]).unwrap();
+        let (rows, tail) = branch.pooled_history(0).unwrap();
+        assert_eq!(rows.elements(), 0);
+        assert_eq!(tail, initial);
     }
 
     #[test]

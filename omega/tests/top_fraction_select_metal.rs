@@ -865,3 +865,147 @@ fn pooled_offsets_expand_in_cache_order_for_every_tail() {
         }
     }
 }
+
+#[test]
+fn wide_verifier_ranks_only_visible_pools() {
+    use proxima_tensor::spec::{AttentionHistory, KeyPool, count_constant};
+    let mut p = Vec::new();
+    let pool = KeyPool::new(4, 2).unwrap();
+    let one = Extent::Static(1);
+    let keys = input_leaf(&mut p, SCORE_TYPE, vec![Extent::Static(5), one], "keys");
+    let query = input_leaf(&mut p, SCORE_TYPE, vec![one, one], "query");
+    let scale = input_leaf(&mut p, SCORE_TYPE, vec![], "scale");
+    let len = count_constant(&mut p, 5);
+    let history = pool.verify_history(&mut p, 5, len, keys, [query; 5], scale).unwrap();
+    let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } = history else { panic!() };
+    let roots = [cached.rows, cached.padding.unwrap().0, exclude];
+    let inputs: [(&str, &[HostElement]); 3] = [
+        ("keys", &[1., 3., 2., 5., 4.]), ("query", &[1.]), ("scale", &[1.]),
+    ];
+    let named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data)));
+    let cpu = proxima_tensor::cpu::evaluate_named_operands(&p, &[], &named, &roots).unwrap();
+    let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for result in [&cpu, &gpu] {
+        let [rows, pads, excluded] = roots.map(|id| result.get(id).unwrap().0);
+        for (i, winners) in [[1, 2], [1, 2], [1, 3], [1, 3], [3, 4]].iter().enumerate() {
+            let cells: Vec<_> = pool.cells(6 + i, |block| winners.contains(&block)).collect();
+            let prefix: Vec<_> = cells.iter().copied().take_while(|&x| x < 5).collect();
+            for j in 0..5 {
+                let slot = i * 5 + j;
+                assert_eq!(pads[slot] != 0., j >= prefix.len());
+                assert_eq!(rows[slot] as usize, prefix.get(j).copied().unwrap_or(4));
+                assert_eq!(excluded[slot] != 0., j <= i && !cells.contains(&(5 + j)));
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_span_rotates_each_pool_at_its_first_position() {
+    use proxima_primitives::{block_on, pipe::Pipe};
+    use proxima_tensor::spec::{AttentionHistory, IndexProjection, KeyPool, PooledIndex, count_constant};
+    let pool = KeyPool::new(4, 2).unwrap();
+    let mut p = Vec::new();
+    let d = Extent::Static(2);
+    let one = Extent::Static(1);
+    let dimension = count_constant(&mut p, 2);
+    let partner = input_leaf(&mut p, proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype(), vec![d], "partner");
+    let mut leaf = |name, shape| input_leaf(&mut p, SCORE_TYPE, shape, name);
+    let key = IndexProjection {
+        weight: leaf("kw", vec![d, d]),
+        gamma: leaf("gamma", vec![d]),
+        dimension,
+        epsilon: leaf("epsilon", vec![]),
+        partner,
+        cosine: leaf("cos", vec![one, d]),
+        signed_sine: leaf("sin", vec![one, d]),
+    };
+    let query = IndexProjection { weight: leaf("qw", vec![one, d, d]), ..key };
+    let flipped = IndexProjection { cosine: leaf("flip", vec![one, d]), ..query };
+    let index = PooledIndex {
+        completed: leaf("completed", vec![d, d]),
+        partial: Some(leaf("partial", vec![one, d])),
+        key,
+        queries: [query, flipped, query, query, query],
+        scale: leaf("scale", vec![]),
+    };
+    let hidden = leaf("hidden", vec![Extent::Static(5), d]);
+    let len = count_constant(&mut p, 5);
+    let (history, updates) = index.lower(&mut p, pool, 5, len, hidden).unwrap();
+    let AttentionHistory::Selected { cached, exclude_current: Some(exclude) } = history else { panic!() };
+    assert!(block_on(updates.call(5)).is_err());
+    let (keys, tail) = updates.accepted(4).unwrap();
+    assert!(keys.eq([updates.roots()[0], updates.roots()[2]]));
+    assert_eq!(tail, Some(updates.roots()[3]));
+    let [a, _, b, _, c] = *updates.roots();
+    let roots = [cached.rows, cached.padding.unwrap().0, exclude, a, b, c];
+    let inputs: [(&str, &[HostElement]); 11] = [
+        ("completed", &[0.5, 0.5, 0., 1.]),
+        ("partial", &[2., 0.]),
+        ("hidden", &[2., 0., 0., 1., 0., 1., 1., 0., 1., 0.]),
+        ("flip", &[-1., -1.]),
+        ("kw", &[1., 0., 0., 1.]),
+        ("qw", &[1., 0., 0., 1.]),
+        ("gamma", &[1., 1.]),
+        ("epsilon", &[1.]),
+        ("cos", &[1., 1.]),
+        ("sin", &[0., 0.]),
+        ("scale", &[1.]),
+    ];
+    let mut named = inputs.map(|(name, data)| (name, QuantizedBlock::from(data))).to_vec();
+    named.push(("partner", QuantizedBlock::Int32(&[1, 0])));
+    let cpu = proxima_tensor::cpu::evaluate_named_operands(&p, &[], &named, &roots).unwrap();
+    let plan = omega::plan_named(&p, &[], &named, &roots, NumericPolicy::default()).unwrap();
+    let gpu = omega::execute_plan_named(&plan, &named).unwrap();
+    for id in roots {
+        assert!(cpu.get(id).unwrap().0.iter().zip(gpu.get(id).unwrap().0).all(|(a,b)| (a-b).abs() < 1e-5));
+    }
+    let [first, second, third] = [a, b, c].map(|id| gpu.get(id).unwrap().0);
+    assert!(first[0] > 1. && first[1] == 0.);
+    assert!(second[0] == 0. && second[1] < 0.);
+    assert!(third[0] > 0. && third[1] == 0.);
+}
+
+#[test]
+fn wide_index_lowering_retains_every_accepted_boundary() {
+    use proxima_tensor::spec::{AttentionHistory, IndexProjection, KeyPool, PooledIndex, count_constant};
+    fn check<const N: usize>() {
+        let mut p = Vec::new();
+        let d = Extent::Static(2);
+        let one = Extent::Static(1);
+        let dimension = count_constant(&mut p, 2);
+        let len = count_constant(&mut p, 2049);
+        let partner = input_leaf(&mut p, proxima_tensor::cpu::TypedBuffer::Int32(Vec::new()).dtype(), vec![d], "partner");
+        let mut leaf = |name, shape| input_leaf(&mut p, SCORE_TYPE, shape, name);
+        let key = IndexProjection {
+            weight: leaf("kw", vec![d, d]),
+            gamma: leaf("gamma", vec![d]),
+            dimension,
+            epsilon: leaf("epsilon", vec![]),
+            partner,
+            cosine: leaf("cos", vec![one, d]),
+            signed_sine: leaf("sin", vec![one, d]),
+        };
+        let query = IndexProjection { weight: leaf("qw", vec![one, d, d]), ..key };
+        let index = PooledIndex {
+            completed: leaf("completed", vec![Extent::Static(512), d]),
+            partial: Some(leaf("partial", vec![one, d])),
+            key,
+            queries: [query; N],
+            scale: leaf("scale", vec![]),
+        };
+        let hidden = leaf("hidden", vec![Extent::Static(N as u32), d]);
+        let pool = KeyPool::new(2048, 4).unwrap();
+        let (history, updates) = index.lower(&mut p, pool, 2049, len, hidden).unwrap();
+        assert!(matches!(history, AttentionHistory::Selected { exclude_current: Some(_), .. }));
+        for n in 0..=N {
+            let (keys, tail) = updates.accepted(n).unwrap();
+            assert!(keys.eq((2..n).step_by(4).map(|i| updates.roots()[i])));
+            assert_eq!(tail, (n > 0 && !(n + 1).is_multiple_of(4)).then(|| updates.roots()[n - 1]));
+        }
+        assert!(updates.accepted(N + 1).is_err());
+    }
+    check::<128>();
+    check::<512>();
+}
