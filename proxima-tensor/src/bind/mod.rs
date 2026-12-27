@@ -95,6 +95,8 @@ mod builder_compose_window;
 mod dead_code_cached_attention;
 #[macro_use]
 mod gdn_moe_fusion_apply;
+#[cfg(feature = "gated-delta-net-fusion")]
+mod sequence_scan;
 #[macro_use]
 mod cached_attention_epilogue_liveness;
 mod activation_layout;

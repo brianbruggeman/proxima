@@ -1,0 +1,247 @@
+//! Recover a sequence scan only when all row reads, state edges and output
+//! placements agree. Checkpoints and other intermediate readers keep the steps.
+use super::*;
+
+type Candidate = (BoundOp, BTreeSet<NodeId>);
+
+fn projection(map: &IndexMap, start: usize, end: usize) -> bool {
+    !map.is_data_dependent()
+        && map.affine().axes.len() == end - start
+        && map.affine().axes.iter().zip(start..end).all(|(a, i)| {
+            a.offset == 0
+                && matches!(a.terms.as_slice(), [t] if t.coeff == 1 && t.axis as usize == i)
+        })
+}
+
+fn binary(
+    program: &[Op],
+    node: NodeId,
+    op: ScalarOp,
+    left: core::ops::Range<usize>,
+    right: core::ops::Range<usize>,
+) -> Option<(NodeId, NodeId)> {
+    let Op::Elementwise { body, operands, .. } = &program[node.0 as usize] else {
+        return None;
+    };
+    let [(a, x), (b, y)] = operands.as_slice() else {
+        return None;
+    };
+    (*body == op && projection(x, left.start, left.end) && projection(y, right.start, right.end))
+        .then_some((*a, *b))
+}
+
+fn row(program: &[Op], node: NodeId, p: u64) -> Option<NodeId> {
+    let Op::Elementwise {
+        body: ScalarOp::Identity,
+        operands,
+        ..
+    } = &program[node.0 as usize]
+    else {
+        return None;
+    };
+    let [(source, map)] = operands.as_slice() else {
+        return None;
+    };
+    let (first, rest) = map.affine().axes.split_first()?;
+    (!map.is_data_dependent()
+        && first.terms.is_empty()
+        && u64::try_from(first.offset).ok() == Some(p)
+        && rest.iter().enumerate().all(|(i, a)| {
+            a.offset == 0 && matches!(a.terms.as_slice(),[t] if t.coeff==1 && t.axis as usize==i)
+        }))
+    .then_some(*source)
+}
+
+fn scan(
+    program: &[Op],
+    shapes: &Shapes,
+    root: NodeId,
+    steps: &BTreeMap<NodeId, &Candidate>,
+    uses: &[usize],
+) -> Option<Candidate> {
+    let &[width, _, _, _] = shapes.of(root) else {
+        return None;
+    };
+    if width < 2 || width > (1 << proxima_numeric::decode::HostElement::MANTISSA_DIGITS) {
+        return None;
+    }
+    let mut stack = root;
+    let mut inner = BTreeSet::new();
+    let mut sources = None;
+    let mut next_state = None;
+    let mut last = None;
+    for p in (0..width).rev() {
+        inner.insert(stack);
+        let placed = if p == 0 {
+            stack
+        } else {
+            let (prev, placed) = binary(program, stack, ScalarOp::Add, 0..4, 0..4)?;
+            stack = prev;
+            placed
+        };
+        let (delta, mask) = binary(program, placed, ScalarOp::Multiply, 1..4, 0..1)?;
+        let (axis, index) = binary(program, mask, ScalarOp::Equal, 0..1, 0..0)?;
+        if !matches!(program[axis.0 as usize], Op::Iota { .. })
+            || shapes.of(axis) != [width]
+            || gdn_constant_value(program, index)? != p as proxima_numeric::decode::HostElement
+        {
+            return None;
+        }
+        let (step, absorbed) = *steps.get(&delta)?;
+        let BoundOpKind::GatedDeltaNet {
+            operands,
+            state_out,
+            inv_sqrt_key_dim,
+            kv_heads,
+            num_v_heads,
+            query_key_dim_stride,
+            query_key_head_stride,
+            ..
+        } = &step.kind
+        else {
+            return None;
+        };
+        if next_state.is_some_and(|s| s != *state_out)
+            || kv_heads != num_v_heads
+            || *query_key_dim_stride != *kv_heads
+            || *query_key_head_stride != 1
+        {
+            return None;
+        }
+        let [q, k, v, g, b, s] = operands.as_slice() else {
+            return None;
+        };
+        let inputs = [
+            row(program, q.0, p)?,
+            row(program, k.0, p)?,
+            row(program, v.0, p)?,
+            row(program, g.0, p)?,
+            row(program, b.0, p)?,
+        ];
+        let signature = (inputs, inv_sqrt_key_dim.to_bits());
+        if sources
+            .replace(signature)
+            .is_some_and(|old| old != signature)
+        {
+            return None;
+        }
+        if last.is_none() {
+            last = Some(step)
+        }
+        next_state = Some(s.0);
+        inner.extend([placed, mask, delta]);
+        inner.extend(absorbed.iter().copied());
+    }
+    let step = last?;
+    let BoundOpKind::GatedDeltaNet {
+        kv_heads,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        query_key_head_stride,
+        query_key_dim_stride,
+        inv_sqrt_key_dim,
+        state_out,
+        ..
+    } = step.kind
+    else {
+        return None;
+    };
+    // Count all edges out of the matched subgraph. Only its two outputs
+    // can escape, including explicit roots which count as additional uses.
+    let mut external = 0;
+    for node in &inner {
+        external += uses[node.0 as usize];
+    }
+    for node in &inner {
+        for dep in program[node.0 as usize].iter_dependencies() {
+            if inner.contains(&dep) {
+                external = external.checked_sub(1)?;
+            }
+        }
+    }
+    // The final state has one internal reader (the final readout). Never
+    // move its producer past a consumer that precedes the stacked result.
+    if program[state_out.0 as usize + 1..root.0 as usize]
+        .iter()
+        .enumerate()
+        .any(|(offset, op)| {
+            !inner.contains(&NodeId(state_out.0 + 1 + offset as u32))
+                && op.iter_dependencies().any(|id| id == state_out)
+        })
+    {
+        return None;
+    }
+    if external != uses[root.0 as usize] + uses[state_out.0 as usize] - 1 {
+        return None;
+    }
+    let mut operands = Vec::new();
+    for input in sources?.0.into_iter().chain(next_state) {
+        operands.push((input, natural_layout(shapes.of(input)), None, None));
+    }
+    Some((
+        BoundOp::new(
+            root,
+            step.dtype,
+            shapes.of(root).to_vec(),
+            BoundOpKind::GatedDeltaNet {
+                operands,
+                n_tokens: width,
+                kv_heads,
+                num_v_heads,
+                head_k_dim,
+                head_v_dim,
+                query_key_head_stride,
+                query_key_dim_stride,
+                inv_sqrt_key_dim,
+                state_out,
+            },
+        ),
+        inner,
+    ))
+}
+
+pub(super) fn combine(
+    program: &[Op],
+    shapes: &Shapes,
+    outputs: &[NodeId],
+    mut candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
+    if candidates.len() < 2 {
+        return candidates;
+    }
+    let mut steps = BTreeMap::new();
+    for c in &candidates {
+        steps.insert(c.0.node, c);
+    }
+    let mut uses = alloc::vec![0usize; program.len()];
+    for dep in program
+        .iter()
+        .flat_map(Op::iter_dependencies)
+        .chain(outputs.iter().copied())
+    {
+        uses[dep.0 as usize] += 1;
+    }
+    let mut scans = Vec::new();
+    let mut covered = BTreeSet::new();
+    for (i, op) in program.iter().enumerate().rev() {
+        let root = NodeId(i as u32);
+        if !matches!(
+            op,
+            Op::Elementwise {
+                body: ScalarOp::Add,
+                ..
+            }
+        ) || covered.contains(&root)
+        {
+            continue;
+        }
+        if let Some(c) = scan(program, shapes, root, &steps, &uses) {
+            covered.extend(c.1.iter().copied());
+            scans.push(c);
+        }
+    }
+    candidates.retain(|c| !covered.contains(&c.0.node));
+    candidates.extend(scans);
+    candidates
+}

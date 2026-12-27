@@ -294,15 +294,17 @@ fn assert_production_parity(positions: u32, include_wide: bool) {
     let production = production_outputs(&fixture);
     let symbols = [u64::from(positions)];
 
+    let mut reference = production.clone();
+    reference.extend_from_slice(&fixture.taps.per_position_state_out);
     let cpu_production =
-        proxima_tensor::cpu::evaluate_named(&fixture.program, &symbols, &named, &production)
+        proxima_tensor::cpu::evaluate_named(&fixture.program, &symbols, &named, &reference)
             .expect("cpu reference evaluates the production output set");
     let production_plan = omega::plan_named(
         &fixture.program,
         &symbols,
         &quantized_named,
         &production,
-        NumericPolicy::default(),
+        scan_policy(),
     )
     .expect("metal plan builds for the production output set");
     let metal_production = omega::execute_plan_named(&production_plan, &quantized_named)
@@ -315,7 +317,7 @@ fn assert_production_parity(positions: u32, include_wide: bool) {
             &symbols,
             &quantized_named,
             &wide,
-            NumericPolicy::default(),
+            scan_policy(),
         )
         .expect("metal plan builds for the wide output set");
         omega::execute_plan_named(&wide_plan, &quantized_named)
@@ -384,4 +386,35 @@ async fn metal_multi_position_qwen35_mixer_matches_cpu_at_real_dims_on_productio
     #[case] positions: u32,
 ) {
     assert_production_parity(positions, false);
+}
+
+#[cfg(feature = "gated-delta-net-fusion")]
+#[proxima::test]
+async fn sequence_scan_preserves_verifier_checkpoints() {
+    use proxima_tensor::bind::{BoundOpKind, bind};
+    let rows = 4;
+    let fixture = build_fixture(rows);
+    let shapes = proxima_tensor::shape::infer(&fixture.program, &[u64::from(rows)]).unwrap();
+    let mut outputs = production_outputs(&fixture);
+    for strict in [NumericPolicy::bit_exact(), scan_policy().with_nan_assumptions(false), scan_policy().with_signed_zero(false)] {
+        let plan = bind(&fixture.program, &shapes, &outputs, strict).unwrap();
+        assert!(!plan.iter().any(|op| matches!(op.kind, BoundOpKind::GatedDeltaNet { n_tokens, .. } if n_tokens > 1)));
+    }
+    for expect_scan in [true, false] {
+        let plan = bind(&fixture.program, &shapes, &outputs, scan_policy()).unwrap();
+        let spans: Vec<_> = plan.iter().filter_map(|op| match op.kind {
+            BoundOpKind::GatedDeltaNet { n_tokens, .. } => Some(n_tokens),
+            _ => None,
+        }).collect();
+        if expect_scan {
+            assert_eq!(spans, [u64::from(rows)]);
+            outputs.push(fixture.taps.per_position_state_out[0]);
+        } else {
+            assert_eq!(spans, [1; 4]);
+        }
+    }
+}
+
+fn scan_policy() -> NumericPolicy {
+    NumericPolicy::bit_exact().with_nan_assumptions(true).with_signed_zero(true)
 }

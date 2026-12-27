@@ -195,7 +195,7 @@ pub fn bind_with_fusion_and_leaf_formats(
     #[cfg(feature = "gated-delta-net-fusion")]
     if !gated_delta_net_fusion_disabled {
         extra_outputs.extend(gated_delta_net_planning_outputs(
-            program, shapes, &built, outputs,
+            program, shapes, &built, outputs, numeric_policy,
         ));
     }
     if !moe_topk_fusion_disabled {
@@ -235,7 +235,7 @@ pub fn bind_with_fusion_and_leaf_formats(
         built
     } else {
         let before = fused_kind_counts(&built);
-        let rewritten = apply_gated_delta_net_fusion(built, program, shapes, outputs);
+        let rewritten = apply_gated_delta_net_fusion(built, program, shapes, outputs, numeric_policy);
         check_fused_kinds_kept("gated_delta_net_fusion", &before, &rewritten, &[])?;
         rewritten
     };
@@ -655,6 +655,7 @@ pub(super) fn gated_delta_net_candidates(
     shapes: &Shapes,
     resolved: &[BoundOp],
     effective_outputs: &[NodeId],
+    policy: NumericPolicy,
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
     let mut candidates = Vec::new();
     for output_position in (0..program.len()).rev() {
@@ -867,7 +868,13 @@ pub(super) fn gated_delta_net_candidates(
         );
         candidates.push((fused, found.absorbed));
     }
-    candidates
+    // Removing the masked stack drops zero products and sums. Preserve
+    // NaN propagation and signed zero unless the caller permits both.
+    if policy.nan_assumptions && policy.signed_zero {
+        super::sequence_scan::combine(program, shapes, effective_outputs, candidates)
+    } else {
+        candidates
+    }
 }
 
 pub(super) fn moe_binary_elementwise(
@@ -1514,9 +1521,10 @@ pub(super) fn gated_delta_net_planning_outputs(
     shapes: &Shapes,
     built: &[BoundOp],
     outputs: &[NodeId],
+    policy: NumericPolicy,
 ) -> Vec<NodeId> {
     let mut planned = Vec::new();
-    for (fused, _) in gated_delta_net_candidates(program, shapes, built, outputs) {
+    for (fused, _) in gated_delta_net_candidates(program, shapes, built, outputs, policy) {
         let BoundOpKind::GatedDeltaNet { operands, .. } = &fused.kind else {
             continue;
         };
@@ -1536,8 +1544,9 @@ pub(super) fn apply_gated_delta_net_fusion(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
+    policy: NumericPolicy,
 ) -> Vec<BoundOp> {
-    let candidates = gated_delta_net_candidates(program, shapes, &built, outputs);
+    let candidates = gated_delta_net_candidates(program, shapes, &built, outputs, policy);
     splice_candidates(built, candidates)
 }
 

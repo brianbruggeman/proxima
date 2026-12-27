@@ -702,9 +702,9 @@ pub enum BoundOpKind {
     /// `head_k_dim` is the program's own fast axis (`crate::bind`'s own
     /// `gated_delta_net_candidates` doc), and the executor
     /// (`crate::gdn::run_gdn_prefill_scan`) reads by stride instead of
-    /// assuming one. `n_tokens == 1` is this slice's only supported
-    /// shape (decode); an `n_tokens > 1` bind is out of scope until the
-    /// M-token prefill slice lands. `kv_heads` may be less than `num_v_heads`
+    /// assuming one. A sequence scan reads contiguous positions and emits
+    /// one final state. Intermediate checkpoints require individual steps.
+    /// `kv_heads` may be less than `num_v_heads`
     /// (`num_v_heads = kv_heads * group`) -- the real recurrent-routed GQA shape,
     /// `query`/`key` still bound at `kv_heads` and `value`/`gate`/`beta`/
     /// `state_in` at `num_v_heads`; `group` itself is not a separate field,

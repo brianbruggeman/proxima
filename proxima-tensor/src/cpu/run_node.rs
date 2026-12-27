@@ -1459,10 +1459,10 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
             reason: "gated delta net runner received another bound operation",
         });
     };
-    if *n_tokens != 1 || num_v_heads % kv_heads != 0 {
+    if *n_tokens == 0 || *kv_heads == 0 || num_v_heads % kv_heads != 0 {
         return Err(TensorError::NotLowerable {
             node: resolved.node,
-            reason: "gated delta net executor only supports this slice's decode shape",
+            reason: "gated delta net requires positions and complete head groups",
         });
     }
     let [query, key, value, gate, beta, state_in] = operands.as_slice() else {
@@ -1496,7 +1496,7 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
                 reason: "gated delta net operand exceeds its backing slot",
             })
     };
-    let key_len = shape.key_dim * shape.kv_heads;
+    let key_len = shape.positions * shape.key_dim * shape.kv_heads;
     let mut state = view(state_in, shape.state_len())?.to_vec();
     run_gdn_prefill_scan(GdnPrefillScan {
         shape,
@@ -1505,8 +1505,8 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
         query_key_head_stride: *query_key_head_stride as usize,
         query_key_dim_stride: *query_key_dim_stride as usize,
         value: view(value, shape.output_len())?,
-        gate: view(gate, shape.heads)?,
-        beta: view(beta, shape.heads)?,
+        gate: view(gate, shape.positions * shape.heads)?,
+        beta: view(beta, shape.positions * shape.heads)?,
         inv_sqrt_key_dim: *inv_sqrt_key_dim,
         state: &mut state,
         output,
