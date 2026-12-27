@@ -1688,7 +1688,18 @@ fn repeated_identical_requests_reproduce_the_first_requests_ids() {
         generated
     };
 
-    let requests = [run(), run(), run()];
+    let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&parsed).expect("fixture vocabulary");
+    let ids = proxima_tokenizer::encode_with_bos_eos(
+        &prompt, &vocab,
+        vocab.add_bos_token().unwrap_or_else(|| vocab.bos_token_id().is_some()),
+        vocab.add_eos_token().unwrap_or(false),
+    ).expect("encode before acquiring the model");
+    let first = run();
+    let prepared = model.generate_streaming_from_prompt_ids(
+        ids, DECODE_STEPS, config, &mut |_| ControlFlow::Continue(()),
+        &mut SpeculativeDecodeStats::default(), None,
+    ).expect("stream the prepared prompt");
+    let requests = [first, prepared.0, run(), run()];
     for (request, ids) in requests.iter().enumerate() {
         assert_eq!(
             ids.len(),

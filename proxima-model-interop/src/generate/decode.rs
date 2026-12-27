@@ -2845,7 +2845,7 @@ impl<'file> LoadedModel<'file> {
     /// [`Self::generate_streaming`], plus `speculative_stats` (out
     /// parameter, zeroed by the caller before this call): every speculative
     /// verify step this decode makes accumulates into it via
-    /// `Self::run_decode_loop_observed_with_stats`, so `examples/
+    /// `Self::generate_streaming_from_prompt_ids`, so `examples/
     /// speculative_bench.rs` reads verify-step/drafted/accepted counts off
     /// this call's own return path instead of the telemetry ring
     /// (`speculative_decode_parity.rs`'s own doc on that ring dropping
@@ -2883,6 +2883,30 @@ impl<'file> LoadedModel<'file> {
         speculative_stats: &mut SpeculativeDecodeStats,
         forced_draft_width: Option<u16>,
     ) -> Result<(Vec<u32>, String, bool), InteropError> {
+        let ids = self.encode_stream_prompt(prompt, false)?;
+        self.generate_streaming_from_prompt_ids(
+            ids, max_tokens, serving_config, on_token, speculative_stats, forced_draft_width,
+        )
+    }
+
+    /// Consume a complete prompt encoded with this checkpoint's BOS/EOS policy.
+    /// This is the same streaming route as [`Self::generate_streaming_with_speculative_stats`].
+    /// A scheduler may prepare the IDs before acquiring the resident model.
+    ///
+    /// # Errors
+    /// Rejects an empty prompt and propagates serving and generation errors.
+    pub fn generate_streaming_from_prompt_ids(
+        &self,
+        ids: Vec<u32>,
+        max_tokens: usize,
+        serving_config: ServingConfig,
+        on_token: &mut dyn FnMut(TokenEvent<'_>) -> ControlFlow<(), ()>,
+        speculative_stats: &mut SpeculativeDecodeStats,
+        forced_draft_width: Option<u16>,
+    ) -> Result<(Vec<u32>, String, bool), InteropError> {
+        if ids.is_empty() {
+            return Err(InteropError::EmptyForwardTokens);
+        }
         let serving_config = {
             let mut serving_config = serving_config;
             self.apply_command_buffer_chunks_default(&mut serving_config);
@@ -2893,17 +2917,23 @@ impl<'file> LoadedModel<'file> {
             serving_config
         };
         let mut runtime = self.backend_runtime(&serving_config);
-        self.run_decode_loop_observed_with_stats(
-            prompt,
+        runtime.prefix_retention = PrefixRetention::for_discarding_caller(&serving_config);
+        let (generated, text, stopped, _) = self.run_decode_loop_through_cache(
+            ids,
+            &[],
             max_tokens,
             &serving_config,
             &mut runtime,
             None,
             &mut LogitsSink::Discard,
+            &mut NodeValuesSink::Discard,
             on_token,
-            speculative_stats,
+            None,
+            false,
+            Some(speculative_stats),
             forced_draft_width,
-        )
+        )?;
+        Ok((generated, text, stopped))
     }
 
     /// [`Self::run_decode_loop`]'s own body, plus the two hooks
@@ -2956,49 +2986,27 @@ impl<'file> LoadedModel<'file> {
         Ok((generated_ids, text, stopped_by_eos))
     }
 
-    /// [`Self::run_decode_loop_observed`], plus `speculative_stats`: every
-    /// verify step this call's own decode makes records into it
-    /// ([`SpeculativeDecodeStats::record_verify_step`]), so a caller reads
-    /// verify-step/drafted/accepted counts directly off this call's return
-    /// path rather than a telemetry event stream. [`Self::generate_streaming`]
-    /// itself stays on [`Self::run_decode_loop_observed`] (`None` forwarded,
-    /// unchanged behavior for every existing caller);
-    /// [`Self::generate_streaming_with_speculative_stats`] is the one caller
-    /// of this method.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_decode_loop_observed_with_stats(
-        &self,
-        prompt: &str,
-        max_tokens: usize,
-        serving_config: &ServingConfig,
-        runtime: &mut BackendRuntime,
-        token_override: Option<&[u32]>,
-        logits_sink: &mut LogitsSink,
-        on_token: &mut dyn FnMut(TokenEvent<'_>) -> ControlFlow<(), ()>,
-        speculative_stats: &mut SpeculativeDecodeStats,
-        forced_draft_width: Option<u16>,
-    ) -> Result<(Vec<u32>, String, bool), InteropError> {
-        let retention = core::mem::replace(
-            &mut runtime.prefix_retention,
-            PrefixRetention::for_discarding_caller(serving_config),
+    fn encode_stream_prompt(&self, prompt: &str, seeded: bool) -> Result<Vec<u32>, InteropError> {
+        #[cfg(feature = "instrument")]
+        let tokenize_started = read_ticks();
+        let ids = if seeded {
+            proxima_tokenizer::encode_with_bos_eos(prompt, &self.vocab, false, false)?
+        } else {
+            proxima_tokenizer::encode_with_bos_eos(
+                prompt,
+                &self.vocab,
+                wants_bos(&self.vocab),
+                self.vocab.add_eos_token().unwrap_or(false),
+            )?
+        };
+        #[cfg(feature = "instrument")]
+        debug!(
+            chars = prompt.len() as u64,
+            tokens = ids.len() as u64,
+            ms = ticks_to_nanos(elapsed_ticks(tokenize_started)) as f64 / 1e6,
+            "tokenize_ms"
         );
-        let outcome = self.run_decode_loop_observed_seeded(
-            prompt,
-            max_tokens,
-            serving_config,
-            runtime,
-            token_override,
-            logits_sink,
-            &mut NodeValuesSink::Discard,
-            on_token,
-            None,
-            false,
-            Some(speculative_stats),
-            forced_draft_width,
-        );
-        runtime.prefix_retention = retention;
-        let (generated_ids, text, stopped_by_eos, _prefix_state) = outcome?;
-        Ok((generated_ids, text, stopped_by_eos))
+        Ok(ids)
     }
 
     /// [`Self::run_decode_loop_observed`]'s own body, plus a `seed`: `None`
@@ -3049,25 +3057,7 @@ impl<'file> LoadedModel<'file> {
         speculative_stats: Option<&mut SpeculativeDecodeStats>,
         forced_draft_width: Option<u16>,
     ) -> Result<(Vec<u32>, String, bool, PrefixState), InteropError> {
-        #[cfg(feature = "instrument")]
-        let tokenize_started = read_ticks();
-        let ids = if seed.is_some() {
-            proxima_tokenizer::encode_with_bos_eos(prompt, &self.vocab, false, false)?
-        } else {
-            proxima_tokenizer::encode_with_bos_eos(
-                prompt,
-                &self.vocab,
-                wants_bos(&self.vocab),
-                self.vocab.add_eos_token().unwrap_or(false),
-            )?
-        };
-        #[cfg(feature = "instrument")]
-        debug!(
-            chars = prompt.len() as u64,
-            tokens = ids.len() as u64,
-            ms = ticks_to_nanos(elapsed_ticks(tokenize_started)) as f64 / 1e6,
-            "tokenize_ms"
-        );
+        let ids = self.encode_stream_prompt(prompt, seed.is_some())?;
         if ids.is_empty() && seed.is_none() {
             return Err(InteropError::EmptyForwardTokens);
         }
