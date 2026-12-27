@@ -2196,13 +2196,10 @@ pub(crate) fn affine_row_sweep(
         {
             return Some(plan);
         }
-        // Hoist activations only when every row is live in a single fold.
-        // Longer prompts can have a partial final tile.
-        return if op.activation_rows_per_fold.map(u64::from) == Some(tokens) {
-            sweep(basic)
-        } else {
-            None
-        };
+        // The activation group is local to a tile. Its final inactive
+        // slots use the last live input and suppress their stores. Reuse
+        // each activation vector across features in every dense tile.
+        return op.activation_rows_per_fold.filter(|&rows| rows > 1).and_then(|_| sweep(basic));
     }
     // Four runs occupy three or four words. Unequal partitions and short
     // rows fall back to individual runs or the checked scalar tail.

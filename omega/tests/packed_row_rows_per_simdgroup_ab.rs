@@ -27,7 +27,7 @@ use proxima_tensor::{
 #[test]
 fn affine_runs_match_integer_products_on_device() {
     let fold = omega::sized::PACKED_ROW_ACTIVATION_GROUP as usize;
-    for tokens in [1, 2, 3, 4, fold + 1] {
+    for tokens in [1, 2, 3, 4, fold + 1, fold * 2, fold * 2 + 1] {
         affine_product::<1536, 256>(tokens);
         temp_env::with_var("PROXIMA_PACKED_K_SPLIT", Some("8"), || {
             affine_product::<4096, 128>(tokens);
@@ -78,7 +78,7 @@ fn affine_product<const K: usize, const ROWS: usize>(tokens: usize) {
         );
         assert_eq!(
             kernel.source.contains("dot(activation[s], values)"),
-            tokens > 1 && tokens <= omega::sized::PACKED_ROW_ACTIVATION_GROUP as usize && bits != 8 && !paired,
+            tokens > 1 && bits != 8 && !paired,
             "single-run activation reuse for {bits}-bit K={K}, tokens={tokens}",
         );
         if K == 4096 {
