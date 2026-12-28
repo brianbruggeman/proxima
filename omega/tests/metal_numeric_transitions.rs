@@ -36,10 +36,13 @@ fn every_scalar_transition_preserves_reduction_and_residual_values() {
     let count = scalars().count();
     assert!(count > 1);
     let mut runs = 0;
+    let mut fused = 0;
+    // Include partial, exact and overfull SIMD groups and a long cooperative fold.
+    const WIDTHS: [u32; 5] = [3, 31, 32, 33, 2048];
     for input in scalars() {
         for fold in scalars() {
             for residual in scalars() {
-                for width in [3, 2048] {
+                for width in WIDTHS {
                     let mut program = Vec::new();
                     let shape = vec![Extent::Static(2), Extent::Static(width)];
                     let rows = append(
@@ -63,7 +66,9 @@ fn every_scalar_transition_preserves_reduction_and_residual_values() {
                     let accumulator = if fold.accumulates_in_place() {
                         fold
                     } else {
-                        NumericFormat::host_element().to_dtype().expect("host scalar")
+                        NumericFormat::host_element()
+                            .to_dtype()
+                            .expect("host scalar")
                     };
                     let reduced = append(
                         &mut program,
@@ -100,24 +105,44 @@ fn every_scalar_transition_preserves_reduction_and_residual_values() {
                     let plan =
                         omega::plan(&program, &[], &blocks, &[output], NumericPolicy::default())
                             .expect("plan mixed scalar reduction");
-                    let actual = omega::execute_plan(&plan, &blocks).expect("run on Metal");
-                    let expected = core::array::from_fn::<_, 2, _>(|row| {
-                        let sum = data[row * width..(row + 1) * width]
-                            .iter()
-                            .map(|&x| round(x, input))
-                            .sum();
-                        round(round(sum, accumulator) + round(add[row], residual), fold)
-                    });
-                    assert_eq!(
-                        actual.root(),
-                        expected,
-                        "{input:?} -> {fold:?} + {residual:?}, width {width}"
-                    );
-                    runs += 1;
+                    let steps = plan.kernel_keys().expect("fold keys").len();
+                    if fold == accumulator {
+                        assert_eq!(
+                            steps,
+                            if residual == fold { 1 } else { 2 },
+                            "{input:?} -> {fold:?} + {residual:?}"
+                        );
+                    }
+                    fused += usize::from(steps == 1);
+                    // Reuse the same plan with different producer and residual bytes.
+                    for sign in [1.0, -1.0] {
+                        data[width - 1] = sign;
+                        data[width] = -sign;
+                        let add = [sign, 2.0 * sign];
+                        let replay = [
+                            QuantizedBlock::from(data.as_slice()),
+                            QuantizedBlock::from(add.as_slice()),
+                        ];
+                        let actual = omega::execute_plan(&plan, &replay).expect("run on Metal");
+                        let expected = core::array::from_fn::<_, 2, _>(|row| {
+                            let sum = data[row * width..(row + 1) * width]
+                                .iter()
+                                .map(|&x| round(x, input))
+                                .sum();
+                            round(round(sum, accumulator) + round(add[row], residual), fold)
+                        });
+                        assert_eq!(
+                            actual.root(),
+                            expected,
+                            "{input:?} -> {fold:?} + {residual:?}, width {width}"
+                        );
+                        runs += 1;
+                    }
                 }
             }
         }
     }
-    assert_eq!(runs, 2 * count.pow(3));
-    eprintln!("Metal checked {runs} reductions across {count} scalar layouts");
+    assert_eq!(runs, 2 * WIDTHS.len() * count.pow(3));
+    assert!(fused > 0 && fused < runs / 2);
+    eprintln!("Metal checked {runs} reductions across {count} scalar layouts, {fused} fused plans");
 }

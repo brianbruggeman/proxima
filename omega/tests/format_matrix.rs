@@ -243,12 +243,15 @@ fn every_format_decodes_bit_exact_on_cuda() {
 fn packed_projection_reads_each_activation_layout() {
     use proxima_tensor::{Keep, Reduce, ReduceInit};
     const ROWS: usize = 64;
-    const BATCHES: [usize; 3] = [1, 2, 64];
+    const BATCHES: [usize; 10] = [1, 2, 3, 7, 8, 9, 63, 64, 65, 192];
     let fixtures = manifest();
     let host = NumericFormat::host_element()
         .to_dtype()
         .expect("host scalar");
     let mut checked = 0;
+    // Dispatch tags immediately follow the operand tokens in the Metal key.
+    const PATHS: [&str; 4] = ["B", "M", "G", "S"];
+    let mut hits = [0usize; PATHS.len()];
     for tokens in BATCHES {
         let mut activations = vec![0.0; tokens * ELEMENTS];
         for (token, row) in activations.chunks_exact_mut(ELEMENTS).enumerate() {
@@ -256,7 +259,13 @@ fn packed_projection_reads_each_activation_layout() {
         }
         for format in NumericFormat::ALL {
             let case = build_case(format, &fixtures).expect("registered packed projection fixture");
-            let bytes = case.bytes.repeat(ROWS);
+            // Distinct adjacent rows expose incorrect output strides and broadcasts.
+            let mut bytes = case.bytes.repeat(ROWS);
+            for row in bytes.chunks_exact_mut(case.bytes.len()).skip(1).step_by(2) {
+                row.fill(0);
+            }
+            let zero_row = decode_bits(&format, &bytes[case.bytes.len()..2 * case.bytes.len()]);
+            let mut reference_path = None;
             let blocks = [
                 QuantizedBlock::Packed {
                     codec: format,
@@ -272,67 +281,105 @@ fn packed_projection_reads_each_activation_layout() {
                 if !layout.is_float() {
                     continue;
                 }
-                let mut program = Vec::new();
-                let shape =
-                    |n: usize| vec![Extent::Static(n as u32), Extent::Static(ELEMENTS as u32)];
-                let weight = append(
-                    &mut program,
-                    Op::Input {
-                        dtype: host,
-                        shape: shape(ROWS),
-                        name: None,
-                    },
-                );
-                let input = append(
-                    &mut program,
-                    Op::Input {
-                        dtype: scalar.to_dtype().expect("scalar"),
-                        shape: shape(tokens),
-                        name: None,
-                    },
-                );
-                let product = append(
-                    &mut program,
-                    Op::Elementwise {
-                        dtype: host,
-                        body: ScalarOp::Multiply,
-                        operands: vec![
-                            (weight, IndexMap::Affine(projection(3, &[1, 2]))),
-                            (input, IndexMap::Affine(projection(3, &[0, 2]))),
-                        ],
-                        name: None,
-                    },
-                );
-                let result = append(
-                    &mut program,
-                    Op::Reduce(Reduce {
-                        dtype: host,
-                        body: ScalarOp::Add,
-                        init: ReduceInit::Zero,
-                        operand: product,
-                        in_map: IndexMap::Affine(projection(3, &[0, 1, 2])),
-                        out_map: IndexMap::Affine(projection(3, &[0, 1])),
-                        keep: Keep::Reduce,
-                        name: None,
-                    }),
-                );
-                let plan = omega::plan(&program, &[], &blocks, &[result], NumericPolicy::default())
-                    .unwrap_or_else(|e| panic!("{format:?} x {scalar:?} plan: {e}"));
-                let output = omega::execute_plan(&plan, &blocks)
-                    .unwrap_or_else(|e| panic!("{format:?} x {scalar:?} execution: {e}"));
-                assert_eq!(output.root().len(), ROWS * tokens);
-                for (token, row) in output.root().chunks_exact(ROWS).enumerate() {
-                    let expected = proxima_numeric::decode::HostElement::from_bits(
-                        case.expected_bits[ELEMENTS - 1 - token],
+                for reverse in [false, true] {
+                    let mut blocks = blocks;
+                    let mut program = Vec::new();
+                    let shape =
+                        |n: usize| vec![Extent::Static(n as u32), Extent::Static(ELEMENTS as u32)];
+                    let weight = append(
+                        &mut program,
+                        Op::Input {
+                            dtype: host,
+                            shape: shape(ROWS),
+                            name: None,
+                        },
                     );
-                    for &value in row {
-                        assert_eq!(
-                            value, expected,
-                            "{format:?} x {scalar:?}, batch {tokens}, token {token}"
-                        );
+                    let input = append(
+                        &mut program,
+                        Op::Input {
+                            dtype: scalar.to_dtype().expect("scalar"),
+                            shape: shape(tokens),
+                            name: None,
+                        },
+                    );
+                    let (weight, input) = if reverse {
+                        program.swap(0, 1);
+                        blocks.swap(0, 1);
+                        (input, weight)
+                    } else {
+                        (weight, input)
+                    };
+                    let mut operands = vec![
+                        (weight, IndexMap::Affine(projection(3, &[1, 2]))),
+                        (input, IndexMap::Affine(projection(3, &[0, 2]))),
+                    ];
+                    if reverse {
+                        operands.reverse();
                     }
+                    let product = append(
+                        &mut program,
+                        Op::Elementwise {
+                            dtype: host,
+                            body: ScalarOp::Multiply,
+                            operands,
+                            name: None,
+                        },
+                    );
+                    let result = append(
+                        &mut program,
+                        Op::Reduce(Reduce {
+                            dtype: host,
+                            body: ScalarOp::Add,
+                            init: ReduceInit::Zero,
+                            operand: product,
+                            in_map: IndexMap::Affine(projection(3, &[0, 1, 2])),
+                            out_map: IndexMap::Affine(projection(3, &[0, 1])),
+                            keep: Keep::Reduce,
+                            name: None,
+                        }),
+                    );
+                    let plan =
+                        omega::plan(&program, &[], &blocks, &[result], NumericPolicy::default())
+                            .unwrap_or_else(|e| panic!("{format:?} x {scalar:?} plan: {e}"));
+                    let keys = plan.kernel_keys().expect("projection keys");
+                    let [key] = keys.as_slice() else {
+                        panic!("projection split into {keys:?}")
+                    };
+                    let packed = omega::operand_format_token(blocks[usize::from(reverse)].format());
+                    let dense = omega::operand_format_token(None);
+                    let path = [format!("c{packed}{dense}"), format!("c{dense}{packed}")]
+                        .iter()
+                        .find_map(|prefix| key.split_once(prefix).map(|(_, suffix)| suffix))
+                        .and_then(|suffix| PATHS.iter().position(|tag| suffix.starts_with(tag)))
+                        .unwrap_or_else(|| panic!("unclassified projection {key}"));
+                    assert_eq!(
+                        *reference_path.get_or_insert(path),
+                        path,
+                        "{format:?} x {scalar:?}, batch {tokens}, reversed {reverse}: {key}"
+                    );
+                    hits[path] += 1;
+                    let output = omega::execute_plan(&plan, &blocks)
+                        .unwrap_or_else(|e| panic!("{format:?} x {scalar:?} execution: {e}"));
+                    assert_eq!(output.root().len(), ROWS * tokens);
+                    for (token, row) in output.root().chunks_exact(ROWS).enumerate() {
+                        for (index, &value) in row.iter().enumerate() {
+                            let bits = if index % 2 == 0 {
+                                &case.expected_bits
+                            } else {
+                                &zero_row
+                            };
+                            let expected = proxima_numeric::decode::HostElement::from_bits(
+                                bits[ELEMENTS - 1 - token],
+                            );
+                            assert_eq!(
+                                value, expected,
+                                "{format:?} x {scalar:?}, batch {tokens}, token {token}"
+                            );
+                        }
+                    }
+
+                    checked += 1;
                 }
-                checked += 1;
             }
         }
     }
@@ -340,6 +387,10 @@ fn packed_projection_reads_each_activation_layout() {
         .chain(NumericFormat::ALL)
         .filter(|f| matches!(f, NumericFormat::Scalar(layout) if layout.is_float()))
         .count();
-    assert_eq!(checked, NumericFormat::ALL.len() * layouts * BATCHES.len());
-    eprintln!("Metal checked {checked} packed projection pairs");
+    assert_eq!(
+        checked,
+        NumericFormat::ALL.len() * layouts * BATCHES.len() * 2
+    );
+    assert!(hits.iter().all(|&n| n > 0));
+    eprintln!("Metal checked {checked} projections across {PATHS:?}: {hits:?}");
 }
