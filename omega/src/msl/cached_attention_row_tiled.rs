@@ -14,22 +14,22 @@ use proxima_tensor::bind::ScorePlanes;
 /// defined from the cache's own description: the layout load of a scalar of whole bytes, the block
 /// accessor of a readable block layout, or a plain read when the cache is binary32 (the branches that
 /// call it are dead there). One definition serves every format the row-tiled kernel reads.
-fn cache_element_helper(cached_kv_codec: Option<Codec>) -> String {
+fn cache_element_helper(cached_kv_codec: Option<Codec>, prefix: &str) -> String {
     let Some(format) = cached_kv_codec else {
-        return String::from(
-            "inline float omega_cache_element(device const uchar* base, long element) { return ((device const float*)base)[element]; }\n",
+        return format!(
+            "inline float {prefix}_element(device const uchar* base, long element) {{ return ((device const float*)base)[element]; }}\n",
         );
     };
     if let Some((layout, storage)) = readable_scalar_cache(&format) {
         return format!(
-            "{}inline float omega_cache_element(device const uchar* base, long element) {{ return omega_cache_code((uint)((device const {storage}*)base)[element]); }}\n",
-            layout_load_msl(layout, "omega_cache_code")
+            "{}inline float {prefix}_element(device const uchar* base, long element) {{ return {prefix}_code((uint)((device const {storage}*)base)[element]); }}\n",
+            layout_load_msl(layout, &format!("{prefix}_code"))
         );
     }
     match readable_block_layout(&format) {
         Some(layout) => format!(
-            "{}inline float omega_cache_element(device const uchar* base, long element) {{ return omega_cache_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}\n",
-            block_element_msl(layout, "omega_cache_block"),
+            "{}inline float {prefix}_element(device const uchar* base, long element) {{ return {prefix}_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}\n",
+            block_element_msl(layout, &format!("{prefix}_block")),
             elements = layout.elements,
             bytes = layout.block_bytes,
         ),
@@ -601,25 +601,11 @@ pub(super) fn render_cached_attention_row_tiled_with(
     ];
     let mut source = String::new();
     preamble(&mut source);
-    source.push_str(&cache_element_helper(cached_kv_codec));
+    source.push_str(&cache_element_helper(cached_kv_codec, "omega_cache"));
     // The transposed loads and the partial final tile read keys. Value
     // fragments are never transposed. Dispatch selects this pair at build time.
     let key_element = if mixed {
-        use core::fmt::Write as _;
-        let layout = key_codec.as_ref().and_then(readable_block_layout).ok_or(
-            EmitError::CachedAttentionKvCodecNotSupported {
-                node: resolved.node,
-                reason: ROW_TILED_KV_REASON,
-            },
-        )?;
-        source.push_str(&block_element_msl(layout, "omega_key_block"));
-        let scalar = super::layout_render::accumulation_word();
-        let _ = writeln!(
-            source,
-            "inline {scalar} omega_key_element(device const uchar* base, long element) {{ return omega_key_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}",
-            elements = layout.elements,
-            bytes = layout.block_bytes,
-        );
+        source.push_str(&cache_element_helper(key_codec, "omega_key"));
         "omega_key_element"
     } else {
         "omega_cache_element"

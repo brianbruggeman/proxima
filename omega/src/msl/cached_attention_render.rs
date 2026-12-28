@@ -42,7 +42,7 @@ pub(super) fn cached_attention_scalar_score_body(
     pass_present: bool,
     planes: ScorePlanes,
     new_range_windowed: bool,
-    cached_load: Option<&str>,
+    (key_load, cached_load): (Option<&str>, Option<&str>),
 ) -> String {
     let lower_guard = if new_range_windowed {
         "if (relative < cached_lower) { continue; }"
@@ -74,8 +74,8 @@ pub(super) fn cached_attention_scalar_score_body(
     } else {
         String::new()
     };
-    let key_even = cached_read(cached_load, "in2", "kbase + pair");
-    let key_odd = cached_read(cached_load, "in3", "kbase + pair");
+    let key_even = cached_read(key_load, "in2", "kbase + pair");
+    let key_odd = cached_read(key_load, "in3", "kbase + pair");
     let value_read = cached_read(cached_load, "in6", &format!("{value_addr} + dimension"));
     let odd_term = if whole {
         String::new()
@@ -90,13 +90,12 @@ pub(super) fn cached_attention_scalar_score_body(
 }
 
 /// The operands of a cached attention bind that hold the cached K even plane,
-/// K odd plane and V rows -- the only ones that may be packed, and only as
-/// one `Codec::Float16`, `Codec::BFloat16` or `Codec::BFloat8` triple read by a narrow-K/V kernel form.
+/// K odd plane and V rows. Both key planes share a layout. V has its own layout.
 const CACHED_KV_OPERANDS: [usize; 3] = [2, 3, 6];
 
 /// Classifies a cached attention bind's operand codecs: `None` when every
 /// operand is a plain buffer (every kernel form reads this), or a uniform
-/// Float16/BFloat16/BFloat8 cache triple (the decode split and the row-tiled kernel read all three), an
+/// cache triple for callers that require one codec, an
 /// error for any other packing. `quantized` is the op's
 /// `operand_formats()`; entries past its end count as plain, so a hand-built bind with no
 /// packed operands passes `&[]`.
@@ -110,19 +109,19 @@ pub(super) fn cached_attention_kv_codec(
     }
     Err(EmitError::CachedAttentionKvCodecNotSupported {
         node,
-        reason: "this form reads one codec for the cached K and V; a block K cache is read by the decode split only",
+        reason: "this form requires matching key and value layouts",
     })
 }
 
-/// The scalar codecs the decode split reads a cached V row through: every layout of whole bytes
+/// Scalar cache readers require whole-byte layouts
 /// ([`readable_scalar_cache`]).
-fn is_scalar_value_codec(codec: &Codec) -> bool {
+fn is_scalar_cache_codec(codec: &Codec) -> bool {
     readable_scalar_cache(codec).is_some()
 }
 
 /// [`cached_attention_kv_codec`] with K and V answered separately, `(key, value)`: the uniform
-/// triples it accepts answer `(codec, codec)`, and a K cache stored as a block layout the
-/// renderer can unpack ([`readable_block_layout`]) answers its own format beside a scalar V.
+/// triples it accepts answer `(codec, codec)`. Independent scalar layouts and readable
+/// block keys paired with scalar or block values retain both formats.
 pub(super) fn cached_attention_kv_codecs(
     node: NodeId,
     quantized: &[Option<Codec>],
@@ -142,20 +141,20 @@ pub(super) fn cached_attention_kv_codecs(
     match (first, second, third) {
         (None, None, None) => Ok((None, None)),
         (Some(even), Some(odd), Some(value))
-            if even == odd && even == value && readable_scalar_cache(&even).is_some() =>
+            if even == odd && is_scalar_cache_codec(&even) && is_scalar_cache_codec(&value) =>
         {
-            Ok((Some(even), Some(even)))
+            Ok((Some(even), Some(value)))
         }
         (Some(even), Some(odd), Some(value))
             if even == odd
                 && readable_block_layout(&even).is_some()
-                && (is_scalar_value_codec(&value) || readable_block_layout(&value).is_some()) =>
+                && (is_scalar_cache_codec(&value) || readable_block_layout(&value).is_some()) =>
         {
             Ok((Some(even), Some(value)))
         }
         _ => Err(EmitError::CachedAttentionKvCodecNotSupported {
             node,
-            reason: "the cached K and V operands must be all plain, all one scalar layout of whole bytes, or a readable block K beside a scalar or readable block V",
+            reason: "the cached K and V operands must be all plain, independent whole-byte scalar layouts with matching key planes, or a readable block K beside a scalar or readable block V",
         }),
     }
 }
@@ -376,10 +375,12 @@ pub(super) fn render_cached_attention_with_mma_selection(
             reason: "every form reads a whole-byte scalar cache; a block cache is read by the decode split (and row-tiled) only",
         });
     }
-    if cached_key_codec != cached_kv_codec && !form_reads_block_key(form) && !row_tiled_whole {
+    let scalar_pair = cached_key_codec.as_ref().is_some_and(is_scalar_cache_codec)
+        && cached_kv_codec.as_ref().is_some_and(is_scalar_cache_codec);
+    if cached_key_codec != cached_kv_codec && !scalar_pair && !form_reads_block_key(form) && !row_tiled_whole {
         return Err(EmitError::CachedAttentionKvCodecNotSupported {
             node: resolved.node,
-            reason: "independent key and value layouts require split decode or row-tiled attention",
+            reason: "block keys require split decode or row-tiled attention",
         });
     }
     let (single_range_dynamic, two_range_cached_bound) = match form {
@@ -525,16 +526,22 @@ pub(super) fn render_cached_attention_with_mma_selection(
         .replace("{cached_key_rows}", &cached_key_rows.to_string())
         .replace("{new_key_rows}", &new_key_rows.to_string());
     let scalar = cached_kv_codec.as_ref().and_then(scalar_cache_read);
+    let separate_key = cached_key_codec.filter(|_| cached_key_codec != cached_kv_codec)
+        .as_ref().and_then(scalar_cache_read);
+    let key_scalar = separate_key.as_ref().or(scalar.as_ref());
+    let key_load = key_scalar.map(|read| read.load.as_str());
+    let key_store = key_scalar.map_or(element_type, |read| read.storage);
     let cached_load = scalar.as_ref().map(|read| read.load.as_str());
     let kv_store = scalar.as_ref().map_or(element_type, |read| read.storage);
     let mut source = String::new();
     preamble(&mut source);
+    if let Some(read) = &separate_key { source.push_str(&read.helper); }
     if let Some(read) = &scalar {
         source.push_str(&read.helper);
     }
     source.push_str(uniforms_struct);
     source.push_str(&format!(
-        "kernel void {entry}(device const {element_type}* in0 [[buffer(0)]], device const {element_type}* in1 [[buffer(1)]], device const {kv_store}* in2 [[buffer(2)]], device const {kv_store}* in3 [[buffer(3)]], device const {element_type}* in4 [[buffer(4)]], device const {element_type}* in5 [[buffer(5)]], device const {kv_store}* in6 [[buffer(6)]], device const {element_type}* in7 [[buffer(7)]]{cached_len_param}{pass_param}, device {element_type}* out [[buffer({out_buffer_index})]], constant Uniforms& u [[buffer({uniforms_buffer_index})]], uint gid [[thread_position_in_grid]]{tgid_param}) {{\n"
+        "kernel void {entry}(device const {element_type}* in0 [[buffer(0)]], device const {element_type}* in1 [[buffer(1)]], device const {key_store}* in2 [[buffer(2)]], device const {key_store}* in3 [[buffer(3)]], device const {element_type}* in4 [[buffer(4)]], device const {element_type}* in5 [[buffer(5)]], device const {kv_store}* in6 [[buffer(6)]], device const {element_type}* in7 [[buffer(7)]]{cached_len_param}{pass_param}, device {element_type}* out [[buffer({out_buffer_index})]], constant Uniforms& u [[buffer({uniforms_buffer_index})]], uint gid [[thread_position_in_grid]]{tgid_param}) {{\n"
     ));
     source.push_str("    if ((long)gid >= u.total_elements * 32L) { return; }\n");
     // `pair_dim`/`pass_dim` are only ever declared when a pass plane is
@@ -730,7 +737,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
         if block_width <= 1 {
             source.push_str(&format!(
                 "    if (chunk < chunks) {{\n    for (long key = lo + chunk; key < hi; key += chunks) {{\n{}    }}\n    }}\n",
-                cached_attention_scalar_score_body(pass_present, planes, new_range_windowed, cached_load),
+                cached_attention_scalar_score_body(pass_present, planes, new_range_windowed, (key_load, cached_load)),
             ));
         } else {
             // The float4/ty-group V accumulate (llama.cpp's `kernel_flash_attn_
@@ -743,14 +750,14 @@ pub(super) fn render_cached_attention_with_mma_selection(
             // byte, rather than mis-sizing the vector loads or rejecting a
             // shape the Q·K side already renders correctly.
             let value_scalar = cached_read(cached_load, "in6", "kbase * 2 + dimension");
-            let (v_pointers, v_read, k_pointers, k_dots) = match cached_load {
-                Some(load) => (
+            let (v_pointers, v_read, k_pointers, k_dots) = match (key_load, cached_load) {
+                (Some(k_load), Some(load)) => (
                     format!("device const {kv_store}4* v4c = (device const {kv_store}4*)(in6 + kbase * 2);\n                    device const {element_type}4* v4n = (device const {element_type}4*)(in7 + kbase * 2);"),
                     format!("(cached ? {load}_x4(v4c[(long)tx + 8L * register_index]) : float4(v4n[(long)tx + 8L * register_index]))"),
-                    format!("                device const {kv_store}4* kr4c = (device const {kv_store}4*)(in2 + kbase);\n                device const {kv_store}4* ki4c = (device const {kv_store}4*)(in3 + kbase);\n                device const {element_type}4* kr4n = (device const {element_type}4*)(in4 + kbase);\n                device const {element_type}4* ki4n = (device const {element_type}4*)(in5 + kbase);\n"),
-                    format!("partial_score += dot(cached ? {load}_x4(kr4c[index]) : float4(kr4n[index]), float4(qr4[index]));\n                    partial_score += dot(cached ? {load}_x4(ki4c[index]) : float4(ki4n[index]), float4(qi4[index]));"),
+                    format!("                device const {key_store}4* kr4c = (device const {key_store}4*)(in2 + kbase);\n                device const {key_store}4* ki4c = (device const {key_store}4*)(in3 + kbase);\n                device const {element_type}4* kr4n = (device const {element_type}4*)(in4 + kbase);\n                device const {element_type}4* ki4n = (device const {element_type}4*)(in5 + kbase);\n"),
+                    format!("partial_score += dot(cached ? {k_load}_x4(kr4c[index]) : float4(kr4n[index]), float4(qr4[index]));\n                    partial_score += dot(cached ? {k_load}_x4(ki4c[index]) : float4(ki4n[index]), float4(qi4[index]));"),
                 ),
-                None => (
+                _ => (
                     format!("device const {element_type}4* v4 = (device const {element_type}4*)((cached ? in6 : in7) + kbase * 2);"),
                     "float4(v4[(long)tx + 8L * register_index])".to_string(),
                     format!("                device const {element_type}4* kr4 = (device const {element_type}4*)((cached ? in2 : in4) + kbase);\n                device const {element_type}4* ki4 = (device const {element_type}4*)((cached ? in3 : in5) + kbase);\n"),
@@ -824,7 +831,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
                 pass_present,
                 planes,
                 new_range_windowed,
-                cached_load
+                (key_load, cached_load)
             ),
         ));
         source.push_str(&format!("    for (long dimension = (long)lane; dimension < head_dim; dimension += 32L) {{ long local_dimension = dimension / 32L; out[query_index * head_dim + dimension] = ({element_type})(sum == 0.0f ? 0.0f : weighted[local_dimension] / sum); }}\n}}\n"));
@@ -854,7 +861,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
                 pass_present,
                 planes,
                 new_range_windowed,
-                cached_load
+                (key_load, cached_load)
             ),
         ));
         // Single cross-simdgroup merge: each chunk's own (max, sum,

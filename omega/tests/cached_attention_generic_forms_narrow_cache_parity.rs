@@ -1,4 +1,4 @@
-//! A narrow (binary16 / bfloat16) K/V cache read by the three generic cached attention forms
+//! Independently encoded whole-byte scalar K/V caches read by the three generic cached attention forms
 //! (`CachedAttentionForm::Static`, `SingleRangeDynamic`, `TwoRangeCachedBound`) at head dims the
 //! decode split cannot take (it needs a multiple of 32). The packed cache is read through the one
 //! rendered scalar load (`omega/src/msl/layout_render.rs` `scalar_cache_read`), so Metal over the
@@ -134,17 +134,18 @@ fn max_diff(expected: &[f32], actual: &[f32]) -> f32 {
 
 /// Metal over the packed cache against Metal over its host-decoded plain f32 twin; returns the max
 /// absolute difference and the entry name of every cached attention kernel the cell emitted.
-fn cell(builder: Builder, format: NumericFormat, cached_len: u64, head_dim: u32) -> (f32, Vec<String>) {
+fn cell(builder: Builder, key: NumericFormat, value: NumericFormat, cached_len: u64, head_dim: u32) -> (f32, Vec<String>) {
     let policy = production_numeric_policy();
     let fixture = fixture(builder, cached_len, head_dim);
     let output_roots = [fixture.roots[0]];
 
     let mut decoded_named = fixture.named.clone();
-    let mut packed_named: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut packed_named: Vec<(String, NumericFormat, Vec<u8>)> = Vec::new();
     for (name, data) in decoded_named.iter_mut().filter(|(name, _)| is_kv_cache(name)) {
+        let format = if name.ends_with(".v") { value } else { key };
         let (packed, decoded) = round_trip(&format, data);
         *data = decoded;
-        packed_named.push((name.clone(), packed));
+        packed_named.push((name.clone(), format, packed));
     }
     assert_eq!(packed_named.len(), 3 * LAYERS as usize, "a K even, K odd and V leaf per layer");
 
@@ -157,7 +158,7 @@ fn cell(builder: Builder, format: NumericFormat, cached_len: u64, head_dim: u32)
     assert!(!attention.is_empty(), "zero CachedAttention ops would compare nothing");
     let mut entries = Vec::new();
     for bound in &attention {
-        let packed = [2, 3, 6].into_iter().fold((*bound).clone(), |described, index| {
+        let packed = [(2,key), (3,key), (6,value)].into_iter().fold((*bound).clone(), |described, (index, format)| {
             fixture_format::reading_packed(described, bound.operands()[index].0, format)
         });
         let kernel = omega::emit(&packed, policy).expect("a narrow scalar cache emits in every form");
@@ -177,8 +178,8 @@ fn cell(builder: Builder, format: NumericFormat, cached_len: u64, head_dim: u32)
     let narrow_blocks: Vec<(&str, QuantizedBlock<'_>)> = fixture
         .named
         .iter()
-        .map(|(name, data)| match packed_named.iter().find(|(leaf, _)| leaf == name) {
-            Some((_, bytes)) => (name.as_str(), QuantizedBlock::Packed { codec: format, bytes }),
+        .map(|(name, data)| match packed_named.iter().find(|(leaf, _, _)| leaf == name) {
+            Some((_, format, bytes)) => (name.as_str(), QuantizedBlock::Packed { codec: *format, bytes }),
             None => (name.as_str(), QuantizedBlock::Float32(data)),
         })
         .collect();
@@ -190,23 +191,25 @@ fn cell(builder: Builder, format: NumericFormat, cached_len: u64, head_dim: u32)
     let narrow_run = omega::execute_plan_named(&narrow_plan, &narrow_blocks).expect("metal runs the narrow-cache program");
 
     let diff = max_diff(plain_run.root(), narrow_run.root());
-    eprintln!("generic narrow parity: {builder:?} {format:?} head_dim={head_dim} cached_len={cached_len} max_diff={diff} entries={entries:?}");
+    eprintln!("generic narrow parity: {builder:?} K={key:?} V={value:?} head_dim={head_dim} cached_len={cached_len} max_diff={diff} entries={entries:?}");
     (diff, entries)
 }
 
 #[test]
 fn cached_attention_generic_forms_read_a_whole_byte_scalar_cache_bit_exactly() {
-    let formats = [NumericFormat::Float16, NumericFormat::BFloat16];
+    use fixture_format::scalar_caches as formats;
+    let count = formats().count();
+    assert!(count > 1);
     let mut cells = 0_usize;
     let mut forms = BTreeSet::new();
     for builder in [Builder::Plain, Builder::QkNorm] {
-        for format in formats {
+        for (key, value) in formats().flat_map(|key| formats().map(move |value| (key, value))) {
             for head_dim in [2_u32, 8, 16] {
                 for cached_len in [0_u64, 3, 33] {
-                    let (diff, entries) = cell(builder, format, cached_len, head_dim);
+                    let (diff, entries) = cell(builder, key, value, cached_len, head_dim);
                     assert_eq!(
                         diff, 0.0,
-                        "{builder:?} {format:?} head_dim {head_dim} cached_len {cached_len}: the packed read differs from the host-decoded plain read"
+                        "{builder:?} K={key:?} V={value:?} head_dim {head_dim} cached_len {cached_len}: the packed read differs from the host-decoded plain read"
                     );
                     forms.extend(entries.iter().map(|entry| entry.ends_with("_cb")));
                     cells += 1;
@@ -214,7 +217,7 @@ fn cached_attention_generic_forms_read_a_whole_byte_scalar_cache_bit_exactly() {
             }
         }
     }
-    assert_eq!(cells, 2 * 2 * 3 * 3, "2 builders x 2 formats x 3 head dims x 3 cached lengths");
+    assert_eq!(cells, 2 * count.pow(2) * 3 * 3, "each builder, K/V pair, head size and cache length");
     assert_eq!(forms.len(), 2, "the cells must reach the static form (no _cb) and the bound two-range form (_cb), saw {forms:?}");
 }
 

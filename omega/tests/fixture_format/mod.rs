@@ -21,3 +21,11 @@ pub fn reading_packed(mut bound: BoundOp, node: NodeId, format: Codec) -> BoundO
         .for_each(|operand| operand.3 = Some(format));
     bound
 }
+
+/// The cache renderer addresses each scalar by a whole number of bytes.
+#[allow(dead_code)]
+pub fn scalar_caches() -> impl Iterator<Item = Codec> {
+    Codec::ALL.into_iter().filter(|format| {
+        matches!(format, Codec::Scalar(layout) if layout.is_float() && layout.width().is_multiple_of(u8::BITS as u8))
+    })
+}

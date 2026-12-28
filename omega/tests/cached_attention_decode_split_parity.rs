@@ -377,7 +377,7 @@ fn card_06_bf16_decode_matches_f32_decode_output_bits() {
 }
 
 #[test]
-fn card_06_bf16_decode_selects_source_and_declines_mixed_cache_codecs() {
+fn card_06_bf16_decode_selects_source_and_reads_independent_cache_codecs() {
     let policy = production_numeric_policy();
     let fixture = gqa_decode_fixture(31, 64);
     let output_roots = [fixture.roots[0]];
@@ -410,16 +410,14 @@ fn card_06_bf16_decode_selects_source_and_declines_mixed_cache_codecs() {
     .fold(attention.clone(), |described, (index, format)| {
         fixture_format::reading_packed(described, attention.operands()[index].0, format)
     });
-    let error = omega::emit(&mixed, policy)
-        .expect_err("mixed BF16 and F16 cache operands must decline");
-    assert!(matches!(
-        error,
-        omega::EmitError::CachedAttentionKvCodecNotSupported { .. }
-    ));
+    let separate = omega::emit(&mixed, policy).expect("independent K and V layouts");
+    assert_ne!(separate.source, emitted.source);
+    let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, omega::Codec::Float16);
+    assert!(matches!(omega::emit(&wrong_plane, policy), Err(omega::EmitError::CachedAttentionKvCodecNotSupported { .. })));
 }
 
 #[test]
-fn card_09_bf8_decode_matches_golden_vectors_and_declines_mixed_cache_codecs() {
+fn card_09_bf8_decode_matches_golden_vectors_and_reads_independent_cache_codecs() {
     let inputs = [
         0x0000_0000,
         0x8000_0000,
@@ -502,12 +500,10 @@ fn card_09_bf8_decode_matches_golden_vectors_and_declines_mixed_cache_codecs() {
     .fold(attention.clone(), |described, (index, format)| {
         fixture_format::reading_packed(described, attention.operands()[index].0, format)
     });
-    let error = omega::emit(&mixed, policy)
-        .expect_err("mixed BF8 and F16 cache operands must decline");
-    assert!(matches!(
-        error,
-        omega::EmitError::CachedAttentionKvCodecNotSupported { .. }
-    ));
+    let separate = omega::emit(&mixed, policy).expect("independent K and V layouts");
+    assert_ne!(separate.source, emitted.source);
+    let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, omega::Codec::Float16);
+    assert!(matches!(omega::emit(&wrong_plane, policy), Err(omega::EmitError::CachedAttentionKvCodecNotSupported { .. })));
 }
 
 #[test]
@@ -928,16 +924,12 @@ fn cached_attention_decode_split_reads_fp4_k_and_v_caches_as_the_host_codec_deco
 /// no cache read ever named.
 #[test]
 fn cached_attention_decode_split_reads_any_whole_byte_scalar_layout_bit_exactly() {
-    let formats = [
-        NumericFormat::Float16,
-        NumericFormat::BFloat16,
-        NumericFormat::BFloat8,
-    ];
+    use fixture_format::scalar_caches as formats;
     let mut cells = 0_usize;
-    for format in formats {
+    for (format, value) in formats().flat_map(|key| formats().map(move |value| (key, value))) {
         for head_dim in HEAD_DIMS {
             for cached_len in [33_u64, 199] {
-                let cell = block_cell(format, format, cached_len, head_dim);
+                let cell = block_cell(format, value, cached_len, head_dim);
                 assert_eq!(
                     cell.metal_vs_host_decode, 0.0,
                     "{format:?} head_dim {head_dim} cached_len {cached_len}: the packed read differs in bits from the host-decoded plain read"
@@ -947,7 +939,7 @@ fn cached_attention_decode_split_reads_any_whole_byte_scalar_layout_bit_exactly(
             }
         }
     }
-    assert_eq!(cells, 18, "3 layouts x 3 head dims x 2 cached lengths");
+    assert_eq!(cells, formats().count().pow(2) * HEAD_DIMS.len() * 2);
 }
 
 /// E4M3FN is a layout no cache read ever named: the classifier admits it and the kernel renders its

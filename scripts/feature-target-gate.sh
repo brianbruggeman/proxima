@@ -461,6 +461,7 @@ done < <(printf '%s\n' "${matrix[@]}")
 # set format: features:test names (space separated)
 omega_fixture_sets=(
     "metal:format_matrix metal_numeric_transitions packed_row_codecs_msl_identity packed_row_blocked_s1_byte_identity q4k_rendered_matvec_parity q56k_rendered_matvec_parity q6k_multi_row_rendered_parity block_codec_render_parity level_codec_tiled_gemm_parity bf16_projection_ouro_q_proj"
+    "metal,metal-attn-split-rows,metal-attn-variants:cached_attention_generic_forms_narrow_cache_parity cached_attention_decode_split_parity cached_attention_row_tiled_parity"
     "metal,metal-grouped-gemm:expert_grouped_gemm_stacked_parity"
 )
 case " $crates " in

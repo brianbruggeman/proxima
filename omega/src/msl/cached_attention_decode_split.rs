@@ -84,12 +84,9 @@ pub(super) fn render_cached_attention_decode_split(
     let scalar_cache = cached_kv_codec.as_ref().and_then(scalar_cache_read);
     let scalar_helper_name = scalar_cache.as_ref().map(|read| read.load.clone()).unwrap_or_default();
     let scalar_helper = scalar_cache.as_ref().map(|read| read.helper.clone()).unwrap_or_default();
-    if key_block.is_none() && cached_key_codec != cached_kv_codec {
-        return Err(EmitError::CachedAttentionKvCodecNotSupported {
-            node: resolved.node,
-            reason: "the decode split reads a K cache that is a block layout or the same codec as V",
-        });
-    }
+    let separate_key = cached_key_codec.filter(|_| cached_key_codec != cached_kv_codec)
+        .as_ref().and_then(scalar_cache_read);
+    let key_load = separate_key.as_ref().map_or(scalar_helper_name.as_str(), |read| read.load.as_str());
     let (cached_kv_type, mut split) = match cached_kv_codec {
         None => (element_type, None),
         Some(_) if scalar_cache.is_some() => (
@@ -138,7 +135,7 @@ pub(super) fn render_cached_attention_decode_split(
                 layout.block_bytes.to_string(),
             )
         }
-        None => (cached_kv_type, String::new(), String::new()),
+        None => (separate_key.as_ref().map_or(cached_kv_type, |read| read.storage), String::new(), String::new()),
     };
     let key_helper_name = key_block
         .map(|layout| block_helper_name("key", layout))
@@ -249,6 +246,7 @@ pub(super) fn render_cached_attention_decode_split(
             "@KEY_BLOCK_ELEMENTS@",
             key_block.map_or_else(String::new, |layout| layout.elements.to_string()),
         ),
+        ("@KEY_SCALAR_LOAD@", format!("{key_load}_x4")),
         ("@SCALAR_LOAD@", format!("{scalar_helper_name}_x4")),
         ("@VALUE_BLOCK_LOAD@", value_helper_name),
         (
@@ -282,6 +280,7 @@ pub(super) fn render_cached_attention_decode_split(
     preamble(&mut source);
     source.push_str(&key_helper);
     source.push_str(&value_helper);
+    if let Some(read) = &separate_key { source.push_str(&read.helper); }
     source.push_str(&scalar_helper);
     let mut body = DECODE_SPLIT_KERNEL.replace("@BATCH_LOOPS@", &batch_loops);
     body.push_str(DECODE_SPLIT_TAIL);
@@ -461,8 +460,8 @@ const PLAIN_VALUE_LOAD: &str = "value_row[step][slot] = float4(v4[index]);";
 // and the new range is the op's own element type, so one pointer cannot select between them as the
 // plain form does
 const SCALAR_KEY_POINTERS: Parts = (
-    "device const @KV@4* kr4_cached = (device const @KV@4*)(in2 + kbase);
-                device const @KV@4* ki4_cached = (device const @KV@4*)(in3 + kbase);",
+    "device const @KEY_STORE@4* kr4_cached = (device const @KEY_STORE@4*)(in2 + kbase);
+                device const @KEY_STORE@4* ki4_cached = (device const @KEY_STORE@4*)(in3 + kbase);",
     "device const @T@4* kr4_new = (device const @T@4*)(in4 + kbase);
                 device const @T@4* ki4_new = (device const @T@4*)(in5 + kbase);",
 );
@@ -509,7 +508,7 @@ const NEW_KEY_LOAD: &str = "key_real[step][slot] = float4(kr4_new[index]); key_i
 const NEW_VALUE_LOAD: &str = "value_row[step][slot] = float4(v4_new[index]);";
 
 const SCALAR_KEY_LOAD: Parts = (
-    "key_real[step][slot] = @SCALAR_LOAD@(kr4_cached[index]); key_imag[step][slot] = @SCALAR_LOAD@(ki4_cached[index]);",
+    "key_real[step][slot] = @KEY_SCALAR_LOAD@(kr4_cached[index]); key_imag[step][slot] = @KEY_SCALAR_LOAD@(ki4_cached[index]);",
     NEW_KEY_LOAD,
 );
 

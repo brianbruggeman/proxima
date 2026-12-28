@@ -591,7 +591,7 @@ fn card_10_bf16_row_matches_f32_cache_output_bits_with_f32_mma() {
 }
 
 #[test]
-fn card_10_bf16_row_selects_the_bf16_source_and_declines_mixed_cache_codecs() {
+fn card_10_bf16_row_selects_the_bf16_source_and_reads_independent_cache_codecs() {
     let policy = production_numeric_policy();
     let fixture = fixture_with(8, 31, Geometry::ONE_KV_HEAD);
     let resolved = bound_attention(&fixture, policy);
@@ -640,11 +640,10 @@ fn card_10_bf16_row_selects_the_bf16_source_and_declines_mixed_cache_codecs() {
         .fold((*bound).clone(), |described, (index, format)| {
             fixture_format::reading_packed(described, bound.operands()[index].0, format)
         });
-        let error = omega::emit(&mixed, policy).expect_err("mixed cached codecs decline");
-        assert!(matches!(
-            error,
-            omega::EmitError::CachedAttentionKvCodecNotSupported { .. }
-        ));
+        let separate = omega::emit(&mixed, policy).expect("independent K and V layouts");
+        assert_ne!(separate.source, emitted.source);
+        let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, omega::Codec::Float16);
+        assert!(matches!(omega::emit(&wrong_plane, policy), Err(omega::EmitError::CachedAttentionKvCodecNotSupported { .. })));
     }
 }
 
@@ -837,7 +836,7 @@ fn card_11_bf8_row_matches_f32_cache_output_bits_and_masks_the_padded_row() {
 }
 
 #[test]
-fn card_11_bf8_row_selects_the_bf8_source_and_declines_mixed_cache_codecs() {
+fn card_11_bf8_row_selects_the_bf8_source_and_reads_independent_cache_codecs() {
     let policy = production_numeric_policy();
     let fixture = fixture_with(8, 31, Geometry::ONE_KV_HEAD);
     let resolved = bound_attention(&fixture, policy);
@@ -891,11 +890,10 @@ fn card_11_bf8_row_selects_the_bf8_source_and_declines_mixed_cache_codecs() {
         .fold((*bound).clone(), |described, (index, format)| {
             fixture_format::reading_packed(described, bound.operands()[index].0, format)
         });
-        let error = omega::emit(&mixed, policy).expect_err("mixed cache codecs decline");
-        assert!(matches!(
-            error,
-            omega::EmitError::CachedAttentionKvCodecNotSupported { .. }
-        ));
+        let separate = omega::emit(&mixed, policy).expect("independent K and V layouts");
+        assert_ne!(separate.source, emitted.source);
+        let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, omega::Codec::Float16);
+        assert!(matches!(omega::emit(&wrong_plane, policy), Err(omega::EmitError::CachedAttentionKvCodecNotSupported { .. })));
     }
 }
 
@@ -1500,10 +1498,12 @@ fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
         [
             (rows, BlockLayout::Q2_0, BlockLayout::Q4_0, wide),
             (rows, BlockLayout::SHORT_TWO_BIT, BlockLayout::FP6_E3M2, narrow),
-        ]
+        ].into_iter().map(|(rows, key, value, geometry)| {
+            (rows, NumericFormat::Levels(LevelFormat::ladder_of(&key)), NumericFormat::Block(value), geometry)
+        }).chain(fixture_format::scalar_caches().flat_map(move |key| {
+            fixture_format::scalar_caches().map(move |value| (rows, key, value, narrow))
+        }))
     }) {
-        let key = NumericFormat::Levels(LevelFormat::ladder_of(&key));
-        let value = NumericFormat::Block(value);
         let mut fixture = fixture_with(rows, 31, geometry);
         let root = bound_attention(&fixture, policy)
             .iter()
@@ -1549,8 +1549,8 @@ fn mixed_block_verification_reads_packed_keys_and_values_like_numeric() {
             assert!(a.is_finite() && (a - b).abs() < TOLERANCE, "{rows} rows {a} vs {b}");
         }
         // Keep values intact so an implementation ignoring K cannot pass.
-        for (_, bytes) in &mut packed {
-            if bytes.format() == &key {
+        for (index, bytes) in &mut packed {
+            if !fixture.named[*index].0.ends_with(".v") {
                 let len = bytes.elements();
                 bytes.clear();
                 bytes.grow_zeroed(len).unwrap();
