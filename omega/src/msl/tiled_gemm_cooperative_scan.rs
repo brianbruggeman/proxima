@@ -1994,6 +1994,48 @@ pub(super) fn push_dense_batched_gemm_body(
     let dense_simdgroup_type = tile_stage.matrix().ok_or(EmitError::MslLayoutRefused {
         refusal: render::Refusal::NoSpelling("fragment type"),
     })?;
+    // A narrow feature axis can leave most of a workgroup's matrix products
+    // multiplying padding. Give each SIMD group a disjoint token fragment and
+    // read both matrices directly. Check the live uniform, since a reusable
+    // plan can also execute partial tiles and differently strided views.
+    let direct_store_eligible = metal.tiled_gemm_direct_store && element_type == "float";
+    if direct_store_eligible
+        && dense_element_type == element_type
+        && weight_codec.is_none()
+        && other_codec.is_none()
+        && batch_axes.is_empty()
+        && token_axes.len() == 1
+        && feature_axes.len() == 1
+        && block_n == (TILED_GEMM_NSG * TILE_DIM) as u64
+        && crate::identity::reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
+    {
+        let fragment = TILE_DIM;
+        let narrow_features = block_m / TILED_GEMM_NSG as u64;
+        let zero = tile_stage.zero_literal();
+        source.push_str(&format!(
+            r#"    if (feature_extent <= {narrow_features} && feature_extent % {fragment} == 0 &&
+        token_extent % {block_n} == 0 && u.reduction_total % {fragment} == 0 &&
+        u.operand_strides[{weight}][{feature_axis}] == 1 &&
+        u.operand_strides[{weight}][{reduce_dim}] == feature_extent &&
+        u.operand_strides[{other}][{token_axis}] == u.reduction_total &&
+        u.operand_strides[{other}][{reduce_dim}] == 1 &&
+        u.out_strides[{token_axis}] == feature_extent && u.out_strides[{feature_axis}] == 1) {{
+        long fragment_row = col_tile * {block_n} + sgitg * {fragment};
+        for (long col = 0; col < feature_extent; col += {fragment}) {{
+            {dense_simdgroup_type} sum = make_filled_simdgroup_matrix<{dense_element_type}, {fragment}>({zero});
+            for (long k = 0; k < u.reduction_total; k += {fragment}) {{
+                {dense_simdgroup_type} lhs, rhs;
+                simdgroup_load(lhs, in{weight} + u.operand_base[{weight}] + k * feature_extent + col, feature_extent, ulong2(0), true);
+                simdgroup_load(rhs, in{other} + u.operand_base[{other}] + fragment_row * u.reduction_total + k, u.reduction_total, ulong2(0), true);
+                simdgroup_multiply_accumulate(sum, lhs, rhs, sum);
+            }}
+            simdgroup_store(sum, out + u.out_base + fragment_row * feature_extent + col, feature_extent, ulong2(0), true);
+        }}
+        return;
+    }}
+"#
+        ));
+    }
     let slim_tgmem_active = metal.tiled_gemm_slim_tgmem;
     let dense_element_bytes = tile_stage.bytes;
     let weight_tile_bytes = weight_tile_elems * dense_element_bytes;
@@ -2280,7 +2322,6 @@ pub(super) fn push_dense_batched_gemm_body(
     // `coord[..]`, so a per-head epilogue operand would otherwise read head
     // 0 for every head. See `push_tiled_gemm_body`'s own doc for why
     // `element_type == "float"` gates the direct-store arm.
-    let direct_store_eligible = metal.tiled_gemm_direct_store && element_type == "float";
     if direct_store_eligible {
         push_tiled_gemm_direct_store_arm(
             source,

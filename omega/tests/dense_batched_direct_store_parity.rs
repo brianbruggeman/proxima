@@ -374,3 +374,95 @@ fn dense_batch_innermost_matches_restage_path_at_the_real_weather_prefill_shape(
 fn dense_feature_fastest_matches_restage_path_at_the_real_weather_attended_shape() {
     check_dense_direct_store_byte_identity(563, 32, 8, 256, "weather_attended_shape");
 }
+
+#[test]
+fn narrow_dense_fragments_and_ragged_fallback_match_restage() {
+    let dtype = proxima_numeric::NumericFormat::host_element()
+        .to_dtype()
+        .unwrap();
+    let mut policy = NumericPolicy::default();
+    policy.contraction = true;
+    policy.reassociation = true;
+    let rows =
+        (omega::sized::DENSE_TILED_MIN_THREADGROUPS * omega::sized::TILED_GEMM_BLOCK_N) as u32;
+    for (tokens, features, depth) in [
+        (rows, 8, 16),
+        (rows, 16, 16),
+        (rows, 16, 24),
+        (rows + 1, 16, 16),
+        (rows, 15, 16),
+        (rows, 16, 17),
+        (rows, 24, 16),
+    ] {
+        let mut program = Vec::new();
+        let mut input = |dims: [u32; 2]| {
+            append(
+                &mut program,
+                Op::Input {
+                    dtype,
+                    shape: dims.map(Extent::Static).into(),
+                    name: None,
+                },
+            )
+        };
+        let weight = input([depth, features]);
+        let activation = input([tokens, depth]);
+        let product = append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body: ScalarOp::Multiply,
+                operands: vec![
+                    (weight, IndexMap::Affine(projection(3, &[2, 1]))),
+                    (activation, IndexMap::Affine(projection(3, &[0, 2]))),
+                ],
+                name: None,
+            },
+        );
+        let sum = append(
+            &mut program,
+            Op::Reduce(Reduce {
+                dtype,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: product,
+                in_map: IndexMap::Affine(projection(3, &[0, 1, 2])),
+                out_map: IndexMap::Affine(projection(3, &[0, 1])),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        );
+        let weights = random_vec(7001, (depth * features) as usize);
+        let activations = random_vec(8002, (tokens * depth) as usize);
+        let blocks = [weights.as_slice().into(), activations.as_slice().into()];
+        let run = |direct| {
+            temp_env::with_vars(
+                [
+                    ("PROXIMA_TILED_GEMM_DIRECT_STORE", Some(direct)),
+                    ("PROXIMA_TILED_GEMM_DENSE", Some("1")),
+                ],
+                || {
+                    let plan = omega::plan(&program, &[], &blocks, &[sum], policy).unwrap();
+                    let keys = plan.kernel_keys().unwrap();
+                    assert_eq!(
+                        keys.iter().any(|key| key.contains("_dstore")),
+                        direct == "1",
+                        "{keys:?}"
+                    );
+                    omega::execute_plan(&plan, &blocks).unwrap()
+                },
+            )
+        };
+        let baseline = run("0");
+        let compact = run("1");
+        assert_eq!(compact.root().len(), (tokens * features) as usize);
+        assert!(
+            compact
+                .root()
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(baseline.root().iter().map(|x| x.to_bits())),
+            "tokens={tokens} features={features} depth={depth}"
+        );
+    }
+}
