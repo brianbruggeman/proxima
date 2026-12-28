@@ -461,8 +461,8 @@ impl MetalOnlyExtras {
         dead_code,
         reason = "read by the metal-tiled-gemm renderers, absent in other builds"
     )]
-    pub(crate) fn activation_staging(&self) -> FloatLayout {
-        self.tiled_gemm_staging_layout.unwrap_or(FloatLayout::BF32)
+    pub(crate) fn activation_staging(layout: Option<FloatLayout>) -> FloatLayout {
+        layout.unwrap_or(FloatLayout::BF32)
     }
 }
 

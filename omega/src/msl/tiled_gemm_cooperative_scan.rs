@@ -324,7 +324,8 @@ pub(super) fn push_tiled_gemm_body(
     // write), so a shared backing array sized to the larger of the two
     // phases' needs replaces three separately-sized ones -- mirrors ggml's
     // own `kernel_mul_mm` `shmem` reuse (`ggml-metal.metal:160-161,330`).
-    let staging = ActivationStaging::new(node, &metal.activation_staging())?;
+    let layout = crate::identity::MetalOnlyExtras::activation_staging(metal.tiled_gemm_staging_layout);
+    let staging = ActivationStaging::new(node, &layout)?;
     let act_element_type = staging.element();
     let act_simdgroup_type = staging.matrix();
     let slim_tgmem_active = metal.tiled_gemm_slim_tgmem;
@@ -342,7 +343,7 @@ pub(super) fn push_tiled_gemm_body(
         if !metal.tiled_gemm_dynamic_tgmem {
             source.push_str(&format!(
                 "    threadgroup uchar tg_shared[{}];\n",
-                tiled_gemm_shared_bytes(block.tile, weight_stage.bytes)
+                block.tile.threadgroup_bytes(weight_stage.bytes, staging.element_bytes())
             ));
         }
         source.push_str(&format!(
@@ -692,16 +693,6 @@ pub(super) fn mm_layout_geometry_supported(tile: TiledGemmTile) -> bool {
         && tile.block_n == 32
         && tile.block_k == 32
         && (TILED_GEMM_NSG as u64) * SIMD_WIDTH == 128
-}
-
-/// Bytes of the slim threadgroup backing store of [`push_tiled_gemm_body`]: the
-/// weight tile (`weight_bytes` per element) and the `float` activation tile side
-/// by side, or the `float` output tile aliased over them, whichever is larger.
-/// The one number the kernel's declared array and `Grid2DSpec::threadgroup_bytes`
-/// both read ([`TiledGemmTile::threadgroup_bytes`]).
-#[cfg(feature = "metal-tiled-gemm")]
-pub(super) fn tiled_gemm_shared_bytes(tile: TiledGemmTile, weight_bytes: u64) -> u64 {
-    tile.threadgroup_bytes(weight_bytes)
 }
 
 /// The K-reduction loop of [`push_tiled_gemm_body`] in ggml's own tile layout

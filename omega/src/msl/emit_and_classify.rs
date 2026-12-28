@@ -2924,7 +2924,7 @@ pub(super) fn lowered_tiled_block(
         let tile = if gathered.is_some() {
             TiledGemmTile::CONFIGURED
         } else {
-            TiledGemmTile::for_feature_extent(feature_extent, weight_bytes)
+            TiledGemmTile::for_feature_extent(feature_extent, weight_bytes, activation_tile_bytes(knobs))
         };
         Ok(TiledGemmBlock {
             weight,
@@ -3295,6 +3295,15 @@ pub(super) fn dynamic_tgmem_active(
     false
 }
 
+/// Use the same stage as the shader without allocating its matrix spelling.
+/// Unknown layouts retain the full scratch budget until the emitter reports the error.
+#[cfg(feature = "metal-tiled-gemm")]
+fn activation_tile_bytes(knobs: &EmitKnobs) -> u64 {
+    let layout = crate::identity::MetalOnlyExtras::activation_staging(knobs.tiled_gemm_staging);
+    layout_render::hardware_stage_type(&layout)
+        .map_or(proxima_numeric::NumericFormat::host_element().size_bytes() as u64, |stage| stage.bytes)
+}
+
 /// [`GridSpec::grid2d`] for `resolved` -- `Some` only when
 /// [`tiled_gemm_grid2d_active`] admits, computed from the SAME
 /// `feature_extent`/`token_extent` products [`tiled_gemm_threadgroups`]'s
@@ -3358,6 +3367,7 @@ pub(super) fn tiled_gemm_grid2d_spec(
         threadgroup_bytes: if dynamic_tgmem_active(resolved, quantized, output_axes, knobs) {
             tile.threadgroup_bytes(
                 weight_stage_type(resolved.node, &weight_stage_layout(resolved, knobs)?)?.bytes,
+                activation_tile_bytes(knobs),
             )
         } else {
             0

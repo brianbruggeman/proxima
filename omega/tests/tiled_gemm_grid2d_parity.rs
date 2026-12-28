@@ -223,6 +223,10 @@ fn assert_bit_identical(off_root: &[f32], on_root: &[f32], element_count: usize,
     );
 }
 
+fn packed_program(tokens: usize, depth: usize, rows: usize) -> (Vec<Op>, NodeId) {
+    matmul_program(tokens as u32, depth as u32, rows as u32, DType::UINT8)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_grid2d_byte_identity(
     codec: Codec,
@@ -239,8 +243,7 @@ fn run_grid2d_byte_identity(
         .map(|_| lcg.next_unit() * 4.0 - 2.0)
         .collect();
 
-    let (packed_program, packed_sum) =
-        matmul_program(tokens as u32, in_dim as u32, rows as u32, DType::UINT8);
+    let (packed_program, packed_sum) = packed_program(tokens, in_dim, rows);
     let blocks = [
         QuantizedBlock::Packed {
             codec,
@@ -767,4 +770,71 @@ fn dense_pv_grid2d_matches_flattened_gid_combined_with_direct_store() {
 fn random_vec(seed: u64, count: usize) -> Vec<f32> {
     let mut lcg = Lcg(seed);
     (0..count).map(|_| lcg.next_unit() * 2.0 - 1.0).collect()
+}
+
+#[test]
+#[cfg(feature = "instrument")]
+fn packed_tile_storage_tracks_the_activation_layout_on_both_launches() {
+    use omega::sized::{TILED_GEMM_BLOCK_K, TILED_GEMM_BLOCK_M, TILED_GEMM_BLOCK_N};
+
+    let codec = GgmlType::Q4_0.numeric_format().unwrap();
+    let narrow = codec.block_layout().unwrap().scale.layout;
+    let wide = Codec::host_element();
+    let rows = TILED_GEMM_BLOCK_M as usize * 4;
+    let tokens = TILED_GEMM_BLOCK_N as usize * 16;
+    let depth = q4_0::QK4_0 * TILED_GEMM_BLOCK_K as usize;
+    let (program, sum) = packed_program(tokens, depth, rows);
+    let mut weights = vec![0u8; rows * depth / q4_0::QK4_0 * q4_0::BLOCK_BYTES];
+    q4_0::quantize(&random_vec(21000, rows * depth), &mut weights).unwrap();
+    let activation = random_vec(21001, tokens * depth);
+    let blocks = [
+        QuantizedBlock::Packed {
+            codec,
+            bytes: &weights,
+        },
+        activation.as_slice().into(),
+    ];
+    let run = |layout: Codec, dynamic| {
+        temp_env::with_vars(
+            [
+                ("PROXIMA_TILED_GEMM_STAGING", layout.name()),
+                ("PROXIMA_TILED_GEMM_GRID2D", Some("1")),
+                ("PROXIMA_TILED_GEMM_SLIM_TGMEM", Some("1")),
+                ("PROXIMA_TILED_GEMM_DYNAMIC_TGMEM", Some(dynamic)),
+            ],
+            || {
+                let policy = NumericPolicy::default().with_input_rounding(true);
+                let plan = omega::plan(&program, &[], &blocks, &[sum], policy).unwrap();
+                let grids = plan.kernel_grids().unwrap();
+                let index = grids
+                    .iter()
+                    .position(|grid| grid.grid2d.is_some())
+                    .expect("tiled launch");
+                let bytes = grids[index].grid2d.as_ref().unwrap().threadgroup_bytes;
+                let output = omega::execute_plan(&plan, &blocks).unwrap();
+                let key = &plan.kernel_keys().unwrap()[index];
+                let declared = omega::pipeline_static_threadgroup_memory(key).unwrap();
+                (bytes, declared, output)
+            },
+        )
+    };
+    let sizes = [wide, Codec::Scalar(narrow)].map(|layout| {
+        let (bound, _, dynamic) = run(layout, "1");
+        let (zero, declared, fixed) = run(layout, "0");
+        assert_eq!(zero, 0);
+        assert!(bound > 0);
+        assert_eq!(bound as usize, declared);
+        assert_bit_identical(
+            dynamic.root(),
+            fixed.root(),
+            rows * tokens,
+            "staged activation",
+        );
+        bound
+    });
+    assert_eq!(
+        sizes[0] - sizes[1],
+        (TILED_GEMM_BLOCK_K * TILED_GEMM_BLOCK_N) as u64
+            * (wide.size_bytes() - Codec::Scalar(narrow).size_bytes()) as u64
+    );
 }

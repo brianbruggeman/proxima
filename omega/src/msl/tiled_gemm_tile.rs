@@ -74,7 +74,11 @@ impl TiledGemmTile {
     /// is worth more than the re-read it saves. [`Self::tiles`] cuts the token
     /// extent into whole column tiles, rounding the boundary up.
     #[cfg(any(test, feature = "metal-tiled-gemm"))]
-    pub(crate) fn for_feature_extent(feature_extent: u64, weight_bytes: u64) -> Self {
+    pub(crate) fn for_feature_extent(
+        feature_extent: u64,
+        weight_bytes: u64,
+        activation_bytes: u64,
+    ) -> Self {
         let configured = Self::CONFIGURED;
         let mut tile = Self {
             block_m: round_up_edge(feature_extent).clamp(TILE_MIN_EDGE, configured.block_m),
@@ -82,7 +86,7 @@ impl TiledGemmTile {
             block_k: configured.block_k,
         };
         while tile.block_m > TILE_MIN_EDGE
-            && tile.threadgroup_bytes(weight_bytes) > TILE_THREADGROUP_BYTES
+            && tile.threadgroup_bytes(weight_bytes, activation_bytes) > TILE_THREADGROUP_BYTES
         {
             tile.block_m -= TILE_MIN_EDGE;
         }
@@ -91,7 +95,7 @@ impl TiledGemmTile {
 
     /// Bytes of the threadgroup staging store this tile declares: the weight
     /// tile (`weight_bytes` per element, the dequant target's width) and the
-    /// `float` activation tile side by side, or the `float` output staging
+    /// selected activation tile side by side, or the `float` output staging
     /// the writeback aliases over them, whichever is larger.
     ///
     /// The output term is ONE COLUMN HALF, not the whole tile: the writeback
@@ -103,10 +107,12 @@ impl TiledGemmTile {
     /// keep resident, which measured slower than every traffic saving the
     /// wider tile bought.
     #[cfg(any(test, feature = "metal-tiled-gemm"))]
-    pub(crate) fn threadgroup_bytes(self, weight_bytes: u64) -> u64 {
-        let weight_and_activation =
-            self.block_m * self.block_k * weight_bytes + self.block_n * self.block_k * 4;
-        let output = self.block_m * (self.block_n / 2) * 4;
+    pub(crate) fn threadgroup_bytes(self, weight_bytes: u64, activation_bytes: u64) -> u64 {
+        let weight_and_activation = self.block_m * self.block_k * weight_bytes
+            + self.block_n * self.block_k * activation_bytes;
+        let output = self.block_m
+            * (self.block_n / 2)
+            * proxima_numeric::NumericFormat::host_element().size_bytes() as u64;
         if weight_and_activation > output {
             weight_and_activation
         } else {
@@ -135,6 +141,36 @@ mod tests {
     use super::*;
 
     const WEIGHT_STAGE_BYTES: u64 = 2;
+    const ACTIVATION_BYTES: u64 =
+        proxima_numeric::NumericFormat::host_element().size_bytes() as u64;
+
+    #[test]
+    fn staging_counts_both_layouts_and_preserves_output_scratch() {
+        for layout in proxima_numeric::float_layout::HARDWARE {
+            let Some(weight) = super::super::layout_render::hardware_stage_type(&layout) else {
+                continue;
+            };
+            for layout in proxima_numeric::float_layout::HARDWARE {
+                let Some(activation) = super::super::layout_render::hardware_stage_type(&layout)
+                else {
+                    continue;
+                };
+                for k in [TILE_DIM, TILE_MIN_EDGE, TILE_MIN_EDGE * 2] {
+                    let tile = TiledGemmTile {
+                        block_k: k,
+                        ..TiledGemmTile::CONFIGURED
+                    };
+                    let inputs =
+                        k * (tile.block_m * weight.bytes + tile.block_n * activation.bytes);
+                    let output = tile.block_m * tile.block_n / 2 * ACTIVATION_BYTES;
+                    assert_eq!(
+                        tile.threadgroup_bytes(weight.bytes, activation.bytes),
+                        inputs.max(output)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_configured_tile_is_a_legal_geometry() {
@@ -142,7 +178,9 @@ mod tests {
         assert!(tile.block_m >= TILE_MIN_EDGE && tile.block_m.is_multiple_of(TILE_MIN_EDGE));
         assert!(tile.block_n >= TILE_MIN_EDGE && tile.block_n.is_multiple_of(TILE_MIN_EDGE));
         assert!(tile.block_k.is_multiple_of(TILE_MIN_EDGE));
-        assert!(tile.threadgroup_bytes(WEIGHT_STAGE_BYTES) <= TILE_THREADGROUP_BYTES);
+        assert!(
+            tile.threadgroup_bytes(WEIGHT_STAGE_BYTES, ACTIVATION_BYTES) <= TILE_THREADGROUP_BYTES
+        );
     }
 
     /// The convolution this rule exists for: `128` features over a million
@@ -152,7 +190,7 @@ mod tests {
     #[test]
     fn a_narrow_feature_axis_never_widens_past_the_configured_tile() {
         let configured = TiledGemmTile::CONFIGURED;
-        let tile = TiledGemmTile::for_feature_extent(128, WEIGHT_STAGE_BYTES);
+        let tile = TiledGemmTile::for_feature_extent(128, WEIGHT_STAGE_BYTES, ACTIVATION_BYTES);
         assert_eq!(tile.block_m, configured.block_m);
         assert_eq!(tile.block_n, configured.block_n);
         assert_eq!(tile.block_k, configured.block_k);
@@ -167,7 +205,7 @@ mod tests {
     /// rows of work.
     #[test]
     fn a_feature_axis_below_the_configured_edge_narrows_to_it() {
-        let tile = TiledGemmTile::for_feature_extent(32, WEIGHT_STAGE_BYTES);
+        let tile = TiledGemmTile::for_feature_extent(32, WEIGHT_STAGE_BYTES, ACTIVATION_BYTES);
         assert_eq!(tile.block_m, 32);
         assert_eq!(tile.tiles(32, 1_048_576).0, 1);
     }
@@ -177,7 +215,7 @@ mod tests {
     #[test]
     fn a_wide_feature_axis_keeps_the_configured_row_edge() {
         let configured = TiledGemmTile::CONFIGURED;
-        let tile = TiledGemmTile::for_feature_extent(27_648, WEIGHT_STAGE_BYTES);
+        let tile = TiledGemmTile::for_feature_extent(27_648, WEIGHT_STAGE_BYTES, ACTIVATION_BYTES);
         assert_eq!(tile.block_m, configured.block_m);
         assert_eq!(tile.block_n, configured.block_n);
     }
@@ -187,10 +225,12 @@ mod tests {
     /// zero-height one.
     #[test]
     fn a_feature_axis_below_one_fragment_rounds_up() {
-        let tile = TiledGemmTile::for_feature_extent(3, WEIGHT_STAGE_BYTES);
+        let tile = TiledGemmTile::for_feature_extent(3, WEIGHT_STAGE_BYTES, ACTIVATION_BYTES);
         assert_eq!(tile.block_m, TILE_MIN_EDGE);
         assert!(tile.block_n >= TILE_MIN_EDGE);
-        assert!(tile.threadgroup_bytes(WEIGHT_STAGE_BYTES) <= TILE_THREADGROUP_BYTES);
+        assert!(
+            tile.threadgroup_bytes(WEIGHT_STAGE_BYTES, ACTIVATION_BYTES) <= TILE_THREADGROUP_BYTES
+        );
     }
 
     /// The boundary column keeps the configured edge and rounds up to a whole
@@ -200,7 +240,7 @@ mod tests {
     #[test]
     fn a_token_boundary_rounds_up_to_whole_column_tiles() {
         let configured = TiledGemmTile::CONFIGURED;
-        let tile = TiledGemmTile::for_feature_extent(128, WEIGHT_STAGE_BYTES);
+        let tile = TiledGemmTile::for_feature_extent(128, WEIGHT_STAGE_BYTES, ACTIVATION_BYTES);
         assert_eq!(tile.block_n, configured.block_n);
         for (tokens, expected) in [
             (16u64, 1u64),
@@ -226,11 +266,16 @@ mod tests {
             (TILED_GEMM_BLOCK_M / TILE_MIN_EDGE) * (TILED_GEMM_BLOCK_N / TILE_MIN_EDGE);
         for feature_extent in [3u64, 16, 32, 128, 256, 512, 3072, 27_648] {
             for token_extent in [64u64, 4608, 16_384, 1_052_676] {
-                let tile = TiledGemmTile::for_feature_extent(feature_extent, WEIGHT_STAGE_BYTES);
+                let tile = TiledGemmTile::for_feature_extent(
+                    feature_extent,
+                    WEIGHT_STAGE_BYTES,
+                    ACTIVATION_BYTES,
+                );
                 assert!(
-                    tile.threadgroup_bytes(WEIGHT_STAGE_BYTES) <= TILE_THREADGROUP_BYTES,
+                    tile.threadgroup_bytes(WEIGHT_STAGE_BYTES, ACTIVATION_BYTES)
+                        <= TILE_THREADGROUP_BYTES,
                     "{feature_extent}x{token_extent}: {tile:?} needs {} bytes",
-                    tile.threadgroup_bytes(WEIGHT_STAGE_BYTES)
+                    tile.threadgroup_bytes(WEIGHT_STAGE_BYTES, ACTIVATION_BYTES)
                 );
                 let fragments = (tile.block_m / TILE_MIN_EDGE) * (tile.block_n / TILE_MIN_EDGE);
                 assert!(
