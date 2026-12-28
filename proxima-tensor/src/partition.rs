@@ -619,7 +619,27 @@ impl Hoisted {
         for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(width)) {
             crate::cpu::dequantize_row(self.output, &table, id as usize, width, row)?;
         }
-        Ok(true)
+        Ok(self.finish_packed_rows(rows))
+    }
+
+    /// Apply the gathered output layout before handing decoded rows to the consumer.
+    /// Host storage stays reusable even when the graph requests a narrower value.
+    #[must_use]
+    pub fn finish_packed_rows(&self, rows: &mut [proxima_numeric::decode::HostElement]) -> bool {
+        use proxima_numeric::float_layout_codec::{decode, encode, layout_supported};
+        let Some(output) = self.producer.get(self.output.0 as usize) else { return false };
+        let dtype = output.dtype();
+        if dtype.numeric_format().is_host_element() {
+            return true;
+        }
+        let proxima_numeric::DType::Layout(layout) = dtype else { return false };
+        if !layout.is_float() || layout_supported(&layout).is_err() {
+            return false;
+        }
+        for value in rows {
+            *value = decode(encode(*value, layout), layout);
+        }
+        true
     }
 
     /// Logical source shape for a direct integer gather of `count` rows.
@@ -631,7 +651,7 @@ impl Hoisted {
             Op::Input { shape: source, .. },
             Op::Elementwise { dtype: output, body: ScalarOp::Identity, operands, .. }]
             = self.producer.as_slice() else { return None };
-        if *index != DType::integer_word(i32::BITS, true)? || !output.numeric_format().is_host_element() {
+        if *index != DType::integer_word(i32::BITS, true)? || !output.is_float() {
             return None;
         }
         let [Extent::Static(height), Extent::Static(width)] = source.as_slice()
@@ -1005,6 +1025,28 @@ mod tests {
             },
         );
         (program, negated)
+    }
+
+    #[test]
+    fn packed_gather_respects_the_declared_scalar_layout() {
+        use proxima_numeric::float_layout_codec::{decode, encode, layout_supported};
+        let (mut program, _) = gather_then_negate(4, 128, 2);
+        let gather = row_gathers(&program)[0];
+        let mut hoisted = hoist_row_gather(&mut program, &gather).unwrap();
+        let mut checked = 0;
+        for format in proxima_numeric::NumericFormat::ALL {
+            let proxima_numeric::NumericFormat::Scalar(layout) = format else { continue };
+            if !layout.is_float() || layout_supported(&layout).is_err() { continue; }
+            let Op::Elementwise { dtype, .. } = &mut hoisted.producer[2] else { panic!() };
+            *dtype = DType::Layout(layout);
+            assert_eq!(hoisted.packed_row_shape(&[], 2), Some((4, 128)));
+            let mut values = [0.123456, 0.246813];
+            let expected = values.map(|x| decode(encode(x, layout), layout));
+            assert!(hoisted.finish_packed_rows(&mut values));
+            assert_eq!(values.map(|x| x.to_bits()), expected.map(|x| x.to_bits()));
+            checked += 1;
+        }
+        assert!(checked > 1);
     }
 
     #[test]

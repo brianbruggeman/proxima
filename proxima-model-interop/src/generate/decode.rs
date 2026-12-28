@@ -1071,6 +1071,9 @@ impl<'file> LoadedModel<'file> {
             block.dequantize(block.packed_bytes().ok_or_else(unsupported)?, scratch)
                 .ok_or_else(unsupported)?
                 .map_err(|_| self.host_rows_unsupported("could not decode affine rows"))?;
+            if !hoisted.finish_packed_rows(scratch) {
+                return Err(self.host_rows_unsupported("unsupported gathered scalar layout"));
+            }
             return Ok(None);
         }
         let table_block = host_rows::weight_block(&self.weights, table)?

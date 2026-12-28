@@ -420,7 +420,7 @@ pub(super) fn push_tiled_gemm_body(
             [token_axis, feature_axis],
             metal,
             grid2d_active,
-            (&staging, &weight_stage),
+            (&staging, &weight_stage, element_type),
         )?;
     } else {
         if wide_weight_stage_eligible {
@@ -533,7 +533,7 @@ pub(super) fn push_tiled_gemm_body(
                 "                long aoff = u.operand_base[{other}] + a_tok * u.operand_strides[{other}][{token_axis}] + a_k_global * u.operand_strides[{other}][{reduce_dim}];\n"
             ));
             source.push_str(&format!(
-                "                float4 wide = *(const device float4 *)(in{other} + aoff);\n"
+                "                {element_type}4 wide = *(const device {element_type}4 *)(in{other} + aoff);\n"
             ));
             for (lane, component) in ["x", "y", "z", "w"].into_iter().enumerate() {
                 let suffix = if lane == 0 {
@@ -732,9 +732,9 @@ fn push_mm_layout_k_loop(
     axes: [u16; 2],
     metal: &crate::identity::MetalOnlyExtras,
     grid2d_active: bool,
-    stages: (&ActivationStaging, &layout_render::HardwareType),
+    stages: (&ActivationStaging, &layout_render::HardwareType, &str),
 ) -> Result<(), EmitError> {
-    let (staging, weight_stage) = stages;
+    let (staging, weight_stage, input) = stages;
     let [token_axis, feature_axis] = axes;
     let weight = block.weight;
     let other = block.other;
@@ -760,7 +760,7 @@ fn push_mm_layout_k_loop(
     );
     if unit_stride {
         source.push_str(&format!(
-            "    device const float *mm_act_ptr = in{other} + mm_act_base;\n"
+            "    device const {input} *mm_act_ptr = in{other} + mm_act_base;\n"
         ));
     }
     let weight_matrix_type = weight_stage.matrix().ok_or(EmitError::MslLayoutRefused {
@@ -788,7 +788,7 @@ fn push_mm_layout_k_loop(
             run * 8
         ));
     }
-    push_mm_layout_activation_stage(source, block, unit_stride, staging);
+    push_mm_layout_activation_stage(source, block, unit_stride, staging, input);
     source.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     push_mm_layout_multiply(source, (staging, weight_stage));
     source.push_str("    }\n");
@@ -922,12 +922,20 @@ fn push_mm_layout_activation_stage(
     block: &TiledGemmBlock,
     unit_stride: bool,
     staging: &ActivationStaging,
+    input: &str,
 ) {
     let other = block.other;
     let reduce_dim = block.reduce_dim;
     if unit_stride {
-        source.push_str("        float4 act_low = *(const device float4 *)(mm_act_ptr);\n");
-        source.push_str("        float4 act_high = *(const device float4 *)(mm_act_ptr + 4);\n");
+        // Use the source buffer layout for pointer arithmetic and vector loads.
+        // Staging converts only after both vectors have been read.
+        let vector = staging.vector();
+        source.push_str(&format!(
+            "        {vector} act_low = {vector}(*(const device {input}4 *)(mm_act_ptr));\n"
+        ));
+        source.push_str(&format!(
+            "        {vector} act_high = {vector}(*(const device {input}4 *)(mm_act_ptr + 4));\n"
+        ));
         source.push_str(&format!("        mm_act_ptr += {};\n", block.tile.block_k));
     } else {
         source.push_str(&format!(
