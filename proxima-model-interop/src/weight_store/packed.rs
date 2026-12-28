@@ -16,22 +16,59 @@ pub struct PackedBytes(Storage);
 enum Storage {
     Owned { storage: Vec<u8>, start: usize },
     Mapped {
-        mapping: std::sync::Arc<memmap2::Mmap>,
+        mapping: std::sync::Arc<PackedMapping>,
         #[cfg(all(unix, any(feature = "gpu", test)))]
         released: core::sync::atomic::AtomicBool,
     },
+}
+
+struct PackedMapping {
+    bytes: memmap2::Mmap,
+    #[cfg(all(unix, any(feature = "gpu", test)))]
+    source: Option<(PathBuf, u64, u64)>,
+}
+
+impl core::ops::Deref for PackedMapping {
+    type Target = memmap2::Mmap;
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+#[cfg(all(unix, any(feature = "gpu", test)))]
+impl PackedMapping {
+    // Keep speculative pages out of the long-lived device binding. Bound
+    // transient views and descriptors by loader concurrency, even for a
+    // store containing thousands of matrices. A miss is demand-paged.
+    fn read_ahead(&self) -> Option<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (path, device, inode) = self.source.as_ref()?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let id = FileIdentity::of(&file).ok()?;
+        if (id.device, id.inode, id.length) != (*device, *inode, self.len() as u64) {
+            return None;
+        }
+        // SAFETY: the live mapping pins this exact immutable inode. Atomic
+        // replacement or unlink after fstat cannot redirect the open handle.
+        let view = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        view.advise(memmap2::Advice::WillNeed).ok()
+    }
 }
 
 // Concurrent bindings of the same immutable inode must expose the same
 // address to no-copy drivers. Only synchronize publication after validation.
 // The table holds no pages alive, and replacement creates a distinct inode.
 #[cfg(unix)]
-fn share_mapping(file: &File, key: u128, mapping: memmap2::Mmap) -> std::sync::Arc<memmap2::Mmap> {
+fn share_mapping(id: Option<FileIdentity>, key: u128, mapping: PackedMapping) -> std::sync::Arc<PackedMapping> {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex, Weak};
-    type LiveMaps = BTreeMap<(u64, u64, u128), Weak<memmap2::Mmap>>;
+    type LiveMaps = BTreeMap<(u64, u64, u128), Weak<PackedMapping>>;
     static LIVE: Mutex<LiveMaps> = Mutex::new(BTreeMap::new());
-    let Ok(id) = FileIdentity::of(file) else { return Arc::new(mapping) };
+    let Some(id) = id else { return Arc::new(mapping) };
     let mut live = LIVE.lock().unwrap_or_else(|error| error.into_inner());
     let identity = (id.device, id.inode, key);
     if let Some(existing) = live.get(&identity).and_then(Weak::upgrade) {
@@ -115,9 +152,9 @@ impl PackedBytes {
     }
 
     /// Consume one successful eviction. A queued hint must not prolong a
-    /// mapping's lifetime or reopen a replaced file by name.
+    /// mapping's lifetime or prefetch a replacement inode.
     #[cfg(all(unix, any(feature = "gpu", test)))]
-    fn released_mapping(&self) -> Option<std::sync::Weak<memmap2::Mmap>> {
+    fn released_mapping(&self) -> Option<std::sync::Weak<PackedMapping>> {
         let Storage::Mapped { mapping, released } = &self.0 else { return None };
         released.swap(false, core::sync::atomic::Ordering::AcqRel)
             .then(|| std::sync::Arc::downgrade(mapping))
@@ -131,7 +168,7 @@ impl PackedBytes {
         let Ok(pool) = crate::loader::prefault_pool() else { return 0 };
         drop(pool.spawn(move || {
             if let Some(mapping) = weak.upgrade() {
-                let _ = mapping.advise(memmap2::Advice::WillNeed);
+                let _ = mapping.read_ahead();
             }
             Ok::<(), proxima_core::ProximaError>(())
         }));
@@ -329,7 +366,14 @@ impl<'a> PackedStore<'a> {
         }
         let _ = file.set_modified(SystemTime::now());
         #[cfg(unix)]
-        let mapping = share_mapping(&file, key, mapping);
+        let id = FileIdentity::of(&file).ok();
+        let mapping = PackedMapping {
+            bytes: mapping,
+            #[cfg(all(unix, any(feature = "gpu", test)))]
+            source: id.map(|id| (path, id.device, id.inode)),
+        };
+        #[cfg(unix)]
+        let mapping = share_mapping(id, key, mapping);
         #[cfg(not(unix))]
         let mapping = std::sync::Arc::new(mapping);
         Some(PackedBytes(Storage::Mapped {
@@ -523,6 +567,7 @@ mod tests {
         #[cfg(unix)]
         {
             let hint = first.released_mapping().unwrap();
+            assert_eq!(hint.upgrade().unwrap().read_ahead(), Some(()));
             assert_eq!(hint.upgrade().unwrap().as_ptr(), first.as_slice().as_ptr());
             assert!(first.released_mapping().is_none());
         }
@@ -542,6 +587,10 @@ mod tests {
         damaged[0] ^= 1;
         fs::remove_file(&path)?;
         fs::write(&path, &damaged)?;
+        #[cfg(unix)]
+        if let Storage::Mapped { mapping, .. } = &first.0 {
+            assert_eq!(mapping.read_ahead(), None, "same length, different inode");
+        }
         assert!(hit().is_none());
         assert!(store.start_read(key, data.len()).unwrap().recv().unwrap().is_none());
         assert_eq!(first.as_slice(), data);
