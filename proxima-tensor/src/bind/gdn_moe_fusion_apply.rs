@@ -159,24 +159,6 @@ pub fn bind_with_fusion_and_leaf_formats(
     #[cfg(feature = "std")]
     let fuse_cached_attention =
         fuse_cached_attention && env::var_os("PROXIMA_DISABLE_CACHED_ATTENTION_FUSION").is_none();
-    let built = bind_cached_attention_fusion_with_leaf_formats(
-        program,
-        shapes,
-        outputs,
-        fuse_cached_attention,
-        numeric_policy,
-        leaf_formats,
-        executes,
-    )?;
-    #[cfg(feature = "instrument")]
-    debug!(
-        stage = "after_cached_attention_fusion",
-        cached_attention_count = built
-            .iter()
-            .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
-            .count() as u64,
-        "bind_with_fusion: fused-op-kind count per stage, catches a later stage silently discarding an earlier fusion"
-    );
     #[cfg(feature = "gated-delta-net-fusion")]
     #[cfg(feature = "std")]
     let gated_delta_net_fusion_disabled =
@@ -194,19 +176,59 @@ pub fn bind_with_fusion_and_leaf_formats(
     #[cfg(not(feature = "std"))]
     let env_disabled = false;
     let moe_topk_fusion_disabled = env_disabled || !executes.forms.contains(Form::MoeTopK);
+    // Pin graph-visible sources before binding the attention graph. Expanded
+    // scans supply natural layouts even without readers. Other recurrences
+    // still discover their sources from the actual bound operands below.
+    let mut early = Vec::new();
+    #[cfg(feature = "gated-delta-net-fusion")]
+    if !gated_delta_net_fusion_disabled {
+        early = gated_delta_net_planning_outputs(program, shapes, &[], outputs, numeric_policy);
+    }
+    if !moe_topk_fusion_disabled {
+        visit_router_patterns(program, shapes, outputs, |_, found| {
+            early.push(found.scores);
+            early.extend(found.weight_scores);
+            if let Some((routes, weights)) = found.stacked {
+                early.extend([routes, weights]);
+            }
+        });
+    }
+    let initial = planning_roots(program, outputs, &mut early);
+    let built = bind_cached_attention_fusion_with_leaf_formats(
+        program,
+        shapes,
+        initial,
+        fuse_cached_attention,
+        numeric_policy,
+        leaf_formats,
+        executes,
+    )?;
+    #[cfg(feature = "instrument")]
+    debug!(
+        stage = "after_cached_attention_fusion",
+        cached_attention_count = built
+            .iter()
+            .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
+            .count() as u64,
+        "bind_with_fusion: fused-op-kind count per stage, catches a later stage silently discarding an earlier fusion"
+    );
     // every pass states the nodes its candidates need materialized, read from
     // the initial bind; one planning bind over the union serves them all
     let mut extra_outputs: Vec<NodeId> = Vec::new();
     #[cfg(feature = "gated-delta-net-fusion")]
     if !gated_delta_net_fusion_disabled {
         extra_outputs.extend(gated_delta_net_planning_outputs(
-            program, shapes, &built, outputs, numeric_policy,
+            program,
+            shapes,
+            &built,
+            outputs,
+            numeric_policy,
         ));
     }
     if !moe_topk_fusion_disabled {
         extra_outputs.extend(moe_topk_planning_outputs(program, shapes, &built, outputs));
     }
-    let built = if extra_outputs.iter().all(|node| outputs.contains(node)) {
+    let built = if extra_outputs.iter().all(|node| initial.contains(node)) {
         built
     } else {
         let mut planning_outputs = outputs.to_vec();
@@ -240,7 +262,8 @@ pub fn bind_with_fusion_and_leaf_formats(
         built
     } else {
         let before = fused_kind_counts(&built);
-        let rewritten = apply_gated_delta_net_fusion(built, program, shapes, outputs, numeric_policy);
+        let rewritten =
+            apply_gated_delta_net_fusion(built, program, shapes, outputs, numeric_policy);
         check_fused_kinds_kept("gated_delta_net_fusion", &before, &rewritten, &[])?;
         rewritten
     };
@@ -1333,20 +1356,63 @@ pub(super) fn match_moe_topk(
     })
 }
 
-/// Scans `program` for [`append_moe_ffn`] round-0 candidates and,
-/// for each, resolves `scores`'s own [`Layout`] against `resolved` -- the
-/// same technique [`gated_delta_net_candidates`] uses for its own six
-/// operand sources, scaled down to the one true operand this kind reads
-/// (`routes`/`weights`/`weight_total` are outputs, not operands).
-pub(super) fn moe_topk_candidates(
+#[cfg(test)]
+mod fusion_root_tests {
+    use super::*;
+
+    #[test]
+    fn planning_roots_preserve_requested_liveness() {
+        let leaf = || Op::Input {
+            dtype: proxima_numeric::Numerics::default()
+                .activation
+                .to_dtype()
+                .expect("the reference activation is a scalar format"),
+            shape: Vec::new(),
+            name: None,
+        };
+        let graph = [leaf(), leaf(), leaf()];
+        let mut hints = Vec::from([NodeId(0), NodeId(2), NodeId(2)]);
+        assert_eq!(planning_roots(&graph, &[], &mut hints), &[NodeId(2)]);
+        let requested = [NodeId(0), NodeId(1)];
+        hints.extend([NodeId(1), NodeId(1)]);
+        assert_eq!(planning_roots(&graph, &requested, &mut hints), &requested);
+    }
+}
+
+// Keep unreachable expressions dead and preserve the implicit final output.
+// A planning root is a materialization hint, never a requested diagnostic.
+fn planning_roots<'a>(
+    program: &[Op],
+    outputs: &'a [NodeId],
+    early: &'a mut Vec<NodeId>,
+) -> &'a [NodeId] {
+    if early.is_empty() || program.is_empty() {
+        return outputs;
+    }
+    let implicit = [NodeId((program.len() - 1) as u32)];
+    let roots = if outputs.is_empty() {
+        &implicit[..]
+    } else {
+        outputs
+    };
+    let live = crate::live::reachable_mask(program, roots);
+    early.retain(|node| live.get(node.0 as usize).copied().unwrap_or(false));
+    if early.is_empty() {
+        return outputs;
+    }
+    early.extend_from_slice(roots);
+    early.sort_unstable();
+    early.dedup();
+    early
+}
+
+fn visit_router_patterns(
     program: &[Op],
     shapes: &Shapes,
-    resolved: &[BoundOp],
     effective_outputs: &[NodeId],
-) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
+    mut visit: impl FnMut(NodeId, MoeTopKMatch),
+) {
     let consumers = core::cell::OnceCell::new();
-    let first_readers = FirstReaders::new(resolved, program.len());
-    let mut candidates = Vec::new();
     for output_position in (0..program.len()).rev() {
         let route0 = NodeId(output_position as u32);
         let Some(found) = match_moe_topk(program, shapes, route0, &consumers) else {
@@ -1381,6 +1447,24 @@ pub(super) fn moe_topk_candidates(
         if shapes.of(found.scores) != shapes.of(found.weight_scores.unwrap_or(found.scores)) {
             continue;
         }
+        visit(route0, found);
+    }
+}
+
+/// Scans `program` for [`append_moe_ffn`] round-0 candidates and,
+/// for each, resolves `scores`'s own [`Layout`] against `resolved` -- the
+/// same technique [`gated_delta_net_candidates`] uses for its own six
+/// operand sources, scaled down to the one true operand this kind reads
+/// (`routes`/`weights`/`weight_total` are outputs, not operands).
+pub(super) fn moe_topk_candidates(
+    program: &[Op],
+    shapes: &Shapes,
+    resolved: &[BoundOp],
+    effective_outputs: &[NodeId],
+) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
+    let first_readers = FirstReaders::new(resolved, program.len());
+    let mut candidates = Vec::new();
+    visit_router_patterns(program, shapes, effective_outputs, |route0, found| {
         let sources = core::iter::once(found.scores).chain(found.weight_scores);
         let mut operands = Vec::with_capacity(2);
         for source in sources {
@@ -1393,7 +1477,7 @@ pub(super) fn moe_topk_candidates(
             operands.push((source, layout.clone(), None, None));
         }
         if operands.len() != 1 + usize::from(found.weight_scores.is_some()) {
-            continue;
+            return;
         }
         let top_k = found.routes.len() as u64;
         let fused = BoundOp::new(
@@ -1412,7 +1496,7 @@ pub(super) fn moe_topk_candidates(
             },
         );
         candidates.push((fused, found.absorbed));
-    }
+    });
     candidates
 }
 
