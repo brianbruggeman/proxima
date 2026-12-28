@@ -166,6 +166,24 @@ pub fn bind_safetensors_program_views<'manifest, 'file>(
     Ok(views)
 }
 
+// Bound stack usage independently of checkpoint size and runtime overrides.
+const DEFAULT_READ_AHEAD: usize = 8;
+const MAX_READ_AHEAD: usize = 32;
+
+fn packed_read_ahead(requested: Option<usize>) -> usize {
+    requested.unwrap_or(DEFAULT_READ_AHEAD).min(MAX_READ_AHEAD)
+}
+
+#[test]
+fn packed_read_ahead_bounds_inline_storage() {
+    assert_eq!(packed_read_ahead(None), DEFAULT_READ_AHEAD);
+    assert_eq!(packed_read_ahead(Some(0)), 0);
+    assert_eq!(packed_read_ahead(Some(usize::MAX)), MAX_READ_AHEAD);
+    for width in 1..=MAX_READ_AHEAD {
+        assert_eq!(packed_read_ahead(Some(width)), width);
+    }
+}
+
 /// Deliver expert metadata in program order while its source remains borrowed.
 // Keep the bounded read window inline without boxing individual tensors.
 #[allow(clippy::large_enum_variant)]
@@ -345,9 +363,11 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
     let mut tally = RecodeTally::default();
     // Cap outstanding mappings per shard. The owner admits entries in graph
     // order and consumes in that order even when workers finish out of order.
-    const READ_WINDOW: usize = 8;
-    let overlap = store.is_some() && reuse.is_empty();
-    let mut window: [_; READ_WINDOW] = core::array::from_fn(|_| None);
+    let width = store.filter(|_| reuse.is_empty())
+        .map_or(0, |store| packed_read_ahead(store.read_ahead));
+    let overlap = width != 0;
+    let mut slots: [_; MAX_READ_AHEAD] = core::array::from_fn(|_| None);
+    let window = &mut slots[..width];
     let mut cursor = 0;
     let mut consume = |item, read, weights: &mut BoundWeights<'file>| match item {
         ProgramView::Tensor(view) => {
@@ -387,12 +407,14 @@ pub(crate) fn bind_program_leaves_reusing<'file>(
             if let Some((prior, job)) = window[cursor].replace((item, read)) {
                 consume(prior, job, &mut weights)?;
             }
-            cursor = (cursor + 1) % READ_WINDOW;
+            cursor += 1;
+            if cursor == width { cursor = 0; }
             Ok(())
         },
     ).and_then(|()| {
         window.rotate_left(cursor);
-        window.into_iter().flatten().try_for_each(|(item, read)| consume(item, read, &mut weights))
+        window.iter_mut().filter_map(Option::take)
+            .try_for_each(|(item, read)| consume(item, read, &mut weights))
     });
     match filled {
         Ok(()) => {

@@ -216,6 +216,7 @@ pub(crate) struct PackedStore<'a> {
     budget: u64,
     admitted: core::cell::Cell<u64>,
     age: Duration,
+    pub(crate) read_ahead: Option<usize>,
 }
 
 impl<'a> PackedStore<'a> {
@@ -233,6 +234,7 @@ impl<'a> PackedStore<'a> {
             budget: settings.weight_store_budget_bytes,
             admitted: core::cell::Cell::new(0),
             age: Duration::from_secs(settings.weight_store_torn_age_secs),
+            read_ahead: settings.weight_store_read_ahead,
         })
     }
 
@@ -480,6 +482,7 @@ mod tests {
             budget: 4096,
             admitted: core::cell::Cell::new(0),
             age: Duration::ZERO,
+            read_ahead: None,
         };
         let bytes = mappings[0].bytes();
         assert!(store.attach(&mappings, bytes.len()));
@@ -548,6 +551,7 @@ mod tests {
             budget: 1024,
             admitted: core::cell::Cell::new(0),
             age: Duration::from_secs(60),
+            read_ahead: None,
         };
         let key = 17;
         let data = b"input";
@@ -616,6 +620,7 @@ mod tests {
                 budget: capacity as u64,
                 admitted: core::cell::Cell::new(0),
                 age: Duration::ZERO,
+                read_ahead: None,
             };
             for (key, data) in [(1, first.as_slice()), (2, first.as_slice()), (3, last.as_slice())] {
                 if store.admit(data.len()).is_none() {
@@ -649,6 +654,7 @@ mod tests {
             budget: 1024,
             admitted: core::cell::Cell::new(0),
             age: Duration::ZERO,
+            read_ahead: None,
         };
         let data = store.publish(0, b"original".to_vec());
         assert!(!data.is_mapped());

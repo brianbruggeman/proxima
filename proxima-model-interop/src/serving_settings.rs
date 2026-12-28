@@ -373,6 +373,9 @@ pub struct ServingSettings {
     #[setting(default = false)]
     #[builder(default = false)]
     pub map_affine_weights: bool,
+    /// Program views to look ahead when loading mapped packed weights. Zero reads
+    /// inline. Unset retains eight views. The inline queue holds at most 32.
+    pub weight_store_read_ahead: Option<usize>,
     /// Shared disk budget for checkpoint and packed weight entries. Each affine
     /// bind admits matrices in traversal order, counting hits and trailers.
     /// Matrices that do not fit stay in memory. Zero disables packed admissions.
@@ -1620,17 +1623,19 @@ target = "q8_0"
     #[test]
     fn weight_store_limits_agree_across_toml_env_and_builder_and_start_at_sixteen_gibibytes_and_an_hour() {
         let from_toml: ServingSettings = conflaguration::from_toml_str(
-            "weight_store_budget_bytes = 1048576\nweight_store_torn_age_secs = 60",
+            "weight_store_budget_bytes = 1048576\nweight_store_torn_age_secs = 60\nweight_store_read_ahead = 17",
         )
         .expect("the weight store limits toml parses");
         let built = ServingSettings::builder()
             .weight_store_budget_bytes(1_048_576)
             .weight_store_torn_age_secs(60)
+            .weight_store_read_ahead(17)
             .build();
         let from_env = temp_env::with_vars(
             [
                 ("PROXIMA_SERVING_WEIGHT_STORE_BUDGET_BYTES", Some("1048576")),
                 ("PROXIMA_SERVING_WEIGHT_STORE_TORN_AGE_SECS", Some("60")),
+                ("PROXIMA_SERVING_WEIGHT_STORE_READ_AHEAD", Some("17")),
             ],
             || ServingSettings::from_env().expect("the weight store limits env parses"),
         );
@@ -1640,6 +1645,7 @@ target = "q8_0"
         let defaults = ServingSettings::default();
         assert_eq!(defaults.weight_store_budget_bytes, 16 * 1024 * 1024 * 1024);
         assert_eq!(defaults.weight_store_torn_age_secs, 3600);
+        assert_eq!(defaults.weight_store_read_ahead, None);
     }
 
     #[test]
