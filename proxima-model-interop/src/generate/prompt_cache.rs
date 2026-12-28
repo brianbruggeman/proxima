@@ -1572,6 +1572,16 @@ impl PromptCache {
         Some(self.hot_count())
     }
 
+    /// Reclaim space borrowed by a shorter request before allocating a longer one.
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+    pub(super) fn trim_to_budget(&mut self, bytes: u64) {
+        let budget = usize::try_from(bytes).unwrap_or(usize::MAX);
+        while self.stored_bytes() > budget {
+            let Some(stamp) = self.eviction_victim() else { break };
+            self.evict(stamp);
+        }
+    }
+
     pub(super) fn stored_bytes(&self) -> usize {
         self.entries.values().map(CacheEntry::byte_len).sum()
     }
@@ -3173,6 +3183,20 @@ mod tests {
         let entries = cache.store(state_with_ids(&[1, 2, 3, 4]), &config);
 
         assert_eq!(entries, None);
+    }
+
+    #[test]
+    fn shrinking_headroom_reclaims_existing_entries_before_the_next_store() {
+        let mut cache = PromptCache::new();
+        let config = enabled_config();
+        cache.store(state_with_ids(&[1, 2, 3, 4]), &config);
+        let one = cache.stored_bytes();
+        cache.store(state_with_ids(&[5, 6, 7, 8]), &config);
+        assert!(cache.stored_bytes() > one);
+        cache.trim_to_budget(one as u64);
+        assert_eq!(cache.stored_bytes(), one);
+        cache.trim_to_budget(0);
+        assert_eq!(cache.stored_bytes(), 0);
     }
 
     #[test]

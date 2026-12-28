@@ -2919,6 +2919,21 @@ pub(super) mod memory_fit_gate_tests {
     }
 
     #[test]
+    fn short_request_can_reuse_spare_kv_space_without_lowering_the_context() {
+        let model = model_with(1_000_000);
+        let mut full = ServingConfig {
+            gpu_memory_fit: true,
+            gpu_memory_limit_bytes: Some(2 << 30),
+            ..ServingConfig::default()
+        };
+        let mut short = full;
+        model.apply_memory_fit_gate(&mut full).expect("full fit");
+        model.fit_request_memory(&mut short, 8192).expect("short fit");
+        assert_eq!(short.context_length, full.context_length);
+        assert!(short.prompt_cache.byte_budget > full.prompt_cache.byte_budget);
+    }
+
+    #[test]
     fn configured_memory_ceiling_rejects_weights_before_device_allocation() {
         const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
         const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;

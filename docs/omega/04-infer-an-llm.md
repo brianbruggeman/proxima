@@ -35,7 +35,7 @@ The four generation entry points are all in `proxima-model-interop/src/generate/
 | `generate_with_serving_config` | `:1870` | prompt text in, `(ids, text, stopped_by_eos)` out |
 | `generate_from_prefix` | `:2126` | continue from a token prefix |
 | `generate_from_ids` | `:2182` | exact ids in, no tokenizer round trip |
-| `generate_streaming` | `:2797` | yields tokens as they are produced |
+| `generate_streaming` | `:2823` | yields tokens as they are produced |
 
 `generate_from_ids` is the one a parity harness uses: it removes the tokenizer from the comparison and leaves only the graph.
 
@@ -68,7 +68,7 @@ The settings that change a decode, and the field each one is:
 - Set `PROXIMA_SERVING_INDEXED_ATTENTION=true` to use the checkpoint’s learned key selector during prefill, decode and speculative verification. The `indexed_attention` setting (`:231`) defaults to false. Explicit full causal attention takes precedence. Selection still stores the underlying KV history.
 - How much is offloaded. `gpu_layers` (`:248`), `gpu_memory_fit` (`:252`) and `gpu_memory_limit_bytes` (`:254`).
 - How a prompt is chunked. `batch_size` (`:235`) and `ubatch_size` (`:239`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
-- How a token is picked. `temperature` (`:266`), `top_k` (`:270`), `top_p` (`:274`), `min_p` (`:278`), `repeat_last_n` (`:282`), `repeat_penalty` (`:286`), the two OpenAI-style penalties (`:290`, `:294`) and `seed` (`:298`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3241-3250`), so greedy is `temperature = 0.0`.
+- How a token is picked. `temperature` (`:266`), `top_k` (`:270`), `top_p` (`:274`), `min_p` (`:278`), `repeat_last_n` (`:282`), `repeat_penalty` (`:286`), the two OpenAI-style penalties (`:290`, `:294`) and `seed` (`:298`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3257-3266`), so greedy is `temperature = 0.0`.
 
 ## 4. What omega does not do yet
 

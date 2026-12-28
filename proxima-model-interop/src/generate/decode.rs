@@ -2571,6 +2571,18 @@ impl<'file> LoadedModel<'file> {
         &self,
         serving_config: &mut ServingConfig,
     ) -> Result<(), InteropError> {
+        self.fit_request_memory(serving_config, usize::MAX)
+    }
+
+    /// Keep context admission and class limits at the configured ceiling.
+    /// Only the prompt cache may borrow space beyond this request's reachable
+    /// KV rows, matching the device allocation in the decode loop.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(super) fn fit_request_memory(
+        &self,
+        serving_config: &mut ServingConfig,
+        reachable: usize,
+    ) -> Result<(), InteropError> {
         if !serving_config.gpu_memory_fit {
             return Ok(());
         }
@@ -2641,10 +2653,6 @@ impl<'file> LoadedModel<'file> {
             draft_slack,
             arena_allowance_bytes,
         );
-        serving_config.prompt_cache.byte_budget = serving_config
-            .prompt_cache
-            .byte_budget
-            .min(limit.headroom_after(&per_class_budget));
         crate::memory_fit::fit_per_class_budgets(
             per_class_budget,
             crate::memory_fit::PerClassBudgets {
@@ -2654,6 +2662,24 @@ impl<'file> LoadedModel<'file> {
                 kv_cache_budget_bytes: serving_config.kv_cache_budget_bytes,
             },
         )?;
+        let rows = u32::try_from(reachable).unwrap_or(u32::MAX);
+        let live = if rows < context_length {
+            crate::memory_fit::MemoryBudget::derive(
+                weights,
+                &self.kv_layers,
+                rows,
+                draft_slack,
+                arena_allowance_bytes,
+            )
+        } else {
+            per_class_budget
+        };
+        let budget = &mut serving_config.prompt_cache.byte_budget;
+        let available = limit.headroom_after(&live);
+        if available < *budget {
+            *budget = available;
+            self.prompt_cache.lock().trim_to_budget(available);
+        }
         #[cfg(feature = "instrument")]
         {
             let budget = per_class_budget;
@@ -2911,7 +2937,7 @@ impl<'file> LoadedModel<'file> {
             let mut serving_config = serving_config;
             self.apply_command_buffer_chunks_default(&mut serving_config);
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            self.apply_memory_fit_gate(&mut serving_config)?;
+            self.fit_request_memory(&mut serving_config, ids.len().saturating_add(max_tokens))?;
             #[cfg(all(feature = "metal", target_os = "macos"))]
             self.apply_dispatch_type_override(&mut serving_config)?;
             serving_config
