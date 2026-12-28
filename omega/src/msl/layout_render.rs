@@ -347,10 +347,15 @@ fn run_words(plane: &Plane, layout: &BlockLayout, run: u64) -> Option<RunWords> 
     })
 }
 
-/// Statements binding `uint {binding}_codes[run]` to the plane's field for each element of the
-/// run starting at `slot`: each word is one aligned `uint` load (a runtime pointer-alignment check
-/// falls back to assembling the word from guarded byte reads), and each lane is a constant shift
-/// and mask of its word, joined across a word boundary where its field straddles one.
+#[derive(Clone, Copy, PartialEq)]
+enum WordLoad {
+    Aligned,
+    Checked,
+    PackedBytes,
+}
+
+/// Read only words proven to fit every legal run. Assemble partial words
+/// byte by byte, including the last field of a tightly packed block.
 fn run_words_msl(
     plane: &Plane,
     plan: &RunWords,
@@ -358,7 +363,7 @@ fn run_words_msl(
     run: u64,
     slot: &str,
     binding: &str,
-    aligned: bool,
+    load_kind: WordLoad,
 ) -> String {
     let mask = (1u32 << plane.bits) - 1;
     let bits = u32::from(plane.bits);
@@ -367,12 +372,20 @@ fn run_words_msl(
     text.push_str(&format!(
         "    uint {binding}_first = {binding}_address / 8u;\n    uint {binding}_shift = {binding}_address % 8u;\n    device const uchar *{binding}_bytes = block + {binding}_first;\n"
     ));
-    if !aligned {
+    if load_kind == WordLoad::Checked {
         text.push_str(&format!(
             "    bool {binding}_aligned = (((ulong){binding}_bytes) & 3ul) == 0ul;\n"
         ));
     }
     for word in 0..plan.words {
+        if plan.safe[word as usize] && load_kind == WordLoad::PackedBytes {
+            // A packed byte vector has alignment one. The conversion preserves
+            // all four lanes before the little-endian bitcast.
+            text.push_str(&format!(
+                "    uint {binding}_w{word} = as_type<uint>(uchar4(((device const packed_uchar4 *){binding}_bytes)[{word}u]));\n"
+            ));
+            continue;
+        }
         let assembled = (0..4)
             .map(|byte| {
                 let offset = 4 * word + byte;
@@ -380,7 +393,7 @@ fn run_words_msl(
             })
             .collect::<Vec<_>>()
             .join(" | ");
-        let load = if plan.safe[word as usize] && aligned {
+        let load = if plan.safe[word as usize] && load_kind == WordLoad::Aligned {
             format!("((device const uint *){binding}_bytes)[{word}u]")
         } else if plan.safe[word as usize] {
             format!(
@@ -1001,7 +1014,8 @@ fn word_run_level_msl(
     if aligned && !(low_plan.word_aligned && low_plan.safe.contains(&true)) {
         return None;
     }
-    let mut body = run_words_msl(&coded.low, &low_plan, layout, run, "slot", "low", aligned);
+    let load = if aligned { WordLoad::Aligned } else { WordLoad::Checked };
+    let mut body = run_words_msl(&coded.low, &low_plan, layout, run, "slot", "low", load);
     let mut code = "low_codes[run]".to_string();
     if let Some(high) = &coded.high {
         let high_plan = run_words(high, layout, run)?;
@@ -1009,7 +1023,7 @@ fn word_run_level_msl(
             return None;
         }
         body.push_str(&run_words_msl(
-            high, &high_plan, layout, run, "slot", "high", aligned,
+            high, &high_plan, layout, run, "slot", "high", load,
         ));
         code = format!(
             "(low_codes[run] | (high_codes[run] << {}u))",
@@ -1243,7 +1257,7 @@ fn element_msl(layout: &BlockLayout, codes: Codes<'_>, name: &str) -> String {
 /// Decode one complete tile lane from the numeric plane. Unlike the scalar
 /// accessor, the word plan can share straddling fields across the whole run.
 /// The caller supplies block-local, run-aligned slots. A mapped block's base
-/// need not be word aligned, so retain the checked byte load in that case.
+/// need not be word aligned, so use byte-aligned vectors for complete words.
 pub(super) fn affine_tile_msl(
     layout: &BlockLayout,
     function: &str,
@@ -1263,7 +1277,9 @@ pub(super) fn affine_tile_msl(
     ));
     source.push_str(&field_expression(&layout.scale, "scale", "omega_tile_scale"));
     source.push_str(&field_expression(minimum, "bias", "omega_tile_min"));
-    source.push_str(&run_words_msl(plane, &plan, layout, run, "slot", "tile", false));
+    source.push_str(&run_words_msl(
+        plane, &plan, layout, run, "slot", "tile", WordLoad::PackedBytes,
+    ));
     source.push_str(&format!(
         "    #pragma unroll\n    for (uint i = 0; i < {run}u; ++i) out[i] = {scalar}(tile_codes[i] * scale + bias);\n}}\n"
     ));
@@ -1333,6 +1349,24 @@ fn run_element_msl(layout: &BlockLayout, name: &str, lane: usize) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+#[test]
+fn affine_vectors_stop_at_the_last_complete_word() {
+    let scale = NumericFormat::host_element().element_layout().unwrap();
+    let word_bits = u64::from(u32::BITS);
+    for bits in [2, 3, 4, 5, 6, 8] {
+        for group in [32, 64, 128] {
+            let layout = BlockLayout::group_affine(bits, group, scale).unwrap();
+            let run = super::DECODE_RUN_ELEMENTS;
+            let text = affine_tile_msl(&layout, "decode", accumulation_word(), run).unwrap();
+            let payload = u64::from(bits) * run;
+            assert_eq!(text.matches("packed_uchar4").count() as u64, payload / word_bits);
+            assert_eq!(text.contains("tile_first +"), !payload.is_multiple_of(word_bits));
+            assert!(!text.contains("tile_aligned"));
+        }
+    }
 }
 
 #[cfg(test)]
