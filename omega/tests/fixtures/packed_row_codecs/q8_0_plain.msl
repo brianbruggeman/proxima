@@ -29,6 +29,8 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
 {
     long output_index = (long)gid / 32;
     uint lane = gid % 32u;
+    using activation_pair = packed_float2;
+    using activation_quad = packed_float4;
     long group_first = output_index * 4;
     float sumf[4];
     for (int q = 0; q < 4; ++q) { sumf[q] = 0.0f; }
@@ -55,7 +57,7 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
     }
     float acts[32];
     long acts_step = (long)ib_step * 32;
-    device const float *acts_row = in1 + other_base[0] + (long)ib_first * 32;
+    auto acts_row = in1 + other_base[0] + (long)ib_first * 32;
     for (int ib = ib_first; ib < blocks; ib += ib_step) {
         for (int j = 0; j < 32; ++j) {
             acts[j] = acts_row[j];

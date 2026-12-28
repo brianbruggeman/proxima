@@ -1341,7 +1341,7 @@ pub(super) fn push_packed_row_multi_row_q4_0_pair_lane_body(
     }
     for token in 0..cap {
         source.push_str(&format!(
-            "    device const float *act{token} = in{other} + other_base[{token}] + (long)block_slot * {Q4_0_BLOCK_ELEMENTS} + (long)(2u * pair);\n"
+            "    auto act{token} = in{other} + other_base[{token}] + (long)block_slot * {Q4_0_BLOCK_ELEMENTS} + (long)(2u * pair);\n"
         ));
     }
     source.push_str("    for (uint group = 0u; group < groups; ++group) {\n");
@@ -1352,10 +1352,10 @@ pub(super) fn push_packed_row_multi_row_q4_0_pair_lane_body(
 fn push_q4_0_pair_lane_step(source: &mut String, rows: usize, cap: usize, block_bytes: usize) {
     for token in 0..cap {
         source.push_str(&format!(
-            "        float2 act_low{token} = float2(*(device const packed_float2 *)(act{token}));\n"
+            "        float2 act_low{token} = float2(*(device const activation_pair *)(act{token}));\n"
         ));
         source.push_str(&format!(
-            "        float2 act_high{token} = float2(*(device const packed_float2 *)(act{token} + 16));\n"
+            "        float2 act_high{token} = float2(*(device const activation_pair *)(act{token} + 16));\n"
         ));
         source.push_str(&format!(
             "        act{token} += 4 * {Q4_0_BLOCK_ELEMENTS};\n"

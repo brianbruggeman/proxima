@@ -120,7 +120,7 @@ pub(super) fn push_affine_runs(
     let offset = if let Some(cap) = tokens.filter(|_| routed) {
         source.push_str(&format!(
             "for (uint s = 0; s < {cap}u; ++s) {{\n\
-             {element_type}4 x = *(device const packed_{element_type}4 *)(in{other} + other_base[s] + r);\n"
+             {element_type}4 x = {element_type}4(*(device const activation_quad *)(in{other} + other_base[s] + r));\n"
         ));
         "weight_expert_base[s] + "
     } else {
@@ -129,7 +129,7 @@ pub(super) fn push_affine_runs(
     let factor = shared && metal.factor_affine;
     if shared {
         source.push_str(&format!(
-            "device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[0] + r);\n"
+            "device const activation_quad *x = (device const activation_quad *)(in{other} + other_base[0] + r);\n"
         ));
         if factor {
             source.push_str(&format!("{element_type} xsum = 0;\n"));
@@ -145,8 +145,8 @@ pub(super) fn push_affine_runs(
             "{element_type}4 lo[{cap}], hi[{cap}];\n\
              #pragma unroll\n\
              for (uint s = 0; s < {cap}u; ++s) {{\n\
-                device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[s] + r);\n\
-                lo[s] = x[0]; hi[s] = x[1];\n\
+                device const activation_quad *x = (device const activation_quad *)(in{other} + other_base[s] + r);\n\
+                lo[s] = {element_type}4(x[0]); hi[s] = {element_type}4(x[1]);\n\
              }}\n"
         ));
     }
@@ -155,7 +155,7 @@ pub(super) fn push_affine_runs(
             "{element_type}4 activation[{cap}];\n\
              #pragma unroll\n\
              for (uint s = 0; s < {cap}u; ++s) {{\n\
-                 activation[s] = *(device const packed_{element_type}4 *)(in{other} + other_base[s] + r);\n\
+                 activation[s] = {element_type}4(*(device const activation_quad *)(in{other} + other_base[s] + r));\n\
              }}\n"
         ));
     }
@@ -217,7 +217,7 @@ pub(super) fn push_affine_runs(
         ));
         if !shared {
             source.push_str(&format!(
-                "device const packed_{element_type}4 *x = (device const packed_{element_type}4 *)(in{other} + other_base[q] + r);\n"
+                "device const activation_quad *x = (device const activation_quad *)(in{other} + other_base[q] + r);\n"
             ));
         }
         if factor {
@@ -293,7 +293,7 @@ pub(super) fn push_affine_runs(
         ("q", "sumf[q]")
     };
     source.push_str(&format!(
-        "{element_type}4 x = *(device const packed_{element_type}4 *)(in{other} + other_base[{activation}] + r);\n\
+        "{element_type}4 x = {element_type}4(*(device const activation_quad *)(in{other} + other_base[{activation}] + r));\n\
          {sum} += dot(x, values);\n"
     ));
     if tokens.is_some() {
@@ -343,6 +343,12 @@ pub(super) fn push_packed_row_blocked_body(
         .packed_row_k_split
         .map_or(1, |split| split as usize);
     let level_stage_words = lowered_level_stage_words(resolved);
+    // Vector loads must follow the activation binding even when the fold widens.
+    let activation = resolved.operands()[block.other].0;
+    let storage = type_token(activation, knobs.operand_dtype(activation, resolved.dtype))?;
+    source.push_str(&format!(
+        "    using activation_pair = packed_{storage}2;\n    using activation_quad = packed_{storage}4;\n"
+    ));
     if packed_row_block_token_total(block, &resolved.extents) > 1 {
         push_packed_row_multi_row_body(
             source,
@@ -708,12 +714,12 @@ pub(super) fn push_packed_row_blocked_body(
                 source.push_str(&format!(
                     "    long acts_step = (long)ib_step * {Q4K_BLOCK_ELEMENTS};\n"
                 ));
-                source.push_str(&format!("    device const {element_type} *acts_row = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} + (long)slot;\n"));
+                source.push_str(&format!("    auto acts_row = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} + (long)slot;\n"));
             } else {
                 source.push_str(&format!(
                     "    long acts_step = (long)ib_step * {Q4K_BLOCK_ELEMENTS} * other_stride;\n"
                 ));
-                source.push_str(&format!("    device const {element_type} *acts_row = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} * other_stride + (long)slot * other_stride;\n"));
+                source.push_str(&format!("    auto acts_row = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} * other_stride + (long)slot * other_stride;\n"));
             }
             source.push_str("    for (int ib = ib_first; ib < super_blocks; ib += ib_step) {\n");
             if plain_product && other_stride_is_one {
@@ -1223,12 +1229,12 @@ pub(super) fn push_packed_row_plain_product_y4_address(
         source.push_str(&format!(
             "    long y4_step = (long)ib_step * {Q4K_BLOCK_ELEMENTS};\n"
         ));
-        source.push_str(&format!("    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} + (long)({lane_offset});\n"));
+        source.push_str(&format!("    auto y4 = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} + (long)({lane_offset});\n"));
     } else {
         source.push_str(&format!(
             "    long y4_step = (long)ib_step * {Q4K_BLOCK_ELEMENTS} * other_stride;\n"
         ));
-        source.push_str(&format!("    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} * other_stride + (long)({lane_offset}) * other_stride;\n"));
+        source.push_str(&format!("    auto y4 = in{other} + other_base[0] + (long)ib_first * {Q4K_BLOCK_ELEMENTS} * other_stride + (long)({lane_offset}) * other_stride;\n"));
     }
 }
 
@@ -1308,14 +1314,14 @@ pub(super) fn push_q4_0_native_body(
             "    long y4_step = (long)ib_step * {Q4_0_BLOCK_ELEMENTS};\n"
         ));
         source.push_str(&format!(
-            "    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {Q4_0_BLOCK_ELEMENTS} + (long)il;\n"
+            "    auto y4 = in{other} + other_base[0] + (long)ib_first * {Q4_0_BLOCK_ELEMENTS} + (long)il;\n"
         ));
     } else {
         source.push_str(&format!(
             "    long y4_step = (long)ib_step * {Q4_0_BLOCK_ELEMENTS} * other_stride;\n"
         ));
         source.push_str(&format!(
-            "    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {Q4_0_BLOCK_ELEMENTS} * other_stride + (long)il * other_stride;\n"
+            "    auto y4 = in{other} + other_base[0] + (long)ib_first * {Q4_0_BLOCK_ELEMENTS} * other_stride + (long)il * other_stride;\n"
         ));
     }
     source.push_str("    for (int ib = ib_first; ib < nb; ib += ib_step) {\n");

@@ -536,12 +536,12 @@ pub(super) fn sub_block_matvec_msl(
     if other_stride_is_one {
         source.push_str(&format!("    long y4_step = (long)ib_step * {elements};\n"));
         source.push_str(&format!(
-            "    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {elements} + (long)({run_offset});\n"
+            "    auto y4 = in{other} + other_base[0] + (long)ib_first * {elements} + (long)({run_offset});\n"
         ));
     } else {
         source.push_str(&format!("    long y4_step = (long)ib_step * {elements} * other_stride;\n"));
         source.push_str(&format!(
-            "    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {elements} * other_stride + (long)({run_offset}) * other_stride;\n"
+            "    auto y4 = in{other} + other_base[0] + (long)ib_first * {elements} * other_stride + (long)({run_offset}) * other_stride;\n"
         ));
     }
     source.push_str("    for (int ib = ib_first; ib < super_blocks; ib += ib_step) {\n");
@@ -558,7 +558,7 @@ pub(super) fn sub_block_matvec_msl(
             for nibble in 0..nibbles {
                 let at = y_offset(nibble, group);
                 source.push_str(&format!(
-                    "        {scalar}4 act{group}_{nibble} = {scalar}4(*(device const packed_{scalar}4 *)(y4 + {at}u));\n"
+                    "        {scalar}4 act{group}_{nibble} = {scalar}4(*(device const activation_quad *)(y4 + {at}u));\n"
                 ));
             }
         }

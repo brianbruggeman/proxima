@@ -235,3 +235,111 @@ fn every_format_decodes_bit_exact_on_wgpu() {
 fn every_format_decodes_bit_exact_on_cuda() {
     run_matrix("cuda", Engine::Gpu, Some(GpuDriver::Cuda));
 }
+
+/// A one-hot activation selects a known coefficient from each packed row.
+/// Its element width must never be inferred from the reduction result.
+#[cfg(all(feature = "metal-tiled-gemm", target_os = "macos"))]
+#[test]
+fn packed_projection_reads_each_activation_layout() {
+    use proxima_tensor::{Keep, Reduce, ReduceInit};
+    const ROWS: usize = 64;
+    const BATCHES: [usize; 3] = [1, 2, 64];
+    let fixtures = manifest();
+    let host = NumericFormat::host_element()
+        .to_dtype()
+        .expect("host scalar");
+    let mut checked = 0;
+    for tokens in BATCHES {
+        let mut activations = vec![0.0; tokens * ELEMENTS];
+        for (token, row) in activations.chunks_exact_mut(ELEMENTS).enumerate() {
+            row[ELEMENTS - 1 - token] = 1.0;
+        }
+        for format in NumericFormat::ALL {
+            let case = build_case(format, &fixtures).expect("registered packed projection fixture");
+            let bytes = case.bytes.repeat(ROWS);
+            let blocks = [
+                QuantizedBlock::Packed {
+                    codec: format,
+                    bytes: &bytes,
+                },
+                QuantizedBlock::from(activations.as_slice()),
+            ];
+            for scalar in core::iter::once(NumericFormat::host_element()).chain(NumericFormat::ALL)
+            {
+                let NumericFormat::Scalar(layout) = scalar else {
+                    continue;
+                };
+                if !layout.is_float() {
+                    continue;
+                }
+                let mut program = Vec::new();
+                let shape =
+                    |n: usize| vec![Extent::Static(n as u32), Extent::Static(ELEMENTS as u32)];
+                let weight = append(
+                    &mut program,
+                    Op::Input {
+                        dtype: host,
+                        shape: shape(ROWS),
+                        name: None,
+                    },
+                );
+                let input = append(
+                    &mut program,
+                    Op::Input {
+                        dtype: scalar.to_dtype().expect("scalar"),
+                        shape: shape(tokens),
+                        name: None,
+                    },
+                );
+                let product = append(
+                    &mut program,
+                    Op::Elementwise {
+                        dtype: host,
+                        body: ScalarOp::Multiply,
+                        operands: vec![
+                            (weight, IndexMap::Affine(projection(3, &[1, 2]))),
+                            (input, IndexMap::Affine(projection(3, &[0, 2]))),
+                        ],
+                        name: None,
+                    },
+                );
+                let result = append(
+                    &mut program,
+                    Op::Reduce(Reduce {
+                        dtype: host,
+                        body: ScalarOp::Add,
+                        init: ReduceInit::Zero,
+                        operand: product,
+                        in_map: IndexMap::Affine(projection(3, &[0, 1, 2])),
+                        out_map: IndexMap::Affine(projection(3, &[0, 1])),
+                        keep: Keep::Reduce,
+                        name: None,
+                    }),
+                );
+                let plan = omega::plan(&program, &[], &blocks, &[result], NumericPolicy::default())
+                    .unwrap_or_else(|e| panic!("{format:?} x {scalar:?} plan: {e}"));
+                let output = omega::execute_plan(&plan, &blocks)
+                    .unwrap_or_else(|e| panic!("{format:?} x {scalar:?} execution: {e}"));
+                assert_eq!(output.root().len(), ROWS * tokens);
+                for (token, row) in output.root().chunks_exact(ROWS).enumerate() {
+                    let expected = proxima_numeric::decode::HostElement::from_bits(
+                        case.expected_bits[ELEMENTS - 1 - token],
+                    );
+                    for &value in row {
+                        assert_eq!(
+                            value, expected,
+                            "{format:?} x {scalar:?}, batch {tokens}, token {token}"
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+    }
+    let layouts = core::iter::once(NumericFormat::host_element())
+        .chain(NumericFormat::ALL)
+        .filter(|f| matches!(f, NumericFormat::Scalar(layout) if layout.is_float()))
+        .count();
+    assert_eq!(checked, NumericFormat::ALL.len() * layouts * BATCHES.len());
+    eprintln!("Metal checked {checked} packed projection pairs");
+}

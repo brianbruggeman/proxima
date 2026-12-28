@@ -29,6 +29,8 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
 {
     long output_index = (long)gid / 32;
     uint lane = gid % 32u;
+    using activation_pair = packed_float2;
+    using activation_quad = packed_float4;
     long group_first = output_index * 2;
     float sumf[2];
     for (int q = 0; q < 2; ++q) { sumf[q] = 0.0f; }
@@ -63,7 +65,7 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
     uint high_offset = 128u + ir * 4u + iq * 32u;
     uint scale_offset = 192u + (ir * 4u) / 16u + iq * 8u;
     long y4_step = (long)ib_step * 256;
-    device const float *y4 = in1 + other_base[0] + (long)ib_first * 256 + (long)(4u * ir + 128u * iq);
+    auto y4 = in1 + other_base[0] + (long)ib_first * 256 + (long)(4u * ir + 128u * iq);
     for (int ib = ib_first; ib < super_blocks; ib += ib_step) {
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {

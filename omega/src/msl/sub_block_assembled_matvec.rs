@@ -469,12 +469,12 @@ fn render(
     if other_stride_is_one {
         source.push_str(&format!("    long y4_step = (long)ib_step * {elements};\n"));
         source.push_str(&format!(
-            "    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {elements} + (long)({run_offset});\n"
+            "    auto y4 = in{other} + other_base[0] + (long)ib_first * {elements} + (long)({run_offset});\n"
         ));
     } else {
         source.push_str(&format!("    long y4_step = (long)ib_step * {elements} * other_stride;\n"));
         source.push_str(&format!(
-            "    device const float *y4 = in{other} + other_base[0] + (long)ib_first * {elements} * other_stride + (long)({run_offset}) * other_stride;\n"
+            "    auto y4 = in{other} + other_base[0] + (long)ib_first * {elements} * other_stride + (long)({run_offset}) * other_stride;\n"
         ));
     }
     source.push_str("    for (int ib = ib_first; ib < super_blocks; ib += ib_step) {\n");
@@ -548,7 +548,7 @@ pub(super) fn assembled_multi_row_matvec_msl(
     }
     source.push_str("            }\n");
     source.push_str(&format!("            {FULL_UNROLL}\n            for (int s = 0; s < {token_cap}; ++s) {{\n"));
-    source.push_str(&format!("                device const float *y4 = in{other} + other_base[s] + y_offset;\n"));
+    source.push_str(&format!("                auto y4 = in{other} + other_base[s] + y_offset;\n"));
     for slot in 0..covered {
         source.push_str(&format!("                float sums{slot} = 0.0f;\n"));
     }

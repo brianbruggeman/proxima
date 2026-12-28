@@ -221,7 +221,7 @@ impl FlatBlockForm {
         }
         for s in 0..cap {
             source.push_str(&format!(
-                "    device const {scalar} *acts{s} = in{x} + other_base[{s}] + (long)il{stride};\n"
+                "    auto acts{s} = in{x} + other_base[{s}] + (long)il{stride};\n"
             ));
         }
         // Each split visits the same sequence of blocks for every row.
@@ -243,7 +243,7 @@ impl FlatBlockForm {
             if vectors {
                 for j in (0..n).step_by(4) {
                     source.push_str(&format!(
-                        "        {scalar}4 a{s}_{j} = {scalar}4(*(device const packed_{scalar}4 *)(acts{s} + activation_offset + {j}));\n"
+                        "        {scalar}4 a{s}_{j} = {scalar}4(*(device const activation_quad *)(acts{s} + activation_offset + {j}));\n"
                     ));
                 }
                 continue;
@@ -316,7 +316,7 @@ impl FlatBlockForm {
         source.push_str(&format!("    {element_type} acts[{run_elements}];\n"));
         source.push_str(&format!("    long acts_step = (long)ib_step * {elements}{acts_stride};\n"));
         source.push_str(&format!(
-            "    device const {element_type} *acts_row = in{other} + other_base[0] + ((long)ib_first * {elements} + (long)il * {run_elements}){acts_stride};\n"
+            "    auto acts_row = in{other} + other_base[0] + ((long)ib_first * {elements} + (long)il * {run_elements}){acts_stride};\n"
         ));
         source.push_str("    for (int ib = ib_first; ib < blocks; ib += ib_step) {\n");
         source.push_str(&format!("        for (int j = 0; j < {run_elements}; ++j) {{\n"));
@@ -348,7 +348,7 @@ impl FlatBlockForm {
         source.push_str(&format!("    {element_type} acts[{run}];\n"));
         let acts_stride = if other_stride_is_one { String::new() } else { String::from(" * other_stride") };
         source.push_str(&format!("    long acts_step = (long)ib_step * {run}{acts_stride};\n"));
-        source.push_str(&format!("    device const {element_type} *acts_row = in{other} + other_base[0] + (long)ib_first * {run}{acts_stride};\n"));
+        source.push_str(&format!("    auto acts_row = in{other} + other_base[0] + (long)ib_first * {run}{acts_stride};\n"));
         source.push_str("    for (int ib = ib_first; ib < blocks; ib += ib_step) {\n");
         source.push_str(&format!("        for (int j = 0; j < {run}; ++j) {{\n"));
         source.push_str(if other_stride_is_one { "            acts[j] = acts_row[j];\n" } else { "            acts[j] = acts_row[(long)j * other_stride];\n" });
@@ -379,12 +379,12 @@ impl FlatBlockForm {
         if other_stride_is_one {
             source.push_str(&format!("    long acts_step = (long)ib_step * {elements};\n"));
             source.push_str(&format!(
-                "    device const {element_type} *acts_row = in{other} + other_base[0] + (long)ib_first * {elements};\n"
+                "    auto acts_row = in{other} + other_base[0] + (long)ib_first * {elements};\n"
             ));
         } else {
             source.push_str(&format!("    long acts_step = (long)ib_step * {elements} * other_stride;\n"));
             source.push_str(&format!(
-                "    device const {element_type} *acts_row = in{other} + other_base[0] + (long)ib_first * {elements} * other_stride;\n"
+                "    auto acts_row = in{other} + other_base[0] + (long)ib_first * {elements} * other_stride;\n"
             ));
         }
         source.push_str("    for (int ib = ib_first; ib < blocks; ib += ib_step) {\n");
@@ -492,7 +492,7 @@ mod tests {
     }
     float acts[32];
     long acts_step = (long)ib_step * 32;
-    device const float *acts_row = in1 + other_base[0] + (long)ib_first * 32;
+    auto acts_row = in1 + other_base[0] + (long)ib_first * 32;
     for (int ib = ib_first; ib < blocks; ib += ib_step) {
         for (int j = 0; j < 32; ++j) {
             acts[j] = acts_row[j];

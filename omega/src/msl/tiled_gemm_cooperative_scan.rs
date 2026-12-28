@@ -190,7 +190,7 @@ pub(super) fn push_tiled_gemm_body(
     output_axes: &[u16],
     rank: usize,
     block: &TiledGemmBlock,
-    element_type: &str,
+    (element_type, input_type): (&str, &str),
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
     metal: &crate::identity::MetalOnlyExtras,
@@ -420,7 +420,7 @@ pub(super) fn push_tiled_gemm_body(
             [token_axis, feature_axis],
             metal,
             grid2d_active,
-            (&staging, &weight_stage, element_type),
+            (&staging, &weight_stage, input_type),
         )?;
     } else {
         if wide_weight_stage_eligible {
@@ -533,7 +533,7 @@ pub(super) fn push_tiled_gemm_body(
                 "                long aoff = u.operand_base[{other}] + a_tok * u.operand_strides[{other}][{token_axis}] + a_k_global * u.operand_strides[{other}][{reduce_dim}];\n"
             ));
             source.push_str(&format!(
-                "                {element_type}4 wide = *(const device {element_type}4 *)(in{other} + aoff);\n"
+                "                {input_type}4 wide = *(const device {input_type}4 *)(in{other} + aoff);\n"
             ));
             for (lane, component) in ["x", "y", "z", "w"].into_iter().enumerate() {
                 let suffix = if lane == 0 {
@@ -1423,7 +1423,7 @@ pub(super) fn push_tiled_gemm_body(
     output_axes: &[u16],
     rank: usize,
     block: &TiledGemmBlock,
-    element_type: &str,
+    (element_type, input_type): (&str, &str),
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
     metal: &crate::identity::MetalOnlyExtras,
@@ -1433,7 +1433,7 @@ pub(super) fn push_tiled_gemm_body(
         output_axes,
         rank,
         block,
-        element_type,
+        (element_type, input_type),
         epilogue_body,
         epilogue_operands,
         metal,
@@ -2817,13 +2817,20 @@ pub(super) fn push_cooperative_reduce_body(
             )?;
             return Ok(());
         }
+        #[cfg(feature = "metal-tiled-gemm")]
+        let input_type = {
+            let activation = resolved.operands()[block.other].0;
+            type_token(activation, knobs.operand_dtype(activation, resolved.dtype))?
+        };
+        #[cfg(not(feature = "metal-tiled-gemm"))]
+        let input_type = element_type;
         push_tiled_gemm_body(
             source,
             resolved.node,
             output_axes,
             rank,
             &block,
-            element_type,
+            (element_type, input_type),
             epilogue_body,
             epilogue_operands,
             metal,

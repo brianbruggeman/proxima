@@ -146,6 +146,8 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
 {
     long output_index = (long)gid / 32;
     uint lane = gid % 32u;
+    using activation_pair = packed_float2;
+    using activation_quad = packed_float4;
     threadgroup uint iq3_s_element_stage[512];
     for (uint stage_index = stage_tid; stage_index < 512u; stage_index += stage_threads) {
         iq3_s_element_stage[stage_index] = iq3_s_element_grid[stage_index];
@@ -187,7 +189,7 @@ kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
     uint scale0_offset0 = (iq == 0u ? 106u : (iq == 1u ? 106u : (iq == 2u ? 107u : (iq == 3u ? 107u : (iq == 4u ? 108u : (iq == 5u ? 108u : (iq == 6u ? 109u : 109u)))))));
     uint scale0_shift0 = (iq == 0u ? 0u : (iq == 1u ? 4u : (iq == 2u ? 0u : (iq == 3u ? 4u : (iq == 4u ? 0u : (iq == 5u ? 4u : (iq == 6u ? 0u : 4u)))))));
     long y4_step = (long)ib_step * 256;
-    device const float *y4 = in1 + other_base[0] + (long)ib_first * 256 + (long)(4u * ir + 32u * iq);
+    auto y4 = in1 + other_base[0] + (long)ib_first * 256 + (long)(4u * ir + 32u * iq);
     for (int ib = ib_first; ib < super_blocks; ib += ib_step) {
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {
