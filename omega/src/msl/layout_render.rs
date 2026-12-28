@@ -1277,6 +1277,28 @@ pub(super) fn affine_tile_msl(
     ));
     source.push_str(&field_expression(&layout.scale, "scale", "omega_tile_scale"));
     source.push_str(&field_expression(minimum, "bias", "omega_tile_min"));
+    // A byte-wide contiguous plane already has one code per lane.
+    // Keep the packed load byte-aligned even on a mapped subview.
+    let lanes = u64::from(u32::BITS / u8::BITS);
+    if u32::from(plane.bits) == u8::BITS
+        && plan.stride_bits == u8::BITS
+        && plan.static_shift == Some(0)
+        && run.is_multiple_of(lanes)
+        && plan.safe.iter().all(|safe| *safe)
+    {
+        let word = accumulation_word();
+        let vectors = run / lanes;
+        let byte_bits = u8::BITS;
+        source.push_str(&plane_address_msl(plane, "slot", "tile"));
+        source.push_str(&format!(r#"    device const uchar *tile_bytes = block + tile_address / {byte_bits}u;
+    for (uint i = 0; i < {vectors}u; ++i) {{
+        {word}{lanes} row = {word}{lanes}(uchar{lanes}(((device const packed_uchar{lanes} *)tile_bytes)[i])) * scale + bias;
+        for (uint j = 0; j < {lanes}u; ++j) out[i * {lanes}u + j] = {scalar}(row[j]);
+    }}
+}}
+"#));
+        return Some(source);
+    }
     source.push_str(&run_words_msl(
         plane, &plan, layout, run, "slot", "tile", WordLoad::PackedBytes,
     ));
@@ -1362,7 +1384,12 @@ fn affine_vectors_stop_at_the_last_complete_word() {
             let run = super::DECODE_RUN_ELEMENTS;
             let text = affine_tile_msl(&layout, "decode", accumulation_word(), run).unwrap();
             let payload = u64::from(bits) * run;
-            assert_eq!(text.matches("packed_uchar4").count() as u64, payload / word_bits);
+            if u32::from(bits) == u8::BITS {
+                assert!(text.contains("packed_uchar4 *)tile_bytes)[i]"));
+                assert!(!text.contains("tile_codes["));
+            } else {
+                assert_eq!(text.matches("packed_uchar4").count() as u64, payload / word_bits);
+            }
             assert_eq!(text.contains("tile_first +"), !payload.is_multiple_of(word_bits));
             assert!(!text.contains("tile_aligned"));
         }
