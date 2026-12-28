@@ -65,6 +65,22 @@ pub(super) fn elementwise_addressing_cache_token(
     resolved: &BoundOp,
     knobs: &EmitKnobs,
 ) -> Option<String> {
+    if matches!(resolved.kind, BoundOpKind::Reduce { .. }) {
+        // Identical folds may read different buffer widths after fusion.
+        let own = type_token(resolved.node, resolved.dtype).ok()?;
+        let mut token = String::new();
+        for (slot, (node, dtype)) in
+            crate::lowering::operand_storage_types(resolved, &knobs.operand_dtypes).enumerate()
+        {
+            let scalar = type_token(node, dtype).ok()?;
+            if scalar != own {
+                token.push('_');
+                token.push_str(&slot.to_string());
+                token.push_str(scalar);
+            }
+        }
+        return (!token.is_empty()).then_some(token);
+    }
     if !matches!(
         resolved.kind,
         BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. }
@@ -201,7 +217,7 @@ pub(super) fn render_reduce(
         .transpose()?;
     push_tiled_decode(&mut source, tiled_codec, decode_stage);
 
-    let mut operand_types = [element_type; 2];
+    let mut operand_types = elementwise_operand_types(resolved, knobs)?;
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved) {
         let layout = metal
             .grouped_gemm_formats
@@ -2069,9 +2085,7 @@ pub(super) fn elementwise_operand_types(
     resolved: &BoundOp,
     knobs: &EmitKnobs,
 ) -> Result<Vec<&'static str>, EmitError> {
-    resolved
-        .operands()
-        .iter()
-        .map(|(node, _, _, _)| type_token(*node, knobs.operand_dtype(*node, resolved.dtype)))
+    crate::lowering::operand_storage_types(resolved, &knobs.operand_dtypes)
+        .map(|(node, dtype)| type_token(node, dtype))
         .collect()
 }

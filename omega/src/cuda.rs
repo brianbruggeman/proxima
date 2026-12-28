@@ -84,7 +84,7 @@ use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
 use crate::lowering::{
     Binding, Codec, OperandDtypes, dispatch_bindings, flat_packed_rows, gather_count,
-    gather_slots, lower, operand_dtype, program_operand_dtypes,
+    gather_slots, lower, operand_storage_types, program_operand_dtypes,
     reduction_dims,
 };
 use crate::render::{self, Dialect, HardwareScalar, hardware_facts};
@@ -2625,21 +2625,11 @@ fn plain_operand_types(
     resolved: &BoundOp,
     operand_dtypes: &OperandDtypes,
 ) -> Result<Vec<&'static str>, EmitError> {
-    if !matches!(resolved.kind, BoundOpKind::Elementwise { .. })
-        && crate::bind_plan::routed_product_activation(resolved).is_none()
-    {
+    if !matches!(resolved.kind, BoundOpKind::Elementwise { .. } | BoundOpKind::Reduce { .. }) {
         return Ok(Vec::new());
     }
-    resolved
-        .operands()
-        .iter()
-        .map(|(node, _, _, _)| {
-            type_token(
-                target,
-                *node,
-                operand_dtype(operand_dtypes, *node, resolved.dtype),
-            )
-        })
+    operand_storage_types(resolved, operand_dtypes)
+        .map(|(node, dtype)| type_token(target, node, dtype))
         .collect()
 }
 

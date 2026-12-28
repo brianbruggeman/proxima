@@ -102,9 +102,18 @@ pub(super) fn cross_plan_resident_reuse(
 /// [`upload_strided_runs`] fills may answer it, under that function's own
 /// `(first byte, logical length)` key; a miss falls through to the gather.
 pub(super) fn cross_plan_block_reuse(
+    dtype: DType,
     resident_name: Option<&str>,
     block: &QuantizedBlock<'_>,
 ) -> Result<Option<(MetalBuffer, usize)>, MetalError> {
+    // A shared host range identifies the source bytes only. A plan that
+    // narrows those bytes must run its conversion before binding the buffer.
+    if block.format().is_none()
+        && device_scalar_token(dtype)
+            != proxima_numeric::NumericFormat::host_element().to_dtype().and_then(device_scalar_token)
+    {
+        return Ok(None);
+    }
     let (pointer, byte_length) = block_identity_key(block);
     let pointer = pointer as *const c_void;
     if !matches!(block, QuantizedBlock::PackedStrided { .. }) {
@@ -1303,6 +1312,32 @@ pub(super) mod strided_expert_half_tests {
     }
 
     #[test]
+    fn a_narrow_plan_cannot_reuse_the_prior_wide_upload() {
+        let Ok((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        reset_resident_cache_for_test();
+        let values = [1.0, 2.0];
+        let block = QuantizedBlock::from(values.as_slice());
+        let host = proxima_numeric::NumericFormat::host_element().to_dtype().unwrap();
+        let name = Some("shared-input");
+        super::upload_block_as_float(&device, &values, name).expect("wide upload");
+        assert!(cross_plan_block_reuse(host, name, &block).unwrap().is_some());
+        let mut checked = false;
+        for format in proxima_numeric::NumericFormat::ALL {
+            let Some(dtype) = format.to_dtype() else { continue };
+            if let Some(token) = super::device_scalar_token(dtype)
+                && Some(token) != super::device_scalar_token(host)
+            {
+                assert!(cross_plan_block_reuse(dtype, name, &block).unwrap().is_none());
+                checked = true;
+            }
+        }
+        assert!(checked);
+        reset_resident_cache_for_test();
+    }
+
+    #[test]
     fn a_strided_half_inside_the_checkpoint_mapping_is_never_served_as_a_mapping_view() {
         let Ok((device, _queue)) = device_and_queue() else {
             return;
@@ -1322,20 +1357,21 @@ pub(super) mod strided_expert_half_tests {
             codec: Codec::Q8_0,
             bytes: &slab[..HALF_BYTES],
         };
-        let served = cross_plan_block_reuse(None, &contiguous)
+        let host = proxima_numeric::NumericFormat::host_element().to_dtype().unwrap();
+        let served = cross_plan_block_reuse(host, None, &contiguous)
             .expect("a contiguous block resolves")
             .expect("a contiguous block inside the mapping is a mapping view");
         assert_eq!(served.1, page, "control: the contiguous block is an offset view");
 
         let up = half_block(slab, 1);
         assert!(
-            cross_plan_block_reuse(None, &up).expect("a miss is Ok").is_none(),
+            cross_plan_block_reuse(host, None, &up).expect("a miss is Ok").is_none(),
             "a strided half has no contiguous bytes in the mapping to view"
         );
 
         let uploaded = upload_strided_runs(&device, &up, Some("blk.0.ffn_up_exps.weight"))
             .expect("the resident upload gathers the runs");
-        let (reused, offset) = cross_plan_block_reuse(Some("blk.0.ffn_up_exps.weight"), &up)
+        let (reused, offset) = cross_plan_block_reuse(host, Some("blk.0.ffn_up_exps.weight"), &up)
             .expect("the resident name resolves")
             .expect("the gathered buffer is cached under its name");
         assert_eq!(offset, 0, "the gathered buffer starts at its own first byte");

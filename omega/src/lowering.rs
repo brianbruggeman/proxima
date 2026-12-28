@@ -1984,6 +1984,22 @@ pub fn operand_dtype(table: &OperandDtypes, node: NodeId, fallback: DType) -> DT
     table.get(&node).copied().unwrap_or(fallback)
 }
 
+/// Resolve plain buffer reads before a backend picks scalar names. Packed slots
+/// keep their codec and use the operation scalar for the decoded value.
+pub(crate) fn operand_storage_types<'a>(
+    op: &'a BoundOp,
+    table: &'a OperandDtypes,
+) -> impl ExactSizeIterator<Item = (NodeId, DType)> + 'a {
+    op.operands().iter().map(move |(node, _, _, format)| {
+        let dtype = if format.is_some() {
+            op.dtype
+        } else {
+            operand_dtype(table, *node, op.dtype)
+        };
+        (*node, dtype)
+    })
+}
+
 /// Read host leaves from the program, but consume the actual dtype of every bound producer.
 pub(crate) fn bound_operand_dtypes(program: &[Op], resolved: &[BoundOp]) -> OperandDtypes {
     let mut dtypes = operand_dtypes(resolved, |node| program.get(node.0 as usize).map(Op::dtype));

@@ -307,7 +307,7 @@ pub(super) fn execute_plan_inner(
         |node| effective_expert_buffers.get(&node).is_some(),
     ) {
         let resident_name = resident_name(plan, node);
-        if let Some((buffer, offset)) = cross_plan_block_reuse(resident_name, &block)? {
+        if let Some((buffer, offset)) = cross_plan_block_reuse(dtype, resident_name, &block)? {
             plan.record_scoped_buffer("input", node, &buffer);
             device_buffers.insert(node, (buffer, offset));
             continue;

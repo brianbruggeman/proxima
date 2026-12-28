@@ -1048,6 +1048,31 @@ fn wide_routed_prefill_needs_independent_routes_and_complete_features() {
 mod affine_scale;
 
 #[test]
+fn reduction_reads_the_producer_width_and_separates_pipeline_keys() {
+    let mut op = rowwise_sum_op(4, 2048);
+    let policy = NumericPolicy::default();
+    lower(core::slice::from_mut(&mut op), policy, &executes());
+    let mut knobs = EmitKnobs::default();
+    let plain = elementwise_addressing_cache_token(&op, &knobs);
+    let output = type_token(op.node, op.dtype).unwrap();
+    let mut checked = false;
+    for format in proxima_numeric::NumericFormat::ALL {
+        let Some(dtype) = format.to_dtype() else { continue };
+        let Some(input) = device_scalar_token(dtype) else { continue };
+        if input == output {
+            continue;
+        }
+        knobs.operand_dtypes.insert(op.operands()[0].0, dtype);
+        assert_ne!(plain, elementwise_addressing_cache_token(&op, &knobs));
+        let source = emit_with_knobs(&op, policy, &knobs).unwrap().source;
+        assert!(source.contains(&format!("device const {input}* in0")), "{source}");
+        assert!(source.contains(&format!("device {output}* out")), "{source}");
+        checked = true;
+    }
+    assert!(checked);
+}
+
+#[test]
 fn elementwise_cache_separates_strided_views_at_the_offset_limit() {
     let mut view = elementwise_tanh_op(3);
     let knobs = EmitKnobs::default();
