@@ -24,7 +24,9 @@ Each line carries the llama.cpp source it came from in a comment (`proxima-model
 
 **The serving config.** `ServingSettings` (`proxima-model-interop/src/serving_settings.rs:188`) is llama.cpp's flags as a config, in four groups: how much runs and where (`-c`, `-np`, `-ngl`, `--fit`), how the KV cache is stored (`--cache-type-k`/`-v`), how execution is shaped (`-fa`, `-b`, `-ub`), and how a token is sampled. It derives `Builder`, `Settings` and `Validate`, its env prefix is `PROXIMA_SERVING` (`:185`), and `as_serving_config` lowers it to the `Copy` shape the decode loop reads.
 
-The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:787`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
+The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:791`) is an `Option<&omega::config::RuntimeConfig>`. The engine and driver a model serves on are the same `RuntimeConfig` from page 00.
+
+**Scheduled prefill.** Set `PROXIMA_SERVING_PREFILL_TAIL_ALIGNMENT` to a positive number of positions to let the scheduler shrink the last batch, which also computes logits. The scheduler can add one batch and rounds the reusable batch width down to that alignment. It keeps the configured width when the remainder would grow or stay the same. An alignment of zero (the default), an exact multiple, a single batch or no matching `PROXIMA_SERVING_PREFILL_CHUNK_SCHEDULE` entry preserves the existing grid. Compare uncached time to first token and check output parity before enabling this option. Different prompt lengths can select different widths and reduce prefix reuse.
 
 ## 2. Load, then generate
 
