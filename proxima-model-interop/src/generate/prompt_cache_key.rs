@@ -193,6 +193,7 @@ impl CacheKey {
             // bind-time recode is applied once at load; the decode path
             // never reads this field
             weight_precision: _,
+            expert_keep_bytes: _,
             moe_pre_gather,
             // keeps cut tensors in device buffers: placement, same values
             moe_persistent_cuts: _,

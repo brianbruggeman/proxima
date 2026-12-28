@@ -4728,8 +4728,20 @@ impl BackendRuntime {
             .retain(|key, _| key.0 != resident_plans::SegmentKey::Local(program_key));
     }
 
+    /// Retire plans holding references to evicted weight buffers. Preserve
+    /// the graph, compiled programs, retained KV and device context.
+    pub(super) fn drop_weight_plans(&mut self) {
+        self.drop_segment_plans();
+        self.plans.clear();
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        {
+            self.placed_plans.clear();
+            self.placed_order.clear();
+            self.decode_plans.clear();
+        }
+    }
+
     /// Drops every cached segment plan.
-    #[cfg(any(test, all(feature = "std", feature = "proxima-autograd")))]
     pub(crate) fn drop_segment_plans(&mut self) {
         self.segment_plans.clear();
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -8451,6 +8463,14 @@ pub struct TokenEvent<'piece> {
 /// events under metal's per-dispatch `debug!` volume).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpeculativeDecodeStats {
+    /// Future chunks with no outstanding reads at demand.
+    pub affine_ready: u64,
+    /// Future chunks examined for sparse page reads.
+    pub affine_lookaheads: u64,
+    /// Nonresident file pages submitted to the background pool.
+    pub affine_pages_queued: u64,
+    /// Packed expert bytes submitted for eviction at request completion.
+    pub expert_release_bytes: u64,
     /// Number of times the speculative verify branch ran at all (zero on a
     /// decode that never drafted anything).
     pub verify_steps: u64,
@@ -8531,6 +8551,10 @@ impl SpeculativeDecodeStats {
     /// `SpeculativeDecodeStats` across requests.
     pub(super) fn since(&self, initial: &Self) -> Self {
         Self {
+            expert_release_bytes: self.expert_release_bytes.saturating_sub(initial.expert_release_bytes),
+            affine_pages_queued: self.affine_pages_queued.saturating_sub(initial.affine_pages_queued),
+            affine_lookaheads: self.affine_lookaheads.saturating_sub(initial.affine_lookaheads),
+            affine_ready: self.affine_ready.saturating_sub(initial.affine_ready),
             verify_steps: self.verify_steps.saturating_sub(initial.verify_steps),
             drafted_total: self.drafted_total.saturating_sub(initial.drafted_total),
             accepted_total: self.accepted_total.saturating_sub(initial.accepted_total),

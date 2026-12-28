@@ -3617,6 +3617,8 @@ impl<'file> LoadedModel<'file> {
         let mut step_input_scratch: Vec<StepInput> = Vec::new();
         let mut ple_rows_scratch: Vec<i32> = Vec::new();
         let needs_ple_rows = has_hashed_rows(&self.program);
+        #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+        let mut row_hints = (Vec::<i32>::new(), Vec::<usize>::new());
         // A rewrite can hoist different tables. Keep only the current graph's
         // borrowed descriptors, never the step-local KV or activation views.
         let mut weight_program = None;
@@ -4255,6 +4257,23 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         next_ids
                     };
                     let new_count = ids_for_step.len() + verified_draft.len();
+                    #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+                    let mut hint_rows = |start: usize, width: usize, index: usize| {
+                        let workers = serving_config.prefill.row_workers;
+                        let end = start.saturating_add(width).min(token_history.len());
+                        if workers != 0 && needs_ple_rows && !speculative_step && start < end
+                            && let (Some((_, table)), Some(hashed)) = (&self.affine_rows, &self.ple_rows)
+                            && hashed.rows(&token_history, &[], start..end, &mut row_hints.0).is_ok()
+                        {
+                            let queued = table.prefetch_rows(&row_hints.0, workers, &mut row_hints.1, index);
+                            speculative_stats.affine_pages_queued += queued as u64;
+                            speculative_stats.affine_lookaheads += u64::from(index > 0);
+                        }
+                    };
+                    #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+                    if batch_index == 0 && new_count > 1 {
+                        hint_rows(cached_len, new_count, batch_index);
+                    }
                     if let Some(h) = indexed.filter(|_| !speculative_step) {
                         let scaling = self.effective_rope_scaling(serving_config);
                         let factors = rope_freq_factors(&self.weights);
@@ -4820,6 +4839,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         ms = ticks_to_nanos(elapsed_ticks(push_named_blocks_started)) as f64 / 1e6,
                         "named_blocks_phase"
                     );
+                    #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+                    if batch_index > 0 && serving_config.prefill.row_workers != 0 && needs_ple_rows
+                        && let Some((_, table)) = &self.affine_rows
+                    {
+                        speculative_stats.affine_ready += u64::from(table.reads_idle(batch_index));
+                    }
                     if !step_hoisted.is_empty() {
                         let host = host_runtime.get_or_insert_with(|| {
                             BackendRuntime::new(&ServingConfig {
@@ -4850,6 +4875,19 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             named_blocks
                                 .push((hoisted.leaf.as_str(), QuantizedBlock::Float32(rows)));
                         }
+                    }
+                    #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+                    if batch_index < last_batch_index && serving_config.prefill.row_workers != 0 {
+                        let width = if indexed.is_some() {
+                            tiles.clone().next().map_or(0, |tile| tile.len())
+                        } else if one_evaluation_prefill {
+                            chunk_width
+                        } else if chunked_prefill {
+                            serving_config.ubatch_size as usize
+                        } else {
+                            1
+                        };
+                        hint_rows(cached_len + new_count, width, batch_index + 1);
                     }
                     #[cfg(feature = "instrument")]
                     let greedy_build_started = read_ticks();
@@ -7551,6 +7589,47 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 cached_len,
             },
         };
+        #[cfg(feature = "gpu")]
+        if max_tokens != 0 && self.has_experts && runtime.uses_gpu()
+            && let Some(keep) = serving_config.expert_keep_bytes
+        {
+            // The forward graph and codec stay unchanged. Only completed
+            // requests may retire device references to immutable weights.
+            let owned = self.weights.packed_owned().iter().map(|(name, bytes, _)| {
+                (name.as_str(), bytes.len(), Some(bytes))
+            });
+            let borrowed = self.weights.packed.iter().filter_map(|(name, block)| {
+                Some((name.as_str(), block.packed_bytes()?.len(), None))
+            });
+            // Replay the same borrowed selection after the driver has released
+            // its buffers. Invalidating a file while the plan still pins it
+            // cannot reclaim the pages.
+            let selected = || {
+                let mut remaining = keep;
+                owned.clone().chain(borrowed.clone()).filter(move |(name, len, _)| {
+                    if !crate::bind::is_expert_stack(name) {
+                        return false;
+                    }
+                    if let Some(left) = remaining.checked_sub(*len as u64) {
+                        remaining = left;
+                        return false;
+                    }
+                    true
+                })
+            };
+            if selected().next().is_some() {
+                runtime.drop_weight_plans();
+                omega::backend::release_resident_names(selected().map(|(name, _, _)| name));
+                let mut released = 0u64;
+                for (_, len, payload) in selected() {
+                    released = released.saturating_add(len as u64);
+                    if let Some(bytes) = payload && let Err(error) = bytes.release_pages() {
+                        warn!(release_error = %error, "mapped expert page release failed");
+                    }
+                }
+                speculative_stats.expert_release_bytes += released;
+            }
+        }
         emit_request_speculative_stats(&speculative_stats.since(&initial_speculative_stats));
         Ok((generated_ids, text, stopped_by_eos, final_state))
     }

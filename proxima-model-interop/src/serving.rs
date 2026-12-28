@@ -753,6 +753,8 @@ impl AttentionConfig {
 /// The prefill settings of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PrefillConfig<'model> {
+    /// Maximum parallel readers per mapped sparse row batch. Zero disables hints.
+    pub row_workers: usize,
     /// Empty uses prefix reuse and any configured shifted reuse.
     pub assemble: &'model [AssembleStep],
     /// (Minimum input positions, chunk positions), last wins ties. Zero widths are ignored.
@@ -994,6 +996,9 @@ pub struct ServingConfig<'model> {
     /// path binds only the selected expert sources at the gather boundary;
     /// the full graph remains the explicit monolithic arm.
     pub moe_pre_gather: bool,
+    /// Retain at most this many packed routed weight bytes in the named
+    /// device cache between requests. None leaves residency unchanged.
+    pub expert_keep_bytes: Option<u64>,
     /// Keeps router cut tensors in caller-owned Metal buffers across the
     /// router/gather boundary instead of reading them back to the host.
     pub moe_persistent_cuts: bool,
@@ -1362,6 +1367,7 @@ impl Default for ServingConfig<'static> {
             exact_activations: true,
             weight_precision: &[],
             moe_pre_gather: false,
+            expert_keep_bytes: None,
             moe_persistent_cuts: false,
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
             moe_residency_budget_bytes: 0,
@@ -2036,6 +2042,7 @@ mod tests {
             weight_precision: &[],
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
             moe_pre_gather: false,
+            expert_keep_bytes: None,
             moe_persistent_cuts: false,
             moe_residency_budget_bytes: 0,
             moe_high_precision_threshold: None,
@@ -2233,6 +2240,7 @@ mod tests {
             weight_precision: &[],
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
             moe_pre_gather: false,
+            expert_keep_bytes: None,
             moe_persistent_cuts: false,
             moe_residency_budget_bytes: 0,
             moe_high_precision_threshold: None,
@@ -2375,6 +2383,7 @@ mod tests {
             weight_precision: &[],
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
             moe_pre_gather: false,
+            expert_keep_bytes: None,
             moe_persistent_cuts: false,
             moe_residency_budget_bytes: 0,
             moe_high_precision_threshold: None,
@@ -2489,6 +2498,7 @@ mod tests {
             exact_activations: true,
             weight_precision: &[],
             moe_pre_gather: false,
+            expert_keep_bytes: None,
             moe_persistent_cuts: false,
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
             moe_residency_budget_bytes: 0,
@@ -2594,6 +2604,7 @@ mod tests {
             exact_activations: true,
             weight_precision: &[],
             moe_pre_gather: false,
+            expert_keep_bytes: None,
             moe_persistent_cuts: false,
             gdn_prefill_backend: GdnPrefillBackend::Cpu,
             moe_residency_budget_bytes: 0,

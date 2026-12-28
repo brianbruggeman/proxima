@@ -120,6 +120,14 @@ impl MappedDirectory {
                     .try_into()
                     .map_err(|_| invalid("directory table width overflow"))?,
             ))?;
+            #[cfg(all(feature = "gpu", unix))]
+            let rows = {
+                let mut rows = rows;
+                if config.prefill.row_workers != 0 {
+                    rows.attach_pages(&self.files);
+                }
+                rows
+            };
             Some((binding.leaf.as_str(), rows))
         } else {
             None

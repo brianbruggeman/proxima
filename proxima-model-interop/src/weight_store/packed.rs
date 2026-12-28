@@ -76,6 +76,38 @@ impl PackedBytes {
         }
     }
 
+    /// Release clean pages without changing the lifetime of the backing file.
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn release_pages(&self) -> Result<(), crate::InteropError> {
+        if let Storage::Mapped(mapping) = &self.0 {
+            // Shared mappings can still serve another slot. Only reclaim an
+            // exclusive, validated, file-backed payload at a request boundary.
+            if std::sync::Arc::strong_count(mapping) != 1 {
+                return Ok(());
+            }
+            #[cfg(all(feature = "gpu", target_os = "macos"))]
+            {
+                // Darwin's DONTNEED is advisory. Invalidate clean file pages
+                // while retaining the mapping address for the next binding.
+                // SAFETY: the whole mapping starts at a page boundary, stays
+                // borrowed here, and was opened read-only on an immutable file.
+                let status = unsafe {
+                    libc::msync(
+                        mapping.as_ptr().cast_mut().cast(),
+                        mapping.len(),
+                        libc::MS_SYNC | libc::MS_INVALIDATE,
+                    )
+                };
+                if status != 0 {
+                    return Err(crate::InteropError::SidecarIo(std::io::Error::last_os_error()));
+                }
+            }
+            #[cfg(not(all(feature = "gpu", target_os = "macos")))]
+            crate::memory_reclaim::release_mapping(mapping)?;
+        }
+        Ok(())
+    }
+
     /// Whether this payload borrows pages from the weight store.
     #[must_use]
     pub fn is_mapped(&self) -> bool {
@@ -445,6 +477,7 @@ mod tests {
         assert!(hit().is_none());
         let first = store.publish(key, data.to_vec());
         assert!(first.is_mapped());
+        first.release_pages().unwrap();
         assert_eq!(first.as_slice(), data);
         assert_eq!(hit().as_deref(), Some(data.as_slice()));
         let pending = store.start_read(key, data.len()).unwrap();

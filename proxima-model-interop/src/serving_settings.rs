@@ -412,6 +412,13 @@ pub struct ServingSettings {
     #[setting(resolve_with = "from_json", default_str = "[]")]
     #[builder(default)]
     pub prefill_chunk_schedule: Vec<(usize, usize)>,
+    /// Parallel missing-page readers for mapped affine rows. Zero disables lookahead.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    pub prefill_row_workers: usize,
+    /// Named device cache budget for packed experts between requests.
+    /// Zero releases all eligible stacks. Unset preserves existing residency.
+    pub expert_keep_bytes: Option<u64>,
     /// `ServingConfig::prefill`'s `assemble`: ordered stages that build a request's starting cache; empty keeps prefix reuse, plus shifted-chunk reuse when the prompt cache allows it.
     #[setting(resolve_with = "from_json", default_str = "[]")]
     #[builder(default)]
@@ -658,11 +665,13 @@ impl ServingSettings {
             prefill_one_evaluation: self.prefill_one_evaluation,
             prefill_chunk_positions: self.prefill_chunk_positions,
             prefill: PrefillConfig {
+                row_workers: self.prefill_row_workers,
                 assemble: &self.prefill_assemble,
                 chunk_schedule: &self.prefill_chunk_schedule,
             },
             cached_attention_fusion: self.cached_attention_fusion,
             gated_delta_net_fusion: self.gated_delta_net_fusion,
+            expert_keep_bytes: self.expert_keep_bytes,
             moe_residency_budget_bytes: self.moe_residency_budget_bytes,
             moe_high_precision_threshold: self.moe_expert_precision.threshold(),
             moe_topk_fusion: self.moe_topk_fusion,
@@ -922,6 +931,7 @@ mod tests {
             prefill_one_evaluation: true,
             prefill_chunk_positions: 256,
             prefill: PrefillConfig {
+                row_workers: 0,
                 assemble: &assemble,
                 chunk_schedule: &[],
             },
@@ -941,6 +951,16 @@ mod tests {
             lowered.prefill.assemble,
             [AssembleStep::Prefix, AssembleStep::Shift]
         );
+    }
+
+    #[test]
+    fn sparse_io_and_expert_staging_are_independent() {
+        let settings = conflaguration::from_toml_str::<ServingSettings>(
+            "prefill_row_workers = 4\nexpert_keep_bytes = 0",
+        ).unwrap();
+        let config = settings.as_serving_config(&[]);
+        assert_eq!(config.prefill.row_workers, 4);
+        assert_eq!(config.expert_keep_bytes, Some(0));
     }
 
     #[test]

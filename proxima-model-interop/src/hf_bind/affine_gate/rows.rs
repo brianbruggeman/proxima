@@ -2,6 +2,9 @@
 //! retained alongside the borrowed planes. No payload is joined at load.
 use super::*;
 
+#[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+mod pages;
+
 const PART: &[u8] = b".shards.";
 
 struct Part<'f> {
@@ -13,6 +16,8 @@ struct Part<'f> {
 /// A validated directory table. The packed result uses the same numeric
 /// layout as a whole-matrix bind, in the order requested by the caller.
 pub struct AffineRows<'f> {
+    #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+    pages: pages::Pages<'f>,
     parts: Vec<Part<'f>>,
     rows: usize,
     row_bytes: usize,
@@ -80,7 +85,11 @@ impl<'f> AffineRows<'f> {
         }
         let row_bytes = per_row.checked_mul(usize::from(layout.block_bytes))
             .ok_or_else(|| invalid("packed row length overflow"))?;
-        Ok(Self { parts, rows: total, row_bytes, layout })
+        Ok(Self {
+            parts, rows: total, row_bytes, layout,
+            #[cfg(all(feature = "gpu", feature = "proxima-storage", unix))]
+            pages: Default::default(),
+        })
     }
 
     /// Packed bytes needed for one selected row.

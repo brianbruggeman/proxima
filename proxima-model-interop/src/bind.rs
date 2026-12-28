@@ -626,6 +626,11 @@ pub(crate) fn checkpoint_has_qk_norm(parsed: &ParsedGguf) -> bool {
     })
 }
 
+#[cfg(feature = "gpu")]
+pub(crate) fn is_expert_stack(name: &str) -> bool {
+    name.contains("_exps.")
+}
+
 /// A checkpoint's on-disk tensor bytes, summed by class -- dense (per-layer
 /// attention/FFN weights every architecture has), experts (mixture-of-
 /// experts `blk.{layer}.{proj}_exps.weight` stacks, llama.cpp's own
@@ -656,7 +661,7 @@ pub(crate) fn tensor_bytes_by_class(parsed: &ParsedGguf) -> (u64, u64, u64) {
     let mut table_bytes = 0u64;
     for tensor in &parsed.tensors {
         let bytes = tensor.nbytes().unwrap_or(0);
-        if tensor.name.contains("_exps.") {
+        if is_expert_stack(&tensor.name) {
             expert_bytes += bytes;
         } else if tensor.name == "token_embd.weight" || tensor.name == "output.weight" {
             table_bytes += bytes;
