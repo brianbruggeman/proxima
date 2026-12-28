@@ -9691,3 +9691,30 @@ fn reverse_edges_match_streamed_reads_including_repeats_and_empty_rows() {
         }
     }
 }
+
+#[test]
+fn first_readers_follow_binding_order_across_rebuilds() {
+    let source = NodeId(0);
+    let reader = |node| {
+        BoundOp::new(
+            node,
+            proxima_numeric::NumericFormat::host_element()
+                .to_dtype()
+                .expect("host word"),
+            alloc::vec![1],
+            BoundOpKind::Elementwise {
+                body: ComposedBody::leaf(ScalarOp::Identity),
+                operands: alloc::vec![(source, Layout { base: 0, strides: SmallVec::new() }, None, None)],
+            },
+        )
+    };
+    let mut resolved = [reader(NodeId(2)), reader(NodeId(1))];
+    for _ in 0..2 {
+        let index = FirstReaders::new(&resolved, 3);
+        let first = &resolved[0].operands()[0];
+        assert!(core::ptr::eq(index.get(source).unwrap(), first));
+        assert!(index.get(NodeId(1)).is_none());
+        assert!(index.get(NodeId(3)).is_none());
+        resolved.reverse();
+    }
+}

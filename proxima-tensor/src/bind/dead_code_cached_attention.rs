@@ -1119,7 +1119,7 @@ pub(super) fn cached_attention_candidates(
     let (numeric_policy, executes) = target;
     let mut candidates = Vec::new();
     let consumers = core::cell::OnceCell::new();
-    let first_readers = core::cell::OnceCell::new();
+    let first_readers = FirstReaders::new(resolved, program.len());
     // resolved once: every caller supplies this leaf unconditionally
     // (`find_named_input`'s own doc), and both the padding-select walk below
     // and the ninth-operand push near the end of this loop need the SAME
@@ -1613,11 +1613,7 @@ pub(super) fn cached_attention_candidates(
             }
             let entry = match key_slot_terms.get(slot).copied().flatten() {
                 Some(term) => term_operand(resolved, program, term, *source),
-                None => first_readers
-                    .get_or_init(|| first_reader_operands(resolved, program.len()))
-                    .get(source.0 as usize)
-                    .copied()
-                    .flatten(),
+                None => first_readers.get(*source),
             };
             let Some((_, layout, lookup, _)) = entry else {
                 #[cfg(feature = "instrument")]
@@ -2422,7 +2418,7 @@ pub(super) fn cached_attention_single_range_candidates(
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
     let mut candidates = Vec::new();
     let consumers = core::cell::OnceCell::new();
-    let first_readers = core::cell::OnceCell::new();
+    let first_readers = FirstReaders::new(resolved, program.len());
     for output_position in (0..program.len()).rev() {
         let output = NodeId(output_position as u32);
         let Some(tail) = softmax_tail(program, output) else {
@@ -2501,11 +2497,7 @@ pub(super) fn cached_attention_single_range_candidates(
             }
             let entry = match key_slot_terms.get(slot).copied().flatten() {
                 Some(term) => term_operand(resolved, program, term, source),
-                None => first_readers
-                    .get_or_init(|| first_reader_operands(resolved, program.len()))
-                    .get(source.0 as usize)
-                    .copied()
-                    .flatten(),
+                None => first_readers.get(source),
             };
             let Some((_, layout, lookup, _)) = entry else {
                 operands.clear();
@@ -2757,7 +2749,7 @@ pub(super) fn cached_attention_non_causal_candidates(
         return candidates;
     }
     let consumers = core::cell::OnceCell::new();
-    let first_readers = core::cell::OnceCell::new();
+    let first_readers = FirstReaders::new(resolved, program.len());
     for output_position in (0..program.len()).rev() {
         let output = NodeId(output_position as u32);
         let Some(attended) = unary_elementwise(program, output, ScalarOp::Identity) else {
@@ -2822,11 +2814,7 @@ pub(super) fn cached_attention_non_causal_candidates(
                 }
             } else {
                 let entry = match slot {
-                    0 | 1 => first_readers
-                        .get_or_init(|| first_reader_operands(resolved, program.len()))
-                        .get(source.0 as usize)
-                        .copied()
-                        .flatten(),
+                    0 | 1 => first_readers.get(source),
                     2..=5 => term_operand(resolved, program, tail.scores, source),
                     _ => term_operand(resolved, program, attended, source),
                 };
@@ -2902,20 +2890,41 @@ pub(super) fn cached_attention_non_causal_candidates(
     candidates
 }
 
-/// For every node some resolved op reads, the first operand entry (in
-/// `resolved` order) that reads it -- what a linear `find` over every op's
-/// operands would return, built once. Each fusion candidate looks up eight
-/// to eleven sources this way, and the scan it replaces walked every operand
-/// of every resolved op per source per candidate.
-#[cfg(feature = "cached-attention-streaming")]
-fn first_reader_operands(resolved: &[BoundOp], nodes: usize) -> Vec<Option<&BoundOperand>> {
-    let mut first = alloc::vec![None; nodes];
-    for operand in resolved.iter().flat_map(|bound| bound.operands().iter()) {
-        if let Some(slot) = first.get_mut(operand.0.0 as usize) {
-            slot.get_or_insert(operand);
+/// First operand in binding order for each source. A planning rebuild can
+/// change the layouts, so keep the index tied to one resolved slice.
+pub(super) struct FirstReaders<'a> {
+    resolved: &'a [BoundOp],
+    nodes: usize,
+    entries: core::cell::OnceCell<Vec<Option<&'a BoundOperand>>>,
+}
+
+impl<'a> FirstReaders<'a> {
+    pub(super) fn new(resolved: &'a [BoundOp], nodes: usize) -> Self {
+        Self {
+            resolved,
+            nodes,
+            entries: core::cell::OnceCell::new(),
         }
     }
-    first
+
+    pub(super) fn get(&self, source: NodeId) -> Option<&'a BoundOperand> {
+        // Most programs lack at least one candidate family. Only pay
+        // for an index when a match actually needs a reader layout.
+        let entries = self.entries.get_or_init(|| {
+            let mut first = alloc::vec![None; self.nodes];
+            for operand in self
+                .resolved
+                .iter()
+                .flat_map(|bound| bound.operands().iter())
+            {
+                if let Some(slot) = first.get_mut(operand.0.0 as usize) {
+                    slot.get_or_insert(operand);
+                }
+            }
+            first
+        });
+        entries.get(source.0 as usize).copied().flatten()
+    }
 }
 
 #[cfg(feature = "cached-attention-streaming")]

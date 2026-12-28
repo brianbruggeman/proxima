@@ -662,6 +662,7 @@ pub(super) fn gated_delta_net_candidates(
     effective_outputs: &[NodeId],
     policy: NumericPolicy,
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
+    let first_readers = FirstReaders::new(resolved, program.len());
     let mut candidates = Vec::new();
     for output_position in (0..program.len()).rev() {
         let output = NodeId(output_position as u32);
@@ -724,11 +725,7 @@ pub(super) fn gated_delta_net_candidates(
                 operands.push((source, natural_layout(shapes.of(source)), None, None));
                 continue;
             }
-            let Some((_, layout, lookup, _)) = resolved
-                .iter()
-                .flat_map(|bound| bound.operands().iter())
-                .find(|(node, _, _, _)| *node == source)
-            else {
+            let Some((_, layout, lookup, _)) = first_readers.get(source) else {
                 operands.clear();
                 break;
             };
@@ -1348,6 +1345,7 @@ pub(super) fn moe_topk_candidates(
     effective_outputs: &[NodeId],
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
     let consumers = core::cell::OnceCell::new();
+    let first_readers = FirstReaders::new(resolved, program.len());
     let mut candidates = Vec::new();
     for output_position in (0..program.len()).rev() {
         let route0 = NodeId(output_position as u32);
@@ -1386,11 +1384,7 @@ pub(super) fn moe_topk_candidates(
         let sources = core::iter::once(found.scores).chain(found.weight_scores);
         let mut operands = Vec::with_capacity(2);
         for source in sources {
-            let Some((_, layout, lookup, _)) = resolved
-                .iter()
-                .flat_map(|bound| bound.operands().iter())
-                .find(|(node, _, _, _)| *node == source)
-            else {
+            let Some((_, layout, lookup, _)) = first_readers.get(source) else {
                 break;
             };
             if lookup.is_some() || layout.strides.iter().any(|stride| *stride < 0) {
