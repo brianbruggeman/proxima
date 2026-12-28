@@ -223,10 +223,8 @@ pub struct EmitKnobs {
     /// `bfloat16` or `float32` sets it.
     #[cfg_attr(feature = "std", setting(default, resolve_with = "parse_stage_layout"))]
     pub grouped_gemm_activation_source: Option<FloatLayout>,
-    /// Expert-grouped GEMM stage: threadgroup activation tile element; `None` follows
-    /// `tiled_gemm_staging`, then llama's `float16`.
-    /// `None` keeps the built-in default of `GroupedGemmFormats`; a name such as `float16`,
-    /// `bfloat16` or `float32` sets it.
+    /// Expert-grouped GEMM activation tile. An unspecified tile follows an explicit
+    /// matrix B operand, then shared staging, then the activation source.
     #[cfg_attr(feature = "std", setting(default, resolve_with = "parse_stage_layout"))]
     pub grouped_gemm_activation_tile: Option<FloatLayout>,
     /// Expert-grouped GEMM stage: `simdgroup` matrix A (weight) operand element.
@@ -303,20 +301,22 @@ impl Default for EmitKnobs {
 }
 
 impl EmitKnobs {
-    /// The expert-grouped GEMM's nine stage formats this record selects for a weight that stages
-    /// at `weight_stage` (the lowered `BoundOp::contraction_weight_stage`). The one place a stage
-    /// default lives is `GroupedGemmFormats`; `tiled_gemm_staging` seeds the activation tile and
-    /// its MMA B operand, and a `grouped_gemm_*` field overrides its own stage.
+    // Matrix B loads directly from the activation tile. An explicit tile still
+    // takes precedence so conflicting explicit settings fail the join check.
+    fn grouped_activation_staging(&self) -> Option<FloatLayout> {
+        self.grouped_gemm_activation_tile
+            .or(self.grouped_gemm_mma_b)
+            .or(self.tiled_gemm_staging)
+    }
+
+    /// Resolve expert-grouped GEMM formats using the lowered weight stage.
     #[must_use]
     pub fn grouped_gemm_formats(&self, weight_stage: FloatLayout) -> GroupedGemmFormats {
         let base = GroupedGemmFormats::staged_at(weight_stage);
         let activation_source = self
             .grouped_gemm_activation_source
             .unwrap_or(base.activation_source);
-        let activation_tile = self
-            .grouped_gemm_activation_tile
-            .or(self.tiled_gemm_staging)
-            .unwrap_or(activation_source);
+        let activation_tile = self.grouped_activation_staging().unwrap_or(activation_source);
         GroupedGemmFormats {
             dequant_out: self.grouped_gemm_dequant_out.unwrap_or(base.dequant_out),
             weight_tile: self.grouped_gemm_weight_tile.unwrap_or(base.weight_tile),
@@ -348,10 +348,7 @@ impl EmitKnobs {
         weight_stage: FloatLayout,
     ) -> GroupedGemmFormats {
         let formats = self.grouped_gemm_formats(weight_stage);
-        let tile = input.stage(
-            self.grouped_gemm_activation_tile
-                .or(self.tiled_gemm_staging),
-        );
+        let tile = input.stage(self.grouped_activation_staging());
         let mma_b = self
             .grouped_gemm_mma_b
             .map_or(tile, |layout| input.stage(Some(layout)));
@@ -961,6 +958,28 @@ mod tests {
     use super::{EmitKnobs, ReductionLiteral, every_knob_moved_by_the_builder};
     use crate::config::RuntimeConfig;
     use crate::lowering::packed_rows_for;
+
+    #[test]
+    fn grouped_operand_only_overrides_implicit_activation_staging() {
+        use proxima_numeric::float_layout::HARDWARE;
+
+        let stages = || HARDWARE.into_iter().filter(|layout| {
+            layout_render::hardware_stage_type(layout).is_some()
+        });
+        assert!(stages().count() > 1);
+        for (dense, routed) in stages().flat_map(|a| {
+            stages().filter(move |b| *b != a).map(move |b| (Some(a), Some(b)))
+        }) {
+            let mut knobs = EmitKnobs::default().with_tiled_gemm_staging(dense);
+            assert_eq!(knobs.grouped_activation_staging(), dense);
+            knobs.grouped_gemm_mma_b = routed;
+            assert_eq!(knobs.grouped_activation_staging(), routed);
+            assert_eq!(knobs.tiled_gemm_staging, dense);
+            assert!(knobs.grouped_gemm_stage_faults().is_empty());
+            knobs.grouped_gemm_activation_tile = dense;
+            assert!(!knobs.grouped_gemm_stage_faults().is_empty());
+        }
+    }
 
     const ENV_NAMES: [&str; 34] = [
         "PROXIMA_PACKED_ROWS",
