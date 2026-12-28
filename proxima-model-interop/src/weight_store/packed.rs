@@ -15,7 +15,11 @@ pub struct PackedBytes(Storage);
 
 enum Storage {
     Owned { storage: Vec<u8>, start: usize },
-    Mapped(std::sync::Arc<memmap2::Mmap>),
+    Mapped {
+        mapping: std::sync::Arc<memmap2::Mmap>,
+        #[cfg(all(unix, any(feature = "gpu", test)))]
+        released: core::sync::atomic::AtomicBool,
+    },
 }
 
 // Concurrent bindings of the same immutable inode must expose the same
@@ -72,14 +76,14 @@ impl PackedBytes {
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
             Storage::Owned { storage, start } => &storage[*start..],
-            Storage::Mapped(bytes) => &bytes[..bytes.len() - TRAILER],
+            Storage::Mapped { mapping, .. } => &mapping[..mapping.len() - TRAILER],
         }
     }
 
     /// Release clean pages without changing the lifetime of the backing file.
     #[cfg(any(feature = "gpu", test))]
     pub(crate) fn release_pages(&self) -> Result<(), crate::InteropError> {
-        if let Storage::Mapped(mapping) = &self.0 {
+        if let Storage::Mapped { mapping, #[cfg(unix)] released } = &self.0 {
             // Shared mappings can still serve another slot. Only reclaim an
             // exclusive, validated, file-backed payload at a request boundary.
             if std::sync::Arc::strong_count(mapping) != 1 {
@@ -104,14 +108,40 @@ impl PackedBytes {
             }
             #[cfg(not(all(feature = "gpu", target_os = "macos")))]
             crate::memory_reclaim::release_mapping(mapping)?;
+            #[cfg(unix)]
+            released.store(true, core::sync::atomic::Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Consume one successful eviction. A queued hint must not prolong a
+    /// mapping's lifetime or reopen a replaced file by name.
+    #[cfg(all(unix, any(feature = "gpu", test)))]
+    fn released_mapping(&self) -> Option<std::sync::Weak<memmap2::Mmap>> {
+        let Storage::Mapped { mapping, released } = &self.0 else { return None };
+        released.swap(false, core::sync::atomic::Ordering::AcqRel)
+            .then(|| std::sync::Arc::downgrade(mapping))
+    }
+
+    /// Let the existing loader pool overlap immutable page reads with the
+    /// next plan build. Failed advice always falls back to demand paging.
+    #[cfg(all(unix, feature = "gpu"))]
+    pub(crate) fn prefetch_released(&self) -> usize {
+        let Some(weak) = self.released_mapping() else { return 0 };
+        let Ok(pool) = crate::loader::prefault_pool() else { return 0 };
+        drop(pool.spawn(move || {
+            if let Some(mapping) = weak.upgrade() {
+                let _ = mapping.advise(memmap2::Advice::WillNeed);
+            }
+            Ok::<(), proxima_core::ProximaError>(())
+        }));
+        self.as_slice().len()
     }
 
     /// Whether this payload borrows pages from the weight store.
     #[must_use]
     pub fn is_mapped(&self) -> bool {
-        matches!(self.0, Storage::Mapped(_))
+        matches!(self.0, Storage::Mapped { .. })
     }
 }
 
@@ -302,7 +332,11 @@ impl<'a> PackedStore<'a> {
         let mapping = share_mapping(&file, key, mapping);
         #[cfg(not(unix))]
         let mapping = std::sync::Arc::new(mapping);
-        Some(PackedBytes(Storage::Mapped(mapping)))
+        Some(PackedBytes(Storage::Mapped {
+            mapping,
+            #[cfg(all(unix, any(feature = "gpu", test)))]
+            released: core::sync::atomic::AtomicBool::new(false),
+        }))
     }
 
     pub(crate) fn publish(&self, key: u128, mut bytes: Vec<u8>) -> PackedBytes {
@@ -477,7 +511,21 @@ mod tests {
         assert!(hit().is_none());
         let first = store.publish(key, data.to_vec());
         assert!(first.is_mapped());
+        #[cfg(unix)]
+        {
+            assert!(first.released_mapping().is_none());
+            let shared = hit().unwrap();
+            first.release_pages().unwrap();
+            assert!(first.released_mapping().is_none());
+            drop(shared);
+        }
         first.release_pages().unwrap();
+        #[cfg(unix)]
+        {
+            let hint = first.released_mapping().unwrap();
+            assert_eq!(hint.upgrade().unwrap().as_ptr(), first.as_slice().as_ptr());
+            assert!(first.released_mapping().is_none());
+        }
         assert_eq!(first.as_slice(), data);
         assert_eq!(hit().as_deref(), Some(data.as_slice()));
         let pending = store.start_read(key, data.len()).unwrap();

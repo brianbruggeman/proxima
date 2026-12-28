@@ -755,6 +755,8 @@ impl AttentionConfig {
 pub struct PrefillConfig<'model> {
     /// Maximum parallel readers per mapped sparse row batch. Zero disables hints.
     pub row_workers: usize,
+    /// Minimum uncached positions for released expert read-ahead. Zero disables it.
+    pub expert_read_ahead_min: usize,
     /// Empty uses prefix reuse and any configured shifted reuse.
     pub assemble: &'model [AssembleStep],
     /// Alignment for splitting a large final logits batch. Zero keeps the fixed grid.
@@ -763,9 +765,7 @@ pub struct PrefillConfig<'model> {
     pub chunk_schedule: &'model [(usize, usize)],
 }
 
-/// One field per llama-server flag the repo owner's invocation sets,
-/// plus `model_path`. See the module doc for why each field's shape is
-/// what it is and why none of this crate's dependencies grew to carry it.
+/// Mirrors the llama-server invocation and model path. See the module docs for field semantics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServingConfig<'model> {
     /// GGUF checkpoint path. Not one of llama-server's flags in the task's

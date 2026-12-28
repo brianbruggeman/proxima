@@ -28,6 +28,8 @@ The GPU hook is in that lowering: `ServingConfig::omega_runtime` (`serving.rs:79
 
 **Scheduled prefill.** Set `PROXIMA_SERVING_PREFILL_TAIL_ALIGNMENT` to a positive number of positions to let the scheduler shrink the last batch, which also computes logits. The scheduler can add one batch and rounds the reusable batch width down to that alignment. It keeps the configured width when the remainder would grow or stay the same. An alignment of zero (the default), an exact multiple, a single batch or no matching `PROXIMA_SERVING_PREFILL_CHUNK_SCHEDULE` entry preserves the existing grid. Compare uncached time to first token and check output parity before enabling this option. Different prompt lengths can select different widths and reduce prefix reuse.
 
+**Expert read-ahead.** On Unix, set `PROXIMA_SERVING_PREFILL_EXPERT_READ_AHEAD_MIN` to the minimum uncached prompt length that warrants fetching previously released expert mappings. The loader pool requests those pages while the GPU plan is prepared. The default of zero leaves them demand-paged. This setting preserves the idle weight budget but can raise active memory pressure. Compare warm uncached latency and peak memory on the target host.
+
 ## 2. Load, then generate
 
 The four generation entry points are all in `proxima-model-interop/src/generate/decode.rs`:

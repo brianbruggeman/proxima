@@ -421,6 +421,11 @@ pub struct ServingSettings {
     #[setting(default = 0)]
     #[builder(default = 0)]
     pub prefill_row_workers: usize,
+    /// Minimum uncached prompt positions to read released expert mappings
+    /// in parallel with the next plan build. Zero disables read-ahead.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    pub prefill_expert_read_ahead_min: usize,
     /// Named device cache budget for packed experts between requests.
     /// Zero releases all eligible stacks. Unset preserves existing residency.
     pub expert_keep_bytes: Option<u64>,
@@ -671,6 +676,7 @@ impl ServingSettings {
             prefill_chunk_positions: self.prefill_chunk_positions,
             prefill: PrefillConfig {
                 row_workers: self.prefill_row_workers,
+                expert_read_ahead_min: self.prefill_expert_read_ahead_min,
                 assemble: &self.prefill_assemble,
                 tail_alignment: self.prefill_tail_alignment,
                 chunk_schedule: &self.prefill_chunk_schedule,
@@ -938,6 +944,7 @@ mod tests {
             prefill_chunk_positions: 256,
             prefill: PrefillConfig {
                 row_workers: 0,
+                expert_read_ahead_min: 0,
                 assemble: &assemble,
                 tail_alignment: 0,
                 chunk_schedule: &[],
@@ -963,10 +970,11 @@ mod tests {
     #[test]
     fn sparse_io_and_expert_staging_are_independent() {
         let settings = conflaguration::from_toml_str::<ServingSettings>(
-            "prefill_row_workers = 4\nexpert_keep_bytes = 0",
+            "prefill_row_workers = 4\nprefill_expert_read_ahead_min = 128\nexpert_keep_bytes = 0",
         ).unwrap();
         let config = settings.as_serving_config(&[]);
         assert_eq!(config.prefill.row_workers, 4);
+        assert_eq!(config.prefill.expert_read_ahead_min, 128);
         assert_eq!(config.expert_keep_bytes, Some(0));
     }
 

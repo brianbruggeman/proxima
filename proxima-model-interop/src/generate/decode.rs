@@ -3237,6 +3237,18 @@ impl<'file> LoadedModel<'file> {
         // Validate the complete prompt before allocating caches or dispatching
         // the first chunk. Generated rows are still checked as they arrive.
         apply_serving_config(serving_config, seed_cached_len + ids.len())?;
+        // Use the unresolved suffix only. Fresh mappings and shared slots
+        // have no release marker, and short decode turns stay demand-paged.
+        #[cfg(all(unix, feature = "gpu"))]
+        if self.has_experts && runtime.uses_gpu() && max_tokens != 0
+            && serving_config.prefill.expert_read_ahead_min != 0
+            && ids.len() >= serving_config.prefill.expert_read_ahead_min
+        {
+            let queued: usize = self.weights.packed_owned().iter()
+                .map(|(_, bytes, _)| bytes.prefetch_released())
+                .sum();
+            speculative_stats.expert_prefetch_bytes += queued as u64;
+        }
         // Reuse the owned prefix buffer for history and eventual handoff.
         let mut seed = seed;
         // The repetition-penalty filter's own window: prompt tokens included,
