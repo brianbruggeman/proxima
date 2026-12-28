@@ -30,12 +30,12 @@ pub fn dependency_csr(
                 add(*source, &mut targets);
             }
         });
-        let mask = chains.get(index).copied().unwrap_or(0);
-        for (bit, last) in last_in_chain.iter_mut().enumerate() {
-            if mask & (1 << bit) != 0 {
-                add(*last, &mut targets);
-                *last = index as u32;
-            }
+        let mut mask = chains.get(index).copied().unwrap_or(0);
+        while mask != 0 {
+            let last = &mut last_in_chain[mask.trailing_zeros() as usize];
+            add(*last, &mut targets);
+            *last = index as u32;
+            mask &= mask - 1;
         }
         if let Some(slot) = producer.get_mut(bound.node.0 as usize) {
             *slot = index as u32;
@@ -153,6 +153,48 @@ pub fn wavefront_schedule(
         return None;
     }
     Some((reordered, level_starts))
+}
+
+// Every swap places one operation at its final destination. Carry the
+// destination with the displaced operation to finish cycles of any length.
+fn permute<T>(items: &mut [T], destinations: &mut [u32]) {
+    for i in 0..items.len() {
+        while destinations[i] as usize != i {
+            let next = destinations[i] as usize;
+            items.swap(i, next);
+            destinations.swap(i, next);
+        }
+    }
+}
+
+impl BoundOp {
+    /// Schedule an owned plan without cloning its operations or nested layouts.
+    /// A declined schedule leaves the input in its original order.
+    #[must_use]
+    pub fn schedule_wavefront_in_place(
+        resolved: &mut [Self],
+        chains: &[u32],
+        node_count: usize,
+        admits: impl FnOnce(&[Self], &[u32]) -> bool,
+    ) -> Option<Vec<u32>> {
+        let mut levels = {
+            let (offsets, targets) = dependency_csr(resolved, node_count, chains);
+            wavefront_levels(&offsets, &targets)
+        };
+        let (mut order, starts) = wavefront_order(&levels);
+        // Reuse the level buffer for the inverse permutation. The original
+        // order maps each scheduled position back to its former position.
+        for (to, &from) in order.iter().enumerate() {
+            levels[from as usize] = to as u32;
+        }
+        permute(resolved, &mut levels);
+        if admits(resolved, &starts) {
+            Some(starts)
+        } else {
+            permute(resolved, &mut order);
+            None
+        }
+    }
 }
 
 #[cfg(test)]

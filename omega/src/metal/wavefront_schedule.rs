@@ -476,6 +476,28 @@ mod real_fixture_tests {
     }
 
     #[test]
+    fn in_place_wavefront_restores_declined_cycles_and_matches_the_borrowed_plan() {
+        let original = vec![attention(20), attention(21), attention(22), attention(23)];
+        let chains = [u32::MAX, 1 << 31, 0, 0];
+        let mut plan = original.clone();
+        let base = plan.as_ptr();
+        let expected = proxima_tensor::bind::wavefront_schedule(&original, &chains, 32, |_, _| true)
+            .expect("unbounded schedule");
+        assert_eq!(expected.1, [0, 3]);
+        assert_eq!(expected.0[3].node, NodeId(21));
+        for admit in [false, true] {
+            let starts = BoundOp::schedule_wavefront_in_place(&mut plan, &chains, 32, |ops, levels| {
+                assert_eq!(ops, expected.0);
+                assert_eq!(levels, expected.1);
+                admit
+            });
+            assert_eq!(starts.as_ref(), admit.then_some(&expected.1));
+            assert_eq!(plan.as_ptr(), base);
+            assert_eq!(&plan, if admit { &expected.0 } else { &original });
+        }
+    }
+
+    #[test]
     fn arena_gate_declines_over_cap_and_accepts_under_it() {
         let resolved = vec![attention(20), attention(21)];
         let chains = [0, 0];
