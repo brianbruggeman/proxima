@@ -1,10 +1,6 @@
-//! `PROXIMA_COORD_INDEX32=1` narrows the generic cooperative-reduce
-//! coordinate-decomposition loop's divisors to `uint`; every other
-//! expression (strides, bases, pointers, reduction/epilogue arithmetic, the
-//! `Uniforms` ABI, dispatch geometry) is untouched. This gate proves the
-//! narrowing changes no arithmetic: for every shape below,
-//! `PROXIMA_COORD_INDEX32=1` must produce bit-exact output against the
-//! unset-env default on the same operand bytes.
+//! Compare explicitly wide and narrow addressing on identical input bytes.
+//! The default enables narrowing, so an unset variable would exercise the
+//! same mode twice. Both variants must preserve every output bit.
 
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -121,9 +117,9 @@ fn run_bits(
 }
 
 /// One `(dims, reduce_axis)` case: `PROXIMA_COORD_INDEX32=1` must reproduce
-/// the unset-env default bit-for-bit.
+/// the explicit wide baseline bit-for-bit.
 fn assert_coord_index32_bit_exact(dims: &[u32], reduce_axis: usize, seed: u64) {
-    let baseline = run_bits(dims, reduce_axis, seed, None);
+    let baseline = run_bits(dims, reduce_axis, seed, Some("0"));
     let shared = run_bits(dims, reduce_axis, seed, Some("1"));
     assert_eq!(
         baseline.len(),
@@ -134,7 +130,7 @@ fn assert_coord_index32_bit_exact(dims: &[u32], reduce_axis: usize, seed: u64) {
     assert_eq!(
         baseline, shared,
         "dims={dims:?} reduce_axis={reduce_axis}: PROXIMA_COORD_INDEX32=1 produced different bits \
-         than the unset-env default -- the coordinate-decomposition narrowing must not reorder or \
+         than the explicit wide baseline -- the coordinate-decomposition narrowing must not reorder or \
          alter any output's value"
     );
 }
@@ -170,4 +166,11 @@ fn plain_generic_reduce_bit_exact() {
 #[test]
 fn boundary_output_total_not_multiple_of_width_bit_exact() {
     assert_coord_index32_bit_exact(&[37, 4096, 11], 1, 4033);
+}
+
+#[test]
+fn small_serial_folds_keep_strided_offsets_bit_exact() {
+    for axis in 0..3 {
+        assert_coord_index32_bit_exact(&[3, 5, 7], axis, 4051);
+    }
 }

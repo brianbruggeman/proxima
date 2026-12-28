@@ -2430,6 +2430,28 @@ pub(crate) fn flat_store_axis(op: &BoundOp) -> Option<u16> {
     op.flat_reduce_axis()
 }
 
+/// A surface can be small and still address a large strided view. Include
+/// the gathered row and the lookup itself. The epilogue keeps its own wide
+/// addressing, and negative views stay on signed arithmetic.
+pub(crate) fn serial_offsets_fit(op: &BoundOp) -> bool {
+    use proxima_tensor::{Layout, gathered_reach, index32_reach_fits};
+
+    let BoundOpKind::Reduce { out_layout, .. } = &op.kind else {
+        return false;
+    };
+    let forward = |layout: &Layout| {
+        layout.base >= 0 && layout.strides.iter().all(|&stride| stride >= 0)
+    };
+    forward(out_layout)
+        && out_layout.reach(&op.extents).is_some_and(index32_reach_fits)
+        && op.operands().iter().all(|(_, layout, lookup, _)| {
+            forward(layout)
+                && lookup.as_ref().is_none_or(|read| read.element_stride >= 0)
+                && gathered_reach(layout, lookup.as_ref(), &op.extents)
+                    .is_some_and(index32_reach_fits)
+        })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};

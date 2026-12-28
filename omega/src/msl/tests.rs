@@ -1065,3 +1065,24 @@ fn elementwise_cache_separates_strided_views_at_the_offset_limit() {
     assert_eq!(at(0), at(last));
     assert_ne!(at(last), at(last + 1));
 }
+
+#[test]
+fn serial_offsets_cover_gathered_rows_without_narrowing_fault_checks() {
+    let mut op = gathered_matmul_op(3, 8, 4, 5);
+    let source = |op: &BoundOp, enabled| {
+        let knobs = EmitKnobs::default().with_coord_index32(enabled);
+        emit_with_knobs(op, NumericPolicy::default(), &knobs).unwrap().source
+    };
+    let narrow = source(&op, true);
+    assert!(narrow.contains("uint off0 ="), "{narrow}");
+    assert!(narrow.contains("long fetched0 ="), "{narrow}");
+    assert!(narrow.contains("atomic_fetch_max_explicit"), "{narrow}");
+    assert!(source(&op, false).contains("long off0 ="));
+    let BoundOpKind::Reduce { operands, .. } = &mut op.kind else {
+        unreachable!()
+    };
+    let lookup = operands[0].2.as_mut().unwrap();
+    lookup.element_stride = i64::from(u32::MAX);
+    assert!(!crate::lowering::serial_offsets_fit(&op));
+    assert!(source(&op, true).contains("long off0 ="));
+}

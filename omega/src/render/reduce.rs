@@ -64,6 +64,19 @@ pub fn lane_identity<D: Dialect>(
         .ok_or(Refusal::NoSpelling("lane identity"))
 }
 
+/// Use the selected address width for both factors. Narrowing just the
+/// destination would leave the stride product in the uniform ABI width.
+fn address_term<D: Dialect>(dialect: &D, narrow: bool, value: String) -> Result<String, Refusal> {
+    if narrow {
+        let ty = dialect
+            .unsigned(size_of::<u32>() as u8)
+            .ok_or(Refusal::NoSpelling("offset"))?;
+        Ok(dialect.cast(&ty, &value))
+    } else {
+        Ok(value)
+    }
+}
+
 /// The reduction of `resolved` walked in index order by one thread, appended to `source` at
 /// `indent`: `accumulator` starts at the op's own [`ReduceInit`] and each element folds in after
 /// the previous one. `full_coord` must already hold the output coordinates. `narrow` decodes the
@@ -88,7 +101,15 @@ pub fn ordered_fold<D: Dialect>(
         return Err(Refusal::NotAReduce);
     };
     if resolved.reduce_static_extents.is_some() {
-        return static_fold(dialect, source, resolved, quantized, element_type, indent);
+        return static_fold(
+            dialect,
+            source,
+            resolved,
+            quantized,
+            element_type,
+            indent,
+            narrow_offsets(resolved, quantized, narrow),
+        );
     }
     let body_indent = format!("{indent}    ");
     let init_expr = dialect
@@ -271,6 +292,7 @@ fn push_fold_step<D: Dialect>(
         ),
         false => None,
     };
+    let narrow = narrow_offsets(resolved, quantized, narrow);
     let slots = gather_slots(resolved);
     for (position, slot) in slots.iter().enumerate() {
         let cursor = unit.then(|| dialect.unit_walk_cursor(position)).flatten();
@@ -287,16 +309,26 @@ fn push_fold_step<D: Dialect>(
                 source.push_str(&text);
             }
             None => {
-                let base = format!("u.operand_base[{position}]");
+                let ty = if narrow {
+                    dialect
+                        .unsigned(size_of::<u32>() as u8)
+                        .ok_or(Refusal::NoSpelling("offset"))?
+                } else {
+                    alloc::borrow::Cow::Borrowed(index.as_ref())
+                };
+                let base = address_term(dialect, narrow, format!("u.operand_base[{position}]"))?;
                 source.push_str(&format!(
                     "{body_indent}{}\n",
-                    dialect.variable(&index, &offset, &base)
+                    dialect.variable(&ty, &offset, &base)
                 ));
                 for dim in 0..rank {
-                    source.push_str(&format!(
-                        "{body_indent}{offset} += {}[{dim}] * u.operand_strides[{position}][{dim}];\n",
-                        coordinate.0
-                    ));
+                    let axis = address_term(dialect, narrow, format!("{}[{dim}]", coordinate.0))?;
+                    let stride = address_term(
+                        dialect,
+                        narrow,
+                        format!("u.operand_strides[{position}][{dim}]"),
+                    )?;
+                    source.push_str(&format!("{body_indent}{offset} += {axis} * {stride};\n"));
                 }
             }
         }
@@ -362,6 +394,7 @@ fn static_fold<D: Dialect>(
     quantized: &[Option<Codec>],
     element_type: &str,
     indent: &str,
+    narrow: bool,
 ) -> Result<(), Refusal> {
     let BoundOpKind::Reduce {
         reduce_op,
@@ -373,7 +406,12 @@ fn static_fold<D: Dialect>(
     else {
         return Err(Refusal::NotAReduce);
     };
-    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
+    let index = if narrow {
+        dialect.unsigned(size_of::<u32>() as u8)
+    } else {
+        dialect.index()
+    }
+    .ok_or(Refusal::NoSpelling("index"))?;
     let reduce_dims = reduction_dims(resolved, output_axes);
     let operand_count = resolved.operands().len();
     let reduce_extents = resolved
@@ -389,15 +427,19 @@ fn static_fold<D: Dialect>(
         dialect.variable(element_type, "accumulator", &init_expr)
     ));
     for position in 0..operand_count {
-        let base = format!("u.operand_base[{position}]");
+        let base = address_term(dialect, narrow, format!("u.operand_base[{position}]"))?;
         source.push_str(&format!(
             "{indent}{}\n",
             dialect.variable(&index, &format!("run{position}_0"), &base)
         ));
         for dim in output_axes {
-            source.push_str(&format!(
-                "{indent}run{position}_0 += full_coord[{dim}] * u.operand_strides[{position}][{dim}];\n"
-            ));
+            let axis = address_term(dialect, narrow, format!("full_coord[{dim}]"))?;
+            let stride = address_term(
+                dialect,
+                narrow,
+                format!("u.operand_strides[{position}][{dim}]"),
+            )?;
+            source.push_str(&format!("{indent}run{position}_0 += {axis} * {stride};\n"));
         }
     }
     let unroll = resolved
@@ -458,8 +500,13 @@ fn static_fold<D: Dialect>(
     for (level, dim) in reduce_dims.iter().enumerate().rev() {
         level_indent.truncate(level_indent.len().saturating_sub(4));
         for position in 0..operand_count {
+            let stride = address_term(
+                dialect,
+                narrow,
+                format!("u.operand_strides[{position}][{dim}]"),
+            )?;
             source.push_str(&format!(
-                "{level_indent}    run{position}_{level} += u.operand_strides[{position}][{dim}];\n"
+                "{level_indent}    run{position}_{level} += {stride};\n"
             ));
         }
         source.push_str(&format!("{level_indent}}}\n"));
@@ -729,14 +776,23 @@ pub fn reduce_serial<D: Dialect>(
         narrow,
     )?;
 
+    let narrow = narrow_offsets(resolved, quantized, narrow);
+    let ty = if narrow {
+        dialect
+            .unsigned(size_of::<u32>() as u8)
+            .ok_or(Refusal::NoSpelling("offset"))?
+    } else {
+        index
+    };
+    let base = address_term(dialect, narrow, String::from("u.out_base"))?;
     source.push_str(&format!(
         "    {}\n",
-        dialect.variable(&index, "out_offset", "u.out_base")
+        dialect.variable(&ty, "out_offset", &base)
     ));
     for dim in 0..rank {
-        source.push_str(&format!(
-            "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
-        ));
+        let axis = address_term(dialect, narrow, format!("full_coord[{dim}]"))?;
+        let stride = address_term(dialect, narrow, format!("u.out_strides[{dim}]"))?;
+        source.push_str(&format!("    out_offset += {axis} * {stride};\n"));
     }
     reduce_epilogue_write(
         dialect,
@@ -1062,4 +1118,9 @@ fn push_reduction_decode<D: Dialect>(
         ));
     }
     Ok(())
+}
+
+// Packed codecs keep their existing address arithmetic even when coordinates fit.
+fn narrow_offsets(resolved: &BoundOp, quantized: &[Option<Codec>], narrow: bool) -> bool {
+    narrow && quantized.iter().all(Option::is_none) && crate::lowering::serial_offsets_fit(resolved)
 }

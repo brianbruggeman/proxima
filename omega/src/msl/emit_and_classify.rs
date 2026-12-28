@@ -1656,6 +1656,8 @@ pub(super) fn coord_index32_active(
         coord_index32_extents_fit(resolved, output_axes)
     } else {
         serial_reduce_index32_fits(resolved, output_axes)
+            && (quantized.iter().any(Option::is_some)
+                || crate::lowering::serial_offsets_fit(resolved))
     };
     let body_family = quantized.iter().all(Option::is_none)
         && !epilogue_operands.is_empty()
