@@ -560,8 +560,28 @@ impl BoundOpBuilder {
             let Some(held) = pending.get(&node) else {
                 return Ok(());
             };
-            if fits_binding_budget(&pending, held, &mut binding_edge_budget())
-                || self.preview_elementwise_buffer_count(node, shapes)? <= METAL_MAX_BUFFER_BINDINGS
+            let count = |excluded| {
+                let ones = self.ones.borrow();
+                let slots = preview_elementwise_buffer_count(&pending, held, excluded, &ones);
+                #[cfg(test)]
+                {
+                    let window = RefCell::new(window_below(&pending, &held.operands, excluded));
+                    let (_, operands) = compose(
+                        shapes,
+                        &window,
+                        held.body,
+                        &held.operands,
+                        Constants {
+                            ones: &ones,
+                            values: &self.constant_value.borrow(),
+                            numeric_policy: self.numeric_policy,
+                        },
+                    );
+                    assert_eq!(slots, metal_buffer_binding_count(&operands, &Vec::new()));
+                }
+                slots
+            };
+            if count(None) <= METAL_MAX_BUFFER_BINDINGS
             {
                 break;
             }
@@ -570,19 +590,7 @@ impl BoundOpBuilder {
                 .operands
                 .iter()
                 .filter(|(operand, map)| is_identity_projection(map) && pending.contains_key(operand))
-                .filter_map(|(operand, _)| {
-                    let count = preview_elementwise_buffer_count(
-                        node,
-                        shapes,
-                        &pending,
-                        Some(*operand),
-                        &self.ones.borrow(),
-                        &self.constant_value.borrow(),
-                        self.numeric_policy,
-                    )
-                    .ok()?;
-                    Some((*operand, count))
-                })
+                .map(|(operand, _)| (*operand, count(Some(*operand))))
                 .min_by_key(|(operand, count)| (*count, *operand))
                 .map(|(operand, _)| operand)
                 .ok_or(TensorError::NotLowerable {
@@ -624,22 +632,6 @@ impl BoundOpBuilder {
             push_ready(emitted, node, op)?;
         }
         Ok(())
-    }
-
-    fn preview_elementwise_buffer_count(
-        &self,
-        node: NodeId,
-        shapes: &Shapes,
-    ) -> Result<usize, TensorError> {
-        preview_elementwise_buffer_count(
-            node,
-            shapes,
-            &self.held.borrow(),
-            None,
-            &self.ones.borrow(),
-            &self.constant_value.borrow(),
-            self.numeric_policy,
-        )
     }
 
     /// Walks `node`'s still-held operands and materializes any whose own
@@ -788,12 +780,9 @@ pub(super) fn build_elementwise_op(
     )
 }
 
-/// The held entries `compose` can reach from `operands`: every held node
-/// transitively named by an operand, and nothing else. `compose` only ever
-/// looks up (and drops, as absorbed) entries on that walk, so a preview that
-/// must not disturb the real held set can compose over this slice of it
-/// instead of a clone of the whole map -- the whole map is every pending
-/// elementwise node of the program, and one preview ran per materialization.
+/// Independent test oracle. Compose a disposable copy of the reachable
+/// subtree to check each preview, including proposed materialization cuts.
+#[cfg(test)]
 fn window_below(
     held: &BTreeMap<NodeId, HeldElementwise>,
     operands: &[(NodeId, IndexMap)],
@@ -813,60 +802,45 @@ fn window_below(
     window
 }
 
-// Reserve the fixed slots and the optional gather table. Each edge can
-// require at most the operand and its index. Charge internal edges too,
-// bounding recursion even for deep chains. Larger trees still get the
-// exact preview, which accounts for eliminated and composed operands.
-fn binding_edge_budget() -> usize {
-    let fixed = metal_buffer_binding_count(&Vec::new(), &Vec::new());
-    let gather_table = 1;
-    let data_and_index = 2;
-    METAL_MAX_BUFFER_BINDINGS.saturating_sub(fixed + gather_table) / data_and_index
-}
-
-fn fits_binding_budget(
+/// Count the leaves that compose_operand would push, including repeated
+/// references. Axis remapping preserves the map kind. Only multiplication
+/// by one can drop a branch before the operands are recorded. Later step
+/// simplifications leave those slots intact. The builder bounds recursion
+/// by MAX_COMPOSITION_DEPTH.
+fn preview_elementwise_buffer_count(
     pending: &BTreeMap<NodeId, HeldElementwise>,
-    held: &HeldElementwise,
-    remaining: &mut usize,
-) -> bool {
-    let Some(left) = remaining.checked_sub(held.operands.len()) else {
-        return false;
-    };
-    *remaining = left;
-    held.operands.iter().all(|(node, _)| {
-        pending.get(node).is_none_or(|child| fits_binding_budget(pending, child, remaining))
-    })
-}
-
-pub(super) fn preview_elementwise_buffer_count(
-    node: NodeId,
-    shapes: &Shapes,
-    held: &BTreeMap<NodeId, HeldElementwise>,
+    root: &HeldElementwise,
     excluded: Option<NodeId>,
     ones: &[bool],
-    values: &[Option<f32>],
-    numeric_policy: NumericPolicy,
-) -> Result<usize, TensorError> {
-    let entry = held.get(&node).ok_or(TensorError::NotLowerable {
-        node,
-        reason: "elementwise ABI preview requires a held node",
-    })?;
-    let held = RefCell::new(window_below(held, &entry.operands, excluded));
-    let (_, operands) = compose(
-        shapes,
-        &held,
-        entry.body,
-        &entry.operands,
-        Constants {
-            ones,
-            values,
-            numeric_policy,
-        },
-    );
-    Ok(metal_buffer_binding_count(
-        &operands,
-        &alloc::vec::Vec::new(),
-    ))
+) -> usize {
+    fn visit(
+        pending: &BTreeMap<NodeId, HeldElementwise>,
+        entry: &HeldElementwise,
+        excluded: Option<NodeId>,
+        ones: &[bool],
+        inputs: &mut usize,
+        gathers: &mut usize,
+    ) {
+        let mut operand = |node: NodeId, map: &IndexMap| {
+            if Some(node) != excluded && let Some(child) = pending.get(&node) {
+                visit(pending, child, excluded, ones, inputs, gathers);
+            } else {
+                *inputs += 1;
+                *gathers += usize::from(matches!(map, IndexMap::Computed { .. }));
+            }
+        };
+        if let Some((node, map)) = eliminate_identity_multiply(entry.body, &entry.operands, ones) {
+            operand(node, map);
+        } else {
+            for (node, map) in &entry.operands {
+                operand(*node, map);
+            }
+        }
+    }
+
+    let (mut inputs, mut gathers) = (0, 0);
+    visit(pending, root, excluded, ones, &mut inputs, &mut gathers);
+    metal_binding_slots(inputs, gathers)
 }
 
 /// One operand's [`Layout`] (and, for a gather, its [`Lookup`]), built

@@ -830,7 +830,13 @@ pub(super) fn metal_buffer_binding_count(
         .chain(epilogue.iter())
         .filter(|(_, _, gather, _)| gather.is_some())
         .count();
-    operands.len() + epilogue.len() + gather_count + 2 + usize::from(gather_count > 0)
+    metal_binding_slots(operands.len() + epilogue.len(), gather_count)
+}
+
+/// Each gather binds an index buffer and all gathers share a table.
+pub(super) fn metal_binding_slots(inputs: usize, gathers: usize) -> usize {
+    let output_and_uniforms = 2;
+    inputs + gathers + output_and_uniforms + usize::from(gathers != 0)
 }
 
 /// Which [`BoundOpKind::Reduce::epilogue_broadcast_axes`] value `consumer`'s
