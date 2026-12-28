@@ -642,7 +642,7 @@ fn card_10_bf16_row_selects_the_bf16_source_and_reads_independent_cache_codecs()
         });
         let separate = omega::emit(&mixed, policy).expect("independent K and V layouts");
         assert_ne!(separate.source, emitted.source);
-        let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, omega::Codec::Float16);
+        let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, mixed.operands()[6].3.expect("value codec"));
         assert!(matches!(omega::emit(&wrong_plane, policy), Err(omega::EmitError::CachedAttentionKvCodecNotSupported { .. })));
     }
 }
@@ -892,7 +892,7 @@ fn card_11_bf8_row_selects_the_bf8_source_and_reads_independent_cache_codecs() {
         });
         let separate = omega::emit(&mixed, policy).expect("independent K and V layouts");
         assert_ne!(separate.source, emitted.source);
-        let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, omega::Codec::Float16);
+        let wrong_plane = fixture_format::reading_packed(mixed.clone(), mixed.operands()[3].0, mixed.operands()[6].3.expect("value codec"));
         assert!(matches!(omega::emit(&wrong_plane, policy), Err(omega::EmitError::CachedAttentionKvCodecNotSupported { .. })));
     }
 }
