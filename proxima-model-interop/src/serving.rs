@@ -757,6 +757,8 @@ pub struct PrefillConfig<'model> {
     pub row_workers: usize,
     /// Empty uses prefix reuse and any configured shifted reuse.
     pub assemble: &'model [AssembleStep],
+    /// Alignment for splitting a large final logits batch. Zero keeps the fixed grid.
+    pub tail_alignment: usize,
     /// (Minimum input positions, chunk positions), last wins ties. Zero widths are ignored.
     pub chunk_schedule: &'model [(usize, usize)],
 }
@@ -1736,10 +1738,24 @@ impl PrefillConfig<'_> {
     /// Use the entire incoming request so hits and misses select the same grid.
     #[must_use]
     pub fn chunk_positions(&self, input: usize, fallback: usize) -> usize {
-        self.chunk_schedule.iter().copied()
+        let Some((_, width)) = self.chunk_schedule.iter().copied()
             .filter(|&(minimum, width)| input >= minimum && width != 0)
             .max_by_key(|&(minimum, _)| minimum)
-            .map_or(fallback, |(_, width)| width)
+        else {
+            return fallback;
+        };
+        // The last batch has extra output roots, so it needs a different plan.
+        // Distribute work across one more reusable batch when that shrinks the
+        // final plan. Keep exact grids and never add more than one submission.
+        let alignment = self.tail_alignment;
+        if alignment == 0 || input <= width || input.is_multiple_of(width) {
+            return width;
+        }
+        let batches = input.div_ceil(width);
+        let limit = (input - 1) / batches;
+        let candidate = limit - limit % alignment;
+        let tail = input - candidate * batches;
+        if tail < candidate && tail < input % width { candidate } else { width }
     }
 }
 

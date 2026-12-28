@@ -412,6 +412,11 @@ pub struct ServingSettings {
     #[setting(resolve_with = "from_json", default_str = "[]")]
     #[builder(default)]
     pub prefill_chunk_schedule: Vec<(usize, usize)>,
+    /// Align scheduled full batches to this many positions when an extra
+    /// batch reduces the final logits batch. Zero preserves the schedule.
+    #[setting(default = 0)]
+    #[builder(default = 0)]
+    pub prefill_tail_alignment: usize,
     /// Parallel missing-page readers for mapped affine rows. Zero disables lookahead.
     #[setting(default = 0)]
     #[builder(default = 0)]
@@ -667,6 +672,7 @@ impl ServingSettings {
             prefill: PrefillConfig {
                 row_workers: self.prefill_row_workers,
                 assemble: &self.prefill_assemble,
+                tail_alignment: self.prefill_tail_alignment,
                 chunk_schedule: &self.prefill_chunk_schedule,
             },
             cached_attention_fusion: self.cached_attention_fusion,
@@ -933,6 +939,7 @@ mod tests {
             prefill: PrefillConfig {
                 row_workers: 0,
                 assemble: &assemble,
+                tail_alignment: 0,
                 chunk_schedule: &[],
             },
             ..ServingConfig::default()
@@ -977,6 +984,33 @@ mod tests {
         assert_eq!(plan.chunk_positions(4096, 8), 54);
         assert_eq!(plan.chunk_positions(usize::MAX, 8), 54);
         assert_eq!(PrefillConfig::default().chunk_positions(usize::MAX, 0), 0);
+    }
+
+    #[test]
+    fn prefill_tail_alignment_bounds_extra_work_and_keeps_fixed_grids() {
+        let settings = conflaguration::from_toml_str::<ServingSettings>(
+            "prefill_chunk_schedule = [[512, 512]]\nprefill_tail_alignment = 8",
+        ).unwrap();
+        let plan = settings.as_serving_config(&[]).prefill;
+        assert_eq!(plan.chunk_positions(511, 0), 0);
+        assert_eq!(plan.chunk_positions(512, 0), 512);
+        assert_eq!(plan.chunk_positions(513, 0), 512);
+        assert_eq!(plan.chunk_positions(8111, 0), 504);
+        assert_eq!(plan.chunk_positions(8192, 0), 512);
+        for width in 1..=64 {
+            let grid = [(0, width)];
+            for alignment in [0, 1, 8, width, usize::MAX] {
+                let plan = PrefillConfig { chunk_schedule: &grid, tail_alignment: alignment, ..Default::default() };
+                for input in (0..=512).chain([usize::MAX]) {
+                    let actual = plan.chunk_positions(input, 0);
+                    if actual == width { continue; }
+                    assert!(alignment > 0 && actual > 0 && actual < width);
+                    assert!(actual.is_multiple_of(alignment));
+                    assert_eq!(input.div_ceil(actual), input.div_ceil(width) + 1);
+                    assert!(input % actual > 0 && input % actual < input % width);
+                }
+            }
+        }
     }
 
     #[test]
