@@ -8467,7 +8467,7 @@ pub struct SpeculativeDecodeStats {
     pub affine_ready: u64,
     /// Future chunks examined for sparse page reads.
     pub affine_lookaheads: u64,
-    /// Nonresident file pages submitted to the background pool.
+    /// Distinct file pages per chunk submitted to the background pool.
     pub affine_pages_queued: u64,
     /// Packed expert bytes submitted for eviction at request completion.
     pub expert_release_bytes: u64,

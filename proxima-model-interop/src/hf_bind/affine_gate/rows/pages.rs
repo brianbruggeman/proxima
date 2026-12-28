@@ -32,7 +32,7 @@ impl<'a> AffineRows<'a> {
     }
 
     /// Queue at most one chunk per bank. A lagging read, closed pool or unavailable
-    /// residency information never changes the values returned by gather.
+    /// file handle never changes the values returned by gather.
     pub(crate) fn prefetch_rows(
         &self,
         ids: &[i32],
@@ -87,34 +87,11 @@ impl<'a> AffineRows<'a> {
             if selected.is_empty() {
                 continue;
             }
-            // Bound the residency bitmap even for very large sharded tables.
-            const BITMAP_BYTES: usize = 8192;
-            let mut resident = [0u8; BITMAP_BYTES];
-            let mut remaining = selected;
-            while let Some(&first) = remaining.first() {
-                let split = remaining.partition_point(|p| *p - first < BITMAP_BYTES);
-                let (span, rest) = remaining.split_at(split);
-                remaining = rest;
-                let offset = (first - base) * page;
-                let len = ((span[split - 1] - first + 1) * page).min(bytes.len() - offset);
-                // SAFETY: the mapping remains borrowed, offset is page aligned and
-                // len covers at most resident.len() pages, including a partial tail.
-                let status = unsafe {
-                    libc::mincore(
-                        bytes[offset..].as_ptr().cast_mut().cast(),
-                        len,
-                        resident.as_mut_ptr().cast(),
-                    )
-                };
-                if status != 0 {
-                    continue;
-                }
-                for &p in span {
-                    if resident[p - first] & 1 == 0 {
-                        jobs.push((file, ((p - base) * page) as u64));
-                    }
-                }
-            }
+            // A sparse chunk can span almost the whole file. Probing the
+            // ranges between its pages synchronously stalls the submission
+            // thread even when all requested data is resident. Let the file
+            // cache satisfy hits in the reader lanes and fault only misses.
+            jobs.extend(selected.iter().map(|p| (file, ((p - base) * page) as u64)));
         }
         let count = jobs.len();
         if count == 0 {
@@ -123,7 +100,7 @@ impl<'a> AffineRows<'a> {
         let width = workers.min(pool.workers()).min(count);
         proxima_telemetry::info!(
             chunk = index as u64,
-            missing = count as u64,
+            queued = count as u64,
             readers = width as u64,
             "affine_page_prefetch"
         );
