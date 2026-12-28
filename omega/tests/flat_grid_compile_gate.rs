@@ -281,6 +281,28 @@ fn gated_delta_net() -> BoundOp {
     )
 }
 
+#[test]
+fn scan_pipeline_distinguishes_strides_and_reuses_sequence_lengths() {
+    let emit = |head, dim, rows| {
+        let mut op = gated_delta_net();
+        let BoundOpKind::GatedDeltaNet {
+            query_key_head_stride, query_key_dim_stride, n_tokens, ..
+        } = &mut op.kind else { unreachable!() };
+        *query_key_head_stride = head;
+        *query_key_dim_stride = dim;
+        *n_tokens = rows;
+        omega::emit(&op, NumericPolicy::bit_exact()).unwrap()
+    };
+    let compact = emit(4, 1, 2);
+    let interleaved = emit(1, 1, 2);
+    assert_ne!(compact.entry, interleaved.entry);
+    assert_ne!(compact.entry, emit(4, 2, 2).entry);
+    assert_eq!(compact.entry, emit(4, 1, 3).entry);
+    assert!(compact.source.contains("constexpr long qk_head_stride = 4;"));
+    assert!(compact.source.contains("constexpr long qk_dim_stride = 1;"));
+    assert!(!compact.source.contains("u.query_key_"));
+}
+
 fn cached_softmax_weights() -> BoundOp {
     let attention_rows = 200_000_000u64;
     let head_dim = 64u64;

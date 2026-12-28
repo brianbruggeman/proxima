@@ -894,9 +894,11 @@ mod gated {
                 head_v_dim,
                 n_tokens,
                 fold_query_key,
+                query_key_head_stride,
+                query_key_dim_stride,
                 ..
             } => format!(
-                "{prefix}_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}_parts{}{}{}",
+                "{prefix}_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}_qh{query_key_head_stride}_qd{query_key_dim_stride}_parts{}{}{}",
                 resolved.reduce_width.unwrap_or(1),
                 if *fold_query_key { "_fold" } else { "" },
                 if resolved.reduce_width.is_some() && *n_tokens == 1 { "_step" } else { "" }

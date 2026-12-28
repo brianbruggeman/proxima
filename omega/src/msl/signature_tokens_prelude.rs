@@ -564,9 +564,11 @@ pub(super) fn entry_name_with_schedule(
             num_v_heads,
             head_k_dim,
             head_v_dim,
+            query_key_head_stride,
+            query_key_dim_stride,
             ..
         } => {
-            format!("omega_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}")
+            format!("omega_gated_delta_net_h{kv_heads}_v{num_v_heads}_k{head_k_dim}_d{head_v_dim}_qh{query_key_head_stride}_qd{query_key_dim_stride}")
         }
         BoundOpKind::MoeTopK {
             expert_count,
@@ -1031,14 +1033,11 @@ pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, Emi
 /// `kv_heads`/`num_v_heads`/`head_k_dim`/`head_v_dim` are baked `constexpr`
 /// -- they size the register array and the dispatch grid, and
 /// [`crate::identity::kernel_identity`]'s own `GatedDeltaNet` arm keys the
-/// pipeline cache on these dimensions, the reduction width and whether
-/// the cooperative loop has a single step. Longer sequence lengths,
-/// `query_key_head_stride`, `query_key_dim_stride`, and `inv_sqrt_key_dim`
-/// stay genuine runtime uniforms instead: two structurally-identical binds
-/// may legitimately carry different strides (`BoundOpKind::GatedDeltaNet`'s
-/// own doc on the pre-/post-`repeat_kv_heads` addressing split), so baking
-/// them would fragment the pipeline cache for values the kernel body can
-/// read once, cheaply, from a buffer. `inv_sqrt_key_dim` travels as raw
+/// pipeline cache on these dimensions and both bound query/key strides.
+/// The inner loop can then address consecutive key dimensions without
+/// loading a stride or multiplying by a runtime value for each read.
+/// Token count and the inverse scale remain uniforms across sequences.
+/// The inverse scale travels as raw
 /// bits (`as_type<float>`, the same reinterpret [`crate::cpu`]'s dequant
 /// path already relies on) since every other uniform field here is `long`.
 ///
@@ -1056,6 +1055,8 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     let BoundOpKind::GatedDeltaNet {
         n_tokens,
         fold_query_key,
+        query_key_head_stride,
+        query_key_dim_stride,
         kv_heads,
         num_v_heads,
         head_k_dim,
@@ -1084,7 +1085,7 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     let read = if *fold_query_key { "0.0f + x * 1.0f" } else { "x" };
     source.push_str(&format!("inline {scalar} read_qk({scalar} x) {{ return {read}; }}\n"));
     source.push_str(
-        "struct Uniforms { long n_tokens; long query_key_head_stride; long query_key_dim_stride; long inv_sqrt_key_dim_bits; };\n\n",
+        "struct Uniforms { long n_tokens; long inv_sqrt_key_dim_bits; };\n\n",
     );
     source.push_str(&format!(
         "kernel void {entry}(device const float* query [[buffer(0)]], device const float* key [[buffer(1)]], device const float* value [[buffer(2)]], device const float* gate [[buffer(3)]], device const float* beta [[buffer(4)]], device const float* state_in [[buffer(5)]], device float* out [[buffer(6)]], constant Uniforms& u [[buffer(7)]], device float* state_out [[buffer(8)]], uint gid [[thread_position_in_grid]]) {{\n"
@@ -1092,6 +1093,7 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     source.push_str(&format!(
         "    constexpr long kv_heads = {kv_heads}; constexpr long num_v_heads = {num_v_heads}; \
          constexpr long head_k_dim = {head_k_dim}; constexpr long head_v_dim = {head_v_dim}; \
+         constexpr long qk_head_stride = {query_key_head_stride}; constexpr long qk_dim_stride = {query_key_dim_stride}; \
          constexpr long group = num_v_heads / kv_heads;\n"
     ));
     if let Some(parts) = resolved.reduce_width {
@@ -1111,12 +1113,12 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
         state[j] = state_in[(j * parts + stripe) * pitch + cell];
     for (long t = 0; t < {steps}; ++t) {{
         long head = t * num_v_heads + vh;
-        long base = t * kv_heads * head_k_dim + kh * u.query_key_head_stride;
+        long base = t * kv_heads * head_k_dim + kh * qk_head_stride;
         float decay = exp(gate[head]);
         float predicted = 0.0f;
         for (uint j = 0; j < count; ++j) {{
             state[j] *= decay;
-            float k = read_qk(key[base + (j * parts + stripe) * u.query_key_dim_stride]);
+            float k = read_qk(key[base + (j * parts + stripe) * qk_dim_stride]);
             predicted += state[j] * k;
         }}
         for (uint offset = adjacent; offset < {SIMD_WIDTH}u; offset *= 2)
@@ -1125,7 +1127,7 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
         float delta = (value[dest] - predicted) * beta[head];
         float readout = 0.0f;
         for (uint j = 0; j < count; ++j) {{
-            long qk = base + (j * parts + stripe) * u.query_key_dim_stride;
+            long qk = base + (j * parts + stripe) * qk_dim_stride;
             state[j] += read_qk(key[qk]) * delta;
             readout += state[j] * (read_qk(query[qk]) * inv);
         }}
@@ -1145,8 +1147,6 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
          if (row >= head_v_dim) { return; }\n\
          const long kh = vh / group;\n\
          const long n_tokens = u.n_tokens;\n\
-         const long qk_head_stride = u.query_key_head_stride;\n\
-         const long qk_dim_stride = u.query_key_dim_stride;\n\
          const float inv_sqrt_key_dim = as_type<float>((uint)u.inv_sqrt_key_dim_bits);\n\
          float state_row[head_k_dim];\n\
          for (long i = 0; i < head_k_dim; i++) {\n\

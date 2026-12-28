@@ -769,12 +769,8 @@ pub(super) fn pack_uniforms_byte_len(
                 * WORD
                 + gather_uniform_byte_len(gather, rank_len)
         }
-        // Mirrors `render_gated_delta_net`'s own `struct Uniforms`: four
-        // `long` fields (`n_tokens`, `query_key_head_stride`,
-        // `query_key_dim_stride`, `inv_sqrt_key_dim_bits`) -- `kv_heads`/
-        // `num_v_heads`/`head_k_dim`/`head_v_dim` are baked `constexpr`
-        // instead (that function's own doc), so they never widen this blob.
-        BoundOpKind::GatedDeltaNet { .. } => 4 * WORD,
+        // Only the sequence length and inverse scale vary within a pipeline.
+        BoundOpKind::GatedDeltaNet { .. } => 2 * WORD,
         // ROW 569: `render_moe_topk`'s own `Uniforms { long unused; }` --
         // `expert_count`/`top_k` are baked `constexpr` instead (that
         // function's own doc), so this is the same "leaf" one-`long` shape
@@ -853,20 +849,9 @@ pub(super) fn pack_uniforms_into_with_schedule(
             pack_leaf_uniforms(bound, scratch);
             Ok(())
         }
-        BoundOpKind::GatedDeltaNet {
-            n_tokens,
-            query_key_head_stride,
-            query_key_dim_stride,
-            inv_sqrt_key_dim,
-            ..
-        } => {
-            pack_gated_delta_net_uniforms(
-                *n_tokens,
-                *query_key_head_stride,
-                *query_key_dim_stride,
-                *inv_sqrt_key_dim,
-                scratch,
-            );
+        BoundOpKind::GatedDeltaNet { n_tokens, inv_sqrt_key_dim, .. } => {
+            push_i64(scratch, *n_tokens as i64);
+            push_i64(scratch, i64::from(inv_sqrt_key_dim.to_bits()));
             Ok(())
         }
         // `render_moe_topk`'s own `Uniforms { long unused; }`: `expert_count`/
@@ -910,25 +895,6 @@ pub(super) fn pack_uniforms_into_with_schedule(
             Err(EmitError::BlockQuantizeNotSupported { node: bound.node })
         }
     }
-}
-
-/// Mirrors `render_gated_delta_net`'s own `struct Uniforms` byte-for-byte,
-/// in field order: `n_tokens`, `query_key_head_stride`,
-/// `query_key_dim_stride`, then `inv_sqrt_key_dim` reinterpreted as raw
-/// bits in a `long` slot -- every other uniform field here is already a
-/// `long`, and MSL's `Uniforms` struct has no mixed-width fields to keep
-/// this byte-compatible with.
-pub(super) fn pack_gated_delta_net_uniforms(
-    n_tokens: u64,
-    query_key_head_stride: u64,
-    query_key_dim_stride: u64,
-    inv_sqrt_key_dim: f32,
-    bytes: &mut Vec<u8>,
-) {
-    push_i64(bytes, n_tokens as i64);
-    push_i64(bytes, query_key_head_stride as i64);
-    push_i64(bytes, query_key_dim_stride as i64);
-    push_i64(bytes, i64::from(inv_sqrt_key_dim.to_bits()));
 }
 
 #[cfg(test)]
