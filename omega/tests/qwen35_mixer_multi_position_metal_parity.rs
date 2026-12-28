@@ -310,6 +310,33 @@ fn assert_production_parity(positions: u32, include_wide: bool) {
     let metal_production = omega::execute_plan_named(&production_plan, &quantized_named)
         .expect("metal evaluates the production output set");
 
+    #[cfg(feature = "gated-delta-net-fusion")]
+    {
+        let mut tapped = production.clone();
+        tapped.push(fixture.taps.query_sequence);
+        let policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
+        let compact = omega::plan_named(
+            &fixture.program, &symbols, &quantized_named, &tapped, policy,
+        ).unwrap();
+        let actual = omega::execute_plan_named(&compact, &quantized_named).unwrap();
+        assert!(actual.get(fixture.taps.query_sequence).is_some());
+        // Commuting the broadcast multiply keeps the values and forces the
+        // expanded layout under exactly the same reduction policy.
+        let mut expanded = fixture.program.clone();
+        let Op::Reduce(r) = &expanded[fixture.taps.key_sequence.0 as usize] else { panic!() };
+        let repeat = r.operand;
+        let Op::Elementwise { operands, .. } = &mut expanded[repeat.0 as usize] else { panic!() };
+        operands.swap(0, 1);
+        let plan = omega::plan_named(&expanded, &symbols, &quantized_named, &tapped, policy).unwrap();
+        let reference = omega::execute_plan_named(&plan, &quantized_named).unwrap();
+        for &node in &tapped {
+            let a = actual.get(node).unwrap().0;
+            let b = reference.get(node).unwrap().0;
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{node:?}");
+        }
+    }
+
     let wide_result = include_wide.then(|| {
         let wide = wide_outputs(&fixture);
         let wide_plan = omega::plan_named(
@@ -398,8 +425,12 @@ async fn sequence_scan_preserves_verifier_checkpoints() {
     let mut outputs = production_outputs(&fixture);
     for strict in [NumericPolicy::bit_exact(), scan_policy().with_nan_assumptions(false), scan_policy().with_signed_zero(false)] {
         let plan = bind(&fixture.program, &shapes, &outputs, strict).unwrap();
-        assert!(plan.iter().any(|op| matches!(op.kind, BoundOpKind::GatedDeltaNet { n_tokens, .. } if n_tokens == u64::from(rows))));
+        assert!(plan.iter().any(|op| matches!(op.kind, BoundOpKind::GatedDeltaNet { n_tokens, fold_query_key: true, kv_heads, .. } if n_tokens == u64::from(rows) && kv_heads == u64::from(KV_HEADS))));
     }
+    let plan = bind(&fixture.program, &shapes, &outputs, scan_policy()).unwrap();
+    assert!(plan.iter().any(|op| matches!(op.kind, BoundOpKind::GatedDeltaNet {
+        kv_heads, query_key_head_stride, query_key_dim_stride: 1, ..
+    } if kv_heads == u64::from(KV_HEADS) && query_key_head_stride == u64::from(KEY_DIM / KV_HEADS))));
     for expect_scan in [true, false] {
         let plan = bind(&fixture.program, &shapes, &outputs, scan_policy()).unwrap();
         let spans: Vec<_> = plan.iter().filter_map(|op| match op.kind {
@@ -413,6 +444,24 @@ async fn sequence_scan_preserves_verifier_checkpoints() {
             assert_eq!(spans, [1; 4]);
         }
     }
+}
+
+#[cfg(feature = "gated-delta-net-fusion")]
+#[proxima::test]
+async fn scaled_repeat_keeps_both_expanded_inputs() {
+    use proxima_tensor::bind::{BoundOpKind, bind};
+    let mut fixture = build_fixture(4);
+    let outputs = production_outputs(&fixture);
+    let Op::Reduce(r) = &fixture.program[fixture.taps.key_sequence.0 as usize] else { panic!() };
+    let Op::Elementwise { operands, .. } = &fixture.program[r.operand.0 as usize] else { panic!() };
+    let donor = operands[1].0;
+    let Op::Constant { value, .. } = &mut fixture.program[donor.0 as usize] else { panic!() };
+    *value = 2.0;
+    let shapes = proxima_tensor::shape::infer(&fixture.program, &[4]).unwrap();
+    let plan = bind(&fixture.program, &shapes, &outputs, scan_policy()).unwrap();
+    assert!(plan.iter().any(|op| matches!(&op.kind, BoundOpKind::GatedDeltaNet {
+        n_tokens: 4, operands, ..
+    } if operands[0].0 == fixture.taps.query_sequence && operands[1].0 == fixture.taps.key_sequence)));
 }
 
 #[cfg(feature = "gated-delta-net-fusion")]

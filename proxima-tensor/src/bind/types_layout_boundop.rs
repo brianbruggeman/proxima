@@ -728,6 +728,9 @@ pub enum BoundOpKind {
         query_key_head_stride: u64,
         /// Elements between consecutive `head_k_dim` values in `query`/`key`.
         query_key_dim_stride: u64,
+        /// Replay the broadcast multiply and singleton transpose fold on
+        /// compact query/key reads to preserve signed zeros and NaNs.
+        fold_query_key: bool,
         inv_sqrt_key_dim: f32,
         state_out: NodeId,
     },

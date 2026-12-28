@@ -867,6 +867,7 @@ pub(super) fn gated_delta_net_candidates(
                 head_v_dim,
                 query_key_head_stride,
                 query_key_dim_stride,
+                fold_query_key: false,
                 inv_sqrt_key_dim: found.inv_sqrt_key_dim,
                 state_out: found.state_out,
             },

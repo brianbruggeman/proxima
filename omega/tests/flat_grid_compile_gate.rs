@@ -274,6 +274,7 @@ fn gated_delta_net() -> BoundOp {
             head_v_dim: 128,
             query_key_head_stride: 4,
             query_key_dim_stride: 1,
+            fold_query_key: false,
             inv_sqrt_key_dim: 0.5,
             state_out: NodeId(7),
         },

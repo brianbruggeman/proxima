@@ -1055,6 +1055,7 @@ pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, Emi
 pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let BoundOpKind::GatedDeltaNet {
         n_tokens,
+        fold_query_key,
         kv_heads,
         num_v_heads,
         head_k_dim,
@@ -1079,6 +1080,9 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
 
     let mut source = String::new();
     preamble(&mut source);
+    let scalar = type_token(resolved.node, resolved.dtype)?;
+    let read = if *fold_query_key { "0.0f + x * 1.0f" } else { "x" };
+    source.push_str(&format!("inline {scalar} read_qk({scalar} x) {{ return {read}; }}\n"));
     source.push_str(
         "struct Uniforms { long n_tokens; long query_key_head_stride; long query_key_dim_stride; long inv_sqrt_key_dim_bits; };\n\n",
     );
@@ -1112,7 +1116,7 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
         float predicted = 0.0f;
         for (uint j = 0; j < count; ++j) {{
             state[j] *= decay;
-            float k = key[base + (j * parts + stripe) * u.query_key_dim_stride];
+            float k = read_qk(key[base + (j * parts + stripe) * u.query_key_dim_stride]);
             predicted += state[j] * k;
         }}
         for (uint offset = adjacent; offset < {SIMD_WIDTH}u; offset *= 2)
@@ -1122,8 +1126,8 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
         float readout = 0.0f;
         for (uint j = 0; j < count; ++j) {{
             long qk = base + (j * parts + stripe) * u.query_key_dim_stride;
-            state[j] += key[qk] * delta;
-            readout += state[j] * (query[qk] * inv);
+            state[j] += read_qk(key[qk]) * delta;
+            readout += state[j] * (read_qk(query[qk]) * inv);
         }}
         for (uint offset = adjacent; offset < {SIMD_WIDTH}u; offset *= 2)
             readout += simd_shuffle_xor(readout, ushort(offset));
@@ -1154,14 +1158,14 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
          \tfloat predicted = 0.0;\n\
          \tfor (long i = 0; i < head_k_dim; i++) {\n\
          \t\tstate_row[i] *= decay;\n\
-         \t\tpredicted += state_row[i] * key[key_row_base + i * qk_dim_stride];\n\
+         \t\tpredicted += state_row[i] * read_qk(key[key_row_base + i * qk_dim_stride]);\n\
          \t}\n\
          \tconst long vout = (t * head_v_dim + row) * num_v_heads + vh;\n\
          \tconst float delta = (value[vout] - predicted) * beta[t * num_v_heads + vh];\n\
          \tfloat readout = 0.0;\n\
          \tfor (long i = 0; i < head_k_dim; i++) {\n\
-         \t\tstate_row[i] += key[key_row_base + i * qk_dim_stride] * delta;\n\
-         \t\treadout += state_row[i] * (query[key_row_base + i * qk_dim_stride] * inv_sqrt_key_dim);\n\
+         \t\tstate_row[i] += read_qk(key[key_row_base + i * qk_dim_stride]) * delta;\n\
+         \t\treadout += state_row[i] * (read_qk(query[key_row_base + i * qk_dim_stride]) * inv_sqrt_key_dim);\n\
          \t}\n\
          \tout[vout] = readout;\n\
          }\n\

@@ -52,6 +52,71 @@ fn row(program: &[Op], node: NodeId, p: u64) -> Option<NodeId> {
     .then_some(*source)
 }
 
+// Recognize exactly [s,u,d] -> [s,u,g,d] -> [s,d,u,g]. The scan can
+// address u = value_head / g directly. Leave both nodes for ordinary
+// liveness analysis because diagnostics may also request either output.
+fn compact_heads(
+    program: &[Op],
+    shapes: &Shapes,
+    sequence: NodeId,
+    dtype: DType,
+    width: u64,
+    dim: u64,
+    heads: u64,
+) -> Option<(NodeId, u64)> {
+    let Op::Reduce(r) = &program[sequence.0 as usize] else {
+        return None;
+    };
+    let &[s, d, u, g] = shapes.of(sequence) else {
+        return None;
+    };
+    if s != width
+        || d != dim
+        || u == 0
+        || g == 0
+        || u.checked_mul(g)? != heads
+        || r.body != ScalarOp::Add
+        || r.init != ReduceInit::Zero
+        || r.keep != Keep::Reduce
+        || r.in_map.affine().iter_rank != 4
+        || !projection(&r.in_map, 0, 4)
+        || shapes.of(r.operand) != [s, u, g, d]
+    {
+        return None;
+    }
+    let Op::Elementwise {
+        body: ScalarOp::Multiply,
+        operands,
+        ..
+    } = &program[r.operand.0 as usize]
+    else {
+        return None;
+    };
+    let [(source, x), (ones, y)] = operands.as_slice() else {
+        return None;
+    };
+    let projects = |map: &IndexMap, axes: &[u16]| {
+        !map.is_data_dependent()
+            && map.affine().iter_rank == 4
+            && map.affine().axes.len() == axes.len()
+            && map.affine().axes.iter().zip(axes).all(|(a, i)| {
+                a.offset == 0
+                    && a.len.is_none()
+                    && matches!(a.terms.as_slice(),[t] if t.coeff==1 && t.axis==*i)
+            })
+    };
+    (projects(&r.out_map, &[0, 3, 1, 2])
+        && projects(x, &[0, 1, 3])
+        && projects(y, &[1, 2])
+        && shapes.of(*source) == [s, u, d]
+        && shapes.of(*ones) == [u, g]
+        && matches!(program[ones.0 as usize], Op::Constant { value: 1.0, .. })
+        && [sequence, r.operand, *source, *ones]
+            .iter()
+            .all(|id| program[id.0 as usize].dtype() == dtype))
+    .then_some((*source, u))
+}
+
 fn scan(
     program: &[Op],
     shapes: &Shapes,
@@ -74,7 +139,11 @@ fn scan(
     for p in (0..width).rev() {
         inner.insert(stack);
         let (delta, mask) = match &program[stack.0 as usize] {
-            Op::Elementwise { body: ScalarOp::Select, operands, .. } => {
+            Op::Elementwise {
+                body: ScalarOp::Select,
+                operands,
+                ..
+            } => {
                 let [(mask, m), (delta, d), (previous, prev)] = operands.as_slice() else {
                     return None;
                 };
@@ -200,8 +269,32 @@ fn scan(
     if external != uses[root.0 as usize] + uses[state_out.0 as usize] - 1 {
         return None;
     }
+    let mut inputs = sources?.0;
+    // The transpose folds from zero and the repeat multiplies by one.
+    // Preserve these operations on load when the policy requires them.
+    let compact = |id| {
+        compact_heads(
+            program,
+            shapes,
+            id,
+            step.dtype,
+            width,
+            head_k_dim,
+            num_v_heads,
+        )
+    };
+    let (kv_heads, query_key_head_stride, query_key_dim_stride, fold_query_key) =
+        if let (Some((q, u)), Some((k, v))) = (compact(inputs[0]), compact(inputs[1]))
+            && u == v
+        {
+            inputs[0] = q;
+            inputs[1] = k;
+            (u, head_k_dim, 1, !allow_masked_sum)
+        } else {
+            (kv_heads, query_key_head_stride, query_key_dim_stride, false)
+        };
     let mut operands = Vec::new();
-    for input in sources?.0.into_iter().chain(next_state) {
+    for input in inputs.into_iter().chain(next_state) {
         operands.push((input, natural_layout(shapes.of(input)), None, None));
     }
     Some((
@@ -212,6 +305,7 @@ fn scan(
             BoundOpKind::GatedDeltaNet {
                 operands,
                 n_tokens: width,
+                fold_query_key,
                 kv_heads,
                 num_v_heads,
                 head_k_dim,

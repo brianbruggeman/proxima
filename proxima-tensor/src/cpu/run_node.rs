@@ -1450,6 +1450,7 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
         head_v_dim,
         query_key_head_stride,
         query_key_dim_stride,
+        fold_query_key,
         inv_sqrt_key_dim,
         state_out: _,
     } = &resolved.kind
@@ -1498,7 +1499,7 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
     };
     let key_len = shape.positions * shape.key_dim * shape.kv_heads;
     let mut state = view(state_in, shape.state_len())?.to_vec();
-    run_gdn_prefill_scan(GdnPrefillScan {
+    let scan = GdnPrefillScan {
         shape,
         query: view(query, key_len)?,
         key: view(key, key_len)?,
@@ -1510,7 +1511,12 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
         inv_sqrt_key_dim: *inv_sqrt_key_dim,
         state: &mut state,
         output,
-    })?;
+    };
+    if *fold_query_key {
+        crate::gdn::run_scan::<true>(scan)?;
+    } else {
+        run_gdn_prefill_scan(scan)?;
+    }
     if let Some(sink) = state_sink {
         *sink = state;
     }

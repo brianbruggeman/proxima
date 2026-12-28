@@ -76,6 +76,11 @@ fn require_buffer(buffer: &'static str, found: usize, expected: usize) -> Result
 
 /// Executes the reference recurrence for every position in order.
 pub fn run_gdn_prefill_scan(scan: GdnPrefillScan<'_>) -> Result<(), TensorError> {
+    run_scan::<false>(scan)
+}
+
+pub(crate) fn run_scan<const FOLD: bool>(scan: GdnPrefillScan<'_>) -> Result<(), TensorError> {
+    let read = |x: proxima_numeric::decode::HostElement| if FOLD { 0.0 + x * 1.0 } else { x };
     let GdnPrefillShape {
         positions,
         key_dim,
@@ -138,7 +143,7 @@ pub fn run_gdn_prefill_scan(scan: GdnPrefillScan<'_>) -> Result<(), TensorError>
                 for key_index in 0..key_dim {
                     let state_offset = key_index * value_heads + value_index * heads + head;
                     let key_offset = key_row_base + key_index * scan.query_key_dim_stride;
-                    predicted += scan.state[state_offset] * decay * scan.key[key_offset];
+                    predicted += scan.state[state_offset] * decay * read(scan.key[key_offset]);
                 }
                 let delta = (scan.value[value_offset] - predicted) * scan.beta[head_offset];
                 let mut readout = 0.0_f32;
@@ -146,10 +151,10 @@ pub fn run_gdn_prefill_scan(scan: GdnPrefillScan<'_>) -> Result<(), TensorError>
                     let state_offset = key_index * value_heads + value_index * heads + head;
                     let key_offset = key_row_base + key_index * scan.query_key_dim_stride;
                     scan.state[state_offset] =
-                        scan.state[state_offset] * decay + scan.key[key_offset] * delta;
+                        scan.state[state_offset] * decay + read(scan.key[key_offset]) * delta;
                     let query_offset = key_row_base + key_index * scan.query_key_dim_stride;
                     readout += scan.state[state_offset]
-                        * (scan.query[query_offset] * scan.inv_sqrt_key_dim);
+                        * (read(scan.query[query_offset]) * scan.inv_sqrt_key_dim);
                 }
                 scan.output[value_offset] = readout;
             }
