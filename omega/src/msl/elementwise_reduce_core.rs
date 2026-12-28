@@ -58,7 +58,9 @@ pub(super) fn elementwise_coordinate_type(resolved: &BoundOp) -> &'static str {
 
 /// The exact stride-layout decisions [`render_elementwise`] bakes into MSL:
 /// coordinate integer width, which axes it decodes, and which operands take
-/// the dense `base + gid` path. Concrete stride values remain uniforms.
+/// the dense `base + gid` path or a proven narrow affine offset. Concrete
+/// stride values remain uniforms. A refit crossing the offset limit must
+/// resolve a different pipeline.
 pub(super) fn elementwise_addressing_cache_token(
     resolved: &BoundOp,
     knobs: &EmitKnobs,
@@ -93,6 +95,8 @@ pub(super) fn elementwise_addressing_cache_token(
     for index in 0..resolved.operands().len() {
         token.push(if elementwise_operand_is_dense(resolved, index) {
             '1'
+        } else if crate::lowering::elementwise_narrow_offset(resolved, index) {
+            'n'
         } else {
             '0'
         });

@@ -326,6 +326,16 @@ fn push_planned_offset<D: Dialect>(
         ));
         return Ok(());
     }
+    if crate::lowering::elementwise_narrow_offset(resolved, position) {
+        let ty = &plan.coordinate_type;
+        let initial = dialect.cast(ty, &base);
+        source.push_str(&format!("    {}\n", dialect.variable(ty, &offset, &initial)));
+        for &dim in &plan.axes {
+            let stride = dialect.cast(ty, &format!("u.operand_strides[{position}][{dim}]"));
+            source.push_str(&format!("    {offset} += coord[{dim}] * {stride};\n"));
+        }
+        return Ok(());
+    }
     source.push_str(&format!(
         "    {}\n",
         dialect.variable(&plan.index, &offset, &base)
@@ -588,7 +598,7 @@ mod tests {
                     "{source}"
                 );
                 assert!(
-                    source.contains("off1 += signed(coord[1]) * u.operand_strides[1][1];"),
+                    source.contains("off1 += coord[1] * narrow<u.operand_strides[1][1]>;"),
                     "{source}"
                 );
                 assert!(!source.contains("coord[0]"), "{source}");
@@ -598,6 +608,29 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn strided_offset_width_includes_base_and_preserves_signed_views() {
+        let mut op = planned(HardwareScalar::row(0), vec![1], false);
+        let max = i64::from(u32::MAX);
+        for (base, stride, narrow) in [
+            (max - 3, 1, true),
+            (max - 2, 1, false),
+            (0, max, false),
+            (3, -1, false),
+            (-1, 1, false),
+            (0, 1, true),
+        ] {
+            let BoundOpKind::Elementwise { operands, .. } = &mut op.kind else {
+                unreachable!()
+            };
+            operands[1].1.base = base;
+            operands[1].1.strides[1] = stride;
+            let source = render(&op);
+            assert_eq!(source.contains("let off1: narrow"), narrow, "{source}");
+            assert_eq!(source.contains("off1 += signed(coord[1])"), !narrow);
+        }
     }
 
     #[test]

@@ -813,6 +813,35 @@ fn elementwise_coordinate_width(total: u64, narrow: u8) -> u8 {
     }
 }
 
+/// A narrow grid alone cannot bound a strided view into a larger buffer.
+/// Prove that the entire affine offset, including every partial sum, fits
+/// the planned unsigned coordinate. Gathers add data-dependent offsets.
+pub(crate) fn elementwise_narrow_offset(op: &BoundOp, position: usize) -> bool {
+    if op.elementwise_coordinate_bytes != Some(size_of::<u32>() as u8)
+        || op.elementwise_decoded_axes.is_none()
+        || op.elementwise_dense_operands.get(position) != Some(&false)
+    {
+        return false;
+    }
+    let Some((_, layout, None, _)) = op.operands().get(position) else {
+        return false;
+    };
+    let Ok(base) = u32::try_from(layout.base) else {
+        return false;
+    };
+    layout.strides.len() == op.extents.len()
+        && layout
+            .strides
+            .iter()
+            .zip(&op.extents)
+            .try_fold(base, |offset, (&stride, &extent)| {
+                let stride = u32::try_from(stride).ok()?;
+                let last = u32::try_from(extent.checked_sub(1)?).ok()?;
+                offset.checked_add(last.checked_mul(stride)?)
+            })
+            .is_some()
+}
+
 /// Writes the elementwise plan (`elementwise_decoded_axes`, `elementwise_dense_operands`,
 /// `elementwise_coordinate_bytes`, `elementwise_divmod_reciprocal`) onto an `Elementwise` or
 /// `ElementwiseTwin` op when the device states a coordinate width; any other op, and a device that

@@ -1046,3 +1046,22 @@ fn wide_routed_prefill_needs_independent_routes_and_complete_features() {
 
 #[path = "../../tests/fixture_format/scale.rs"]
 mod affine_scale;
+
+#[test]
+fn elementwise_cache_separates_strided_views_at_the_offset_limit() {
+    let mut view = elementwise_tanh_op(3);
+    let knobs = EmitKnobs::default();
+    let token = |op: &BoundOp| elementwise_addressing_cache_token(op, &knobs).unwrap();
+    let mut at = |base| {
+        let BoundOpKind::Elementwise { operands, .. } = &mut view.kind else {
+            unreachable!()
+        };
+        operands[0].1.base = base;
+        operands[0].1.strides[0] = 2;
+        lower(core::slice::from_mut(&mut view), NumericPolicy::default(), &executes());
+        token(&view)
+    };
+    let last = i64::from(u32::MAX) - 4;
+    assert_eq!(at(0), at(last));
+    assert_ne!(at(last), at(last + 1));
+}
