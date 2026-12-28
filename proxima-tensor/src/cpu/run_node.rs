@@ -1473,10 +1473,10 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
         });
     };
     for (_, layout, lookup, _) in [query, key, value, gate, beta, state_in] {
-        if lookup.is_some() || layout.base != 0 || layout.strides.last().copied() != Some(1) {
+        if lookup.is_some() || layout.base < 0 || layout.strides.last().copied() != Some(1) {
             return Err(TensorError::NotLowerable {
                 node: resolved.node,
-                reason: "gated delta net requires zero-based contiguous natural-order operands",
+                reason: "gated delta net requires contiguous natural-order operands",
             });
         }
     }
@@ -1491,7 +1491,8 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
     // Pass only the logical operand to the scan, preserving its size checks.
     let view = |operand: &bind::BoundOperand, len: usize| {
         let words = slot_words(buffers, exact, operand.0)?;
-        words.get(..len)
+        usize::try_from(operand.1.base).ok()
+            .and_then(|base| words.get(base..)?.get(..len))
             .ok_or(TensorError::NotLowerable {
                 node: resolved.node,
                 reason: "gated delta net operand exceeds its backing slot",

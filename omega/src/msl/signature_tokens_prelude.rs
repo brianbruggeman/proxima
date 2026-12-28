@@ -1085,11 +1085,14 @@ pub(super) fn render_gated_delta_net(resolved: &BoundOp, entry: &str) -> Result<
     let read = if *fold_query_key { "0.0f + x * 1.0f" } else { "x" };
     source.push_str(&format!("inline {scalar} read_qk({scalar} x) {{ return {read}; }}\n"));
     source.push_str(
-        "struct Uniforms { long n_tokens; long inv_sqrt_key_dim_bits; };\n\n",
+        "struct Uniforms { long n_tokens; long inv_sqrt_key_dim_bits; long bases[6]; };\n\n",
     );
     source.push_str(&format!(
         "kernel void {entry}(device const float* query [[buffer(0)]], device const float* key [[buffer(1)]], device const float* value [[buffer(2)]], device const float* gate [[buffer(3)]], device const float* beta [[buffer(4)]], device const float* state_in [[buffer(5)]], device float* out [[buffer(6)]], constant Uniforms& u [[buffer(7)]], device float* state_out [[buffer(8)]], uint gid [[thread_position_in_grid]]) {{\n"
     ));
+    for (index, name) in ["query", "key", "value", "gate", "beta", "state_in"].iter().enumerate() {
+        source.push_str(&format!("    {name} += u.bases[{index}];\n"));
+    }
     source.push_str(&format!(
         "    constexpr long kv_heads = {kv_heads}; constexpr long num_v_heads = {num_v_heads}; \
          constexpr long head_k_dim = {head_k_dim}; constexpr long head_v_dim = {head_v_dim}; \

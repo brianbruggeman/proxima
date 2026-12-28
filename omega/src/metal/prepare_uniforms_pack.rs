@@ -770,7 +770,7 @@ pub(super) fn pack_uniforms_byte_len(
                 + gather_uniform_byte_len(gather, rank_len)
         }
         // Only the sequence length and inverse scale vary within a pipeline.
-        BoundOpKind::GatedDeltaNet { .. } => 2 * WORD,
+        BoundOpKind::GatedDeltaNet { operands, .. } => (2 + operands.len()) * WORD,
         // ROW 569: `render_moe_topk`'s own `Uniforms { long unused; }` --
         // `expert_count`/`top_k` are baked `constexpr` instead (that
         // function's own doc), so this is the same "leaf" one-`long` shape
@@ -849,9 +849,12 @@ pub(super) fn pack_uniforms_into_with_schedule(
             pack_leaf_uniforms(bound, scratch);
             Ok(())
         }
-        BoundOpKind::GatedDeltaNet { n_tokens, inv_sqrt_key_dim, .. } => {
+        BoundOpKind::GatedDeltaNet { n_tokens, inv_sqrt_key_dim, operands, .. } => {
             push_i64(scratch, *n_tokens as i64);
             push_i64(scratch, i64::from(inv_sqrt_key_dim.to_bits()));
+            for (_, layout, _, _) in operands {
+                push_i64(scratch, layout.base);
+            }
             Ok(())
         }
         // `render_moe_topk`'s own `Uniforms { long unused; }`: `expert_count`/

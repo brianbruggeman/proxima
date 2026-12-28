@@ -320,6 +320,60 @@ fn scan(
     ))
 }
 
+// A checkpoint makes the state after a step observable. It does not require
+// materializing the five input slices. Keep the step and use its source
+// buffers directly, with offsets in elements shared by all executors.
+fn borrow_step_rows(program: &[Op], shapes: &Shapes, step: &mut BoundOp, relaxed: bool) -> Option<()> {
+    let BoundOpKind::GatedDeltaNet {
+        operands, n_tokens: 1, kv_heads, num_v_heads, head_k_dim,
+        query_key_dim_stride, query_key_head_stride, fold_query_key, ..
+    } = &mut step.kind else { return None };
+    let [q, k, v, g, b, _] = operands.as_mut_slice() else { return None };
+    let Op::Elementwise { operands: reads, .. } = &program[q.0.0 as usize] else { return None };
+    let position = u64::try_from(reads.first()?.1.affine().axes.first()?.offset).ok()?;
+    let source = |input: &BoundOperand| {
+        let id = row(program, input.0, position)?;
+        let (width, rest) = shapes.of(id).split_first()?;
+        (position < *width && rest == shapes.of(input.0)
+            && program[id.0 as usize].dtype() == step.dtype
+            && input.1.base == 0 && input.2.is_none() && input.3.is_none())
+            .then_some(id)
+    };
+    let [mut query, mut key, value, gate, beta] =
+        [source(q)?, source(k)?, source(v)?, source(g)?, source(b)?];
+    let compact = |id| compact_heads(program, shapes, id, step.dtype,
+        *shapes.of(id).first()?, *head_k_dim, *num_v_heads);
+    let mut heads = None;
+    if *kv_heads == *num_v_heads && *query_key_head_stride == 1
+        && *query_key_dim_stride == *kv_heads
+        && let (Some((a, h)), Some((b, other))) = (compact(query), compact(key))
+        && h == other
+    {
+        query = a;
+        key = b;
+        heads = Some(h);
+    }
+    let view = |id| {
+        let (_, dims) = shapes.of(id).split_first()?;
+        let width = dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d))?;
+        let base = i64::try_from(position.checked_mul(width)?).ok()?;
+        let mut layout = natural_layout(dims);
+        layout.base = base;
+        Some((id, layout, None, None))
+    };
+    let rows = [view(query)?, view(key)?, view(value)?, view(gate)?, view(beta)?];
+    for (input, row) in [q, k, v, g, b].into_iter().zip(rows) {
+        *input = row;
+    }
+    if let Some(h) = heads {
+        *kv_heads = h;
+        *query_key_head_stride = *head_k_dim;
+        *query_key_dim_stride = 1;
+        *fold_query_key = !relaxed;
+    }
+    Some(())
+}
+
 pub(super) fn combine(
     program: &[Op],
     shapes: &Shapes,
@@ -363,6 +417,9 @@ pub(super) fn combine(
         }
     }
     candidates.retain(|c| !covered.contains(&c.0.node));
+    for (step, _) in &mut candidates {
+        let _ = borrow_step_rows(program, shapes, step, allow_masked_sum);
+    }
     candidates.extend(scans);
     candidates
 }

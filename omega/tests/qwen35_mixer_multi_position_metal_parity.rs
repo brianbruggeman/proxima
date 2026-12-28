@@ -278,6 +278,14 @@ fn wide_outputs(fixture: &RealDimsFixture) -> Vec<NodeId> {
     ]
 }
 
+fn fixture_weights(fixture: &RealDimsFixture) -> Vec<(&str, QuantizedBlock<'_>)> {
+    fixture
+        .named
+        .iter()
+        .map(|(name, data)| (*name, QuantizedBlock::Float32(data.as_slice())))
+        .collect()
+}
+
 fn assert_production_parity(positions: u32, include_wide: bool) {
     let fixture = build_fixture(positions);
     let named: Vec<(&str, &[f32])> = fixture
@@ -285,11 +293,7 @@ fn assert_production_parity(positions: u32, include_wide: bool) {
         .iter()
         .map(|(name, data)| (*name, data.as_slice()))
         .collect();
-    let quantized_named: Vec<(&str, QuantizedBlock<'_>)> = fixture
-        .named
-        .iter()
-        .map(|(name, data)| (*name, QuantizedBlock::Float32(data.as_slice())))
-        .collect();
+    let quantized_named = fixture_weights(&fixture);
 
     let production = production_outputs(&fixture);
     let symbols = [u64::from(positions)];
@@ -442,8 +446,37 @@ async fn sequence_scan_preserves_verifier_checkpoints() {
             outputs.push(fixture.taps.per_position_state_out[0]);
         } else {
             assert_eq!(spans, [1; 4]);
+            for (position, step) in plan.iter().filter_map(|op| match &op.kind {
+                BoundOpKind::GatedDeltaNet { operands, kv_heads, .. } => {
+                    assert_eq!(*kv_heads, u64::from(KV_HEADS));
+                    Some(operands)
+                }
+                _ => None,
+            }).enumerate() {
+                for (input, width) in step.iter().zip([KEY_DIM, KEY_DIM, VALUE_DIM, KV_HEADS * GROUP, KV_HEADS * GROUP]) {
+                    assert_eq!(input.1.base, position as i64 * i64::from(width));
+                }
+            }
         }
     }
+    let symbols = [u64::from(rows)];
+    let named: Vec<_> = fixture.named.iter()
+        .map(|(name, data)| (*name, data.as_slice())).collect();
+    let weights = fixture_weights(&fixture);
+    let mut checkpoints = production_outputs(&fixture);
+    checkpoints.extend_from_slice(&fixture.taps.per_position_state_out);
+    let cpu = proxima_tensor::cpu::evaluate_named(&fixture.program, &symbols, &named, &checkpoints).unwrap();
+    let plan = omega::plan_named(&fixture.program, &symbols, &weights, &checkpoints, NumericPolicy::bit_exact()).unwrap();
+    let actual = omega::execute_plan_named(&plan, &weights).unwrap();
+    for &node in &fixture.taps.per_position_state_out {
+        let failures = compare_rows_relative_to_norm(
+            "verifier checkpoint", 1, 1e-4,
+            &ParityRun { label: "cpu", values: cpu.get(node).unwrap().0 },
+            &[ParityRun { label: "metal", values: actual.get(node).unwrap().0 }],
+        );
+        assert!(failures.is_empty(), "{node:?}: {failures:?}");
+    }
+
 }
 
 #[cfg(feature = "gated-delta-net-fusion")]
