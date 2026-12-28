@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use omega::msl::GroupedGemmFormats;
+use proxima_numeric::decode::HostElement;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::float_layout_codec::{decode, encode};
 use proxima_numeric::{NumericFormat, NumericPolicy, NumericRewrite, admit};
@@ -67,6 +68,8 @@ pub fn worst_relative_row_error_with_specials(
     metal: &[f32],
     row_width: usize,
 ) -> f32 {
+    assert_eq!(oracle.len(), metal.len());
+    assert!(!oracle.is_empty() && oracle.len().is_multiple_of(row_width));
     oracle
         .chunks_exact(row_width)
         .zip(metal.chunks_exact(row_width))
@@ -95,4 +98,30 @@ fn element_difference(want: f32, got: f32) -> f32 {
     } else {
         f32::INFINITY
     }
+}
+
+/// Ordinary fixtures require finite results. A maximum reduction alone discards NaNs.
+pub fn worst_relative_row_error(
+    oracle: &[HostElement],
+    metal: &[HostElement],
+    row_width: usize,
+) -> HostElement {
+    if oracle.iter().chain(metal).any(|x| !x.is_finite()) {
+        return HostElement::INFINITY;
+    }
+    worst_relative_row_error_with_specials(oracle, metal, row_width)
+}
+
+#[test]
+fn a_single_nan_cannot_hide_in_a_passing_row() {
+    let expected = [1.0, 2.0];
+    let actual = [1.0, HostElement::NAN];
+    assert_eq!(
+        worst_relative_row_error(&expected, &actual, expected.len()),
+        HostElement::INFINITY
+    );
+    assert_eq!(
+        worst_relative_row_error(&actual, &actual, actual.len()),
+        HostElement::INFINITY
+    );
 }

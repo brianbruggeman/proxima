@@ -386,23 +386,14 @@ fn bits(values: &[f32]) -> Vec<u32> {
 }
 
 fn worst_relative_row_error(want: &[u32], got: &[f32]) -> f32 {
+    assert_eq!(want.len(), got.len());
+    assert!(!want.is_empty() && want.len().is_multiple_of(ROWS));
     want.as_chunks::<ROWS>()
         .0
         .iter()
-        .zip(got.as_chunks::<ROWS>().0.iter())
-        .map(|(want_row, got_row)| {
-            let want_row: Vec<f32> = want_row.iter().map(|bits| f32::from_bits(*bits)).collect();
-            let norm = want_row
-                .iter()
-                .map(|value| value * value)
-                .sum::<f32>()
-                .sqrt();
-            let worst = want_row
-                .iter()
-                .zip(got_row)
-                .map(|(want, got)| (want - got).abs())
-                .fold(0.0f32, f32::max);
-            worst / norm.max(1.0e-6)
+        .zip(got.as_chunks::<ROWS>().0)
+        .map(|(row, actual)| {
+            grouped_gemm_oracle::worst_relative_row_error(&row.map(f32::from_bits), actual, ROWS)
         })
         .fold(0.0f32, f32::max)
 }

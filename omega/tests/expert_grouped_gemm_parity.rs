@@ -30,7 +30,9 @@ use proxima_tensor::{
 #[path = "support/grouped_gemm_oracle.rs"]
 mod grouped_gemm_oracle;
 
-use grouped_gemm_oracle::{kernel_weight_stage, production_formats, staged_operands};
+use grouped_gemm_oracle::{
+    kernel_weight_stage, production_formats, staged_operands, worst_relative_row_error,
+};
 use omega::msl::GroupedGemmFormats;
 
 /// The grouped minimum counts expected tokens per expert, so the routed rows that stay under it
@@ -276,26 +278,6 @@ fn run_under(case: &Case, policy: NumericPolicy) -> Outputs {
 fn grouped_kernel_ran(keys: &[String]) -> bool {
     keys.iter()
         .any(|key| key.contains("_g10") && key.contains("E_w128"))
-}
-
-fn worst_relative_row_error(oracle: &[f32], metal: &[f32], row_width: usize) -> f32 {
-    oracle
-        .chunks_exact(row_width)
-        .zip(metal.chunks_exact(row_width))
-        .map(|(want_row, got_row)| {
-            let norm = want_row
-                .iter()
-                .map(|value| value * value)
-                .sum::<f32>()
-                .sqrt();
-            let worst = want_row
-                .iter()
-                .zip(got_row)
-                .map(|(want, got)| (want - got).abs())
-                .fold(0.0f32, f32::max);
-            worst / norm.max(1.0e-6)
-        })
-        .fold(0.0f32, f32::max)
 }
 
 fn assert_grouped_matches_oracle(case: &Case) {

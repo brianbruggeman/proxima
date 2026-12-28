@@ -35,7 +35,7 @@ use proxima_tensor::{
 mod grouped_gemm_oracle;
 
 use grouped_gemm_oracle::{
-    kernel_weight_stage, production_formats, staged_operands,
+    kernel_weight_stage, production_formats, staged_operands, worst_relative_row_error,
     worst_relative_row_error_with_specials,
 };
 
@@ -370,26 +370,6 @@ fn stacked_grouped_kernel_ran(keys: &[String]) -> bool {
     let bodies = ["F_w128", "F1_w128", "FN_w128"];
     keys.iter()
         .any(|key| key.contains("_g10") && bodies.iter().any(|body| key.contains(body)))
-}
-
-fn worst_relative_row_error(oracle: &[f32], metal: &[f32], row_width: usize) -> f32 {
-    oracle
-        .chunks_exact(row_width)
-        .zip(metal.chunks_exact(row_width))
-        .map(|(want_row, got_row)| {
-            let norm = want_row
-                .iter()
-                .map(|value| value * value)
-                .sum::<f32>()
-                .sqrt();
-            let worst = want_row
-                .iter()
-                .zip(got_row)
-                .map(|(want, got)| (want - got).abs())
-                .fold(0.0f32, f32::max);
-            worst / norm.max(1.0e-6)
-        })
-        .fold(0.0f32, f32::max)
 }
 
 fn assert_stacked_matches_oracle(case: &Case) {
@@ -776,8 +756,6 @@ fn control_an_oracle_routed_to_other_experts_disagrees_by_a_gross_factor() {
     );
 }
 
-const DECODE_AND_VERIFY_WIDTHS: [usize; 4] = [1, 2, 3, 4];
-
 fn assert_matches_oracle_below_the_tile_minimum(case: &Case) -> Vec<String> {
     // below the minimum the dense gather or packed matvec runs, not the grouped kernel, so its
     // activation is not staged in half: the oracle keeps f32 activations
@@ -821,28 +799,32 @@ fn assert_matches_oracle_below_the_tile_minimum(case: &Case) -> Vec<String> {
 }
 
 #[test]
-fn a_stacked_projection_at_decode_and_verify_widths_matches_the_f32_oracle() {
-    for sequence in DECODE_AND_VERIFY_WIDTHS {
+fn stacked_projections_cross_the_grouped_dispatch_boundary() {
+    const SELECTED: usize = 8;
+    const EXPERTS: usize = 32;
+    // The planner rounds the number of routed rows per expert up.
+    let last_rowwise = (omega::sized::GROUPED_GEMM_MIN_TOKENS as usize - 1) * EXPERTS / SELECTED;
+    for sequence in (1..=6).chain(last_rowwise.max(1)..=last_rowwise + 2) {
         for activation_per_selected in [false, true] {
-            let shape = Shape {
-                sequence,
-                selected: 8,
-                rows: 192,
-                k: 512,
-                experts: 32,
-            };
-            let route = top_k_route(
-                shape.sequence,
-                shape.selected,
-                shape.experts,
-                50 + sequence as u64,
-            );
-            assert_matches_oracle_below_the_tile_minimum(&Case {
-                shape,
-                route,
-                activation_per_selected,
-                fuse_gate: false,
-            });
+            for fuse_gate in [false, true] {
+                let case = Case {
+                    shape: Shape {
+                        sequence,
+                        selected: SELECTED,
+                        rows: 192,
+                        k: 512,
+                        experts: EXPERTS,
+                    },
+                    route: top_k_route(sequence, SELECTED, EXPERTS, 50 + sequence as u64),
+                    activation_per_selected,
+                    fuse_gate,
+                };
+                if sequence <= last_rowwise {
+                    assert_matches_oracle_below_the_tile_minimum(&case);
+                } else {
+                    assert_stacked_matches_oracle(&case);
+                }
+            }
         }
     }
 }
