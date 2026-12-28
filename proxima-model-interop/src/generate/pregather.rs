@@ -3101,11 +3101,6 @@ impl<'file> LoadedModel<'file> {
         vocab: Option<Vocab>,
         serving_config: Option<&ServingConfig<'_>>,
     ) -> Result<Self, InteropError> {
-        let mapping_install = Self::install_checkpoint_mapping(file_bytes, Some(&source))?;
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
-        let _ = mapping_install;
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let serving_context = mapping_install.serving_context;
         // `crate::memory_fit`'s own load-time gate needs these three sums
         // long after `parsed` has gone out of scope -- computed once, here,
         // before any weight is bound, shared by both the recurrent-interval and dense
@@ -3113,6 +3108,34 @@ impl<'file> LoadedModel<'file> {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let (dense_weight_bytes, expert_weight_bytes, table_weight_bytes) =
             source.weight_class_bytes(parsed, file_bytes);
+        // A full-device request already knows its fixed weight floor. Reject
+        // impossible budgets before registration, packing or read-ahead. The
+        // request gate still accounts for KV, recurrent state and the arena.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(config) = serving_config
+            && config.gpu_memory_fit
+            && config.gpu_layers == crate::GPU_LAYERS_ALL
+            && let Some(limit_bytes) = config.gpu_memory_limit_bytes
+            && dense_weight_bytes
+                .saturating_add(expert_weight_bytes)
+                .saturating_add(table_weight_bytes) > limit_bytes
+        {
+            return Err(InteropError::MemoryBudgetExceeded {
+                dense_weights_bytes: dense_weight_bytes,
+                expert_weights_bytes: expert_weight_bytes,
+                table_weights_bytes: table_weight_bytes,
+                kv_cache_bytes: 0,
+                ssm_state_bytes: 0,
+                arena_allowance_bytes: 0,
+                limit_bytes,
+                os_headroom_bytes: 0,
+            });
+        }
+        let mapping_install = Self::install_checkpoint_mapping(file_bytes, Some(&source))?;
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let _ = mapping_install;
+        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+        let serving_context = mapping_install.serving_context;
         // The checkpoint's own `general.architecture` keys its family profile,
         // which names the header reader, the cache shape, the routing and the
         // chunk default; `crate::lowering` binds and lowers from that one

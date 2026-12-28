@@ -242,6 +242,23 @@ fn exercise_directory(stream: bool, folded: bool) {
         temperature: 0.0,
         ..Default::default()
     };
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if !stream && !folded {
+        let limited = ServingConfig {
+            gpu_memory_limit_bytes: Some(0),
+            gpu_layers: crate::GPU_LAYERS_ALL,
+            ..config
+        };
+        let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocab");
+        for result in [
+            LoadedModel::load_with_serving(&header, &source, &limited),
+            LoadedModel::load_from_hf_directory_with_serving(&header, &[], &shards, vocab, &limited),
+        ] {
+            assert!(matches!(result, Err(crate::InteropError::MemoryBudgetExceeded {
+                limit_bytes: 0, kv_cache_bytes: 0, arena_allowance_bytes: 0, ..
+            })));
+        }
+    }
     let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&header).expect("vocab");
     let model = if stream {
         let table = proxima_primitives::driver::block_on(crate::AffineRows::bind(
