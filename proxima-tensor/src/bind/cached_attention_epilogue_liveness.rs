@@ -552,6 +552,19 @@ fn reduce_epilogue_candidates<'a>(
             if slot.reader.sole_direct().is_none() {
                 continue;
             }
+            // A fused epilogue reads side buffers at the output width. Keep
+            // the typed elementwise read when a side input needs conversion.
+            // The fold itself may still narrow under the norm rule below.
+            if bound.dtype == source_bound.dtype && bound.operands().iter().any(|(node, ..)| {
+                *node != source
+                    && uses.get(node.0 as usize)
+                        .and_then(|entry| entry.producer)
+                        .map(|producer| producer.dtype)
+                        .or_else(|| program.get(node.0 as usize).map(Op::dtype))
+                        != Some(bound.dtype)
+            }) {
+                continue;
+            }
             if !admits_epilogue_dtypes(
                 bound,
                 source_bound,

@@ -3785,6 +3785,21 @@ mod reduce_epilogue_fusion_tests {
         );
     }
 
+    #[test]
+    fn mixed_residual_keeps_its_typed_read_outside_the_fold() {
+        let (mut program, reduced, consumer, x, _) = reduce_then_residual_add_program();
+        let Op::Input { dtype, .. } = &mut program[x.0 as usize] else { unreachable!() };
+        let host = proxima_numeric::NumericFormat::host_element();
+        *dtype = proxima_numeric::NumericFormat::ALL.iter()
+            .filter_map(|format| format.to_dtype())
+            .find(|ty| ty.numeric_format() != host && matches!(ty, DType::Layout(l) if l.is_float()))
+            .unwrap();
+        let shapes = shape::infer(&program, &[]).unwrap();
+        let bound = bind(&program, &shapes, &[consumer], NumericPolicy::bit_exact()).unwrap();
+        assert!(bound.iter().any(|op| op.node == reduced));
+        assert!(bound.iter().any(|op| op.node == consumer && matches!(op.kind, BoundOpKind::Elementwise { .. })));
+    }
+
     /// Runs an already-resolved `Vec<BoundOp>` through
     /// [`crate::cpu::Interpreter`] the same way
     /// `cached_attention_single_range_fused_matches_the_unfused_program`
