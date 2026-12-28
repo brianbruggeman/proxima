@@ -386,7 +386,14 @@ fn narrow_dense_fragments_and_ragged_fallback_match_restage() {
     let rows =
         (omega::sized::DENSE_TILED_MIN_THREADGROUPS * omega::sized::TILED_GEMM_BLOCK_N) as u32;
     for (tokens, features, depth) in [
+        (rows, 8, 8),
         (rows, 8, 16),
+        (rows, 16, 8),
+        (rows, 16, 15),
+        (rows + 1, 15, 17),
+        (rows * 2, 16, 32),
+        (rows * 2 - 1, 16, 16),
+        (rows, 17, 16),
         (rows, 16, 16),
         (rows, 16, 24),
         (rows + 1, 16, 16),

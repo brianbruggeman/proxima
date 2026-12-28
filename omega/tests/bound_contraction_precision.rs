@@ -20,10 +20,7 @@ fn routed_contraction_keeps_the_bound_producer_precision() {
         mantissa_bits: 23,
         ..source
     };
-    let requested = FloatLayout {
-        mantissa_bits: 7,
-        ..product_layout
-    };
+
     let output_dtype = DType::Layout(product_layout);
     let mut program = vec![
         input(output_dtype, &[3, 16, 8]),
@@ -76,12 +73,23 @@ fn routed_contraction_keeps_the_bound_producer_precision() {
     assert_eq!(contraction.operands()[slot].0, NodeId(2));
     assert_eq!(input.source(), source);
     assert_eq!(contraction.dtype, output_dtype);
-    assert_eq!(input.stage(None), source);
-    assert!(!input.accepts(requested));
-
-    let rounded = bound.policy.with_input_rounding(true);
-    let (_, input) =
-        routed_contraction_input(contraction, &bound.operand_dtypes, rounded)
-            .expect("routed input with explicit rounding");
-    assert_eq!(input.stage(Some(requested)), requested);
+    // Exercise the compiled layout registry, including the absence of a request.
+    // Rounding permission alone must never force conversion.
+    for rounding in [false, true] {
+        let policy = bound.policy.with_input_rounding(rounding);
+        let (actual_slot, input) =
+            routed_contraction_input(contraction, &bound.operand_dtypes, policy).unwrap();
+        assert_eq!(actual_slot, slot);
+        assert_eq!(input.stage(None), source);
+        for requested in proxima_numeric::float_layout::HARDWARE {
+            let allowed = rounding || source.is_identity_of(&requested);
+            assert_eq!(input.accepts(requested), allowed);
+            assert_eq!(
+                input.stage(Some(requested)),
+                if allowed { requested } else { source },
+                "rounding={rounding}, source={source:?}, requested={requested:?}"
+            );
+            assert_eq!(input.stage(None), source);
+        }
+    }
 }
