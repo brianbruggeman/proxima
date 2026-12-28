@@ -14,27 +14,32 @@ use proxima_tensor::bind::ScorePlanes;
 /// defined from the cache's own description: the layout load of a scalar of whole bytes, the block
 /// accessor of a readable block layout, or a plain read when the cache is binary32 (the branches that
 /// call it are dead there). One definition serves every format the row-tiled kernel reads.
-fn cache_element_helper(cached_kv_codec: Option<Codec>, prefix: &str) -> String {
+fn cache_element_helper(cached_kv_codec: Option<Codec>) -> String {
     let Some(format) = cached_kv_codec else {
-        return format!(
-            "inline float {prefix}_element(device const uchar* base, long element) {{ return ((device const float*)base)[element]; }}\n",
+        return String::from(
+            "inline float omega_cache_element(device const uchar* base, long element) { return ((device const float*)base)[element]; }\n",
         );
     };
     if let Some((layout, storage)) = readable_scalar_cache(&format) {
-        return format!(
-            "{}inline float {prefix}_element(device const uchar* base, long element) {{ return {prefix}_code((uint)((device const {storage}*)base)[element]); }}\n",
-            layout_load_msl(layout, &format!("{prefix}_code"))
-        );
+        return scalar_element_helper(layout, storage, "omega_cache");
     }
     match readable_block_layout(&format) {
         Some(layout) => format!(
-            "{}inline float {prefix}_element(device const uchar* base, long element) {{ return {prefix}_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}\n",
-            block_element_msl(layout, &format!("{prefix}_block")),
+            "{}inline float omega_cache_element(device const uchar* base, long element) {{ return omega_cache_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}\n",
+            block_element_msl(layout, "omega_cache_block"),
             elements = layout.elements,
             bytes = layout.block_bytes,
         ),
         None => String::new(),
     }
+}
+
+fn scalar_element_helper(layout: FloatLayout, storage: &str, prefix: &str) -> String {
+    let word = super::layout_render::accumulation_word();
+    format!(
+        "{}inline {word} {prefix}_element(device const uchar* base, long element) {{ return {prefix}_code((uint)((device const {storage}*)base)[element]); }}\n",
+        layout_load_msl(layout, &format!("{prefix}_code"))
+    )
 }
 
 /// The MSL scalar a matrix-multiply fragment of `format` holds: the one place the row-tiled
@@ -601,14 +606,31 @@ pub(super) fn render_cached_attention_row_tiled_with(
     ];
     let mut source = String::new();
     preamble(&mut source);
-    source.push_str(&cache_element_helper(cached_kv_codec, "omega_cache"));
+    source.push_str(&cache_element_helper(cached_kv_codec));
     // The transposed loads and the partial final tile read keys. Value
     // fragments are never transposed. Dispatch selects this pair at build time.
-    let key_element = if mixed {
-        source.push_str(&cache_element_helper(key_codec, "omega_key"));
+    let key_element = if !mixed {
+        "omega_cache_element"
+    } else if let Some((layout, storage)) = key_codec.as_ref().and_then(readable_scalar_cache) {
+        source.push_str(&scalar_element_helper(layout, storage, "omega_key"));
         "omega_key_element"
     } else {
-        "omega_cache_element"
+        use core::fmt::Write as _;
+        let layout = key_codec.as_ref().and_then(readable_block_layout).ok_or(
+            EmitError::CachedAttentionKvCodecNotSupported {
+                node: resolved.node,
+                reason: ROW_TILED_KV_REASON,
+            },
+        )?;
+        source.push_str(&block_element_msl(layout, "omega_key_block"));
+        let scalar = super::layout_render::accumulation_word();
+        let _ = writeln!(
+            source,
+            "inline {scalar} omega_key_element(device const uchar* base, long element) {{ return omega_key_block(base + (element / {elements}L) * {bytes}L, (uint)(element % {elements}L)); }}",
+            elements = layout.elements,
+            bytes = layout.block_bytes,
+        );
+        "omega_key_element"
     };
     let mut chunks = CACHE_MATRIX_HELPER.split("@KEY_ELEMENT@");
     source.push_str(chunks.next().unwrap_or_default());
