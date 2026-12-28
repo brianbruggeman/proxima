@@ -1684,9 +1684,7 @@ pub(super) fn cached_attention_candidates(
             // the split-KV forms need both reassociations: the cross-threadgroup
             // merge and the in-block tree reduce; `bit_exact` keeps the
             // byte-exact `CachedSoftmaxWeights` lowering.
-            let split_decode_admitted = admit(numeric_policy, NumericRewrite::ContextSplitMerge)
-                .is_ok()
-                && admit(numeric_policy, NumericRewrite::TreeReduce).is_ok();
+            let split_decode_admitted = split_decode_admitted(numeric_policy);
             // a window that cuts the new range is carried by `cached_lower_inclusive`
             // on the two-range `CachedAttention` op alone; the softmax-weights
             // lowering and the single-range form do not read it for new keys.
@@ -3552,4 +3550,10 @@ mod packed_addressing_tests {
             "the refusal names the producer node: {refusal:?}"
         );
     }
+}
+
+#[cfg(feature = "cached-attention-streaming")]
+pub(super) fn split_decode_admitted(policy: NumericPolicy) -> bool {
+    admit(policy, NumericRewrite::ContextSplitMerge).is_ok()
+        && admit(policy, NumericRewrite::TreeReduce).is_ok()
 }

@@ -53,10 +53,10 @@ pub(super) fn bind_cached_attention_fusion_with_leaf_formats(
                 leaf_formats,
             );
         }
-        // only the softmax-weights arm builds its fused ops from resolved reduce operands and
-        // layouts; a backend that never executes that form is discovered from the program alone,
-        // and the second lowering's `require_output_resolved` check re-validates every candidate
-        let discovery = !executes.forms.contains(Form::CachedSoftmaxWeights);
+        // Only the separate softmax-weights form needs resolved operands
+        // during discovery. Split-capable numerics exclude that form even
+        // on a target that supports both. Recheck real layouts after pinning.
+        let discovery = !needs_attention_discovery_bind(numeric_policy, executes);
         let built = if discovery {
             None
         } else {
@@ -1405,4 +1405,20 @@ pub fn node_last_reader(resolved: &[BoundOp], node_count: usize) -> Vec<u32> {
         last_reader[node.0 as usize] = position as u32;
     });
     last_reader
+}
+
+#[cfg(feature = "cached-attention-streaming")]
+fn needs_attention_discovery_bind(policy: NumericPolicy, executes: &Executes) -> bool {
+    executes.forms.contains(Form::CachedSoftmaxWeights) && !split_decode_admitted(policy)
+}
+
+#[cfg(all(test, feature = "cached-attention-streaming"))]
+#[test]
+fn only_reachable_softmax_weights_require_a_discovery_bind() {
+    let both = Executes::CPU.with(Form::CachedSoftmaxWeights);
+    let without = both.without(Form::CachedSoftmaxWeights);
+    assert!(needs_attention_discovery_bind(NumericPolicy::bit_exact(), &both));
+    assert!(!needs_attention_discovery_bind(NumericPolicy::bit_exact(), &without));
+    assert!(!needs_attention_discovery_bind(NumericPolicy::llama_relaxed(), &both));
+    assert!(!needs_attention_discovery_bind(NumericPolicy::llama_relaxed(), &without));
 }
