@@ -915,24 +915,6 @@ pub(super) fn moe_reduce_operand(
     }
 }
 
-/// Every [`NodeId`] in `program` that reads `node` as one of its own
-/// [`Op::dependencies`] -- the forward index [`match_moe_topk`] needs because
-/// `append_moe_ffn`'s own per-round chain only ever links
-/// backwards from a LATER round's `selection_scores` to an EARLIER round's
-/// `mask` (the exclusion `Select`), never the reverse, so finding round
-/// `r + 1` from round `r`'s own `mask` is a forward lookup, not a backward
-/// one the way every other fusion matcher in this module walks.
-pub(super) fn moe_consumers(program: &[Op]) -> BTreeMap<NodeId, Vec<NodeId>> {
-    let mut consumers: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for (position, op) in program.iter().enumerate() {
-        let node = NodeId(position as u32);
-        for dependency in op.dependencies() {
-            consumers.entry(dependency).or_default().push(node);
-        }
-    }
-    consumers
-}
-
 /// One round's own three consumer-side facts: [`crate::spec::append_moe_ffn`]'s
 /// own `mask`/`max_selection`/`route`/`weight` for whichever round produced
 /// `selection_scores`'s own `mask`/`max_selection` pair — see
@@ -954,7 +936,7 @@ pub(super) struct MoeRound {
 
 fn moe_match_shifted_weight(
     program: &[Op],
-    consumers: &BTreeMap<NodeId, Vec<NodeId>>,
+    consumers: &ProgramConsumers,
     max_selection: NodeId,
     anchor: NodeId,
 ) -> Option<(NodeId, NodeId)> {
@@ -980,7 +962,7 @@ fn moe_match_shifted_weight(
 /// and the `scores` node (the mask's other multiplicand, never the expert index).
 fn moe_match_selected_weight(
     program: &[Op],
-    consumers: &BTreeMap<NodeId, Vec<NodeId>>,
+    consumers: &ProgramConsumers,
     mask: NodeId,
     expert_index: NodeId,
 ) -> Option<(NodeId, NodeId, NodeId)> {
@@ -1023,7 +1005,7 @@ pub(super) fn moe_match_round(
     expert_index: NodeId,
     route_dtype: DType,
     weighting: Option<MoeWeighting>,
-    consumers: &BTreeMap<NodeId, Vec<NodeId>>,
+    consumers: &ProgramConsumers,
 ) -> Option<MoeRound> {
     let max_selection = consumers
         .get(&selection_scores)?
@@ -1114,7 +1096,7 @@ pub(super) struct MoeTopKMatch {
 /// not exactly that or something outside it reads one of its inner nodes.
 pub(super) fn match_moe_stack(
     program: &[Op],
-    consumers: &BTreeMap<NodeId, Vec<NodeId>>,
+    consumers: &ProgramConsumers,
     columns: &[NodeId],
 ) -> Option<(NodeId, BTreeSet<NodeId>)> {
     let mut chain: BTreeSet<NodeId> = BTreeSet::new();
@@ -1180,7 +1162,7 @@ pub(super) fn match_moe_topk(
     program: &[Op],
     shapes: &Shapes,
     route0: NodeId,
-    consumers: &BTreeMap<NodeId, Vec<NodeId>>,
+    readers: &core::cell::OnceCell<ProgramConsumers>,
 ) -> Option<MoeTopKMatch> {
     let route_dtype = program.get(route0.0 as usize)?.dtype();
     if route_dtype != DType::INT32 && route_dtype != DType::FLOAT32 {
@@ -1235,6 +1217,8 @@ pub(super) fn match_moe_topk(
         return None;
     }
 
+    // Build reverse edges only after a route anchor and its shape match.
+    let consumers = readers.get_or_init(|| program_consumers(program));
     let mut routes = Vec::new();
     let mut weights = Vec::new();
     let mut absorbed: BTreeSet<NodeId> = BTreeSet::new();
@@ -1363,7 +1347,7 @@ pub(super) fn moe_topk_candidates(
     resolved: &[BoundOp],
     effective_outputs: &[NodeId],
 ) -> Vec<(BoundOp, BTreeSet<NodeId>)> {
-    let consumers = moe_consumers(program);
+    let consumers = core::cell::OnceCell::new();
     let mut candidates = Vec::new();
     for output_position in (0..program.len()).rev() {
         let route0 = NodeId(output_position as u32);

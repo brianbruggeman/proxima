@@ -1614,9 +1614,10 @@ pub(super) fn cached_attention_candidates(
             let entry = match key_slot_terms.get(slot).copied().flatten() {
                 Some(term) => term_operand(resolved, program, term, *source),
                 None => first_readers
-                    .get_or_init(|| first_reader_operands(resolved))
-                    .get(source)
-                    .copied(),
+                    .get_or_init(|| first_reader_operands(resolved, program.len()))
+                    .get(source.0 as usize)
+                    .copied()
+                    .flatten(),
             };
             let Some((_, layout, lookup, _)) = entry else {
                 #[cfg(feature = "instrument")]
@@ -2501,9 +2502,10 @@ pub(super) fn cached_attention_single_range_candidates(
             let entry = match key_slot_terms.get(slot).copied().flatten() {
                 Some(term) => term_operand(resolved, program, term, source),
                 None => first_readers
-                    .get_or_init(|| first_reader_operands(resolved))
-                    .get(&source)
-                    .copied(),
+                    .get_or_init(|| first_reader_operands(resolved, program.len()))
+                    .get(source.0 as usize)
+                    .copied()
+                    .flatten(),
             };
             let Some((_, layout, lookup, _)) = entry else {
                 operands.clear();
@@ -2821,9 +2823,10 @@ pub(super) fn cached_attention_non_causal_candidates(
             } else {
                 let entry = match slot {
                     0 | 1 => first_readers
-                        .get_or_init(|| first_reader_operands(resolved))
-                        .get(&source)
-                        .copied(),
+                        .get_or_init(|| first_reader_operands(resolved, program.len()))
+                        .get(source.0 as usize)
+                        .copied()
+                        .flatten(),
                     2..=5 => term_operand(resolved, program, tail.scores, source),
                     _ => term_operand(resolved, program, attended, source),
                 };
@@ -2905,10 +2908,12 @@ pub(super) fn cached_attention_non_causal_candidates(
 /// to eleven sources this way, and the scan it replaces walked every operand
 /// of every resolved op per source per candidate.
 #[cfg(feature = "cached-attention-streaming")]
-fn first_reader_operands(resolved: &[BoundOp]) -> BTreeMap<NodeId, &BoundOperand> {
-    let mut first = BTreeMap::new();
+fn first_reader_operands(resolved: &[BoundOp], nodes: usize) -> Vec<Option<&BoundOperand>> {
+    let mut first = alloc::vec![None; nodes];
     for operand in resolved.iter().flat_map(|bound| bound.operands().iter()) {
-        first.entry(operand.0).or_insert(operand);
+        if let Some(slot) = first.get_mut(operand.0.0 as usize) {
+            slot.get_or_insert(operand);
+        }
     }
     first
 }
@@ -2946,49 +2951,53 @@ pub(super) fn has_external_attention_consumer(
     output: NodeId,
 ) -> bool {
     consumers
-        .of(dependency)
+        .get(&dependency)
+        .unwrap_or_default()
         .iter()
         .any(|consumer| !dependencies.contains(consumer) && *consumer != output)
 }
 
-/// Every node's distinct consuming nodes, indexed by `NodeId`, built in one
-/// pass over the program. Both attention matchers ask "who else reads this
-/// dependency" once per candidate (one candidate per attention layer), and
-/// the answer is a property of the whole program, not of the candidate:
-/// building it per candidate walked every op of the program once per layer.
-#[cfg(feature = "cached-attention-streaming")]
+/// Reverse edges in program order. Repeated reads are retained so the
+/// routing matcher sees every use. Attention asks only whether any reader
+/// is external. Both borrow a slice without allocating per source node.
 pub(super) struct ProgramConsumers {
-    by_node: Vec<Vec<NodeId>>,
+    offsets: Vec<usize>,
+    readers: Vec<NodeId>,
 }
 
-#[cfg(feature = "cached-attention-streaming")]
 impl ProgramConsumers {
-    pub(super) fn of(&self, node: NodeId) -> &[NodeId] {
-        self.by_node.get(node.0 as usize).map_or(&[], Vec::as_slice)
+    pub(super) fn get(&self, node: &NodeId) -> Option<&[NodeId]> {
+        let [start, end, ..] = self.offsets.get(node.0 as usize..)? else {
+            return None;
+        };
+        (start != end).then(|| &self.readers[*start..*end])
     }
 }
 
-#[cfg(feature = "cached-attention-streaming")]
 pub(super) fn program_consumers(program: &[Op]) -> ProgramConsumers {
-    let mut by_node: Vec<Vec<NodeId>> = vec![Vec::new(); program.len()];
-    for (position, operation) in program.iter().enumerate() {
-        let consumer = NodeId(position as u32);
-        let mut record = |node: NodeId| {
-            if let Some(consumers) = by_node.get_mut(node.0 as usize)
-                && consumers.last() != Some(&consumer)
-            {
-                consumers.push(consumer);
-            }
-        };
-        match operation {
-            Op::Elementwise { operands, .. } => {
-                operands.iter().for_each(|(node, _)| record(*node));
-            }
-            Op::Reduce(reduce) => record(reduce.operand),
-            Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. } => {}
+    // Prefix sums give exclusive ends. Fill backwards so each end becomes
+    // the start of the same row, leaving the final sentinel unchanged.
+    let mut offsets = alloc::vec![0usize; program.len() + 1];
+    for source in program.iter().flat_map(Op::iter_dependencies) {
+        if let Some(count) = offsets[..program.len()].get_mut(source.0 as usize) {
+            *count += 1;
         }
     }
-    ProgramConsumers { by_node }
+    let mut total = 0;
+    for end in &mut offsets {
+        total += *end;
+        *end = total;
+    }
+    let mut readers = alloc::vec![NodeId(0); total];
+    for (position, op) in program.iter().enumerate().rev() {
+        for source in op.iter_dependencies() {
+            if let Some(cursor) = offsets[..program.len()].get_mut(source.0 as usize) {
+                *cursor -= 1;
+                readers[*cursor] = NodeId(position as u32);
+            }
+        }
+    }
+    ProgramConsumers { offsets, readers }
 }
 
 #[cfg(feature = "cached-attention-streaming")]

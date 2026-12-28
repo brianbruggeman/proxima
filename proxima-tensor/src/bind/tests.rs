@@ -9651,3 +9651,43 @@ fn reduce_fusion_honors_the_binding_budget() {
         assert_eq!(results[output.0 as usize].as_deref(), Some([count as proxima_numeric::decode::HostElement].as_slice()));
     }
 }
+
+#[test]
+fn reverse_edges_match_streamed_reads_including_repeats_and_empty_rows() {
+    use crate::map;
+    use crate::op::{Extent, append};
+
+    let dtype = proxima_numeric::NumericFormat::host_element().to_dtype().expect("host word");
+    let mut program = Vec::new();
+    for _ in 0..3 {
+        append(&mut program, Op::Input {
+            dtype,
+            shape: alloc::vec![Extent::Static(2)],
+            name: None,
+        });
+    }
+    for pair in [[0, 0], [2, 3], [0, 4], [3, 3]] {
+        append(&mut program, Op::Elementwise {
+            dtype,
+            body: ScalarOp::Add,
+            operands: pair.map(|id| (NodeId(id), IndexMap::Affine(map::projection(1, &[0])))).into(),
+            name: None,
+        });
+    }
+    for end in 0..=program.len() {
+        let prefix = &program[..end];
+        let index = program_consumers(prefix);
+        for id in 0..=end {
+            let node = NodeId(id as u32);
+            let mut reference = Vec::new();
+            for (position, op) in prefix.iter().enumerate() {
+                for source in op.iter_dependencies() {
+                    if source == node {
+                        reference.push(NodeId(position as u32));
+                    }
+                }
+            }
+            assert_eq!(index.get(&node), (!reference.is_empty()).then_some(reference.as_slice()));
+        }
+    }
+}
