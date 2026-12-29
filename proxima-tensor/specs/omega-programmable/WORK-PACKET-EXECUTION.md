@@ -37,7 +37,7 @@ Opened source artifacts:
 | `omega/src/metal/device_buffers_arena_plan.rs:674` | Memory facts report maximum buffer length, recommended working set and allocated bytes. Recommended working set is a fact, not a driver-enforced global reservation. |
 | `omega/src/metal/device_buffers_arena_plan.rs:2072` | Refit changes shapes/resolution and can replace uniforms; resource checks also belong before refit mutation. |
 
-The environment exposes no callable `memory_search`/`memory_list` tool. The repository bootstrap/index/routes/invariants were read. The index points to a missing `ai_docs/decision-tensor-weight-conversion-cache.jsonl`; this packet does not infer a converted-weight cache implementation from that pointer.
+The environment exposes no callable `memory_search`/`memory_list` tool. The repository bootstrap/index/routes/invariants were read. The index points to a missing `docs/ai/decision-tensor-weight-conversion-cache.jsonl`; this packet does not infer a converted-weight cache implementation from that pointer.
 
 ## Minimal public adaptation
 

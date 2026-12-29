@@ -39,7 +39,7 @@ touch cards not named. Every new number is tagged. Mark each applied change with
   4N` per run (the copy's whole output was read back, outside the window), and `readback_ticks`
   are not inside `[GPUStartTime, GPUEndTime]` [round-4 fix F3]".
 
-## F4 — card 0.9 (cardinality, ai_docs)
+## F4 — card 0.9 (cardinality, docs/ai)
 - commands: add "(e) open `.github/workflows/proxima-tensor.yml:176-205` (the `omega-gate.sh`
   job and the `omega-compare-bench` job that runs `cargo bench -p omega --features metal --bench
   metal_vs_cpu -- --quick` on `macos-latest`) and record in `row-protocol.md` the rule: every

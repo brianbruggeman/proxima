@@ -15,7 +15,7 @@ time. Full rename map:
 
 Per-component allocation budget table per `/guiding-principles`
 principle 11 ("low / no allocation"). The binding invariant lives in
-[`ai_docs/invariants.jsonl`](../../ai_docs/invariants.jsonl) under
+[`docs/ai/invariants.jsonl`](../../docs/ai/invariants.jsonl) under
 `proxima.decision.sans_io_contract_binding`; clause 2 binds zero
 hot-path allocations for tier-3-promotable modules AND for the inner
 loop of every tier-1 module. Tier-1 modules whose returned values or

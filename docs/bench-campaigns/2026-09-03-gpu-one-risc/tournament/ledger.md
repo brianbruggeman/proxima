@@ -40,8 +40,8 @@ DERIVED (computed from other rows; never a mechanism claim).
 - torch 2.13.0 with MPS available in proxima-onnx/scripts/torch_reference/venv (READ).
   onnxruntime NOT installed in that venv (READ). ORT source checkout exists at
   ~/repos/others/onnxruntime.
-- ai_docs/task-routes.jsonl and invariants.jsonl have ZERO tensor/omega/GPU records (READ,
-  grep). Per ai_docs/AGENT.md the plan must ADD records, not bypass.
+- docs/ai/task-routes.jsonl and invariants.jsonl have ZERO tensor/omega/GPU records (READ,
+  grep). Per docs/ai/AGENT.md the plan must ADD records, not bypass.
 
 ## R1. Standing board (MEMORY 2026-09-02, quiet box; re-seal in flight)
 

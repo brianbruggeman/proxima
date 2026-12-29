@@ -1,7 +1,7 @@
 //! `SpeculativeSettings`: the conflaguration-facing (env/TOML) loader and
 //! `bon` fluent builder for [`crate::SpeculativeConfig`]'s data, following
 //! the house pattern (`proxima-telemetry/src/config.rs`'s `TelemetryConfig`,
-//! `.claude/skills/conflag/SKILL.md`) -- a single owned data shape carrying
+//! `docs/ai/skills/conflag/SKILL.md`) -- a single owned data shape carrying
 //! `bon::Builder`, `serde` (file I/O), and `conflaguration::{Settings,
 //! Validate}` (env loading).
 //!

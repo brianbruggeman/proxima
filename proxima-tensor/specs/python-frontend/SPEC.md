@@ -142,7 +142,7 @@ Source inspection and the Sol review of the current `codex/preserve-main-work-20
 - `proxima-test/src/harness.rs:35-57` selects cassette mode and derives its cassette path relative to the package manifest. The card must add an external-root option before generated cassettes can satisfy this spec's artifact-location rule.
 - `Cargo.toml` and tensor manifests had no PyO3 dependency in the inspected checkout. Cards 01a and 01e must recheck the fetched main tree, target matrix, feature policy, and Python packaging toolchain.
 
-Memory MCP tools were not exposed to the planning session. Repository-resident `ai_docs/AGENT.md`, `ai_docs/index.jsonl`, `ai_docs/task-routes.jsonl`, and `ai_docs/invariants.jsonl` were consulted. This card set adds the Python frontend route/index entry; Card 01f verifies exactly one record of each and refreshes them if the architecture investigation changes the path.
+Memory MCP tools were not exposed to the planning session. Repository-resident `docs/ai/AGENT.md`, `docs/ai/index.jsonl`, `docs/ai/task-routes.jsonl`, and `docs/ai/invariants.jsonl` were consulted. This card set adds the Python frontend route/index entry; Card 01f verifies exactly one record of each and refreshes them if the architecture investigation changes the path.
 
 ## struck
 

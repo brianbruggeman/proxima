@@ -80,5 +80,5 @@ External proxima-replay-validation-boundary.md binds this one primary slice and 
 - proxima-http/src/http2/client.rs:233 read/flush loop and error exits; proxima-http/src/http3/upstream.rs:205 one stream send/error; proxima-http/src/http3/native/upstream.rs:211 required sibling replay.
 - proxima-primitives/src/pipe/method.rs:12 Method; :113 is_read is only GET/HEAD and is not full idempotence. pipe/retry.rs:483 Idempotent Request impl; :781 private matcher.
 - proxima-http/src/http1/shared_http.rs:113 hyper builder; pinned Cargo.lock hyper-util0.1.20; registry hyper-util0.1.20 src/client/legacy/client.rs:250,325 unstarted-message recovery.
-- AGENTS.md; ai_docs/AGENT.md; ai_docs/index.jsonl/task-routes.jsonl/invariants.jsonl read; no existing specific HTTP replay route was found, new knowledge records are prepared externally for admitted clone.
+- AGENTS.md; docs/ai/AGENT.md; docs/ai/index.jsonl/task-routes.jsonl/invariants.jsonl read; no existing specific HTTP replay route was found, new knowledge records are prepared externally for admitted clone.
 - RFC9110 sections9.2.1/9.2.2: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2 (primary source opened during preparation).

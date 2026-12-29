@@ -8,7 +8,7 @@
 //! (proxima-process, proxima-vm).
 //!
 //! See `proxima.decision.libc_shim_vm_parity` in
-//! `proxima/ai_docs/invariants.jsonl` for the rationale behind the
+//! `proxima/docs/ai/invariants.jsonl` for the rationale behind the
 //! protocol-extract crate.
 
 pub use proxima_core::markers::*;

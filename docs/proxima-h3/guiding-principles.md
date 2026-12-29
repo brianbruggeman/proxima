@@ -6,7 +6,7 @@ exists in this checkout. Pending consolidation into a single workspace
 doc, the binding overlay is the QUIC overlay
 ([`docs/proxima-quic/guiding-principles.md`](../proxima-quic/guiding-principles.md))
 plus the `kind:5` entries in
-[`ai_docs/invariants.jsonl`](../../ai_docs/invariants.jsonl). This
+[`docs/ai/invariants.jsonl`](../../docs/ai/invariants.jsonl). This
 file adds H3-specific axioms only.
 
 **Workspace principles that bind H3 work specifically** (cross-reference):

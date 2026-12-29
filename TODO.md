@@ -55,7 +55,7 @@ what's load-bearing. Do it per-file, not in a bulk sweep.
 
 - [ ] `docs/` (126) — the bulk; per-subsystem discipline logs, likely heavy overlap
 - [ ] top-level (`SHAPE.md`, `FEATURES.md`, `parking-lot.md`, `README.md`)
-- [ ] per-crate `*.md` (telemetry 5, intercept 5, benches 8, examples 5, ai_docs 3)
+- [ ] per-crate `*.md` (telemetry 5, intercept 5, benches 8, examples 5, docs/ai 3)
 - [ ] `spec/`, `scenarios/`
 
 ---

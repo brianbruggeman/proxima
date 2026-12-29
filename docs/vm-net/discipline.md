@@ -1,6 +1,6 @@
 # vm-net discipline log
 
-The 13-point gate (see `.claude/skills/disciplined-component/SKILL.md`):
+The 13-point gate (see `docs/ai/skills/disciplined-component/SKILL.md`):
 build / tests / clippy / micro-bench / compare-bench / E2E / opt-sweep /
 SIMD-SM-noBox / O(1) / Cfg-API / home-turf / Δ.
 

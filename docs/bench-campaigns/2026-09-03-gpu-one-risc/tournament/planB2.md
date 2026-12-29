@@ -383,7 +383,7 @@ A card that measures at rung R pre-registers a number at rung R+1 **only**. A mi
 
 ---
 
-### R07 — the discipline rows and the ai_docs JSONL records land
+### R07 — the discipline rows and the docs/ai JSONL records land
 
 - **tier:** hands
 - **depends_on:** R00-R06
@@ -393,17 +393,17 @@ A card that measures at rung R pre-registers a number at rung R+1 **only**. A mi
   mkdir -p /Users/brianbruggeman/repos/slot-0/.cargo-target/r07
   ```
   `CARGO_TARGET_DIR=/Users/brianbruggeman/repos/slot-0/.cargo-target/r07`
-- **opens:** `proxima-tensor/docs/discipline.md:18736` (**ROW 233 is main's last**, verified; 18,766 lines total); `proxima-tensor/docs/rooflines.md:396-479, :751, :766-773`; `ai_docs/AGENT.md:1-40` (verified: *"If the index is missing required structure or evidence, add records to `ai_docs` instead of bypassing the structure"*); `ai_docs/index.jsonl`, `task-routes.jsonl`, `invariants.jsonl` (verified: **ZERO tensor/omega/GPU records**, R0).
+- **opens:** `proxima-tensor/docs/discipline.md:18736` (**ROW 233 is main's last**, verified; 18,766 lines total); `proxima-tensor/docs/rooflines.md:396-479, :751, :766-773`; `docs/ai/AGENT.md:1-40` (verified: *"If the index is missing required structure or evidence, add records to `docs/ai` instead of bypassing the structure"*); `docs/ai/index.jsonl`, `task-routes.jsonl`, `invariants.jsonl` (verified: **ZERO tensor/omega/GPU records**, R0).
 - **work:** (a) renumber every `ROW ZZZ` from Phase 0 sequentially starting at **234**, in the order the commits land, and append them to `discipline.md`. R10 warns main's numbering is already non-monotonic (ROW 205 at line 17864 precedes ROW 204 at 17950) from concurrent worktrees — so renumbering happens once, at land, from `grep -n '^## ROW' | tail -1`. (b) `rooflines.md`: replace the GPU-lane DEBT entry (`:411`) with R03's measured ceiling and **both** denominators; update the summary row at `:751`; the closing note at `:766-773` ("the GPU lane's ratio is not a gap-to-machine at all") is now answerable and gets its answer. (c) three JSONL records, matching the schemas verified in the files:
 
 ```jsonl
-# ai_docs/index.jsonl
+# docs/ai/index.jsonl
 {"id":"proxima.gpu.one_risc.discipline","kind":3,"summary":"The GPU lane's discipline log: bound-plan RISC, route census, write placement, Q4_K body, cooperative reduce geometry.","path":"proxima-tensor/docs/discipline.md","read_when":["gpu-lane","metal","omega","q4k","decode-perf"],"source_paths":["proxima-tensor/docs/discipline.md","proxima-tensor/docs/rooflines.md","omega/src/msl.rs","omega/src/metal.rs","proxima-tensor/src/bind.rs"],"relations":[]}
 
-# ai_docs/task-routes.jsonl
-{"task":"gpu-lane","purpose":"Change or measure anything on the proxima-tensor -> omega GPU path (graph, bind, route, emit, drive).","must_read":["ai_docs/AGENT.md","ai_docs/invariants.jsonl","proxima-tensor/docs/discipline.md","proxima-tensor/docs/rooflines.md"],"then_read_if_relevant":["proxima-tensor/src/op.rs","proxima-tensor/src/map.rs","proxima-tensor/src/bind.rs","proxima-tensor/src/shape.rs","omega/src/route.rs","omega/src/msl.rs","omega/src/metal.rs","omega/omega-runtime.toml","proxima-model-interop/src/generate.rs","proxima-model-interop/src/bind.rs"],"queries":["jq -c 'select(any(.applies_to[]?; . == \"gpu-lane\"))' ai_docs/invariants.jsonl"],"done_when":["a home-turf llama.cpp-Metal arm is on the row","the N contract (F>=2, S>=1, op_count>0) is asserted","both memory slopes and both caps are recorded","every geometry constant traces to omega-runtime.toml","the route census sum equals ENCODE_DISPATCH_CALLS"]}
+# docs/ai/task-routes.jsonl
+{"task":"gpu-lane","purpose":"Change or measure anything on the proxima-tensor -> omega GPU path (graph, bind, route, emit, drive).","must_read":["docs/ai/AGENT.md","docs/ai/invariants.jsonl","proxima-tensor/docs/discipline.md","proxima-tensor/docs/rooflines.md"],"then_read_if_relevant":["proxima-tensor/src/op.rs","proxima-tensor/src/map.rs","proxima-tensor/src/bind.rs","proxima-tensor/src/shape.rs","omega/src/route.rs","omega/src/msl.rs","omega/src/metal.rs","omega/omega-runtime.toml","proxima-model-interop/src/generate.rs","proxima-model-interop/src/bind.rs"],"queries":["jq -c 'select(any(.applies_to[]?; . == \"gpu-lane\"))' docs/ai/invariants.jsonl"],"done_when":["a home-turf llama.cpp-Metal arm is on the row","the N contract (F>=2, S>=1, op_count>0) is asserted","both memory slopes and both caps are recorded","every geometry constant traces to omega-runtime.toml","the route census sum equals ENCODE_DISPATCH_CALLS"]}
 
-# ai_docs/invariants.jsonl  (three records)
+# docs/ai/invariants.jsonl  (three records)
 {"id":"proxima.gpu.one_bound_plan","kind":7,"summary":"One bound plan (&[BoundOp], 4 kinds) is produced by one rewrite engine and is identical for every backend.","rule":"Never add a BoundOpKind variant for one model's shape. A backend-specific plan difference is a defect; the plan fingerprint test is the witness.","applies_to":["gpu-lane","hot-path","disciplined-component"],"evidence_required":["The bind-side plan fingerprint is equal across the CPU and Metal entries and invariant under metal-tiled-gemm."],"relations":[{"idx":7,"target":"proxima.gpu.one_risc.discipline"}]}
 {"id":"proxima.gpu.route_is_a_value","kind":7,"summary":"The kernel route is a first-class value decided before emission, not a substring of emitted MSL.","rule":"Never classify a kernel by matching its source text. classify_kind's substring buckets silently relabel when a body changes; the route enum and its per-dispatch census are the only admissible attribution.","applies_to":["gpu-lane","instrumentation"],"evidence_required":["sum(route dispatch counters) == ENCODE_DISPATCH_CALLS, and the census's per-dispatch cost is under 5% of encode_dispatch_ms."],"relations":[{"idx":7,"target":"proxima.gpu.one_risc.discipline"}]}
 {"id":"proxima.gpu.memory_is_a_kill_criterion","kind":7,"summary":"A memory regression on the GPU decode path is a NEGATIVE regardless of the timing result.","rule":"Every GPU card records RSS slope, device-allocation slope, and both absolute caps from the byte formula; exceeding any one rolls the card back even when it wins on time.","applies_to":["gpu-lane","hot-path"],"evidence_required":["phys_footprint_bytes and current_allocated_size per steady step, least-squares slope over S steps, against DEVICE_CAP_BYTES = 4_140_417_024 + capacity_tokens*262_144 + 40_000_000."],"relations":[{"idx":7,"target":"proxima.gpu.one_risc.discipline"}]}
@@ -412,18 +412,18 @@ A card that measures at rung R pre-registers a number at rung R+1 **only**. A mi
 - **commands:**
   ```
   cd /Users/brianbruggeman/repos/slot-0/proxima-wt-r07 && grep -n '^## ROW' proxima-tensor/docs/discipline.md | tail -1
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-r07 && for f in ai_docs/index.jsonl ai_docs/task-routes.jsonl ai_docs/invariants.jsonl; do jq -c . "$f" > /dev/null && echo "$f OK $(wc -l < $f)"; done
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-r07 && bash ai_docs/query.sh gpu-lane
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-r07 && for f in docs/ai/index.jsonl docs/ai/task-routes.jsonl docs/ai/invariants.jsonl; do jq -c . "$f" > /dev/null && echo "$f OK $(wc -l < $f)"; done
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-r07 && bash docs/ai/query.sh gpu-lane
   ```
 - **expect:** `jq` parses all three files (a malformed JSONL line is RED); `index.jsonl` gains exactly 1 record, `task-routes.jsonl` 1, `invariants.jsonl` 3 — **N == 5 new records; N == 0 is RED**. `grep -c '^## ROW' discipline.md` increases by exactly the number of Phase-0 rows and the last row number is monotonically greater than 233.
 - **predict:** N/A — this card measures nothing and therefore predicts nothing. Stated so it is not mistaken for an omission.
-- **kill:** if `ai_docs/query.sh gpu-lane` returns nothing after the records land, the schema assumption is wrong; read `query.sh` and fix the record shape rather than bypassing the index (AGENT.md is explicit).
+- **kill:** if `docs/ai/query.sh gpu-lane` returns nothing after the records land, the schema assumption is wrong; read `query.sh` and fix the record shape rather than bypassing the index (AGENT.md is explicit).
 - **rollback:** documentation-only; `git revert` the single commit.
 - **blast:** `proxima-tensor/docs/discipline.md`, `rooflines.md`, three JSONL files. Zero source.
-- **observe:** the row count itself; `bash ai_docs/query.sh gpu-lane` returning ≥ 1 record.
+- **observe:** the row count itself; `bash docs/ai/query.sh gpu-lane` returning ≥ 1 record.
 - **memory gate:** N/A (no code path changes). Recorded as N/A with this rationale rather than left blank.
 - **reprove:** the three commands above.
-- **log row:** `ROW ZZZ -- main's log learns the GPU session happened, and ai_docs gains its first tensor/omega records`
+- **log row:** `ROW ZZZ -- main's log learns the GPU session happened, and docs/ai gains its first tensor/omega records`
 
 ---
 
@@ -889,7 +889,7 @@ Way B costs one buffer allocation and one bind slot **on the 100% path** and for
                          |
                         R06 (wide cooperative reduce)
                          |
-                        R07 (log rows + ai_docs JSONL)     [Phase 0 closes]
+                        R07 (log rows + docs/ai JSONL)     [Phase 0 closes]
                          |
                         R08 (route enum + per-dispatch census, 5% budget)   [Phase 1]
                          |

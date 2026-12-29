@@ -116,7 +116,7 @@ Resolved by the commit `fix(tensor): address a materialized packed operand at it
 
 Workflow for a fresh session (absolute paths):
 
-1. `/Users/brianbruggeman/.claude/agents/spec-auditor.md` — ADMIT/REFUSE before any code.
+1. External spec auditor — ADMIT/REFUSE before any code.
 2. Per slice: `/Users/brianbruggeman/.agents/skills/validate-slice/SKILL.md` — run the AC, assert the count, fan out review on that diff. Before writing a test-only mechanism, read the crate's `tests/` directory and every existing guard: if one covers the rule, extend it; if the AC's own filter cannot select it (a `--lib` filter never runs `tests/*.rs`), say so in the row and build the lib-side piece as a *different* rule, never a copy (slice 10's enforced correction).
 3. Slice close: `/Users/brianbruggeman/.agents/skills/coherent-cards/SKILL.md`,
    `/Users/brianbruggeman/.agents/skills/coherent-commit/SKILL.md`, then
@@ -125,7 +125,7 @@ Workflow for a fresh session (absolute paths):
    `/Users/brianbruggeman/.agents/skills/algorithm-development/SKILL.md`,
    `/Users/brianbruggeman/.agents/skills/bench-metrics/SKILL.md`,
    `/Users/brianbruggeman/.agents/skills/instrument/SKILL.md`.
-5. Domain agents: `/Users/brianbruggeman/.claude/agents/proxima-architect.md`,
+5. Domain agents: `docs/ai/agents/proxima-architect.md`,
    `proxima-critic.md`, `proxima-test-writer.md`, `card-worker-lean.md`, `postmortem.md`.
 
 ## codec detail

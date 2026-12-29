@@ -10,7 +10,7 @@ Rendered from `proxima-protocols/src/inventory.rs`. Regenerate:
 
 ```sh
 cargo run -p proxima-protocols --example protocol_inventory -- markdown > docs/protocols.md
-cargo run -p proxima-protocols --example protocol_inventory -- jsonl > ai_docs/protocols.jsonl
+cargo run -p proxima-protocols --example protocol_inventory -- jsonl > docs/ai/protocols.jsonl
 ```
 
 `inventory::tests::every_pub_module_is_in_the_inventory` fails when a module is

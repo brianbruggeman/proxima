@@ -852,28 +852,28 @@ At `capacity_tokens = 256`: `DEVICE_CAP_BYTES = 4_247_525_888`. **This is a KILL
 
 ---
 
-# PHASE 9 — the log, ai_docs, and the final board
+# PHASE 9 — the log, docs/ai, and the final board
 
-### 9.1 — Discipline rows, rooflines, and the ai_docs JSONL records `[S 9.1, B2 R07]`
+### 9.1 — Discipline rows, rooflines, and the docs/ai JSONL records `[S 9.1, B2 R07]`
 - **tier** hands · **depends_on** 0.13, 0.7, 1.1, 0.5
 - **worktree** `…/proxima-wt-risc44` · `gpu-risc/44-docs-and-aidocs` · own target
-- **opens** `proxima-tensor/docs/discipline.md:18736` (**ROW 233** is main's last); `rooflines.md:396-479`, `:411` (GPU ceiling = DEBT), `:751` (summary row), `:766-773` (the closing note "the GPU lane's ratio is not a gap-to-machine at all" — now answerable); `ai_docs/AGENT.md` (Update Rule: kind=5 decisions, kind=7 failures, `relations.idx=7` for grounding; step 5 says **add records**, never bypass); `ai_docs/{index,task-routes,invariants}.jsonl` (R0: **zero** tensor/omega/GPU records).
+- **opens** `proxima-tensor/docs/discipline.md:18736` (**ROW 233** is main's last); `rooflines.md:396-479`, `:411` (GPU ceiling = DEBT), `:751` (summary row), `:766-773` (the closing note "the GPU lane's ratio is not a gap-to-machine at all" — now answerable); `docs/ai/AGENT.md` (Update Rule: kind=5 decisions, kind=7 failures, `relations.idx=7` for grounding; step 5 says **add records**, never bypass); `docs/ai/{index,task-routes,invariants}.jsonl` (R0: **zero** tensor/omega/GPU records).
 - **commands** (a) renumber every `<PH-NN>` placeholder sequentially from `grep -n '^## ROW' … | tail -1` per 0.13's protocol; (b) replace `rooflines.md:411`'s DEBT with 0.5's measured ceiling in **both** denominators, update `:751`, answer `:766-773`; (c) land the records:
   - **index**: `proxima.omega.gpu_decode_lane`, `proxima.omega.kernel_route_census`, `proxima.tensor.write_placement`.
   - **task-routes**: `gpu-lane` with `done_when` = ["a home-turf llama.cpp-Metal arm is on the row", "the N contract (F>=2, S>=1, op_count>0) is asserted", "both memory slopes and both caps are recorded", "every geometry constant traces to omega-runtime.toml", "the route census sum equals ENCODE_DISPATCH_CALLS"]; `omega-kernel-emission`.
   - **invariants** (kind 7, each with `evidence_required`): `proxima.gpu.one_bound_plan` (evidence: 7.7's gate, equal fingerprints, `grep -c correct_packed_matmul_layouts == 0`); `proxima.gpu.route_is_a_value` (evidence: the census sum identity **and** the measured ≤5% dispatch-slice cost; the defect at `metal.rs:785-826`; R12 ROW 263's 9/601 → 225/385); `proxima.omega.backend_covers_every_kind` (evidence: `grep -c ScatterNotSupported == 0` in the reachable paths, `grep -c CudaUnsupportedOpKind == 0`, the 15-cell matrix); `proxima.omega.geometry_traces_to_sizing_config` (evidence: 1.3's grep); `proxima.gpu.dispatch_count_is_not_the_denominator` (evidence: R12 1194→616 wall 51.571→51.535, and 6.2's second test); `proxima.gpu.profile_bytes_are_tensor_bytes` (evidence: 0.1, against R13's 4,140,417,024 and 4,147,777,096); `proxima.gpu.memory_is_a_kill_criterion` (evidence: G8's formula, both slopes, both caps, per steady step).
   ```
-  for f in ai_docs/index.jsonl ai_docs/task-routes.jsonl ai_docs/invariants.jsonl; do jq -c . "$f" >/dev/null && echo "$f OK $(wc -l < $f)"; done
-  bash ai_docs/query.sh gpu-lane
+  for f in docs/ai/index.jsonl docs/ai/task-routes.jsonl docs/ai/invariants.jsonl; do jq -c . "$f" >/dev/null && echo "$f OK $(wc -l < $f)"; done
+  bash docs/ai/query.sh gpu-lane
   ```
-- **expect** index +3, task-routes +2, invariants +7 = **N == 12 new records**; `jq` parses all three (a malformed line is RED); `grep -c "^## ROW <PH-" discipline.md == 0`; the last row number monotonically greater than 233; `bash ai_docs/query.sh gpu-lane` returns ≥1 row. **N==0 on any file is RED.**
-- **predict (nano → micro)** `grep -ci "omega\|metal\|gpu" ai_docs/task-routes.jsonl` moves from **0** to ≥2, and the route query returns the invariants a future agent must read before touching the lane.
+- **expect** index +3, task-routes +2, invariants +7 = **N == 12 new records**; `jq` parses all three (a malformed line is RED); `grep -c "^## ROW <PH-" discipline.md == 0`; the last row number monotonically greater than 233; `bash docs/ai/query.sh gpu-lane` returns ≥1 row. **N==0 on any file is RED.**
+- **predict (nano → micro)** `grep -ci "omega\|metal\|gpu" docs/ai/task-routes.jsonl` moves from **0** to ≥2, and the route query returns the invariants a future agent must read before touching the lane.
 - **kill** malformed JSONL, or `query.sh gpu-lane` returning nothing ⇒ the schema assumption is wrong; read `query.sh` and fix the record shape rather than bypassing the index (AGENT.md is explicit).
 - **memory gate** N/A — docs and JSONL only; stated with this rationale.
-- **rollback** `git revert`; docs and `ai_docs/` only. **blast** `discipline.md`, `rooflines.md`, three JSONL files. Zero source.
+- **rollback** `git revert`; docs and `docs/ai/` only. **blast** `discipline.md`, `rooflines.md`, three JSONL files. Zero source.
 - **observe** record counts per file; query hit count; row monotonicity.
 - **reprove** the two commands above.
-- **log-row title** `main's log learns the GPU session happened, the roofline DEBT is paid, and ai_docs gains its first tensor/omega records`
+- **log-row title** `main's log learns the GPU session happened, the roofline DEBT is paid, and docs/ai gains its first tensor/omega records`
 
 ### 9.2 — The final board `[S 9.2, B2 R07]`
 - **tier** hands · **depends_on** 6.2, 5.3, 7.7, 8.1, 8.2, 8.3, 9.1
@@ -989,7 +989,7 @@ At `capacity_tokens = 256`: `DEVICE_CAP_BYTES = 4_247_525_888`. **This is a KILL
                                                                                        │
                                                               7.5 + 0.14 ─> 7.6 bind owns packed layout ─> 7.7 fingerprint gate
 0.5 + 7.5 ─> 8.3 non-decode arms ; 0.10 ─> 8.1 torch-MPS, 8.2 ORT-CoreML
-0.13 + 0.7 + 1.1 + 0.5 ─> 9.1 docs/ai_docs ─> 9.2 FINAL BOARD <── 6.2, 5.3, 7.7, 8.1, 8.2, 8.3
+0.13 + 0.7 + 1.1 + 0.5 ─> 9.1 docs/docs/ai ─> 9.2 FINAL BOARD <── 6.2, 5.3, 7.7, 8.1, 8.2, 8.3
 1.3 + 2.4 + 6.2 ─> 10.1 geometry sweep ─> 10.2 split-K (entry-gated, deletable) <── 10.3
 3.1 + 6.2 + 1.3 ─> 10.3 width re-sweep ;  6.2 ─> 10.4 remat re-measure
 ```

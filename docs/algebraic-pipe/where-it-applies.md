@@ -269,7 +269,7 @@ candidates in their own right.
 
 The full audit — table of target, current hand-roll, combinator, and
 file:line — lives in the consumer repo, not here (per the
-`ai_docs/README.md` convention: architecture docs for the consumer's code live
+`docs/ai/README.md` convention: architecture docs for the consumer's code live
 in that consumer repo, not in proxima's docs tree).
 
 **Motivation, not commitment** — same caveat as the six candidates

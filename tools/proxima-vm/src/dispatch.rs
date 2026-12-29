@@ -3,7 +3,7 @@
 //! dispatch contract.
 //!
 //! Per `proxima.decision.libc_shim_vm_parity` in
-//! `proxima/ai_docs/invariants.jsonl`, proxima-vm and the
+//! `proxima/docs/ai/invariants.jsonl`, proxima-vm and the
 //! proxima-process libc-shim must consume the same protocol
 //! variants. This module defines the trait shape proxima-vm
 //! exposes for that consumption.

@@ -71,7 +71,7 @@ impl<Clk> Shared<Clk> {
 /// A resilient OTLP terminal — bounded buffer, capped-backoff reconnecting
 /// sender, severity/age-horizon shedding under sustained pressure, and
 /// self-exported drop/retry/reconnect/backlog telemetry. Operator-facing
-/// guide: `ai_docs/projections/otlp-resilient-sink.md`.
+/// guide: `docs/ai/projections/otlp-resilient-sink.md`.
 ///
 /// Composes into any fan-out like every other terminal sink — the workspace
 /// rule is export is never OTLP-only, so a real deployment pairs this with a

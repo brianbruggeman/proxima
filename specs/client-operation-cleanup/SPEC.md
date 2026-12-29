@@ -224,7 +224,7 @@ Public docs add exactly one executable Rust block to each new observed method. s
 
 ## isolated baseline and integration
 
-Use the same isolated `/Users/brianbruggeman/repos/slot-0/proxima-client-cleanup-wt` plan: detached exact HEAD 9bb9ce6984b9db616b5e79eb79dc26f49233e89e plus reconstructed full relevant dirty overlay, including both owner-added ai_docs question records/routes; verify v4 source-ledger hashes. Do not edit the shared checkout or reconstruct from clean HEAD alone. No worktree is created in this author task.
+Use the same isolated `/Users/brianbruggeman/repos/slot-0/proxima-client-cleanup-wt` plan: detached exact HEAD 9bb9ce6984b9db616b5e79eb79dc26f49233e89e plus reconstructed full relevant dirty overlay, including both owner-added docs/ai question records/routes; verify v4 source-ledger hashes. Do not edit the shared checkout or reconstruct from clean HEAD alone. No worktree is created in this author task.
 
 Source scope: existing src/client/{request,handle}.rs plus necessary method docs in those files, existing examples/signal/main.rs, and one compatibility test in proxima-primitives/src/pipe/request.rs. Existing response conversions and production RequestContext/Signal/Retry/Runtime/HTTP/TCP representations remain unchanged. Existing response-stream composition is private helper code inside the Client ownership seam; no generic Lease, new primitive, service or transport.
 
@@ -254,7 +254,7 @@ After separate source card and fresh critic/QA/spec admission, author full bodie
 
 Opened source authority is pinned in source-ledger.json, including critic source readback comparisons; no runtime result is asserted. Context references resolve to these actual files:
 
-- `/Users/brianbruggeman/repos/slot-0/proxima/.claude/agents/proxima-architect.md:1`
+- `/Users/brianbruggeman/repos/slot-0/proxima/docs/ai/agents/proxima-architect.md:1`
 - `/Users/brianbruggeman/repos/slot-0/proxima/AGENTS.md:163`
 - `/Users/brianbruggeman/repos/slot-0/proxima/src/client/request.rs:80`
 - `/Users/brianbruggeman/repos/slot-0/proxima/src/client/handle.rs:223`

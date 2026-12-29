@@ -34,7 +34,7 @@ Numerical/semantic checks have their own independent fixtures and references.
    Assign foundational scheduling/ownership/backend contract work to a model
    whose documented capability fits it, with the reason recorded before work.
 2. Search persistent memory if available. If unavailable, record that and use
-   `ai_docs/AGENT.md`, `index.jsonl`, `task-routes.jsonl`, matching invariants,
+   `docs/ai/AGENT.md`, `index.jsonl`, `task-routes.jsonl`, matching invariants,
    `ouro-mainline.jsonl` and `omega-programmable.jsonl`.
 3. Read `proxima-tensor/specs/ouro-mainline/{SPEC,TASKS,SCHEDULING-INVENTORY,EVIDENCE,DISCIPLINE}.md`.
    The scheduling inventory's final sections contain the latest source-traced

@@ -97,7 +97,7 @@ The per-card ACs in `cards/` are the executable requirements. Each nextest filte
 
 ## context
 
-- The `ai_docs` route for performance-sensitive work is `ai_docs/task-routes.jsonl` task `disciplined-component`; its invariants are in `ai_docs/invariants.jsonl`.
+- The `docs/ai` route for performance-sensitive work is `docs/ai/task-routes.jsonl` task `disciplined-component`; its invariants are in `docs/ai/invariants.jsonl`.
 - Existing Granite evidence includes `proxima-tensor/specs/decode-prefill-parity/evidence/attn5/raw/probe/granite.out:1-16` and the per-shape discussion at `proxima-tensor/specs/decode-prefill-parity/SPEC.md:4303-4314`. Those are evidence pointers, not a new verdict.
 - The local llama.cpp checkout used here is revision `f1ea206218210afb913ae2f5d2c51faed35915da`; Proxima source was read at `b4e441eb962e96aa31aff2d5ea59ff4024579c45` with unrelated dirty files preserved.
 - `proxima-model-interop/src/generate/device_kv.rs:1-27,232-279,365-369` names the existing resident cache ownership and F16 conversion points.

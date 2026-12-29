@@ -242,12 +242,12 @@ runs the full AC12/AC13 matrix.
 
 ## context
 
-- `ai_docs/AGENT.md`
-- `ai_docs/index.jsonl`
-- `ai_docs/task-routes.jsonl`
-- `ai_docs/invariants.jsonl`
-- `ai_docs/ouro-mainline.jsonl`
-- `ai_docs/omega-programmable.jsonl`
+- `docs/ai/AGENT.md`
+- `docs/ai/index.jsonl`
+- `docs/ai/task-routes.jsonl`
+- `docs/ai/invariants.jsonl`
+- `docs/ai/ouro-mainline.jsonl`
+- `docs/ai/omega-programmable.jsonl`
 - `omega/src/config.rs`
 - `omega/src/backend.rs`
 - `omega/build.rs`

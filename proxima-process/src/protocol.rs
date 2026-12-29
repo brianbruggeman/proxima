@@ -10,6 +10,6 @@
 //! crate without inheriting proxima-process's larger dep tree.
 //!
 //! See `proxima.decision.libc_shim_vm_parity` in
-//! `proxima/ai_docs/invariants.jsonl` for the rationale.
+//! `proxima/docs/ai/invariants.jsonl` for the rationale.
 
 pub use proxima_protocols::process::protocol::*;

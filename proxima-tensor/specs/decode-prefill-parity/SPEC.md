@@ -1775,7 +1775,7 @@ printed nothing), `tip` is a release build of HEAD `35f63a6d` whose sha256 equal
 `tipcopy` is a byte copy of `tip`, the same-binary control). `tip` also contains `e38ce6c3` (the `sha2` dev-dependency
 layout in `proxima-model-interop/Cargo.toml`, `asm` kept on non-Windows targets), which `base` lacks. `git diff --stat
 14b8389d HEAD -- . ':!*.md'` lists 13 files: 10 from the r8 commits (9 in `omega/`, `norm_variant_ab.rs`) and 3 from
-`e38ce6c3` (`ai_docs/index.jsonl`, the interop `Cargo.toml`, a 3-line test import in `serving_grammar.rs`). The commands:
+`e38ce6c3` (`docs/ai/index.jsonl`, the interop `Cargo.toml`, a 3-line test import in `serving_grammar.rs`). The commands:
 
 ```
 decode_arms --prompt-file prompt1k.txt --processes 2 --runs 3 --arm base=<base> --arm tip=<tip> --arm tipcopy=<tipcopy> \
@@ -1984,7 +1984,7 @@ was not tried.
      (`clippy.log`); with `omega/instrument` and `proxima-model-interop/instrument` added for omega and interop: exit 0
      (`clippy_instr.log`).
    - Not run: the alloc-tier and `--no-default-features` builds of `proxima-tensor`, which `git diff --stat 14b8389d HEAD`
-     shows untouched (the 13 files are in `omega/`, `proxima-model-interop/`, `ai_docs/`); `cargo test --doc`.
+     shows untouched (the 13 files are in `omega/`, `proxima-model-interop/`, `docs/ai/`); `cargo test --doc`.
 2. Semantic (the incumbent's token ids; `evidence/r8/land/gate/nextest_parity.log`).
    `cargo nextest run -p proxima-model-interop --features std,metal --cargo-profile gate -E 'test(llama_parity_) or
    test(generic_verify_llama_parity_) or test(prefill_width_parity_with_llama)'`: 14 run, 14 passed, 820 skipped, 3 slow
@@ -3704,7 +3704,7 @@ Slices applied: attention (4 patches), route prepass (2), shared route compactio
 
 ### commits (17 on top of b6463985 before this section; the 18th is this section; linear, no trailer)
 
-Applied with `git am --3way` (`conflicts.md` 1-4): attention `8694ec12 3b2ece28 f7e91d71 47e20195`; prepass `724c86cc 4d1c36e8`; shared route `4fd344ad` (one conflict, resolved; `conflicts.md` 2) `2ff64346`; small `64ebc677 a9bd1f37 61890638 b3c284a6`. None skipped. Before the push `origin/main` had advanced from b6463985 to 1f9db2f4 (one docs-only commit, the python frontend cards: 17 files under `proxima-tensor/specs/python-frontend/` and one line in each of two `ai_docs` jsonl files, none read by omega, tensor or interop); the commits were rebased onto it without conflict, the hashes in this section are the rebased ones, and every gate and bench ran on the pre-rebase tip `66e2201b`, whose tree differs from the rebased code tip `8017c747` only by those 19 files (`git diff 66e2201b 8017c747 --stat`; hash map in `.long_ctx_backups/combine4/logs/hash_map.txt`).
+Applied with `git am --3way` (`conflicts.md` 1-4): attention `8694ec12 3b2ece28 f7e91d71 47e20195`; prepass `724c86cc 4d1c36e8`; shared route `4fd344ad` (one conflict, resolved; `conflicts.md` 2) `2ff64346`; small `64ebc677 a9bd1f37 61890638 b3c284a6`. None skipped. Before the push `origin/main` had advanced from b6463985 to 1f9db2f4 (one docs-only commit, the python frontend cards: 17 files under `proxima-tensor/specs/python-frontend/` and one line in each of two `docs/ai` jsonl files, none read by omega, tensor or interop); the commits were rebased onto it without conflict, the hashes in this section are the rebased ones, and every gate and bench ran on the pre-rebase tip `66e2201b`, whose tree differs from the rebased code tip `8017c747` only by those 19 files (`git diff 66e2201b 8017c747 --stat`; hash map in `.long_ctx_backups/combine4/logs/hash_map.txt`).
 Integration commits, one change each: `8a04ec27` the std-tier lib tests compile again (fixture and imports gated to `metal-grouped-gemm`); `2c4c17bc` the warm-up has a caller (`decode_gbps_baseline`, before the first prefill); `6f766b18` the cpu-engine warm test sets `gpu_layers: 0`; `1ef6bf97` reverts the unrolled softmax loop of `3b2ece28`; `8017c747` reverts `64ebc677`. The two reverts are the only patches taken back out; both are in the failures below with the measurements that caused them. Bisect points: `2ff64346` through `2c4c17bc` do not compile the omega std-tier lib tests and `b3c284a6` through `8a04ec27` carry the failing cpu-engine warm test (fixed by `8a04ec27`, `6f766b18`); every other commit was not individually gated, the tips were.
 
 ### gates at the final code tip `8017c747` (N is the count the run printed; `--cargo-profile gate`; `gates/summary.txt`)

@@ -398,21 +398,21 @@ Every `expect` is a formula over `F`, `S`, `prompt_tokens`, and constants read f
 
 ---
 
-### P0.7 — ai_docs records for the GPU lane
+### P0.7 — docs/ai records for the GPU lane
 - **tier:** worker
 - **depends_on:** P0.5, P0.6
 - **worktree:** `proxima-wt-risc00` / `risc/measure-truth`
-- **opens:** `ai_docs/AGENT.md:15-17` ("If the index is missing required structure or evidence, **add records** to `ai_docs` instead of bypassing the structure"), `ai_docs/index.jsonl:1` (schema), `ai_docs/task-routes.jsonl:1` (schema), `ai_docs/invariants.jsonl:1` (schema). R0: these files have **zero** tensor/omega/GPU records.
+- **opens:** `docs/ai/AGENT.md:15-17` ("If the index is missing required structure or evidence, **add records** to `docs/ai` instead of bypassing the structure"), `docs/ai/index.jsonl:1` (schema), `docs/ai/task-routes.jsonl:1` (schema), `docs/ai/invariants.jsonl:1` (schema). R0: these files have **zero** tensor/omega/GPU records.
 - **records to add** (schemas copied exactly from the first line of each file):
   - `index.jsonl`: `{"id":"proxima.omega.gpu_lane","kind":3,"summary":"The Metal decode lane: bound plan, route, kernel bodies, and the measurement protocol.","path":"proxima-tensor/docs/discipline.md","read_when":["gpu-perf","omega","metal","decode"],"source_paths":["omega/src/metal.rs","omega/src/msl.rs","proxima-tensor/src/bind.rs","proxima-model-interop/src/generate.rs"],"relations":[]}`
   - `task-routes.jsonl`: task `gpu-decode-perf`, `must_read` = AGENT.md + invariants.jsonl + `proxima-tensor/docs/rooflines.md`, `done_when` = ["every GB/s row cites a measured denominator","every route cites a Route value, never a source substring","memory gate MG-3 recorded on every decode cell"].
   - `invariants.jsonl` × 4: **(i)** one bound plan — `&[BoundOp]` after every driver's own rewrites must be equal across backends (evidence: P2.1's test). **(ii)** route is a value — no route may be recovered by substring of emitted source (evidence: `Route` enum + P3.2's deletion of `classify_kind`). **(iii)** no bare mutex on a per-dispatch path (evidence: `Plan.routes` + atomic totals; the anti-pattern is `instrument.rs:842`). **(iv)** KV arena bytes are a build-time bound (evidence: P6.1's `build.rs` assertion; the failure mode is the 34.36 GB `context_length` default).
 - **commands:**
   ```
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/index.jsonl > /dev/null && echo index-ok
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/task-routes.jsonl > /dev/null && echo routes-ok
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/invariants.jsonl > /dev/null && echo invariants-ok
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && bash ai_docs/query.sh gpu-decode-perf
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/index.jsonl > /dev/null && echo index-ok
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/task-routes.jsonl > /dev/null && echo routes-ok
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/invariants.jsonl > /dev/null && echo invariants-ok
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && bash docs/ai/query.sh gpu-decode-perf
   ```
 - **expect:** 1 index record, 1 task-route record, **4** invariant records = **6 new lines; N==0 is RED**. All three `jq -c` parses clean. `query.sh gpu-decode-perf` returns the new route.
 - **predict:** *nano*. Next rung *micro*: no bench effect; this is structure.
@@ -422,7 +422,7 @@ Every `expect` is a formula over `F`, `S`, `prompt_tokens`, and constants read f
 - **blast:** three JSONL files. No source.
 - **observe:** line counts before/after each file.
 - **reprove:** the four commands.
-- **log row:** `## ROW <NEXT> -- the GPU lane enters ai_docs: one index record, one route, four invariants`
+- **log row:** `## ROW <NEXT> -- the GPU lane enters docs/ai: one index record, one route, four invariants`
 
 ---
 
@@ -1068,7 +1068,7 @@ Every `expect` is a formula over `F`, `S`, `prompt_tokens`, and constants read f
 
 ## Phase 10 — Close the board
 
-### P10.1 — The scoreboard, the roofline row, the row numbers, the ai_docs closure
+### P10.1 — The scoreboard, the roofline row, the row numbers, the docs/ai closure
 - **tier:** hands
 - **depends_on:** P4.3, P5.2, P6.3 (or P6.4), P7.1, P8.2, P9.2
 - **worktree:**
@@ -1079,21 +1079,21 @@ Every `expect` is a formula over `F`, `S`, `prompt_tokens`, and constants read f
   `CARGO_TARGET_DIR=/Users/brianbruggeman/repos/slot-0/proxima-wt-risc11/target`
 - **opens:** `proxima-tensor/docs/discipline.md:18736` (ROW 233, the last row on main), `proxima-tensor/docs/rooflines.md:396-479` (GPU lane; ceiling marked DEBT), `:751` (summary table row), `:766-773` (the doc's own closing note that the GPU ratio "is not a gap-to-machine at all")
 - **commands:** one final interleaved sweep of every landed arm against `-fa 0` and `-fa 1`, 3 runs each; then row-number assignment from main.
-- **expect:** one board with, per cell: value, CoV, `design-favors`, frequency band, provenance tag (MEASURED/DERIVED/ASSUMED), and a roofline column that is a **measured** ceiling (P0.6) rather than DEBT. Row numbers assigned sequentially from **234** in land order (G10). Every ai_docs invariant from P0.7 has at least one evidence pointer.
+- **expect:** one board with, per cell: value, CoV, `design-favors`, frequency band, provenance tag (MEASURED/DERIVED/ASSUMED), and a roofline column that is a **measured** ceiling (P0.6) rather than DEBT. Row numbers assigned sequentially from **234** in land order (G10). Every docs/ai invariant from P0.7 has at least one evidence pointer.
 - **predict:** *bench* — the composed stack's `gpu_exec` is **≤ 45.5 − 1.8 = 43.7 ms** (P4.2 + P7.1, DERIVED) and `step_wall` is **≤ 43.7 + 11.0 − 1.5 − 1.7 = 51.5 ms** (P5.2 + P6.2, DERIVED), giving **≤ 2.94x** against 17.52. **This is a composition prediction and therefore the weakest number in the document** — each component was measured alone and their sum is DERIVED, not MEASURED. It is stated as a prediction to be falsified, and it is notably the same 2.95x the parallel branch reached by a different route (R12), which is a convergence worth noting and not a confirmation.
 - **kill:** the composed number is worse than the best single-card number → the cards interact, and the interaction is the next work item.
 - **memory gate:** MG-3 on the composed build, all four clauses, with the cap at the landed `kv_capacity_tokens`.
 - **rollback:** the board is a document; a wrong row is corrected in place with a dated note, never silently.
-- **blast:** `discipline.md`, `rooflines.md`, `ai_docs/*.jsonl`.
+- **blast:** `discipline.md`, `rooflines.md`, `docs/ai/*.jsonl`.
 - **observe:** every counter named in P0.5, plus the route histogram, plus the two cross-runtime cells.
-- **reprove:** the sweep + `bash ai_docs/query.sh gpu-decode-perf`.
+- **reprove:** the sweep + `bash docs/ai/query.sh gpu-decode-perf`.
 - **log row:** `## ROW <NEXT> -- the GPU board, composed: <ratio>x against -fa 0 and <ratio>x against -fa 1`
 
 ---
 
 # V. Dependency graph
 
-**Prose.** Phase 0 gates everything: no card measures anything until the mutex exists (P0.1), the two byte counters tell the truth (P0.2, P0.3), the device window exists (P0.4), the anchor is re-sealed with the `-fa 1` arm (P0.5), the roofline debt is paid (P0.6), and the lane is in ai_docs (P0.7). Phase 1 forks off P0.7 into three independent strands: the adjudication (P1.1) rules, and its ruling releases the two recovery cards (P1.2 mask-fma, P1.3 pair-dot + prune_dead + consumer index), which are independent of each other and both feed only Phase 4. Phase 2 also hangs off P0.7 and is independent of Phase 1: P2.1 goes RED, P2.2 makes it GREEN, P2.3 re-anchors. Phase 3 requires P2.3, because a route census over a plan that two backends disagree about is a census of nothing. Phase 4 requires P3.4 (so the bake-off is scored by route, not by substring) **and** both recovery cards. Phase 5 requires P4.3, so the device-residency cell is measured on top of the landed kernel body rather than under it. Phase 6 requires P5.2, per §II.3. P6.4 exists only if P6.3 kills bucketing. Phase 7 requires P6.3 or P6.4. Phase 8 requires P7.1 and is last by design. Phase 9 hangs off P0.6 alone and runs in parallel with everything from Phase 1 onward — it shares no source with the decode lane. Phase 10 requires the terminal card of every landing phase.
+**Prose.** Phase 0 gates everything: no card measures anything until the mutex exists (P0.1), the two byte counters tell the truth (P0.2, P0.3), the device window exists (P0.4), the anchor is re-sealed with the `-fa 1` arm (P0.5), the roofline debt is paid (P0.6), and the lane is in docs/ai (P0.7). Phase 1 forks off P0.7 into three independent strands: the adjudication (P1.1) rules, and its ruling releases the two recovery cards (P1.2 mask-fma, P1.3 pair-dot + prune_dead + consumer index), which are independent of each other and both feed only Phase 4. Phase 2 also hangs off P0.7 and is independent of Phase 1: P2.1 goes RED, P2.2 makes it GREEN, P2.3 re-anchors. Phase 3 requires P2.3, because a route census over a plan that two backends disagree about is a census of nothing. Phase 4 requires P3.4 (so the bake-off is scored by route, not by substring) **and** both recovery cards. Phase 5 requires P4.3, so the device-residency cell is measured on top of the landed kernel body rather than under it. Phase 6 requires P5.2, per §II.3. P6.4 exists only if P6.3 kills bucketing. Phase 7 requires P6.3 or P6.4. Phase 8 requires P7.1 and is last by design. Phase 9 hangs off P0.6 alone and runs in parallel with everything from Phase 1 onward — it shares no source with the decode lane. Phase 10 requires the terminal card of every landing phase.
 
 **Picture.**
 
@@ -1104,7 +1104,7 @@ P0.1 flock
             └─ P0.4 device gpu_exec window
                  ├─ P0.5 re-seal + -fa 1 ──┐
                  └─ P0.6 roofline ─────────┤
-                                           ├─ P0.7 ai_docs
+                                           ├─ P0.7 docs/ai
                                            │      ├──────────────────────┐
                                            │      │                      │
                                            │   P1.1 adjudicate        P2.1 plan-identity RED

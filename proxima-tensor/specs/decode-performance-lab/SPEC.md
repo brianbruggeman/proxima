@@ -68,7 +68,7 @@ Run from the Proxima repository root.
 
 ## context
 
-- `ai_docs/research-loopcd.jsonl:2`
+- `docs/ai/research-loopcd.jsonl:2`
 - `proxima-model-interop/src/architecture.rs:317`
 - `proxima-model-interop/src/generate/decode.rs:3578`
 - `proxima-model-interop/examples/speculative_bench.rs:1699`

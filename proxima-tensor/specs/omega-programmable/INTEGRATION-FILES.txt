@@ -45,6 +45,6 @@ examples/ouro_loopcd_lab/performance.rs
 examples/ouro_loopcd_lab/controls.rs
 examples/omega_programmable_recount.rs
 docs/configuration.md
-ai_docs/index.jsonl
-ai_docs/task-routes.jsonl
-ai_docs/omega-programmable.jsonl
+docs/ai/index.jsonl
+docs/ai/task-routes.jsonl
+docs/ai/omega-programmable.jsonl

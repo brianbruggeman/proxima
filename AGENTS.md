@@ -1,31 +1,29 @@
 # proxima agent instructions
 
-Binding rules for any agent — Claude Code, Codex, or otherwise — working in this
-repository. Read this file first. It is the entry point; the detail lives in
-`.claude/skills/`, which every reader can open directly.
+Read this file first. Follow the [AI documentation](docs/ai/README.md) for
+[task routing](docs/ai/AGENT.md), [agents](docs/ai/agents/),
+[experts](docs/ai/experts/) and [personas](docs/ai/personas/).
+Read the skills listed by each role explicitly. No automatic loading is assumed.
 
 ## Where the rules live
 
 | File | What it holds |
 |---|---|
-| `.claude/skills/guiding-principles/SKILL.md` | The 21 workspace principles + the proxima-quic / proxima-h3 overlay axioms. **Binding, not advisory.** |
-| `.claude/skills/model-calibration/SKILL.md` | What to do differently per model generation (Opus 5 vs 4.8 and earlier): verification, narration, delegation, scope, cost lever. |
-| `.claude/skills/load-proxima/SKILL.md` | The pipe algebra bootstrap — the `Pipe` trait and where every other answer lives. |
-| `.claude/skills/proxima-log/SKILL.md` | proxima's own telemetry: `#[proxima::instrument]`, the log macros, the metric instruments. Not the `tracing` crate. |
-| `.claude/skills/conflag/SKILL.md` | `conflaguration` config across the tier matrix — the `Settings`+`Builder` house pattern and the build-time `sized` constants. |
-| `.claude/skills/disciplined-component/SKILL.md` | Bench-driven greenfield primitives: default-off flag, baselines, discipline log. |
-| `.claude/skills/bench-metrics/SKILL.md` | The signals a benchmark must capture. Throughput alone is not a benchmark. |
+| `docs/ai/skills/guiding-principles/SKILL.md` | Where to find the workspace principles and the proxima-quic / proxima-h3 overlay axioms. **Binding, not advisory.** |
+| `docs/ai/skills/model-calibration/SKILL.md` | Verification, communication, scope and delegation. |
+| `docs/ai/skills/load-proxima/SKILL.md` | The pipe algebra bootstrap — the `Pipe` trait and where every other answer lives. |
+| `docs/ai/skills/proxima-log/SKILL.md` | proxima's own telemetry: `#[proxima::instrument]`, the log macros, the metric instruments. Not the `tracing` crate. |
+| `docs/ai/skills/conflag/SKILL.md` | `conflaguration` config across the tier matrix — the `Settings`+`Builder` house pattern and the build-time `sized` constants. |
+| `docs/ai/skills/disciplined-component/SKILL.md` | Bench-driven greenfield primitives: default-off flag, baselines, discipline log. |
+| `docs/ai/skills/bench-metrics/SKILL.md` | The signals a benchmark must capture. Throughput alone is not a benchmark. |
 | `docs/omega/08-the-ir.md` | The IR from the lowest algebra up, and how a backend lowers it. Read before designing or changing any lowering. |
 | `docs/protocols.md` | The protocol surface: 20+ sans-IO codecs, their features, transport crates, benches, and last recorded result. Generated from `proxima-protocols/src/inventory.rs`. |
-| `.claude/agents/` | The specialist workers (architect, critic, judge, debugger, integrator, migrator, security, test-writer, bencher, concentrator, teacher). |
-| `.claude/agents/omega-ir-expert.md`, `.claude/skills/expert-omega-ir/` | The IR and lowering expert, and its knowledge. Consult it before any lowering design or brief; it returns the `existing ir:` and `shared lowering:` lines, and it reviews lowering diffs. These are copies; the source is the owner's AI store, so edit there and re-copy. |
-
-Claude Code loads `.claude/agents/` and `.claude/skills/` automatically. Other
-harnesses should read the files above by relative path.
+| `docs/ai/agents/` | The specialist workers (architect, critic, judge, debugger, integrator, migrator, security, test-writer, bencher, concentrator, teacher). |
+| `docs/ai/experts/omega-ir-expert.md`, `docs/ai/skills/expert-omega-ir/` | The IR and lowering expert, and its knowledge. Consult it before any lowering design or brief; it returns the `existing ir:` and `shared lowering:` lines, and it reviews lowering diffs. These are copies; the source is the owner's AI store, so edit there and re-copy. |
 
 ## Non-negotiable
 
-- **Production Rust baseline.** Before implementing or reviewing Rust here, read and apply `.claude/skills/proxima-rust/SKILL.md`. Apply it to shared primitives, compiler lowering and every target. Keep these instructions out of inference and evaluation prompts.
+- **Production Rust baseline.** Before implementing or reviewing Rust here, read and apply `docs/ai/skills/proxima-rust/SKILL.md`. Apply it to shared primitives, compiler lowering and every target. Keep these instructions out of inference and evaluation prompts.
 
 - **Do not guess.** When a signature or a line matters, read it and cite
   `file:line`. An inferred claim is wrong regardless of how confident it reads

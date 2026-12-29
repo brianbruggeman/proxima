@@ -7,7 +7,7 @@ consumed across Omega and model serving.
 **Owned paths:** `omega/src/config.rs`, `omega/src/config_tests.rs`,
 `omega/omega-runtime.toml`, `omega/build.rs`, `omega/src/sized.rs`,
 `omega/Cargo.toml` only via `cargo add`, `docs/configuration.md`, and the
-`ai_docs` route/invariant records. Do not edit serving, decode, planner or driver
+`docs/ai` route/invariant records. Do not edit serving, decode, planner or driver
 paths in this packet.
 
 **Existing surface:** extend `omega::config::RuntimeConfig`, its

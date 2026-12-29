@@ -116,7 +116,7 @@ required counts or proposed capture settings, never observed measurements.
    including the prescribed warmups and five measured samples per cell. Recount
    exact model/input/precision/context/budget/arrival identity, output/timing
    lengths, routes and every resource/residency/dispatch join. Repeat AC18 for
-   this final source condition. Run AC14/15 and update task and ai_docs records
+   this final source condition. Run AC14/15 and update task and docs/ai records
    from opened artifacts; any source correction requires its controls and a new
    checkpoint. Preserve every unexplained observation as an explicit residual.
 

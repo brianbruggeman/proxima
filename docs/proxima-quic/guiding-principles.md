@@ -17,7 +17,7 @@ principles previously lived in `pty-tester/docs/proxima-pty/guiding-principles.m
 but that file no longer exists in this checkout; pending consolidation
 into a single workspace `guiding-principles.md`, the binding overlay
 for this initiative is THIS file plus the rules-of-thumb encoded in
-[`ai_docs/invariants.jsonl`](../../ai_docs/invariants.jsonl) (search
+[`docs/ai/invariants.jsonl`](../../docs/ai/invariants.jsonl) (search
 for `kind:5` entries with `applies_to` covering `quic-component` /
 `h3-component` / `sans-io` / `hot-path`).
 

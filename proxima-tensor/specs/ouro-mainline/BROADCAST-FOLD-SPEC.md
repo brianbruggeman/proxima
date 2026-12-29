@@ -201,7 +201,7 @@ independent oracle formulas, relaxed C2 thresholds, and scheduler changes.
 ## context
 
 Read guiding-principles, algorithm-development, spec-first; local bootstrap,
-index/routes/invariants and `ai_docs/{omega-programmable,ouro-mainline}.jsonl`.
+index/routes/invariants and `docs/ai/{omega-programmable,ouro-mainline}.jsonl`.
 The policy and permission gate are `proxima-tensor/src/numeric.rs` and
 `omega/src/msl/emit_and_classify.rs:1640`. The broadcast bypass is at1670.
 `push_serial_reduce_body` is at `elementwise_reduce_core.rs:518`;

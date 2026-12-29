@@ -14,14 +14,14 @@ This document is three things in one file, in this order, because the reader who
    tagged by provenance and bound to `file:line` on main `4be2f3a`. This is what the cards act
    on. A card that contradicts the evidence stops and reports; it does not improvise.
 3. **Sections 5-9 — the plan.** The phases, the task cards, the dependency graph, the rollback
-   map, the discipline-log row templates, the ai_docs records, and the tournament trail that
+   map, the discipline-log row templates, the docs/ai records, and the tournament trail that
    produced the ordering.
 
 The rules this plan is built under are binding and are not restated here beyond what a card
-needs: `~/.claude/skills/guiding-principles/SKILL.md` (§1 reuse-first, §3 tiers, §4 config+
+needs: `docs/ai/skills/guiding-principles/SKILL.md` (§1 reuse-first, §3 tiers, §4 config+
 builder, §6 read the code, §11 sans-IO, §12 no magic numbers, §14 incumbent wins on
 correctness, §15 no punt, §16 re-provable, §18/§19 provenance and the evidence ladder, §20
-box-free, §21 lock-free), `~/.claude/skills/disciplined-component/SKILL.md` (the 16-point gate,
+box-free, §21 lock-free), `docs/ai/skills/disciplined-component/SKILL.md` (the 16-point gate,
 home-turf arms, the frequency-weighted scorecard, one measurer on the box), and the workspace
 `AGENTS.md` (directive compliance; "do not add arbitrary rules/code for specific instances";
 never commit without asking the owner; no `gh`; no time estimates; no verdicts).
@@ -965,7 +965,7 @@ test are `[2/6]` and `[3/6]`, clippy runs two arms at `[4/6]`, rustdoc two arms 
 - `omega/Cargo.toml` features: `default/std/alloc/cpu/metal/vulkan/cuda/npu/ane/instrument/metal-tiled-gemm/wgpu-backend`. Nothing else.
 - Machine: Apple M1 Max, 32-core GPU, Metal 3, 64 GiB. Incumbent binary `~/repos/others/llama.cpp/build/bin/llama-bench` @ b25346221. Model `~/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf` (3.9 GB).
 - torch 2.13.0 + MPS in `proxima-onnx/scripts/torch_reference/venv`; onnxruntime absent there; ORT source at `~/repos/others/onnxruntime`.
-- `ai_docs/task-routes.jsonl` and `invariants.jsonl`: zero tensor/omega/GPU records.
+- `docs/ai/task-routes.jsonl` and `invariants.jsonl`: zero tensor/omega/GPU records.
 
 ### 3.2 The instruction set (READ) — it IS one RISC
 - `Op`: Input, Elementwise, Reduce(Reduce), Iota, Constant (`op.rs:175-266`). `ScalarOp`: 17 (`op.rs:60-78`). `Keep`: Reduce | Scan (`:142`). `ReduceInit`: 5 (`:124`). `Extent`: Static | Symbolic (`:45`). `IndexMap`: Affine | Computed (`map.rs:134-152`).
@@ -1101,7 +1101,7 @@ the worker MUST give those tests, so the filter is never a guess.
 | 0.6 | The streaming ceiling: a copy arm, device-timed, readback outside the window | worker | [0.3] | proxima-wt-risc00 | none |
 | 0.7 | Quarantine the uncommitted worktree diffs INSIDE git | hands | [0.1] | proxima-wt-risc00 | none |
 | 0.8 | The harness N-contract, the hit formula, and the `symbols` dump | worker | [0.5] | proxima-wt-risc00 | none (dump is instrument-gated) |
-| 0.9 | The RISC's cardinality, the row protocol, ai_docs, and a clean tree | worker | [0.5, 0.6] | proxima-wt-risc00 | none |
+| 0.9 | The RISC's cardinality, the row protocol, docs/ai, and a clean tree | worker | [0.5, 0.6] | proxima-wt-risc00 | none |
 | 1.1 | Adjudicate `BoundOpKind::CachedAttention` | judge | [0.7] | none | none |
 | 1.2 | Recover the mask-fma Q4_K body onto today's main | worker | [1.1, 0.7] | proxima-wt-risc01 | none |
 | 1.3 | Cherry-pick the paired body, `prune_dead`, and the consumer index — without their row numbers | worker | [1.1] | proxima-wt-risc02 | none |
@@ -1135,7 +1135,7 @@ the worker MUST give those tests, so the filter is never a guess.
 | 10.2 | Split-K for the starving low-row shapes — with a delete-the-card entry gate | worker | [10.1] | proxima-wt-risc11 | metal-packed-split-k |
 | 10.3 | torch-MPS, honest scope | worker | [0.6] | proxima-wt-risc12 | none — `--device` flag added to an existing script, def... |
 | 10.4 | ORT-CoreML, honest scope, and the one unbounded build | worker | [0.9]        scheduled terminal within Phase 10 | proxima-wt-risc12 | none — `--provider` flag added to an existing script, d... |
-| 11.1 | Discipline rows, rooflines, ai_docs closure | hands | [0.9, 1.1, 3.4, 0.6, 10.1] | proxima-wt-risc13 | none |
+| 11.1 | Discipline rows, rooflines, docs/ai closure | hands | [0.9, 1.1, 3.4, 0.6, 10.1] | proxima-wt-risc13 | none |
 | 11.2 | The final board, sealed AFTER every sweep | hands | [11.1, 9.3, 8.3, 10.1, 10.2, 10.3, 10.4, 6.6] | proxima-wt-risc13 | none — composed sweep of every already-landed feature a... |
 
 Tiers: 32 worker, 9 hands, 3 judge. 33 of the 44 cards run a process on the GPU box and therefore
@@ -2146,7 +2146,7 @@ open:
 
 ---
 
-#### CARD 0.9 — The RISC's cardinality, the row protocol, ai_docs, and a clean tree `[S2 0.9+0.10+0.13, B3 P0.7, crit RS-4, SD-3]`
+#### CARD 0.9 — The RISC's cardinality, the row protocol, docs/ai, and a clean tree `[S2 0.9+0.10+0.13, B3 P0.7, crit RS-4, SD-3]`
 
 tier: worker
 depends_on: [0.5, 0.6]
@@ -2160,8 +2160,8 @@ feature: none          default: n/a
 - `proxima-tensor/src/bind.rs:221-264` — `BoundOpKind`, 4
 - `proxima-tensor/src/map.rs:134-152` — `IndexMap`, 2
 - `proxima-tensor/docs/discipline.md:18736` — **ROW 233**
-- `ai_docs/AGENT.md` — "add records … instead of bypassing"
-- `ai_docs/{index,examples-index,task-routes,invariants}.jsonl` — ai_docs is FOUR JSONL files, 95 lines total on main; R0: zero tensor/omega/GPU records [round-4 synth S7]
+- `docs/ai/AGENT.md` — "add records … instead of bypassing"
+- `docs/ai/{index,examples-index,task-routes,invariants}.jsonl` — docs/ai is FOUR JSONL files, 95 lines total on main; R0: zero tensor/omega/GPU records [round-4 synth S7]
 - `git status --porcelain` on main — `?? proxima-onnx/scripts/torch_reference/venv/`
 
 ##### commands
@@ -2175,9 +2175,9 @@ mkdir -p /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00/runs
 2. `edit: proxima-tensor/src/op.rs:166 — correct the doc header from "The four generators" to name all 5 variants`
 3. `edit: proxima-tensor/src/op.rs (new test module) — add four tests written as exhaustive match statements over constructed values with no _ arm, over Op, BoundOpKind, ScalarOp, and IndexMap, so adding a variant to any of the four breaks the build`
 4. `edit: docs/bench-campaigns/2026-09-03-gpu-one-risc/row-protocol.md (new file) — write the row protocol per G11`
-5. `edit: ai_docs/index.jsonl — append 1 record (proxima.omega.gpu_lane)`
-6. `edit: ai_docs/task-routes.jsonl — append 1 record (gpu-decode-perf, done_when = ["every GB/s row cites a measured denominator", "every route cites a Route value, never a source substring", "MG-3 recorded on every decode cell", "every geometry constant traces to omega-runtime.toml", "the census sum equals ENCODE_DISPATCH_CALLS"])`
-7. `edit: ai_docs/invariants.jsonl — append 6 records (one bound plan; route-is-a-value; no lock on a per-dispatch path; KV arena bytes are a build-time bound; profile bytes are tensor bytes; a sixth invariant "the uniform buffer cache is content-keyed and must not grow per token" with evidence_required = UNIFORM_CACHE_LEN flat over steady steps), each with evidence_required [round-4 synth S7]`
+5. `edit: docs/ai/index.jsonl — append 1 record (proxima.omega.gpu_lane)`
+6. `edit: docs/ai/task-routes.jsonl — append 1 record (gpu-decode-perf, done_when = ["every GB/s row cites a measured denominator", "every route cites a Route value, never a source substring", "MG-3 recorded on every decode cell", "every geometry constant traces to omega-runtime.toml", "the census sum equals ENCODE_DISPATCH_CALLS"])`
+7. `edit: docs/ai/invariants.jsonl — append 6 records (one bound plan; route-is-a-value; no lock on a per-dispatch path; KV arena bytes are a build-time bound; profile bytes are tensor bytes; a sixth invariant "the uniform buffer cache is content-keyed and must not grow per token" with evidence_required = UNIFORM_CACHE_LEN flat over steady steps), each with evidence_required [round-4 synth S7]`
 8. `edit: proxima-onnx/scripts/torch_reference/.gitignore — add venv/`
 9.
 ```
@@ -2187,14 +2187,14 @@ cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && CARGO_TARGET_DIR=/Use
 ```
 10.
 ```
-cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/index.jsonl > /dev/null && echo "index_ok=$?"
-cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/examples-index.jsonl > /dev/null && echo "examples-index_ok=$?"
-cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/task-routes.jsonl > /dev/null && echo "task-routes_ok=$?"
-cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . ai_docs/invariants.jsonl > /dev/null && echo "invariants_ok=$?"
+cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/index.jsonl > /dev/null && echo "index_ok=$?"
+cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/examples-index.jsonl > /dev/null && echo "examples-index_ok=$?"
+cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/task-routes.jsonl > /dev/null && echo "task-routes_ok=$?"
+cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && jq -c . docs/ai/invariants.jsonl > /dev/null && echo "invariants_ok=$?"
 ```
 11.
 ```
-cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && bash ai_docs/query.sh gpu-decode-perf
+cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && bash docs/ai/query.sh gpu-decode-perf
 ```
 12.
 ```
@@ -2204,12 +2204,12 @@ cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc00 && git status --porcelai
 
 ##### expect
 - N1 four exhaustive-match tests compile with no wildcard; `grep -c "The four generators" proxima-tensor/src/op.rs == 0`
-- N2 `jq -c .` parses all four JSONL files; **8 new records**, not 7; `bash ai_docs/query.sh gpu-decode-perf` returns ≥1 row [round-4 synth S7]
+- N2 `jq -c .` parses all four JSONL files; **8 new records**, not 7; `bash docs/ai/query.sh gpu-decode-perf` returns ≥1 row [round-4 synth S7]
 - N3 `git status --porcelain | wc -l == 0`
 - **N==0 on any of the three is RED**
 
 ##### predict (nano → micro)
-the four matches compile today, i.e. the cardinalities are 5/4/17/2 as R5 and this session read them, and `grep -ci "omega\|metal\|gpu" ai_docs/task-routes.jsonl` moves from **0** to ≥1.
+the four matches compile today, i.e. the cardinalities are 5/4/17/2 as R5 and this session read them, and `grep -ci "omega\|metal\|gpu" docs/ai/task-routes.jsonl` moves from **0** to ≥1.
 
 ##### kill
 - a match needs a wildcard ⇒ a cardinality is not what was read; stop and re-derive the one-RISC binding
@@ -2233,7 +2233,7 @@ the four variant counts; record counts per file; query hit count; the porcelain 
 
 ##### row
 ```
-## ROW <NEXT> -- the RISC's doc said four over five variants and its tripwire watched two of four closed sets; now all four are compile errors to change, and the GPU lane enters ai_docs
+## ROW <NEXT> -- the RISC's doc said four over five variants and its tripwire watched two of four closed sets; now all four are compile errors to change, and the GPU lane enters docs/ai
 
 **Card:** 0.9. **Worktree/branch/commit:** proxima-wt-risc00/risc/0-measure-truth/<sha at report time>. **Feature:** none, default: n/a.
 **Allocation budget (hot/setup/cold):** MG-1 — doc, tests, JSONL only; zero bytes.
@@ -2245,7 +2245,7 @@ the four variant counts; record counts per file; query hit count; the porcelain 
 **Parity:** n/a — no model forward pass runs in this card.
 **Census:** Op=5, BoundOpKind=4, ScalarOp=17, IndexMap=2 variant counts; 8 new JSONL records across four files; 1 query.sh hit; porcelain line count == 0. [round-4 synth S7]
 **Home-turf arm:** none — this card is doc/test/index hygiene, not a decode cell.
-**Principles engaged and what each changed:** §II non-negotiables (Op stays 5, BoundOpKind stays 4, ScalarOp stays 17, the tripwire in 0.9 covers all four sets [crit RS-4, SD-3]); ai_docs/AGENT.md ("add records … instead of bypassing"). **Abandoned:** none.
+**Principles engaged and what each changed:** §II non-negotiables (Op stays 5, BoundOpKind stays 4, ScalarOp stays 17, the tripwire in 0.9 covers all four sets [crit RS-4, SD-3]); docs/ai/AGENT.md ("add records … instead of bypassing"). **Abandoned:** none.
 **Re-prove:** the `risc_cardinality` test + the four `jq` commands [round-4 synth S7].
 ```
 
@@ -2256,7 +2256,7 @@ ran: <each command above, EXIT>
 N: N1 four exhaustive matches + header grep, N2 jq parse x4 + 8 records + query hit, N3 porcelain==0
 numbers: <variant counts 5/4/17/2; record counts per JSONL file; query hit count>
 predict vs observed:
-files: proxima-tensor/src/op.rs, docs/bench-campaigns/2026-09-03-gpu-one-risc/row-protocol.md, ai_docs/index.jsonl, ai_docs/task-routes.jsonl, ai_docs/invariants.jsonl, proxima-onnx/scripts/torch_reference/.gitignore  diff --stat:
+files: proxima-tensor/src/op.rs, docs/bench-campaigns/2026-09-03-gpu-one-risc/row-protocol.md, docs/ai/index.jsonl, docs/ai/task-routes.jsonl, docs/ai/invariants.jsonl, proxima-onnx/scripts/torch_reference/.gitignore  diff --stat:
 row: <see above>
 reprove: the risc_cardinality test + the three jq commands
 open:
@@ -5753,7 +5753,7 @@ open:
 ### 5.3.11 PHASE 11 — the log, the roofline, and the board
 *Worktree `proxima-wt-risc13` / `risc/11-board`, base `risc/10-sweeps`.*
 
-#### CARD 11.1 — Discipline rows, rooflines, ai_docs closure `[S2 9.1, B3 P10.1 half]`
+#### CARD 11.1 — Discipline rows, rooflines, docs/ai closure `[S2 9.1, B3 P10.1 half]`
 
 tier: hands
 depends_on: [0.9, 1.1, 3.4, 0.6, 10.1]
@@ -5764,8 +5764,8 @@ feature: none      default: n/a
 ##### opens
 - `discipline.md:18736` (ROW 233 is main's last, its row format is the one this card's new rows follow) [round-4 synth S33]
 - `rooflines.md:396-479`, `:411` (GPU ceiling = DEBT), `:751` (summary row), `:766-773` (the doc's own note that the GPU ratio "is not a gap-to-machine at all" — now answerable)
-- `ai_docs/AGENT.md`
-- ai_docs is FOUR JSONL files (index, examples-index, task-routes, invariants) [round-4 synth S33]
+- `docs/ai/AGENT.md`
+- docs/ai is FOUR JSONL files (index, examples-index, task-routes, invariants) [round-4 synth S33]
 
 ##### commands
 1. `WT=/Users/brianbruggeman/repos/slot-0/proxima-wt-risc13; TD=/Users/brianbruggeman/repos/slot-0/proxima-wt-risc13/target; LOCK=/Users/brianbruggeman/repos/slot-0/.gpu-measure.lock; mkdir -p /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13/runs`
@@ -5773,11 +5773,11 @@ feature: none      default: n/a
 3. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && grep -n '^## ROW' proxima-tensor/docs/discipline.md | tail -1` — read the current last row before renumbering
 4. renumber every `<NEXT>` placeholder sequentially from that grep, in land order: `edit: proxima-tensor/docs/discipline.md — replace each literal "## ROW <NEXT>" heading with the next sequential integer above the tail-grep value, in the order the cards landed`
 5. `edit: rooflines.md:411 — replace the DEBT cell with 0.6's measured ceiling in both denominators; edit: rooflines.md:751 — update the summary row; edit: rooflines.md:766-773 — answer the doc's own note now that a real ceiling exists`
-6. `edit: ai_docs/AGENT.md's invariants section — attach at least one evidence pointer to each of 0.9's five invariants and add two more: proxima.gpu.dispatch_count_is_not_the_denominator (evidence: R12's 1194->616 and 9.3's second test), proxima.gpu.memory_is_a_kill_criterion (evidence: G8's formula and both slopes per steady step)`
+6. `edit: docs/ai/AGENT.md's invariants section — attach at least one evidence pointer to each of 0.9's five invariants and add two more: proxima.gpu.dispatch_count_is_not_the_denominator (evidence: R12's 1194->616 and 9.3's second test), proxima.gpu.memory_is_a_kill_criterion (evidence: G8's formula and both slopes per steady step)`
 7. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && grep -c '^## ROW <NEXT>' proxima-tensor/docs/discipline.md` (must be 0)
 8. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && grep -n '^## ROW' proxima-tensor/docs/discipline.md | tail -1` (last row number must be monotonically greater than 233)
-9. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && jq -c . ai_docs/task-routes.jsonl > /dev/null; echo "EXIT=$?"` and same for `ai_docs/invariants.jsonl`, `ai_docs/index.jsonl` and `ai_docs/examples-index.jsonl` [round-4 synth S33]
-10. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && bash ai_docs/query.sh gpu-decode-perf`
+9. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && jq -c . docs/ai/task-routes.jsonl > /dev/null; echo "EXIT=$?"` and same for `docs/ai/invariants.jsonl`, `docs/ai/index.jsonl` and `docs/ai/examples-index.jsonl` [round-4 synth S33]
+10. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && bash docs/ai/query.sh gpu-decode-perf`
 11. (d) the CI matrix: every feature and cfg this plan landed is present in `.github/workflows/proxima-tensor.yml`'s job list, checked by grep per feature name; a feature with no CI job is RED (memory: the gate-glob is not the CI job-set) [round-4 fix F20]
 12. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && grep -c "3.54x\|17.470\|228.9" proxima-tensor/docs/discipline.md` — run BOTH before landing (expect 0, main's log does not know the 2026-09-02 session happened) and after landing (expect >= 3) [round-4 synth S33]
 13. `cd /Users/brianbruggeman/repos/slot-0/proxima-wt-risc13 && grep -c '[^/]bind\.rs:' docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md` — must be 0 (G0: every `bind.rs` cite carries its crate path) [round-4 judge J3]
@@ -5786,7 +5786,7 @@ feature: none      default: n/a
 N1 = `grep -c '^## ROW <NEXT>' discipline.md == 0` after landing
 N2 = the last row number monotonically greater than 233
 N3 = `jq -c .` parses all four JSONL files (a malformed line is RED) [round-4 synth S33]
-N4 = `bash ai_docs/query.sh gpu-decode-perf` returns >= 1 row
+N4 = `bash docs/ai/query.sh gpu-decode-perf` returns >= 1 row
 N5 = every landed row has zero blank cells across the 16-gate table; every negative row carries its number
 N6 = `grep -c "3.54x\|17.470\|228.9" proxima-tensor/docs/discipline.md` goes from 0 before landing to >= 3 after (main's log does not know the 2026-09-02 session happened) [round-4 synth S33]
 N7 = `grep -c '[^/]bind\.rs:' docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md == 0` (G0: every `bind.rs` cite carries its crate path) [round-4 judge J3]
@@ -5813,11 +5813,11 @@ none — a protocol and a records card.
 Row monotonicity; record counts per file; query hit count; the `3.54x\|17.470\|228.9` grep count before/after [round-4 synth S33].
 
 ##### reprove
-The grep + the four `jq` commands [round-4 synth S33] + `bash ai_docs/query.sh gpu-decode-perf` + `grep -c '[^/]bind\.rs:' docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md` (must be 0) [round-4 judge J3].
+The grep + the four `jq` commands [round-4 synth S33] + `bash docs/ai/query.sh gpu-decode-perf` + `grep -c '[^/]bind\.rs:' docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md` (must be 0) [round-4 judge J3].
 
 ##### row
 ```
-## ROW <NEXT> -- main's log learns the GPU session happened, the roofline DEBT is paid, and ai_docs carries the lane's invariants with evidence
+## ROW <NEXT> -- main's log learns the GPU session happened, the roofline DEBT is paid, and docs/ai carries the lane's invariants with evidence
 **Card:** 11.1. **Worktree/branch/commit:** proxima-wt-risc13/risc/11-board/<sha at report time>. **Feature:** none.
 **Allocation budget (hot/setup/cold):** none — docs only.
 **Predict (one rung ahead, written before running):** none — a protocol and a records card. **Observed:** <...>. **Miss category + work item:** <...|none>.
@@ -5825,10 +5825,10 @@ The grep + the four `jq` commands [round-4 synth S33] + `bash ai_docs/query.sh g
 | n/a | docs/JSONL edit, no timed cell | n/a | n/a | n/a |
 **Gates:** n/a — zero source touched, no omega-gate.sh run.
 **Parity:** n/a.
-**Census:** row monotonicity (last row > 233), record counts across four JSONL files, ai_docs query hit count, the 3.54x/17.470/228.9 grep count before/after (0 -> >=3), with N. [round-4 synth S33]
+**Census:** row monotonicity (last row > 233), record counts across four JSONL files, docs/ai query hit count, the 3.54x/17.470/228.9 grep count before/after (0 -> >=3), with N. [round-4 synth S33]
 **Home-turf arm:** none — no llama.cpp-Metal cell this card.
-**Principles engaged and what each changed:** §16 re-provability; ai_docs/AGENT.md's own rule to ADD records, not bypass. **Abandoned:** none.
-**Re-prove:** the grep + the four jq commands + bash ai_docs/query.sh gpu-decode-perf. [round-4 synth S33]
+**Principles engaged and what each changed:** §16 re-provability; docs/ai/AGENT.md's own rule to ADD records, not bypass. **Abandoned:** none.
+**Re-prove:** the grep + the four jq commands + bash docs/ai/query.sh gpu-decode-perf. [round-4 synth S33]
 ```
 Row format follows ROW 233's [round-4 synth S33].
 
@@ -5837,11 +5837,11 @@ Row format follows ROW 233's [round-4 synth S33].
 CARD 11.1 — <STATUS>
 ran: env, worktree add, renumber grep, doc edits x3, verification grep/jq/query, EXIT each
 N: N1 (leftover <NEXT> count == 0), N2 (last row > 233), N3 (jq parse x4 files), N4 (query hit count >= 1), N5 (blank-cell/negative-row count), N6 (3.54x/17.470/228.9 grep 0 -> >=3), N7 (bare bind.rs cite grep in plan.md == 0) [round-4 synth S33] [round-4 judge J3]
-numbers: last discipline.md row number; JSONL record counts; ai_docs query hit count
+numbers: last discipline.md row number; JSONL record counts; docs/ai query hit count
 predict vs observed: predict is none — a records card
-files: discipline.md, rooflines.md:411,751,766-773, ai_docs/AGENT.md, four JSONL files  diff --stat: <...> [round-4 synth S33]
+files: discipline.md, rooflines.md:411,751,766-773, docs/ai/AGENT.md, four JSONL files  diff --stat: <...> [round-4 synth S33]
 row: see above
-reprove: the grep + the four jq commands + bash ai_docs/query.sh gpu-decode-perf + the bare-bind.rs-cite grep in plan.md [round-4 judge J3]
+reprove: the grep + the four jq commands + bash docs/ai/query.sh gpu-decode-perf + the bare-bind.rs-cite grep in plan.md [round-4 judge J3]
 open:
 ```
 
@@ -5949,7 +5949,7 @@ cards: 6 | commands: 47 | citations: 20
 
 ```
 0.1 mutex ─ 0.2 byte counters + uniform cache ─ 0.3 device window ─┬─ 0.4 gpu-cell.sh (per-phase CoV) ─ 0.5 re-seal + -fa 1 + bands ─┬─ 0.8 both assertions
-                                                                   └─ 0.6 roofline ───────────────────────────────────────────────┴─ 0.9 cardinality+ai_docs
+                                                                   └─ 0.6 roofline ───────────────────────────────────────────────┴─ 0.9 cardinality+docs/ai
 0.1 ─ 0.7 quarantine ─ 1.1 adjudicate ─┬─ 1.2 mask-fma ──────────┐
                                         └─ 1.3 picks (OPS_AFTER_PRUNE) ─┐
 0.9 + 1.3 ─ 2.1 fingerprint RED ─ 2.2 bind takes the set (3 commits) ─ 2.3 re-anchor
@@ -6148,20 +6148,20 @@ cards: 6 | commands: 47 | citations: 20
 ---
 
 
-## 6. ai_docs records (card 0.9 appends these, card 11.1 attaches evidence; JSONL is the source of truth, this is the projection)
+## 6. docs/ai records (card 0.9 appends these, card 11.1 attaches evidence; JSONL is the source of truth, this is the projection)
 
-`ai_docs/index.jsonl` (kind 3 = Concept, 5 = Decision, 7 = Failure):
+`docs/ai/index.jsonl` (kind 3 = Concept, 5 = Decision, 7 = Failure):
 ```json
 {"id":"proxima.gpu.one_risc_plan","kind":5,"summary":"GPU parity through one RISC: the 2026-09-03 plan, evidence register, and Luna task cards for proxima-tensor -> omega -> Metal/wgpu/CUDA.","path":"docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md","read_when":["gpu","metal","omega","tensor-decode","kv-cache","q4k","emitter","route-census"],"source_paths":["docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md","proxima-tensor/docs/discipline.md","proxima-tensor/docs/rooflines.md","omega/src/msl.rs","omega/src/metal.rs","proxima-model-interop/src/generate.rs","proxima-tensor/src/spec.rs"],"relations":[{"idx":7,"target":"proxima.AGENTS.hot_path"},{"idx":7,"target":"proxima.invariants.performance"}]}
 {"id":"proxima.gpu.incumbent_ggml_metal_b25346221","kind":3,"summary":"llama.cpp-Metal at checkout b25346221 is the deployed incumbent for quantized LLM decode: 23 real ops/layer, ~740 dispatches/token, no fusion, KV written in place by ggml_cpy into a view at a byte offset of a persistent device tensor, flash-attn off by default.","path":"docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md","read_when":["gpu","metal","incumbent","llama.cpp"],"source_paths":["scripts/llama_reference/run.sh"],"relations":[{"idx":7,"target":"proxima.gpu.one_risc_plan"}]}
 ```
 
-`ai_docs/task-routes.jsonl`:
+`docs/ai/task-routes.jsonl`:
 ```json
-{"task":"gpu-lane","purpose":"Any change to omega emitters/drivers, the tensor decode graph, KV cache handling, or a GPU bench cell.","must_read":["ai_docs/AGENT.md","ai_docs/invariants.jsonl","docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md"],"then_read_if_relevant":["proxima-tensor/docs/rooflines.md","proxima-tensor/docs/rewrite-algebra.md","omega/src/backend.rs"],"queries":["jq -c 'select(any(.applies_to[]?; . == \"gpu\" or . == \"omega\" or . == \"kv-cache\"))' ai_docs/invariants.jsonl"],"done_when":["the card's row is filled with N and CoV","the route census reports every reduce's route and every decline reason with N>0","step_wall_ms on the real checkpoint is re-sealed interleaved against llama.cpp-Metal"]}
+{"task":"gpu-lane","purpose":"Any change to omega emitters/drivers, the tensor decode graph, KV cache handling, or a GPU bench cell.","must_read":["docs/ai/AGENT.md","docs/ai/invariants.jsonl","docs/bench-campaigns/2026-09-03-gpu-one-risc/plan.md"],"then_read_if_relevant":["proxima-tensor/docs/rooflines.md","proxima-tensor/docs/rewrite-algebra.md","omega/src/backend.rs"],"queries":["jq -c 'select(any(.applies_to[]?; . == \"gpu\" or . == \"omega\" or . == \"kv-cache\"))' docs/ai/invariants.jsonl"],"done_when":["the card's row is filled with N and CoV","the route census reports every reduce's route and every decline reason with N>0","step_wall_ms on the real checkpoint is re-sealed interleaved against llama.cpp-Metal"]}
 ```
 
-`ai_docs/invariants.jsonl` (each rule is what a reviewer greps for):
+`docs/ai/invariants.jsonl` (each rule is what a reviewer greps for):
 ```json
 {"id":"proxima.gpu.no_fifth_bound_kind","kind":5,"summary":"BoundOpKind stays at four variants (Elementwise, Reduce, Iota, Constant); fused shapes are produced by rewrite laws over these, never by a per-model macro-op variant.","rule":"A diff adding a BoundOpKind or Op variant to express a model-specific cluster is rejected; express it as Reduce/Elementwise with placement (out_layout.base) and, later, a rewrite-engine law. The 2026-09-03 adjudication of BoundOpKind::CachedAttention is the worked example.","applies_to":["gpu","omega","tensor","bind","new-component"],"evidence_required":["grep -n 'pub enum BoundOpKind' -A 45 proxima-tensor/src/bind.rs shows exactly four variants","the route census reports the cluster as ordinary reduces"],"relations":[{"idx":7,"target":"proxima.gpu.one_risc_plan"}]}
 {"id":"proxima.gpu.route_is_a_value","kind":5,"summary":"The kernel route a Reduce takes (Serial | CooperativeGeneric | PackedRowBlock | TiledGemm) is decided once as an enum value before any emitter runs and censused (NodeId, reason); no instrument may classify by substring of emitted source.","rule":"classify_kind reads the route value. Every decline carries a RouteDecline reason. The census asserts N>0 per route present in the real decode graph.","applies_to":["gpu","omega","emitter","instrument"],"evidence_required":["omega route census output for the real openchat decode step lists per-route counts summing to the reduce count (610 on main 4be2f3a)"],"relations":[{"idx":7,"target":"proxima.gpu.one_risc_plan"}]}
@@ -6255,7 +6255,7 @@ negatives (into §3.8); the exact-prompt llama-cli incumbent protocol (ROW 250);
 `omega/tests/q4k_real_checkpoint_parity.rs` fixture; the classifier fix ONLY as evidence for
 §4.1 item 5 (the fix adds a second substring; the plan replaces substrings with the route
 enum). Card 1.3 cherry-picks exactly these, one commit each (`--no-commit`, `discipline.md` hunk dropped), and records the adjudication as
-a `kind=5` ai_docs record and a log row so the branch's author sees why.
+a `kind=5` docs/ai record and a log row so the branch's author sees why.
 
 ### 8.2 Which Q4_K body: `metal-q4k-mask-fma` (uncommitted, 2b95210) vs `q4k_pair_dot` (branch)
 

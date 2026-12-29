@@ -1,6 +1,6 @@
 Card PROXIMAOMEGA-89 (epic PROXIMAOMEGA-88), runner 20: the doc cites and the land gate again, on the card branch rebased onto the moved main. Budget: 20 minutes of your own work; the gate itself may take up to 30.
 
-Why: runner 19 passed every land check at ef1537fbc on base 86351f7bc. Main then gained 11 commits from another session (proxima-protocols, docs/proxima-vs-x, ai_docs, Cargo.lock; none touches omega/ or specs/omega-30k), so the card branch was rebased onto main 731143eb30822a141f84ea64503d5b865fefe81c. The omega/ tree is unchanged (2a9183aefbb7a00ccf8595a5a8128c0d160b7fdb), but the comparison pages the doc-cite test reads changed, and the gate must run against the new merge-base.
+Why: runner 19 passed every land check at ef1537fbc on base 86351f7bc. Main then gained 11 commits from another session (proxima-protocols, docs/proxima-vs-x, docs/ai, Cargo.lock; none touches omega/ or specs/omega-30k), so the card branch was rebased onto main 731143eb30822a141f84ea64503d5b865fefe81c. The omega/ tree is unchanged (2a9183aefbb7a00ccf8595a5a8128c0d160b7fdb), but the comparison pages the doc-cite test reads changed, and the gate must run against the new merge-base.
 
 You run commands and report; you edit, commit, rebase, merge and push nothing. No Perl, no Python. Logs go under /Users/brianbruggeman/.cache/proxima-onnx/proximaomega-89/land/. Weld `cd /Users/brianbruggeman/repos/mine/proxima/.wt/card/proximaomega-88 &&` onto every command.
 

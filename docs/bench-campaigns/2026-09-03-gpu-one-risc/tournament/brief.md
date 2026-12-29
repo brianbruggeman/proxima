@@ -38,7 +38,7 @@ rule). Verdicts are forbidden; tasks produce evidence rows.
 - Worktrees are slot-0 siblings (`/Users/brianbruggeman/repos/slot-0/proxima-wt-<name>`), each
   with its own CARGO_TARGET_DIR; ~70 already exist, so names must not collide (listed in ledger).
 - Row numbers are assigned at land time from main's last row (233); branches carry placeholders.
-- ai_docs: add JSONL records (index/task-routes/invariants) for the GPU lane; do not bypass.
+- docs/ai: add JSONL records (index/task-routes/invariants) for the GPU lane; do not bypass.
 
 ## The evidence ledger
 

@@ -140,11 +140,11 @@ is stopped as part of the command, not as prose.
 
 ## context
 
-Entry order for a fresh session (absolute paths):
+Entry order for a fresh session:
 
 1. `/Users/brianbruggeman/repos/slot-0/proxima/proxima-tensor/specs/serve-flint-through-omega/SPEC.md`
    and `TASKS.md`.
-2. `/Users/brianbruggeman/.claude/agents/spec-auditor.md` — ADMIT before code.
+2. External spec auditor — ADMIT before code.
 3. Per slice: implement, run the slice command, then `/Users/brianbruggeman/.agents/skills/validate-slice/SKILL.md`.
 4. Card close: `/Users/brianbruggeman/.agents/skills/coherent-cards/SKILL.md`,
    `/Users/brianbruggeman/.agents/skills/coherent-commit/SKILL.md`, then
@@ -153,7 +153,7 @@ Entry order for a fresh session (absolute paths):
    `/Users/brianbruggeman/.agents/skills/algorithm-development/SKILL.md`,
    `/Users/brianbruggeman/.agents/skills/bench-metrics/SKILL.md`,
    `/Users/brianbruggeman/.agents/skills/instrument/SKILL.md`.
-6. Domain agents: `/Users/brianbruggeman/.claude/agents/proxima-architect.md`,
+6. Domain agents: `docs/ai/agents/proxima-architect.md`,
    `proxima-critic.md`, `proxima-test-writer.md`, `card-worker-lean.md`, `postmortem.md`.
 
 Source pointers (absolute):

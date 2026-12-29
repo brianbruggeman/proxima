@@ -8,7 +8,7 @@
 //! `proxima_process::markers::*` import path.
 //!
 //! See `proxima.decision.libc_shim_vm_parity` in
-//! `proxima/ai_docs/invariants.jsonl` for the rationale.
+//! `proxima/docs/ai/invariants.jsonl` for the rationale.
 
 pub use proxima_protocols::process::{
     AllocFree, Commutative, Deterministic, DropSafe, IdempotentSideEffectFree, IsPure, NoStd,

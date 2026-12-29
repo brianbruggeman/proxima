@@ -184,13 +184,13 @@ PROXIMA_MAX_TOKENS=8 CARGO_TARGET_DIR=$TD cargo nextest run -p proxima-model-int
 - **worktree/branch/target** `proxima-wt-risc07` · `gpu-risc/07-adjudicate-cached-attention` · own target
 - **opens** `git diff main..perf/cached-attention-streaming -- proxima-tensor/src/bind.rs proxima-tensor/src/physical.rs`; `git show perf/cached-attention-streaming:failure-cached-attention-matcher.md`; against them `proxima-tensor/src/bind.rs:221-264` (4 kinds), `op.rs:175-266` (5 ops), workspace `AGENTS.md` hard invariant "do not add arbitrary rules/code for specific instances". Read the **diff hunks**, not the commit list.
 - **commands** the three `git show`/`git diff` above; extract ROWs 234-267 verbatim into `docs/bench-campaigns/2026-09-03-gpu-one-risc/parallel-rows.md`; one docs commit.
-- **expect** N = **34** rows extracted (234-267), each tagged keep / renumber / supersede; +1 `ai_docs/invariants.jsonl` record `proxima.omega.one_risc_bound_kinds`. **N==0 is RED.**
+- **expect** N = **34** rows extracted (234-267), each tagged keep / renumber / supersede; +1 `docs/ai/invariants.jsonl` record `proxima.omega.one_risc_bound_kinds`. **N==0 is RED.**
 - **predict** none — this card produces a recorded decision boundary and a reusable invariant, not a measurement.
 - **kill (the re-open condition, pre-registered)** if 6.2 later measures that the online-softmax cluster cannot reach ≤23 ops/layer through `out_map` placement alone, this adjudication re-opens **with that number attached**.
 - **rollback** docs revert.
-- **blast** `proxima-tensor/docs/discipline.md`, `ai_docs/invariants.jsonl`. No source.
+- **blast** `proxima-tensor/docs/discipline.md`, `docs/ai/invariants.jsonl`. No source.
 - **observe** row count landed; `git log --oneline main..perf/cached-attention-streaming | wc -l == 42` accounted for member-by-member.
-- **reprove** `jq -c 'select(.id=="proxima.omega.one_risc_bound_kinds")' ai_docs/invariants.jsonl`
+- **reprove** `jq -c 'select(.id=="proxima.omega.one_risc_bound_kinds")' docs/ai/invariants.jsonl`
 - **log-row titles** `the fifth bound kind the binding does not admit, and what its measurement is kept for` · `the parallel lane's measured negatives, renumbered onto main (nsg=2 fourth negative, float4 accumulation, explicit unroll, width-64 dispatch, row-batch 8, tiled-gemm at decode)`
 
 ### 0.8 — Clean the tree so interleaved A/B is safe `[B P0.9]`
@@ -732,23 +732,23 @@ PROXIMA_MAX_TOKENS=8 CARGO_TARGET_DIR=$TD cargo nextest run -p proxima-model-int
 
 ---
 
-# Phase 9 — ai_docs and the final board
+# Phase 9 — docs/ai and the final board
 
-### 9.1 — ai_docs JSONL records for the GPU lane `[A 1.6, B P9.1]`
+### 9.1 — docs/ai JSONL records for the GPU lane `[A 1.6, B P9.1]`
 - **tier** hands · **depends_on** 1.1, 0.7
 - **worktree/branch/target** `proxima-wt-risc41` · `gpu-risc/41-ai-docs-gpu-lane` · own target
-- **opens** `ai_docs/AGENT.md` (Update Rule: kind=5 decisions, kind=7 failures, `relations.idx=7` for grounding; step 5 says **add records**, never bypass); `ai_docs/index.jsonl` (schema `{id,kind,summary,path,read_when[],source_paths[],relations[]}`), `task-routes.jsonl` (`{task,purpose,must_read[],then_read_if_relevant[],queries[],done_when[]}`), `invariants.jsonl` (`{id,kind,summary,rule,applies_to[],evidence_required[],relations[]}`). R0: **zero** tensor/omega/GPU records in task-routes or invariants.
+- **opens** `docs/ai/AGENT.md` (Update Rule: kind=5 decisions, kind=7 failures, `relations.idx=7` for grounding; step 5 says **add records**, never bypass); `docs/ai/index.jsonl` (schema `{id,kind,summary,path,read_when[],source_paths[],relations[]}`), `task-routes.jsonl` (`{task,purpose,must_read[],then_read_if_relevant[],queries[],done_when[]}`), `invariants.jsonl` (`{id,kind,summary,rule,applies_to[],evidence_required[],relations[]}`). R0: **zero** tensor/omega/GPU records in task-routes or invariants.
 - **records**
   - index: `proxima.omega.gpu_decode_lane`, `proxima.omega.kernel_route_census`, `proxima.tensor.write_placement`.
   - task-routes: `gpu-decode-perf` (done_when: "board cell carries CoV and a roofline cell", "incumbent arm present", "route census sums to encode_dispatch_calls"), `omega-kernel-emission`.
   - invariants: `proxima.omega.one_risc_bound_kinds` (evidence: 0.9's variant-count tests + the parallel branch's own failure record); `proxima.omega.route_is_a_value_not_a_substring` (evidence: 1.2's census-sum gate; the defect at `metal.rs:785-826`; R12 ROW 263's 9/601 → 225/385); `proxima.omega.backend_covers_every_kind` (evidence: `grep -c ScatterNotSupported == 0`, `grep -c CudaUnsupportedOpKind == 0`); `proxima.omega.geometry_traces_to_sizing_config` (evidence: 1.3's grep == 0); `proxima.gpu.dispatch_count_is_not_the_denominator` (evidence: R12 1194→616 wall 51.571→51.535, and 6.2's second test); `proxima.gpu.profile_bytes_are_tensor_bytes` (evidence: 0.1, against R13's 4,140,417,024 defect).
-- **expect** N = index +3, task-routes +2, invariants +6; `jq -c . ai_docs/*.jsonl > /dev/null` exits 0 on all three; `bash ai_docs/query.sh gpu-decode-perf` returns ≥1 row. **N==0 on any file is RED.**
-- **predict (nano → micro)** `grep -ci "omega\|metal\|gpu" ai_docs/task-routes.jsonl` moves from **0** to ≥2, and the route query returns the invariants a future agent must read before touching the lane.
+- **expect** N = index +3, task-routes +2, invariants +6; `jq -c . docs/ai/*.jsonl > /dev/null` exits 0 on all three; `bash docs/ai/query.sh gpu-decode-perf` returns ≥1 row. **N==0 on any file is RED.**
+- **predict (nano → micro)** `grep -ci "omega\|metal\|gpu" docs/ai/task-routes.jsonl` moves from **0** to ≥2, and the route query returns the invariants a future agent must read before touching the lane.
 - **kill** malformed JSONL (jq non-zero) ⇒ fix before landing; a broken index is worse than none.
-- **rollback** `git revert`; `ai_docs/` only. **blast** `ai_docs/`.
+- **rollback** `git revert`; `docs/ai/` only. **blast** `docs/ai/`.
 - **observe** record counts per file; query hit count.
-- **reprove** `jq -c 'select(.task=="gpu-decode-perf")' ai_docs/task-routes.jsonl && jq -c 'select(any(.applies_to[]?; .=="gpu-decode"))' ai_docs/invariants.jsonl`
-- **log-row title** `the GPU lane enters ai_docs`
+- **reprove** `jq -c 'select(.task=="gpu-decode-perf")' docs/ai/task-routes.jsonl && jq -c 'select(any(.applies_to[]?; .=="gpu-decode"))' docs/ai/invariants.jsonl`
+- **log-row title** `the GPU lane enters docs/ai`
 
 ### 9.2 — Final board re-seal `[A 4.4, B P9.2]`
 - **tier** hands · **depends_on** 6.2, 5.6, 8.1, 8.2, 8.3, 8.4, 8.5 · **measurer queue position 18 (last)**
@@ -828,7 +828,7 @@ PROXIMA_MAX_TOKENS=8 CARGO_TARGET_DIR=$TD cargo nextest run -p proxima-model-int
                                                 5.3 ──> 7.1 CUDA kinds ──> 7.2 one emitter core
 1.3 + 2.4 ──> 10.1 geometry sweep                6.2 ──> 10.2 remat re-measure
 0.4 ──> 8.1 -fa 1 arm ; 8.2 ──> 8.5 non-decode arms ; 0.8 ──> 8.3 torch-MPS, 8.4 ORT-CoreML
-1.1 + 0.7 ──> 9.1 ai_docs
+1.1 + 0.7 ──> 9.1 docs/ai
 6.2 + 5.6 + 8.1..8.5 ──> 9.2 final board
 ```
 

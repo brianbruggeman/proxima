@@ -13,7 +13,7 @@
 //!
 //! Per the project-memory invariant
 //! `proxima.failure.hardened_dyld_interpose` (in
-//! `proxima/ai_docs/invariants.jsonl`), the libc-interpose shim
+//! `proxima/docs/ai/invariants.jsonl`), the libc-interpose shim
 //! works for **owned children only**. A signed macOS binary with
 //! hardened runtime does NOT load the dylib. The home-turf
 //! comparison here is therefore against the vanilla syscall on

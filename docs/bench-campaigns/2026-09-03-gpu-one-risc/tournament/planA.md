@@ -244,22 +244,22 @@ Runs **in parallel** with Phase 2. Nothing here touches a hot path.
 - re-prove: `cargo bench -p omega --features metal --bench metal_vs_cpu`
 - log row: `ROW 253 — the non-decode GPU lanes get their first numbers; matvec at batch 1 against the measured ceiling.`
 
-### 1.6 — ai_docs JSONL records for the GPU lane
+### 1.6 — docs/ai JSONL records for the GPU lane
 - worktree `proxima-wt-aidocs` · branch `docs/ai-docs-gpu-lane` · own target dir
-- open: `ai_docs/AGENT.md` (Update Rule: kind=5 decisions, kind=7 failures, `relations.idx=7` for grounding), `ai_docs/index.jsonl` (record shape), `ai_docs/task-routes.jsonl` (task/purpose/must_read/then_read_if_relevant/queries/done_when), `ai_docs/invariants.jsonl` (id/kind/summary/rule/applies_to/evidence_required)
-- rationale: R0 — `task-routes.jsonl` has **0** tensor/omega/GPU records; per `ai_docs/AGENT.md` we add records, never bypass.
+- open: `docs/ai/AGENT.md` (Update Rule: kind=5 decisions, kind=7 failures, `relations.idx=7` for grounding), `docs/ai/index.jsonl` (record shape), `docs/ai/task-routes.jsonl` (task/purpose/must_read/then_read_if_relevant/queries/done_when), `docs/ai/invariants.jsonl` (id/kind/summary/rule/applies_to/evidence_required)
+- rationale: R0 — `task-routes.jsonl` has **0** tensor/omega/GPU records; per `docs/ai/AGENT.md` we add records, never bypass.
 - records to add (exact ids):
   - `index.jsonl`: `proxima.gpu.decode_lane` (kind=3, path `proxima-tensor/docs/discipline.md`, source_paths the 8 Metal phase sites at `metal.rs:405,457,547,2187,2201,2209,2230,2358`), `proxima.gpu.rooflines` (kind=3, path `proxima-tensor/docs/rooflines.md`).
-  - `task-routes.jsonl`: `{"task":"gpu-decode","must_read":["ai_docs/AGENT.md","proxima-tensor/docs/rooflines.md"],"then_read_if_relevant":["proxima-tensor/docs/discipline.md"],"done_when":["every route decision is a KernelRoute census row, not a source grep","every geometry const traces to omega/omega-runtime.toml","the cell carries a llama.cpp-Metal arm and a CoV"]}`; `{"task":"omega-emitter", ...}`.
+  - `task-routes.jsonl`: `{"task":"gpu-decode","must_read":["docs/ai/AGENT.md","proxima-tensor/docs/rooflines.md"],"then_read_if_relevant":["proxima-tensor/docs/discipline.md"],"done_when":["every route decision is a KernelRoute census row, not a source grep","every geometry const traces to omega/omega-runtime.toml","the cell carries a llama.cpp-Metal arm and a CoV"]}`; `{"task":"omega-emitter", ...}`.
   - `invariants.jsonl`: `proxima.invariant.one_risc_four_bound_kinds` (kind=5, rule: "BoundOpKind has exactly 4 variants; a model-specific macro-op is not a fifth", evidence_required: `bind.rs:221-264`); `proxima.invariant.route_is_a_value` (kind=5, rule: "a kernel route is an enum decided before emission and censused (NodeId, route); never recovered by grepping emitted source", grounded_in `metal.rs:777-783`); `proxima.invariant.gpu_geometry_from_config` (kind=5, §12, grounded_in `omega/omega-runtime.toml`); `proxima.failure.nsg2_regrouping` (kind=7, four measured negatives across two lanes — R4 + R12 ROW 267); `proxima.failure.dispatch_count_is_not_the_mass` (kind=7, grounded_in R12's 616-vs-1194 cell).
-- expected N: **2 index + 2 task-route + 5 invariant = 9 records**; `jq -c . ai_docs/*.jsonl` exits 0 on all three files; `ai_docs/query.sh gpu-decode` returns ≥1 row. **N==0 is RED.**
-- prediction (nano → **nano**): `grep -ci "omega\|metal\|gpu" ai_docs/task-routes.jsonl` moves from **0** (verified this session) to ≥2.
+- expected N: **2 index + 2 task-route + 5 invariant = 9 records**; `jq -c . docs/ai/*.jsonl` exits 0 on all three files; `docs/ai/query.sh gpu-decode` returns ≥1 row. **N==0 is RED.**
+- prediction (nano → **nano**): `grep -ci "omega\|metal\|gpu" docs/ai/task-routes.jsonl` moves from **0** (verified this session) to ≥2.
 - kill: malformed JSONL (jq non-zero) → fix before landing; a broken index is worse than none.
 - rollback: revert one commit.
-- blast radius: `ai_docs/` only.
-- counter: record counts per file; `ai_docs/query.sh` hit count.
-- re-prove: `jq -c 'select(.task=="gpu-decode")' ai_docs/task-routes.jsonl && jq -c 'select(any(.applies_to[]?; .=="gpu-decode"))' ai_docs/invariants.jsonl`
-- log row: `ROW 254 — the GPU lane enters ai_docs.`
+- blast radius: `docs/ai/` only.
+- counter: record counts per file; `docs/ai/query.sh` hit count.
+- re-prove: `jq -c 'select(.task=="gpu-decode")' docs/ai/task-routes.jsonl && jq -c 'select(any(.applies_to[]?; .=="gpu-decode"))' docs/ai/invariants.jsonl`
+- log row: `ROW 254 — the GPU lane enters docs/ai.`
 
 ---
 
@@ -510,7 +510,7 @@ Make the reduce extent over the cache a **runtime uniform**: `BoundOp::extents: 
    1.3 ORT-CoreML ──────┼─> scoreboard  └──────> 4.1 write-offset ──> 4.2 persistent KV
    1.4 llama -fa 1 ─────┤                                │                    │
    1.5 non-decode arms ─┤                                └────────────────────┴──> 4.3 single-range
-   1.6 ai_docs ─────────┘                                                             │
+   1.6 docs/ai ─────────┘                                                             │
                                                                                       v
                                                                                   4.4 re-seal
                                                                                       │
@@ -537,7 +537,7 @@ Soft edge worth stating: 3.1 has no *build* dependency on Phase 2, but every Pha
 | 0.6 | revert 1 commit | yes | no flag — pure generic pass; bisect by revert |
 | 0.8 | revert 2 commits | scripts only | n/a |
 | 1.1-1.5 | delete arm / revert flag | no Rust hot path | python + example + bench only |
-| 1.6 | revert 1 commit | `ai_docs/` only | n/a |
+| 1.6 | revert 1 commit | `docs/ai/` only | n/a |
 | 2.1 | revert; feature off ⇒ bit-identical graph | yes | `kv-capacity-bucket` default-off |
 | 2.2 | revert | yes | `metal-buffer-pool` default-off |
 | 3.1 | revert (single commit, pure refactor) | yes | **no flag** — golden-source test is the firewall |

@@ -73,7 +73,7 @@ prompt split into ubatches is still completed before its decode stream starts.
 
 ## Reusable Pipe primitives read
 
-The pipe source index lists 23 combinators in `ai_docs/examples-index.jsonl`.
+The pipe source index lists 23 combinators in `docs/ai/examples-index.jsonl`.
 The relevant API shapes and examples were read from
 `proxima-primitives/src/pipe/primitives.rs`, `fan_in.rs`, `filter.rs`,
 `demand.rs`, `bounded.rs`, and `examples/fan_in/main.rs`, `examples/filter/main.rs`,
@@ -99,7 +99,7 @@ serve cassettes; `plugin-skeleton` packages a pipe; `load-balance` chooses one
 backend from several; `multi_runtime` drives the same pipe under multiple
 executors; `Signal` and `cancellation` coordinate lifecycle; `Chaos` injects
 test faults. Their indexed locations and examples are in
-`ai_docs/examples-index.jsonl`; no claim is made that these primitives cannot
+`docs/ai/examples-index.jsonl`; no claim is made that these primitives cannot
 serve adjacent request concerns such as cancellation, timeouts or multi-device
 selection.
 

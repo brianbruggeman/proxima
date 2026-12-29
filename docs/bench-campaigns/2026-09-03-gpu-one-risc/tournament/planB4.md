@@ -347,28 +347,28 @@ KILL if **any** holds: `device_allocated_bytes > 4.40e9` at any steady step (cei
 
 ---
 
-#### C0.10 — ai_docs records for the GPU lane
+#### C0.10 — docs/ai records for the GPU lane
 
 - **tier:** hands
 - **depends_on:** C0.9
 - **worktree/branch/target:** `proxima-wt-aidocs` / `docs/ai-docs-gpu-lane` / `.../proxima-wt-aidocs/target`
-- **opens:** `ai_docs/AGENT.md` (the record contract — the plan must ADD records, not bypass), `ai_docs/index.jsonl` (23 lines), `ai_docs/task-routes.jsonl` (18), `ai_docs/invariants.jsonl` (31)
+- **opens:** `docs/ai/AGENT.md` (the record contract — the plan must ADD records, not bypass), `docs/ai/index.jsonl` (23 lines), `docs/ai/task-routes.jsonl` (18), `docs/ai/invariants.jsonl` (31)
 - **commands:**
   ```
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs && grep -c "omega\|tensor\|gpu" ai_docs/task-routes.jsonl ai_docs/invariants.jsonl
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs && bash ai_docs/query.sh gpu
-  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs && python3 -c "import json,sys; [json.loads(l) for l in open('ai_docs/invariants.jsonl')]; print('jsonl-parses')"
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs && grep -c "omega\|tensor\|gpu" docs/ai/task-routes.jsonl docs/ai/invariants.jsonl
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs && bash docs/ai/query.sh gpu
+  cd /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs && python3 -c "import json,sys; [json.loads(l) for l in open('docs/ai/invariants.jsonl')]; print('jsonl-parses')"
   ```
-- **expect (N):** first command returns **0 and 0** before (verified on main: `ai_docs/task-routes.jsonl:0`, `ai_docs/invariants.jsonl:0`) and **> 0** after. Every line must parse as JSON — N==0 parsed lines is RED.
+- **expect (N):** first command returns **0 and 0** before (verified on main: `docs/ai/task-routes.jsonl:0`, `docs/ai/invariants.jsonl:0`) and **> 0** after. Every line must parse as JSON — N==0 parsed lines is RED.
 - **predict:** none.
 - **kill:** a malformed line breaks `query.sh` for every other lane.
 - **memory gate:** n/a.
-- **rollback:** `git -C /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs checkout -- ai_docs/`
+- **rollback:** `git -C /Users/brianbruggeman/repos/slot-0/proxima-wt-aidocs checkout -- docs/ai/`
 - **blast:** three JSONL files, append-only.
 - **Invariants to record** (each traceable to a file:line above): `out_map` is a pure projection until C5.2; `ScalarOp` is closed (no `GreaterEqual`); the Metal plan is post-bind-rewritten until C5.1; KV capacity is never derived from `context_length`; the route is a property of the plan, not of the dispatch.
 - **observe:** `query.sh gpu` returning records.
 - **reprove:** the three commands.
-- **log-row title:** `## ROW <NEXT> -- the GPU lane had zero ai_docs records; the index, routes and invariants that make it findable`
+- **log-row title:** `## ROW <NEXT> -- the GPU lane had zero docs/ai records; the index, routes and invariants that make it findable`
 
 ---
 
@@ -850,7 +850,7 @@ C0.1 mutex ──┬─> C0.2 anchor ──> C0.3 byte accounting ──┐
                                    parallel branch ──> C0.7 wide coop reduce
                                    (judge)                │
                                         │                 │
-   C0.6,C0.7,C0.8,C0.3,C0.5,C0.2 ──> C0.9 rows ──> C0.10 ai_docs
+   C0.6,C0.7,C0.8,C0.3,C0.5,C0.2 ──> C0.9 rows ──> C0.10 docs/ai
                                         │
                           C0.6,C0.8 ──> C1.1 Route ──> C1.2 census ──> C1.3 retire classify_kind
                                                             │                    │
@@ -901,7 +901,7 @@ C0.1 mutex ──┬─> C0.2 anchor ──> C0.3 byte accounting ──┐
 | C0.7 | `reset --hard origin/main` | coop count still 385 | no |
 | C0.8 | withdraw decision row | — | no |
 | C0.9 | `git checkout -- proxima-tensor/docs/` | `grep -c "ROW <NEXT>"` | no |
-| C0.10 | `git checkout -- ai_docs/` | JSONL parse test | no |
+| C0.10 | `git checkout -- docs/ai/` | JSONL parse test | no |
 | C1.1–C1.3 | revert each commit; `Route` survives a C1.3 revert | route census sums to `op_count` | no |
 | C2.1 | `reset --hard origin/main` | generated `omega_sized.rs` | no |
 | C3.1 | `reset --hard origin/main` — **both assertions revert with it** | `plan_hits == 0` restored | no |

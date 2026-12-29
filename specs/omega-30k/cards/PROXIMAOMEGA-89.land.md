@@ -39,7 +39,7 @@ Measured 2026-12-21 on the Mac at ef1537fbc296ac3461607fc7a27b36f385d900a4. The 
 
 ## After the rebase onto the moved main
 
-Main moved to 731143eb30822a141f84ea64503d5b865fefe81c before the fast-forward: 11 commits from another session (proxima-protocols, docs/proxima-vs-x, ai_docs, Cargo.lock), none touching omega/ or specs/omega-30k and none cited by these records. The card branch was rebased onto it on 2026-12-21, so the hashes above are pre-rebase: the card's commits are now d4f9a733b, de00e5350, c04a4896e and f9530eb42, and a96977736 became e7b03f9d3. `HEAD:omega` is still 2a9183aefbb7a00ccf8595a5a8128c0d160b7fdb, and every omega/ and specs/ file equals the pre-rebase tree.
+Main moved to 731143eb30822a141f84ea64503d5b865fefe81c before the fast-forward: 11 commits from another session (proxima-protocols, docs/proxima-vs-x, docs/ai, Cargo.lock), none touching omega/ or specs/omega-30k and none cited by these records. The card branch was rebased onto it on 2026-12-21, so the hashes above are pre-rebase: the card's commits are now d4f9a733b, de00e5350, c04a4896e and f9530eb42, and a96977736 became e7b03f9d3. `HEAD:omega` is still 2a9183aefbb7a00ccf8595a5a8128c0d160b7fdb, and every omega/ and specs/ file equals the pre-rebase tree.
 
 | row | measured at e7b03f9d3 against merge-base 731143eb3 | source |
 |---|---|---|

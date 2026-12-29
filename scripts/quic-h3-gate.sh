@@ -10,7 +10,7 @@
 #   - the always-on quinn-free invariant for proxima-http's http3-native
 #     feature (`cargo tree -i quinn` must be empty when only `--features
 #     http3-native` is requested) — guards the dual-surface decision
-#     recorded in ai_docs/invariants.jsonl as
+#     recorded in docs/ai/invariants.jsonl as
 #     proxima.decision.quic_dual_surface_native_and_quinn;
 #   - doctests for both proto crates so an indented protocol diagram
 #     in a //! comment can't silently break the nextest-only suite;

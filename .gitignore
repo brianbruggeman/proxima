@@ -17,9 +17,7 @@ Cargo.lock.bak
 .bito/
 .bolt/
 .chatgpt/
-.claude/*
-!.claude/agents/
-!.claude/skills/
+.claude/
 .claude.json
 .claude.local.json
 .cline/

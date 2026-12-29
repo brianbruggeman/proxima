@@ -8,7 +8,7 @@ GPT-6 Astra was selected for foundational plan synthesis because this work
 crosses model loading, graph/Plan ownership, KV lifetime, backend allocations,
 and public policy contracts. Opus was unavailable in the model catalog. Luna
 handled the bounded source/evidence extraction. Persistent-memory tools were
-unavailable; local `ai_docs` is the source of durable repository context.
+unavailable; local `docs/ai` is the source of durable repository context.
 
 Plan A and Plan B were authored independently; Plan B was blind to A. A direct
 source critique and a three-judge Borda panel evaluated A/B/AB. All three
@@ -81,7 +81,7 @@ tournament has not converged; a second round is in progress.
 
 8. **Close tier, lint, docs and memory records.** Run AC14/AC15 after shared
    interfaces stabilize; then rerun affected model checkpoints for any source
-   correction. Update task rows and `ai_docs` from opened artifacts. Retain every
+   correction. Update task rows and `docs/ai` from opened artifacts. Retain every
    unknown allocation or unexplained behavior as a residual.
 
 ## Rollback and design constraints

@@ -61,8 +61,8 @@ adds two negative-path tests (an injected hit trips the first; an injected extra
 second). Every `bind.rs` cite in this card carries the crate path.
 
 ## S7 — card 0.9 (per synth4 0.9)
-ai_docs is FOUR JSONL files (index, task-routes, invariants, plus the fourth the card lists on
-opening `ai_docs/`), 95 lines total on main; 8 records not 7; a sixth invariant "the uniform buffer
+docs/ai is FOUR JSONL files (index, task-routes, invariants, plus the fourth the card lists on
+opening `docs/ai/`), 95 lines total on main; 8 records not 7; a sixth invariant "the uniform buffer
 cache is content-keyed and must not grow per token" with `evidence_required` = `UNIFORM_CACHE_LEN`
 flat over steady steps; `jq -c .` parses all four files.
 
@@ -238,7 +238,7 @@ the mutex is held with `--wait 14400` and no other card is scheduled while it ru
 repo-root `scripts/onnx_reference/bench.py:96`.
 
 ## S33 — card 11.1
-ai_docs is four JSONL files; the grep `grep -c "3.54x\|17.470\|228.9" proxima-tensor/docs/discipline.md`
+docs/ai is four JSONL files; the grep `grep -c "3.54x\|17.470\|228.9" proxima-tensor/docs/discipline.md`
 goes from 0 before landing to ≥ 3 after (main's log does not know the 2026-09-02 session
 happened); the row format follows ROW 233's.
 

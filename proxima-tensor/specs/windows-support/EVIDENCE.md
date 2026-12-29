@@ -65,7 +65,7 @@ AC8/AC10 can be closed.
 Worktree: `proxima-windows`, branch `port/windows-support`. Cargo workspace
 membership remained at 47 entries; no new crate or Cargo manifest was created.
 Changes remain uncommitted. Extracted records are in
-`ai_docs/windows-evidence.jsonl`; raw logs are under
+`docs/ai/windows-evidence.jsonl`; raw logs are under
 `/private/tmp/proxima-windows-evidence`.
 
 The checked-in Windows workflow uses direct Cargo commands. The temporary
@@ -92,7 +92,7 @@ The updated source-v3 archive is
 `native-vm/manifest-verify-v3.log` records 2,963 checked files and zero
 mismatches. Source-v3 is the Rust implementation used by the final native
 runtime, CRT, and example observations below. Native full-workspace compilation
-remains pending. `ai_docs/windows-evidence.jsonl` associates both archive hashes
+remains pending. `docs/ai/windows-evidence.jsonl` associates both archive hashes
 with their manifest records and records the native v3 manifest verification.
 
 ## compiler and host gates

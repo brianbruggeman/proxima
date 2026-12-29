@@ -2,7 +2,7 @@
 //!
 //! One row per module in `lib.rs`, so a reader or an agent can enumerate the
 //! breadth without grepping `pub mod` lines. `docs/protocols.md` and
-//! `ai_docs/protocols.jsonl` are rendered from [`INVENTORY`] by
+//! `docs/ai/protocols.jsonl` are rendered from [`INVENTORY`] by
 //! `examples/protocol_inventory.rs`; the test below fails when a module is
 //! added without a row, which is what keeps the table true.
 

@@ -195,13 +195,13 @@ cd $WT && PROXIMA_MAX_TOKENS=24 CARGO_TARGET_DIR=$TD \
 - **OPEN** `proxima-tensor/src/bind.rs:221-264` (the 4 kinds), `proxima-tensor/src/op.rs:175-266` (the 5 ops), workspace `AGENTS.md` "problem solving" ("we should not be adding arbitrary rules/code for specific instances"), the branch's own `failure-cached-attention-matcher.md`.
 - **The adjudication, stated as the row's content, not as a verdict:** a fifth `BoundOpKind` matched by a post-bind structural matcher over one model's attention shape is an instance rule, not an instruction. The branch's own failure record already abandoned the BoundOp-only matcher as "a heuristic" that "cannot prove the semantic roles" (R12). R12's own numbers show the macro-op did not move wall (51.535 vs 51.571 control) and made `gpu_exec` worse (39.841 vs 35.117), while `prepare` was 150.7 ms/token with the matcher before indexing (ROW 247) — the matcher is a per-token CPU cost *because* `plan_hits=0` (R11-M6′), which P4.1 removes at the root.
 - **What is adopted from that branch instead:** `prune_dead` / `dead_resolved_nodes` (commit `216d925`, R12) — generic, RISC-conformant, no new kind. And the paired Q4_K body (P0.4).
-- **N** the docs commit adds exactly 1 discipline row + 1 `ai_docs/invariants.jsonl` record (**0 is RED**).
+- **N** the docs commit adds exactly 1 discipline row + 1 `docs/ai/invariants.jsonl` record (**0 is RED**).
 - **PRED** none — this step produces no measurement; it produces a recorded decision boundary and a re-usable invariant.
 - **KILL** if P6.2's minimal-graph measurement later shows the online-softmax cluster cannot be expressed at ≤ 23 ops/layer through `out_map` placement alone, this adjudication re-opens with that number attached.
 - **ROLLBACK** n/a (docs only).
-- **BLAST** `proxima-tensor/docs/discipline.md`, `ai_docs/invariants.jsonl`.
+- **BLAST** `proxima-tensor/docs/discipline.md`, `docs/ai/invariants.jsonl`.
 - **COUNTER** ops/layer census from P1.2 is what would overturn it.
-- **REPROVE** `jq -c 'select(.id=="proxima.omega.one_risc_bound_kinds")' ai_docs/invariants.jsonl`
+- **REPROVE** `jq -c 'select(.id=="proxima.omega.one_risc_bound_kinds")' docs/ai/invariants.jsonl`
 - **LOG** ROW 242.
 
 ### P0.7 — adopt `prune_dead` from the parallel branch
@@ -599,18 +599,18 @@ R9 is explicit: "llama, ggml, ort and torch can beat us on gpu" is MEASURED only
 
 ---
 
-# Phase 9 — ai_docs records and the board
+# Phase 9 — docs/ai records and the board
 
-### P9.1 — `ai_docs` JSONL records for the GPU lane
+### P9.1 — `docs/ai` JSONL records for the GPU lane
 
 - **WT** `proxima-wt-riscdocs` · **BR** `docs/ai-docs-gpu-lane` · **TD** n/a
-- **Verified gap:** `ai_docs/task-routes.jsonl` (18 records) and `ai_docs/invariants.jsonl` (31 records) have **zero** tensor/omega/GPU records (R0). `ai_docs/AGENT.md` step 5: "If the index is missing required structure or evidence, **add records** to `ai_docs` instead of bypassing the structure."
+- **Verified gap:** `docs/ai/task-routes.jsonl` (18 records) and `docs/ai/invariants.jsonl` (31 records) have **zero** tensor/omega/GPU records (R0). `docs/ai/AGENT.md` step 5: "If the index is missing required structure or evidence, **add records** to `docs/ai` instead of bypassing the structure."
 - **`index.jsonl`** — schema `{id, kind, summary, path, read_when[], source_paths[], relations[]}` (verified against record 1):
   - `proxima.omega.gpu_decode_lane` → `path: proxima-tensor/docs/discipline.md`, `read_when: ["gpu-decode","metal","q4k","omega"]`, `source_paths: ["omega/src/msl.rs","omega/src/metal.rs","proxima-model-interop/src/generate.rs","proxima-tensor/docs/rooflines.md"]`
   - `proxima.omega.kernel_route_census` → `source_paths: ["omega/src/msl.rs","proxima-tensor/src/instrument.rs"]`
   - `proxima.tensor.write_placement` → `source_paths: ["proxima-tensor/src/shape.rs","proxima-tensor/src/map.rs","proxima-tensor/src/bind.rs"]`
 - **`task-routes.jsonl`** — schema `{task, purpose, must_read[], then_read_if_relevant[], queries[], done_when[]}`:
-  - `{"task":"gpu-decode-perf", "must_read":["ai_docs/AGENT.md","ai_docs/invariants.jsonl","proxima-tensor/docs/rooflines.md"], "queries":["jq -c 'select(any(.applies_to[]?; .==\"gpu-decode\"))' ai_docs/invariants.jsonl"], "done_when":["board cell carries CoV and a roofline cell","incumbent arm present","route census sums to encode_dispatch_calls"]}`
+  - `{"task":"gpu-decode-perf", "must_read":["docs/ai/AGENT.md","docs/ai/invariants.jsonl","proxima-tensor/docs/rooflines.md"], "queries":["jq -c 'select(any(.applies_to[]?; .==\"gpu-decode\"))' docs/ai/invariants.jsonl"], "done_when":["board cell carries CoV and a roofline cell","incumbent arm present","route census sums to encode_dispatch_calls"]}`
   - `{"task":"omega-kernel-emission", …}`
 - **`invariants.jsonl`** — schema `{id, kind, summary, rule, applies_to[], evidence_required[], relations[]}`:
   - `proxima.omega.one_risc_bound_kinds` — rule: "`BoundOpKind` has exactly 4 variants and `Op` exactly 5; a new variant for one model's operator shape is an instance rule, not an instruction. Express it through `Reduce.out_map` placement or a `KernelRoute`." evidence_required: the variant-count assertion test from P5.4(d), plus `git show perf/cached-attention-streaming:failure-cached-attention-matcher.md`.
@@ -618,8 +618,8 @@ R9 is explicit: "llama, ggml, ort and torch can beat us on gpu" is MEASURED only
   - `proxima.omega.backend_covers_every_kind` — rule: "every backend emits every `BoundOpKind` and honours every field including `out_scatter`." evidence_required: `grep -c ScatterNotSupported` == 0 and `grep -c CudaUnsupportedOpKind` == 0.
   - `proxima.omega.geometry_traces_to_sizing_config` — rule: §12 for omega geometry. evidence_required: `grep -cE "^const (PACKED_ROWS_PER_GROUP|TILE_DIM|TILED_GEMM_NSG)" omega/src/msl.rs` == 0.
   - `proxima.gpu.dispatch_count_is_not_the_denominator` — rule: "do not schedule work on dispatch count alone." evidence_required: R12 ROW 262/267 (1194 → 616 dispatches, wall 51.571 → 51.535).
-- **N** `wc -l` deltas: index +3 (23→26), task-routes +2 (18→20), invariants +5 (31→36). Each file must remain valid JSONL: `jq -c . ai_docs/*.jsonl > /dev/null` exit 0. **N==0 on any file is RED.**
-- **REPROVE** `bash ai_docs/query.sh gpu-decode-perf`; `jq -c 'select(any(.applies_to[]?; .=="gpu-decode"))' ai_docs/invariants.jsonl`
+- **N** `wc -l` deltas: index +3 (23→26), task-routes +2 (18→20), invariants +5 (31→36). Each file must remain valid JSONL: `jq -c . docs/ai/*.jsonl > /dev/null` exit 0. **N==0 on any file is RED.**
+- **REPROVE** `bash docs/ai/query.sh gpu-decode-perf`; `jq -c 'select(any(.applies_to[]?; .=="gpu-decode"))' docs/ai/invariants.jsonl`
 
 ### P9.2 — final board re-seal and the roofline lane
 
@@ -660,7 +660,7 @@ P6.1 (ops/layer census) ──> P6.2
 P5.3 ──> P7.1 (CUDA kinds) ──> P7.2 (one emitter core)
 P0.6 (adjudication) ──> P0.7 (adopt prune_dead only) ; blocks any CachedAttention merge
 P8.1/P8.2/P8.3 (incumbent + our non-decode arms) ──> P9.2
-P9.1 (ai_docs) ── independent, land any time after P1.2 names KernelRoute
+P9.1 (docs/ai) ── independent, land any time after P1.2 names KernelRoute
 P0.8 (row numbers from 233) ── land-time gate on every row-producing step
 ```
 
